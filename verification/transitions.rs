@@ -1127,25 +1127,34 @@ fn resume_here(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
     let ghost s = stack@;
     if clear { rebase_pairs(stack, depth, floor); }
     else { exchange(depth, floor); }
-    let ghost h = resumed(g);
-    proof {
-        let t = stack@;
-        assert forall|i: int| 0 <= i <= h.fresh.len() implies sum(#[trigger] h.fresh.take(i)) == 0 by {
-            zero_sum(h.fresh.take(i));
-        }
-        zero_sum(h.fresh);
-        assert forall|i: int| 0 <= i < t.len() implies registered(#[trigger] t[i]) == registered(s[i])
-            && (t[i] is Protected ==> t[i] == s[i]) && (s[i] is Protected ==> t[i] == s[i]) by {}
-        same_pending(s, t);
-        same_substitutions(s, t);
-        assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected
-            implies g.began[i].1 < h.run by {
-            assert(t[i] == s[i]);
-        }
-        assert forall|i: int| 0 <= i < t.len() && held(t[i], i) > #[trigger] h.fresh[i]
-            implies sum(h.fresh.take(i + 1)) == 0 by {}
+    proof { rebase_log(s, stack@, *old(depth) as int - retired, floor as int, floor as int, sync, g, coroutine); }
+    Ghost(resumed(g))
+}
+
+proof fn rebase_log(s: Seq<Activation>, t: Seq<Activation>, depth: int, floor: int, outer: int,
+    sync: int, g: Log, coroutine: bool)
+    requires good(depth, floor, sync, s, g, coroutine), t.len() == s.len(),
+        forall|i: int| 0 <= i < s.len() ==> match s[i] {
+            Activation::Pairs(_) => #[trigger] t[i] is Pairs,
+            a => t[i] == a,
+        },
+    ensures good(outer, outer, sync, t, resumed(g), coroutine),
+{
+    let h = resumed(g);
+    assert forall|i: int| 0 <= i <= h.fresh.len() implies sum(#[trigger] h.fresh.take(i)) == 0 by {
+        zero_sum(h.fresh.take(i));
     }
-    Ghost(h)
+    zero_sum(h.fresh);
+    assert forall|i: int| 0 <= i < t.len() implies registered(#[trigger] t[i]) == registered(s[i])
+        && (t[i] is Protected ==> t[i] == s[i]) && (s[i] is Protected ==> t[i] == s[i]) by {}
+    same_pending(s, t);
+    same_substitutions(s, t);
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected
+        implies g.began[i].1 < h.run by {
+        assert(t[i] == s[i]);
+    }
+    assert forall|i: int| 0 <= i < t.len() && held(t[i], i) > #[trigger] h.fresh[i]
+        implies sum(h.fresh.take(i + 1)) == 0 by {}
 }
 
 // Publish a suspension before obtaining the very same frames on resume.
@@ -2405,9 +2414,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
     let mut stack: Stack = Vec::new();
     let mut depth = floor;
     let mut sync = 0usize;
-    let mut made = 0u64;
-    let ghost mut g = Log { fresh: Seq::empty(), began: Seq::empty(), run: 0, live: Seq::empty(),
-        entered: 0, left: Set::empty(), made: 0, ran: Seq::empty() };
+    let ghost mut g = empty_log();
     proof {
         assert(pending(stack@) =~= Seq::<nat>::empty());
         assert(g.ran.no_duplicates());
@@ -2433,6 +2440,46 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
         let entered_floor = enter_run(&mut depth, 0);
         assert(entered_floor == floor && floor <= depth);
     }
+    let run = FrameRun { stack, depth, ledger: FrameLedger { sync, made: 0, log: Ghost(g) } };
+    let mut run = run_moves(moves, run, floor, method, error, coroutine);
+    let Ghost(done) = move_reset(&mut run.stack, &mut run.depth, floor, Ghost(run.ledger.sync as int),
+        run.ledger.log, Ghost(coroutine));
+    proof { completed_reset(run.stack@, done); }
+    Ghost(done)
+}
+
+spec fn empty_log() -> Log {
+    Log { fresh: Seq::empty(), began: Seq::empty(), run: 0, live: Seq::empty(),
+        entered: 0, left: Set::empty(), made: 0, ran: Seq::empty() }
+}
+
+#[derive(Clone, Copy)]
+struct FrameLedger {
+    sync: usize,
+    made: u64,
+    log: Ghost<Log>,
+}
+
+struct FrameRun {
+    stack: Stack,
+    depth: usize,
+    ledger: FrameLedger,
+}
+
+spec fn frames_good(run: FrameRun, floor: usize, coroutine: bool) -> bool {
+    run.ledger.made == run.ledger.log@.made
+        && good(run.depth as int, floor as int, run.ledger.sync as int, run.stack@, run.ledger.log@, coroutine)
+}
+
+// Unlike any_sequence, this boundary returns live frames without resetting
+// them, so a scheduler outcome can publish or reset that same stack.
+fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Value>, error: u64,
+    coroutine: bool) -> (out: FrameRun)
+    requires floor < usize::MAX - 1, frames_good(run, floor, coroutine),
+    ensures frames_good(out, floor, coroutine),
+{
+    let FrameRun { mut stack, mut depth,
+        ledger: FrameLedger { mut sync, mut made, log: Ghost(mut g) } } = run;
     let mut i = 0;
     while i < moves.len()
         invariant i <= moves.len(), floor < usize::MAX - 1, g.made == made,
@@ -2526,18 +2573,21 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
         proof { g = next@; }
         i += 1;
     }
-    let Ghost(done) = move_reset(&mut stack, &mut depth, floor, Ghost(sync as int), Ghost(g), Ghost(coroutine));
-    assert(stack@.len() == 0 && depth == floor);
+    FrameRun { stack, depth, ledger: FrameLedger { sync, made, log: Ghost(g) } }
+}
+
+proof fn completed_reset(stack: Seq<Activation>, done: Log)
+    requires stack.len() == 0, matched(done.live, done.entered, done.left), done.live.len() == 0,
+        counted(pending(stack), done.ran, done.made),
+    ensures completed_run(done),
+{
     assert(forall|k: nat| k < done.entered ==> #[trigger] done.left.contains(k));
     assert(done.ran.no_duplicates());
-    proof {
-        assert(pending(stack@) =~= Seq::<nat>::empty());
-    }
+    assert(pending(stack) =~= Seq::<nat>::empty());
     assert forall|k: nat| 1 <= k <= done.made implies #[trigger] done.ran.contains(k) by {
-        assert(!pending(stack@).contains(k));
+        assert(!pending(stack).contains(k));
     }
-    proof { reveal(completed_run); }
-    Ghost(done)
+    reveal(completed_run);
 }
 
 #[verifier::opaque]
@@ -2547,6 +2597,44 @@ spec fn completed_run(g: Log) -> bool {
     &&& forall|k: nat| 1 <= k <= g.made ==> #[trigger] g.ran.contains(k)
 }
 
+// Ledger fields are proof instrumentation, not part of the runtime table.
+spec fn saved_frame_log(state: Option<State>, ledger: Option<FrameLedger>) -> bool {
+    match state {
+        Some(State::Suspended(stack) | State::Failed(stack, ..)) => ledger matches Some(l)
+            && l.made == l.log@.made && good(0, 0, l.sync as int, stack@, l.log@, true),
+        _ => ledger.is_none(),
+    }
+}
+
+#[verifier::opaque]
+spec fn saved_frame_logs(states: Map<usize, State>, ledgers: Map<usize, FrameLedger>) -> bool {
+    forall|id: usize| saved_frame_log(#[trigger] states.get(id), #[trigger] ledgers.get(id))
+}
+
+proof fn saved_log_at(states: Map<usize, State>, ledgers: Map<usize, FrameLedger>, id: usize)
+    requires saved_frame_logs(states, ledgers),
+    ensures saved_frame_log(states.get(id), ledgers.get(id)),
+{
+    reveal(saved_frame_logs);
+}
+
+proof fn saved_log_update(states: Map<usize, State>, ledgers: Map<usize, FrameLedger>, id: usize,
+    state: State, ledger: Option<FrameLedger>)
+    requires saved_frame_logs(states, ledgers), saved_frame_log(Some(state), ledger),
+    ensures saved_frame_logs(states.insert(id, state), match ledger {
+        Some(l) => ledgers.insert(id, l), None => ledgers.remove(id),
+    }),
+{
+    reveal(saved_frame_logs);
+    let t = states.insert(id, state);
+    let u = match ledger { Some(l) => ledgers.insert(id, l), None => ledgers.remove(id) };
+    assert forall|j: usize| saved_frame_log(#[trigger] t.get(j), #[trigger] u.get(j)) by {
+        if j != id {
+            assert(t.get(j) == states.get(j) && u.get(j) == ledgers.get(j));
+        }
+    }
+}
+
 // Heap scheduler projection. The table contains the runtime State tags and
 // parked frame stacks; debug rows, roots, and the work of installing hooks
 // are not in this projection. Each start gets a fresh ticket (its index),
@@ -2554,12 +2642,11 @@ spec fn completed_run(g: Log) -> bool {
 struct Waiting {
     id: usize,
     ticket: Ghost<nat>,
-    frame_run: Ghost<Option<Log>>,
     caller: usize,
     saved_yield: Option<usize>,
     saved_depth: DispatchDepth,
     floor: usize,
-    stack: Stack,
+    frames: FrameRun,
 }
 
 enum HeapMove {
@@ -2592,7 +2679,7 @@ spec fn parked_children(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         &&& c.saved_yield == yield_of(s.take(j), base_yield, here)
         &&& c.floor == c.saved_depth.depth + c.saved_depth.pending + 1
         &&& c.floor <= 200
-        &&& c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0)
+        &&& frames_good(c.frames, c.floor, true)
         &&& if j == 0 {
             (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0
         } else { c.saved_depth.depth >= s[j - 1].floor }
@@ -2622,7 +2709,7 @@ proof fn parked_at(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         s[j].saved_yield == yield_of(s.take(j), base_yield, here),
         s[j].floor == s[j].saved_depth.depth + s[j].saved_depth.pending + 1,
         s[j].floor <= 200,
-        s[j].frame_run@ is Some ==> completed_run(s[j].frame_run@->Some_0),
+        frames_good(s[j].frames, s[j].floor, true),
         if j == 0 {
             (s[j].saved_depth.depth, s[j].saved_depth.pending) == base && s[j].saved_depth.close_floor == 0
         } else { s[j].saved_depth.depth >= s[j - 1].floor },
@@ -2646,7 +2733,7 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         c.id != root, !(states.dom().contains(c.id) && states[c.id] is Active),
         c.caller == current_of(s, root), c.saved_yield == yield_of(s, base_yield, here),
         c.floor == c.saved_depth.depth + c.saved_depth.pending + 1, c.floor <= 200,
-        c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0),
+        frames_good(c.frames, c.floor, true),
         c.saved_depth.depth >= if s.len() > 0 { s.last().floor as int } else { 0int },
         s.len() == 0 ==> (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0,
     ensures parked_children(s.push(c), states.insert(c.id, State::Active), root, base, base_yield, here),
@@ -2667,7 +2754,7 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         &&& row.saved_yield == yield_of(t.take(j), base_yield, here)
         &&& row.floor == row.saved_depth.depth + row.saved_depth.pending + 1
         &&& row.floor <= 200
-        &&& row.frame_run@ is Some ==> completed_run(row.frame_run@->Some_0)
+        &&& frames_good(row.frames, row.floor, true)
         &&& if j == 0 {
             (row.saved_depth.depth, row.saved_depth.pending) == base && row.saved_depth.close_floor == 0
         } else { row.saved_depth.depth >= t[j - 1].floor }
@@ -2761,6 +2848,7 @@ struct HeapTrace<'a> {
     events: &'a Vec<HeapMove>,
     i: usize,
     states: HashMap<usize, State>,
+    frame_logs: HashMap<usize, FrameLedger>,
     root: usize,
     base: (usize, usize),
     base_yield: Option<usize>,
@@ -2774,7 +2862,7 @@ struct HeapTrace<'a> {
     left: Ghost<Set<nat>>,
 }
 
-enum HeapStop { Yield, Return, Raise }
+enum HeapStop { Yield, Return, Raise, Reset }
 
 impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
     type Context = (Seq<HeapMove>, usize, (usize, usize), Option<usize>, usize);
@@ -2785,6 +2873,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
     spec fn ready(&self, children: Seq<Waiting>) -> bool {
         &&& self.i <= self.events.len() < usize::MAX / 2 && children.len() <= self.i
         &&& hash_map_inv(&self.states) && self.states@.dom().len() <= self.i
+        &&& hash_map_inv(&self.frame_logs) && saved_frame_logs(self.states@, self.frame_logs@)
         &&& parked_children(children, self.states@, self.root, self.base, self.base_yield, self.here)
         &&& lifecycle(children, self.started@, self.left@, self.i as nat)
         &&& self.current == current_of(children, self.root)
@@ -2798,7 +2887,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
     fn step(&mut self, children: &mut Vec<Waiting>, _: ()) -> ChildStep<&'a HeapMove, HeapStop> {
         if self.i == self.events.len() {
             // Explicitly drain the input trace, not a fairness claim.
-            return ChildStep::Stop(HeapStop::Return);
+            return ChildStep::Stop(HeapStop::Reset);
         }
         let event = &self.events[self.i];
         if children.is_empty() {
@@ -2808,7 +2897,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             HeapMove::Yield => ChildStep::Stop(HeapStop::Yield),
             HeapMove::Return => ChildStep::Stop(HeapStop::Return),
             HeapMove::Raise => ChildStep::Stop(HeapStop::Raise),
-            HeapMove::Reset(id) if *id == self.current => ChildStep::Stop(HeapStop::Return),
+            HeapMove::Reset(id) if *id == self.current => ChildStep::Stop(HeapStop::Reset),
             _ => ChildStep::Resume(event),
         }
     }
@@ -2822,12 +2911,18 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         let ghost (base, base_yield) = (self.base, self.base_yield);
         let ghost s = children@;
         let ghost table = self.states@;
+        let ghost logs = self.frame_logs@;
         let ghost mut added = false;
         match event {
             HeapMove::New(id) => {
                 if *id != root && !self.states.contains_key(id) {
                     store_state(&mut self.states, *id, State::New(Value::Nil));
-                    proof { parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil)); }
+                    proof {
+                        parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil));
+                        saved_log_at(table, logs, *id);
+                        assert(logs.remove(*id) =~= logs);
+                        saved_log_update(table, logs, *id, State::New(Value::Nil), None);
+                    }
                 }
             },
             HeapMove::Resume(id, moves) => {
@@ -2843,15 +2938,27 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
                     let saved_yield = exchange(&mut self.yield_depth, Some(here));
                     let _outer = enter_resume_level(&mut self.native);
                     let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), self.native);
-                    let frame_run = if error.is_none() {
-                        // The register and native invocations supply their own traces.
-                        let Ghost(frames) = any_sequence(moves, self.native, None, 0, true, None);
-                        Ghost(Some(frames))
-                    } else {
-                        Ghost(None::<Log>)
-                    };
-                    let waiting = Waiting { id: *id, ticket: Ghost(i as nat), frame_run, caller,
-                        saved_yield, saved_depth, floor: self.native, stack };
+                    let saved = self.frame_logs.remove(id);
+                    proof {
+                        saved_log_at(table, logs, *id);
+                        saved_log_update(table, logs, *id, State::Active, None);
+                        assert(self.frame_logs@ =~= logs.remove(*id));
+                        assert(saved == logs.get(*id));
+                    }
+                    let ledger = saved.unwrap_or(FrameLedger { sync: 0, made: 0, log: Ghost(empty_log()) });
+                    proof {
+                        if saved.is_none() {
+                            assert(stack@ =~= Seq::<Activation>::empty());
+                            assert(pending(stack@) =~= Seq::<nat>::empty());
+                        }
+                    }
+                    let initial = FrameRun { stack, depth: self.native, ledger };
+                    assert(frames_good(initial, self.native, true));
+                    let frames = if error.is_none() {
+                        run_moves(moves, initial, self.native, None, 0, true)
+                    } else { initial };
+                    let waiting = Waiting { id: *id, ticket: Ghost(i as nat), caller,
+                        saved_yield, saved_depth, floor: self.native, frames };
                     proof {
                         parked_push(s, table, root, base, base_yield, here, waiting);
                         ticket_push(s, waiting, self.started@, self.left@, i as nat);
@@ -2875,10 +2982,30 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             HeapMove::Reset(id) if children.len() == 0 || *id != self.current => {
                 // An ancestor remains Active; the reset kernel refuses it.
                 if self.states.contains_key(id) {
-                    if begin_thread_close(&mut self.states, *id, false).is_some() {
+                    if let Some((mut stack, _error)) = begin_thread_close(&mut self.states, *id, false) {
+                        let saved = self.frame_logs.remove(id);
+                        proof {
+                            saved_log_at(table, logs, *id);
+                            assert(saved == logs.get(*id));
+                            assert(self.frame_logs@ =~= logs.remove(*id));
+                        }
+                        let ledger = saved.unwrap_or(FrameLedger { sync: 0, made: 0, log: Ghost(empty_log()) });
+                        proof {
+                            if saved.is_none() {
+                                assert(stack@ =~= Seq::<Activation>::empty());
+                                assert(pending(stack@) =~= Seq::<nat>::empty());
+                            }
+                        }
+                        let mut close_depth = 0;
+                        let Ghost(done) = move_reset(&mut stack, &mut close_depth, 0,
+                            Ghost(ledger.sync as int), ledger.log, Ghost(true));
+                        proof { completed_reset(stack@, done); }
                         store_state(&mut self.states, *id, State::Dead);
                         assert(self.states@ =~= table.insert(*id, State::Dead));
-                        proof { parked_update(s, table, root, base, base_yield, here, *id, State::Dead); }
+                        proof {
+                            parked_update(s, table, root, base, base_yield, here, *id, State::Dead);
+                            saved_log_update(table, logs, *id, State::Dead, None);
+                        }
                     } else {
                         assert(self.states@ =~= table);
                     }
@@ -2888,6 +3015,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         }
         assert(children@.len() <= i + 1);
         assert(self.states@.dom().len() <= i + 1);
+        assert(saved_frame_logs(self.states@, self.frame_logs@));
         assert(parked_children(children@, self.states@, root, base, base_yield, here));
         assert(self.current == current_of(children@, root));
         assert(self.yield_depth == yield_of(children@, base_yield, here));
@@ -2899,21 +3027,51 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
         let ghost s = remaining.push(child);
         let ghost table = self.states@;
+        let ghost logs = self.frame_logs@;
         proof {
             ticket_pop(s, self.started@, self.left@, self.i as nat);
             parked_at(s, table, self.root, self.base, self.base_yield, self.here, s.len() - 1);
-            assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
+            saved_log_at(table, logs, child.id);
         }
-        let mut stack = child.stack;
-        rebase_pairs(&mut stack, &mut self.native, child.floor - 1);
+        let FrameRun { mut stack, depth, ledger } = child.frames;
+        let outer = child.floor - 1;
+        let ghost before = stack@;
+        rebase_pairs(&mut stack, &mut self.native, outer);
+        let ghost rebased = resumed(ledger.log@);
+        proof { rebase_log(before, stack@, depth as int, child.floor as int, outer as int, ledger.sync as int, ledger.log@, true); }
         let result = match stop {
             HeapStop::Yield => Ok((Vec::new(), true)),
-            HeapStop::Raise => Err((Value::Nil, Failure::Runtime)),
-            HeapStop::Return => Ok((Vec::new(), false)),
+            HeapStop::Return if stack.is_empty() => {
+                proof { completed_reset(stack@, rebased); }
+                Ok((Vec::new(), false))
+            },
+            // A return with a remaining continuation is not a terminal
+            // outcome. Only a supplied reset drains frames here.
+            HeapStop::Return | HeapStop::Raise => Err((Value::Nil, Failure::Runtime)),
+            HeapStop::Reset => {
+                let Ghost(done) = move_reset(&mut stack, &mut self.native, outer, Ghost(ledger.sync as int),
+                    Ghost(rebased), Ghost(true));
+                proof { completed_reset(stack@, done); }
+                Ok((Vec::new(), false))
+            },
         };
         let (state, _) = publish(stack, result);
-        proof { parked_pop(s, table, self.root, self.base, self.base_yield, self.here, state); }
+        let saved = if matches!(&state, State::Suspended(_) | State::Failed(..)) {
+            let saved = FrameLedger { log: Ghost(rebased), ..ledger };
+            self.frame_logs.insert(child.id, saved);
+            assert(self.frame_logs@ =~= logs.insert(child.id, saved));
+            Some(saved)
+        } else {
+            assert(self.frame_logs@ =~= logs.remove(child.id));
+            None
+        };
+        proof {
+            assert(saved_frame_log(Some(state), saved));
+            saved_log_update(table, logs, child.id, state, saved);
+            parked_pop(s, table, self.root, self.base, self.base_yield, self.here, state);
+        }
         store_state(&mut self.states, child.id, state);
+        assert(saved_frame_logs(self.states@, self.frame_logs@));
         exchange(&mut self.yield_depth, child.saved_yield);
         exchange(&mut self.current, child.caller);
         let ghost saved = child.saved_depth;
@@ -2940,10 +3098,10 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
     requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
 {
     broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
-    let mut trace = HeapTrace { events, i: 0, states: HashMap::new(), root, base, base_yield, here,
-        current: root, native: base.0, sync: base.1, close_floor: 0, yield_depth: base_yield,
-        started: Ghost(Set::empty()), left: Ghost(Set::empty()) };
-    proof { reveal(parked_children); reveal(lifecycle); }
+    let mut trace = HeapTrace { events, i: 0, states: HashMap::new(), frame_logs: HashMap::new(),
+        root, base, base_yield, here, current: root, native: base.0, sync: base.1, close_floor: 0,
+        yield_depth: base_yield, started: Ghost(Set::empty()), left: Ghost(Set::empty()) };
+    proof { reveal(parked_children); reveal(lifecycle); reveal(saved_frame_logs); }
     drive_children(&mut trace, ());
     assert((trace.native, trace.sync, trace.current, trace.yield_depth) == (base.0, base.1, root, base_yield));
     assert(forall |ticket: nat| #[trigger] trace.started@.contains(ticket) ==> trace.left@.contains(ticket));
