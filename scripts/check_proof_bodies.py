@@ -54,7 +54,7 @@ KERNELS = [
     ("table", "fragments/table_scans", "sort_swap"),
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
-    ("bytevm", "finalization", "pop_from"),
+    ("bytevm", "fragments/close_slots", "pop_from"),
     ("register_loop", "batch", "batch"),
     ("coroutine", "fragments/protected", "recovery_handler"),
     ("ops", "register", "shift"),

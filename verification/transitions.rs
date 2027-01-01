@@ -42,6 +42,13 @@ use handlers::{native_call_error_at, native_call_full};
 mod closing;
 use closing::{Closing, close_each};
 
+#[path = "fragments/close_slots.rs"]
+mod close_slots;
+use close_slots::CloseSlots as CloseStack;
+#[path = "../src/kernels/pending.rs"]
+mod pending_close;
+use pending_close::{CloseAction, advance_close};
+
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
@@ -92,18 +99,23 @@ verus! {
 enum Value { Nil, Token(u64), Bool(bool) }
 type Values=Vec<Value>;
 
-struct Slot(Value);
+type Slot = Value;
+type PendingClose = Option<(usize, Option<usize>)>;
+
+spec fn done(values: Option<usize>) -> CloseAction {
+    match values { Some(count) => CloseAction::Return(count), None => CloseAction::Continue }
+}
 
 fn live_result(cell:&Slot) -> (out:Value)
-    ensures out==cell.0,
+    ensures out == *cell,
 {
-    cell.0
+    *cell
 }
 
 fn take_close_target(cell:Slot) -> (out:Value)
-    ensures out==cell.0,
+    ensures out == cell,
 {
-    cell.0
+    cell
 }
 
 struct Frame {
@@ -125,7 +137,7 @@ impl Frame {
             final(self).native_dispatch==old(self).native_dispatch,
             final(self).closing==old(self).closing,
             old(self).closers.len()==0 ==> out.is_none() && final(self).closers@==old(self).closers@,
-            old(self).closers.len()>0 ==> out==Some(old(self).closers@.last().0)
+            old(self).closers.len()>0 ==> out==Some(old(self).closers@.last())
                 && final(self).closers@==old(self).closers@.drop_last(),
     {
         match self.closers.pop() {
@@ -166,7 +178,7 @@ spec fn token(v:Value) -> nat {
 }
 
 spec fn tokens(slots:Seq<Slot>) -> Seq<nat> {
-    Seq::new(slots.len(),|i:int| token(slots[i].0))
+    Seq::new(slots.len(),|i:int| token(slots[i]))
 }
 
 spec fn act(a:Activation) -> Act {
@@ -206,9 +218,9 @@ spec fn unwound(before:Seq<Activation>,after:Seq<Activation>,out:Unwound) -> boo
             &&& token(value)==act(last)->Frame_0.last()
             &&& after.len()==before.len() && after.drop_last()==before.drop_last()
             &&& match (last,after.last()) {
-                (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()>0 && value==a.closers@.last().0
+                (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()>0 && value==a.closers@.last()
                     && b.closers@==a.closers@.drop_last() && b.native_dispatch==a.native_dispatch,
-                (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()>0 && value==a@.last().0
+                (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()>0 && value==a@.last()
                     && b@==a@.drop_last(),
                 _ => false,
             }
@@ -243,10 +255,10 @@ proof fn consumed(before:Seq<Activation>,after:Seq<Activation>,value:Value)
         forall |i:int| 0<=i<before.len()-1 ==> #[trigger] after[i]==before[i],
         match (before.last(),after.last()) {
             (Activation::Lua(a),Activation::Lua(b)) => a.closers.len()>0
-                && b.closers@==a.closers@.drop_last() && value==a.closers@.last().0
+                && b.closers@==a.closers@.drop_last() && value==a.closers@.last()
                 && b.native_dispatch==a.native_dispatch,
             (Activation::Closers(a, _),Activation::Closers(b, _)) => a.len()>0
-                && b@==a@.drop_last() && value==a@.last().0,
+                && b@==a@.drop_last() && value==a@.last(),
             _ => false,
         },
     ensures unwound(before,after,Unwound::Closer(value)),
@@ -1036,7 +1048,7 @@ struct ListTrace(Ghost<Seq<nat>>);
 
 impl Closing<Slot> for ListTrace {
     type Id = nat;
-    closed spec fn id(slot: Slot) -> nat { token(slot.0) }
+    closed spec fn id(slot: Slot) -> nat { token(slot) }
     open spec fn can_stop() -> bool { false }
     closed spec fn ran(&self) -> Seq<nat> { self.0@ }
     open spec fn kept(&self) -> Seq<nat> { Seq::empty() }
@@ -1047,7 +1059,7 @@ impl Closing<Slot> for ListTrace {
     fn failed(&self) -> bool { false }
     fn retain(&mut self, rest: Vec<Slot>) {}
     fn detach(&mut self, rest: &mut Vec<Slot>) {}
-    fn call(&mut self, target: Slot) { self.0 = Ghost(self.0@.push(token(target.0))); }
+    fn call(&mut self, target: Slot) { self.0 = Ghost(self.0@.push(token(target))); }
 }
 
 proof fn list_log(list: Seq<nat>, below: Seq<nat>, g: Log) -> (h: Log)
@@ -2010,7 +2022,7 @@ fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Gho
         out@.made == *final(made), out@.ran == g.ran, pending(final(stack)@) == pending(old(stack)@).push(out@.made),
 {
     let ghost s = stack@;
-    let slot = Slot(Value::Token(*made));
+    let slot = Value::Token(*made);
     *made += 1;
     let Some(Activation::Lua(frame)) = stack.last_mut() else { assert(false); return Ghost(g); };
     frame.closers.push(slot);
@@ -2037,7 +2049,7 @@ fn move_import(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost
         pending(final(stack)@) == pending(old(stack)@).push(out@.made),
 {
     let ghost s = stack@;
-    let slots = vec![Slot(Value::Token(*made))];
+    let slots = vec![Value::Token(*made)];
     *made += 1;
     let frame = if api { Activation::Api(ApiContinuation { close: slots }) }
         else { Activation::Closers(slots, detached) };
@@ -2071,9 +2083,22 @@ fn move_close(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<
         final(stack)@.last()->Lua_0.closers@ == old(stack)@.last()->Lua_0.closers@.drop_last(),
 {
     let ghost s = stack@;
-    let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
-    let _value = frame.next_closer();
-    stack.push(Activation::Lua(frame));
+    let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
+    let count = frame.closers.len();
+    // This event selects a full-frame close (base zero). The absolute
+    // indices of these already selected live slots are not in the trace.
+    let mut closers = CloseStack { registers: Vec::new(), values: Vec::new() };
+    while closers.registers.len() < count
+        invariant closers.registers.len() <= count,
+        decreases count - closers.registers.len(),
+    {
+        closers.registers.push(closers.registers.len());
+    }
+    std::mem::swap(&mut closers.values, &mut frame.closers);
+    let mut pending = Some((0, None));
+    let action = advance_close(&mut closers, &mut pending);
+    assert(action == CloseAction::Call(s.last()->Lua_0.closers@.last()));
+    std::mem::swap(&mut closers.values, &mut frame.closers);
     proof {
         assert(stack@.drop_last() =~= s.drop_last());
         take_good(depth as int, floor as int, sync, s, stack@, g, coroutine);
