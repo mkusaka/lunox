@@ -294,7 +294,7 @@ spec fn field_parts(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,
     &&& if op is Settable { placed(a,mid,key,i as int,next,end) }
         else { end==next && extended(a,mid) && specialized_key(mid,key,op,i) }
     &&& field_of(op,t,i).is_some()
-    &&& field_stored(mid,b,field_of(op,t,i).unwrap(),value)
+    &&& field_stored(mid,b,field_of(op,t,i).unwrap(),value,end)
 }
 
 pub(crate) closed spec fn constructor_field_words(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int) -> bool {
@@ -303,7 +303,7 @@ pub(crate) closed spec fn constructor_field_words(a:Gen,b:Gen,t:usize,key:Expr,v
 
 pub(super) proof fn emit_specialized_field(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,op:Op,i:usize,next:int)
     requires extended(a,mid), grows(mid,b), t<next, specialized_key(mid,key,op,i),
-        field_of(op,t,i).is_some(), field_stored(mid,b,field_of(op,t,i).unwrap(),value),
+        field_of(op,t,i).is_some(), field_stored(mid,b,field_of(op,t,i).unwrap(),value,next),
     ensures grows(a,b), constructor_field_words(a,b,t,key,value,next),
 {
     grown(a,mid,b);
@@ -313,7 +313,7 @@ pub(super) proof fn emit_specialized_field(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,
 pub(super) proof fn emit_computed_field(a:Gen,pooled:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,i:usize,next:int,end:int)
     requires extended(a,pooled), grows(pooled,mid), grows(mid,b), t<next, a.top<=next,
         placed(pooled,mid,key,i as int,next,end),
-        field_stored(mid,b,Place::Index(t,i),value),
+        field_stored(mid,b,Place::Index(t,i),value,end),
     ensures grows(a,b), constructor_field_words(a,b,t,key,value,next),
 {
     constructor_places(t,i);

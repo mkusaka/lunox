@@ -79,7 +79,7 @@ pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result
     requires sane(old(g)@), old(g)@.top <= next,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && forall |p: Place|
         #[trigger] field_of(op, table, key) == Some(p) && settled(p, next as int)
-            ==> field_stored(old(g)@, final(g)@, p, *value),
+            ==> field_stored(old(g)@, final(g)@, p, *value, next as int),
 ))]
 pub(crate) fn store_field(
     g: &mut Generator<'_>,
@@ -111,7 +111,7 @@ pub(crate) fn store_field(
             g.emit_k(op, table, key, k, true)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                constant_field(start, pooled, g@, op, table, key, *value, constant, k as int);
+                constant_field(start, pooled, g@, op, table, key, *value, constant, k as int, next as int);
             }
             return Ok(());
         }
@@ -827,7 +827,7 @@ fn assign_places(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(field_of(op, t, key) == Some(places@[0]));
-                one_field(start, g@, places@, values@);
+                one_field(start, g@, places@, values@, next as int);
             }
             return Ok(());
         }
