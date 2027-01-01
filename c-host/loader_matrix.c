@@ -1,6 +1,8 @@
 /* Run loader_matrix.lua unchanged against the official archive and Lunox. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -58,7 +60,126 @@ static int reset_loader(lua_State *L) {
     return 2;
 }
 
+
+typedef struct {
+    char binary[512];
+    size_t length;
+    void *anchor_node;
+    int live, reads, anchor_attempts, refusals, protos, main_closure, phase;
+    int binary_mode, enabled, seed_anchor;
+} ParserQuota;
+
+static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    ParserQuota *probe = ud;
+    if (!size) {
+        if (ptr) --probe->live;
+        if (ptr == probe->anchor_node) probe->anchor_node = NULL;
+        free(ptr);
+        return NULL;
+    }
+    int fresh = ptr == NULL;
+    int anchor_node = 0;
+    if (probe->enabled && fresh) {
+        if (old == LUA_TFUNCTION && !probe->main_closure) {
+            probe->main_closure = 1;
+            probe->phase = 1;
+        } else if (probe->phase == 1 && old == 0 && size == 24) {
+            ++probe->anchor_attempts;
+            if (probe->anchor_attempts <= probe->refusals) return NULL;
+            anchor_node = 1;
+            probe->phase = 2;
+        } else if (old == LUA_NUMTYPES + 1) {
+            assert(probe->phase == 2);
+            ++probe->protos;
+            probe->phase = 3;
+        }
+    }
+    void *next = realloc(ptr, size);
+    if (next && fresh) ++probe->live;
+    if (anchor_node) probe->anchor_node = next;
+    return next;
+}
+
+static int save_binary(lua_State *L, const void *bytes, size_t len, void *ud) {
+    (void)L;
+    ParserQuota *probe = ud;
+    assert(len <= sizeof(probe->binary) - probe->length);
+    if (len) memcpy(probe->binary + probe->length, bytes, len);
+    probe->length += len;
+    return 0;
+}
+
+static const char *read_parser_quota(lua_State *L, void *ud, size_t *len) {
+    ParserQuota *probe = ud;
+    if (++probe->reads == 1) {
+        if (probe->seed_anchor) {
+            lua_pushliteral(L, "reader key");
+            lua_pushboolean(L, 1);
+            lua_rawset(L, -3);
+        }
+        if (probe->binary_mode) {
+            *len = 41;  /* Lua 5.5.1 header and main closure upvalue count. */
+            assert(probe->length > *len);
+            return probe->binary;
+        }
+        *len = sizeof("return ") - 1;
+        return "return ";
+    }
+    if (probe->reads == 2) {
+        if (probe->binary_mode) {
+            *len = probe->length - 41;
+            return probe->binary + 41;
+        }
+        *len = 2;
+        return "42";
+    }
+    return NULL;
+}
+
+static void parser_anchor_quota(void) {
+    for (int binary = 0; binary <= 1; ++binary) {
+        for (int refusals = 0; refusals <= 2; ++refusals) {
+            ParserQuota probe = {.binary_mode = binary, .refusals = refusals};
+            lua_State *L = lua_newstate(parser_alloc, &probe, 42);
+            assert(L);
+            lua_gc(L, LUA_GCSTOP);
+            if (binary) {
+                assert(luaL_loadstring(L, "return 42") == LUA_OK);
+                assert(lua_dump(L, save_binary, &probe, 1) == LUA_OK);
+                lua_pop(L, 1);
+            }
+            lua_pushinteger(L, 19);
+            probe.enabled = 1;
+            int status = lua_load(L, read_parser_quota, &probe, "=quota", binary ? "b" : "t");
+            probe.enabled = 0;
+            assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
+            if (refusals == 2) {
+                assert(status == LUA_ERRMEM && probe.protos == 0 && probe.reads == 1);
+                assert(!strcmp(lua_tostring(L, 2), "not enough memory"));
+            } else {
+                assert(status == LUA_OK && probe.protos == 1);
+                assert(probe.reads == (binary ? 2 : 3));
+                lua_gc(L, LUA_GCCOLLECT);
+                assert(!probe.anchor_node);
+                assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 2) == 42);
+            }
+            assert(probe.anchor_attempts == (refusals ? 2 : 1));
+            lua_close(L);
+            assert(probe.live == 0);
+        }
+    }
+
+    ParserQuota probe = {.seed_anchor = 1};
+    lua_State *L = lua_newstate(parser_alloc, &probe, 42);
+    assert(L);
+    assert(lua_load(L, read_parser_quota, &probe, "=quota", "t") == LUA_OK);
+    assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 1) == 42);
+    lua_close(L);
+    assert(probe.live == 0);
+}
+
 int main(void) {
+    parser_anchor_quota();
     lua_State *L = luaL_newstate();
     assert(L);
     luaL_openlibs(L);
