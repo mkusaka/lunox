@@ -25,7 +25,7 @@ impl Generator<'_> {
             final(self).proto.num_params==old(self).proto.num_params,
             final(self).locals@.len()==old(self).locals@.len(),
             forall |i:int| 0<=i<old(self).locals@.len() ==> {
-                &&& #[trigger] final(self).locals@[i].1==old(self).locals@[i].1
+                &&& (#[trigger] final(self).locals@[i]).1==old(self).locals@[i].1
                 &&& old(self).locals@[i].1<top ==> final(self).locals@[i]==old(self).locals@[i]
             },
     ))]
