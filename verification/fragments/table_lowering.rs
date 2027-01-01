@@ -166,6 +166,99 @@ proof fn constructor_publishes_batch(a:Gen,b:Gen,l:&Layout,cells:Seq<Value>,log:
     reveal_with_fuel(vm::trace,2);
 }
 
+// Live part of a constructor frame. The receiver and queued values must
+// survive a field evaluation; scratch registers start just above them.
+spec fn list_window(cells:Seq<Value>,dest:int,id:usize,values:Seq<Value>) -> bool {
+    &&& 0<=dest<=dest+values.len()<cells.len()
+    &&& cells[dest]==Value::Table(id)
+    &&& forall |i:int| 0<=i<values.len() ==> #[trigger] cells[dest+1+i]==values[i]
+}
+
+proof fn list_field_evaluates(a:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,id:usize,values:Seq<Value>)
+    -> (d:Snapshot)
+    requires
+        grows(a,b), a.top<=dest,
+        emits(a,b,e,dest+1+values.len(),dest+1+values.len(),false),
+        starts(a.code.len() as int,b,x,code,c), list_window(c.0,dest,id,values),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+    ensures ({
+        let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& lands(b,x,code,c,(v,s),d,dest+1+values.len(),dest+1+values.len(),false)
+        &&& list_window(d.0,dest,id,values.push(v))
+        &&& store(b,x,d)==s
+    }),
+{
+    earlier(a.code.len() as int,a,b,x,code,c);
+    let next=dest+1+values.len();
+    let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    let d=run(a.code.len() as int,b,meaning(e,a.scope),next,next,false,x,code,c);
+    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert forall |i:int| 0<=i<values.push(v).len() implies
+        #[trigger] d.0[dest+1+i]==values.push(v)[i] by {
+        if i<values.len() { assert(d.0[dest+1+i]==c.0[dest+1+i]); }
+    }
+    d
+}
+
+// Publication is independent of how pending expressions were lowered.
+// Keep the exact resulting log for the next field, not just key readback.
+proof fn flush_list_window(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
+                           dest:int,id:usize,stored:int,values:Seq<Value>)
+    requires
+        table_emitted(a,b,false,dest,values.len() as int,stored),
+        starts(a.code.len() as int,b,x,code,c), list_window(c.0,dest,id,values),
+        0<values.len(), dest+values.len()<x.l.regs.len(), c.1.len()+values.len()<=usize::MAX,
+    ensures reaches(x.l,code,c,(c.0,table::publish_values(c.1,id,stored,values,values.len()),c.2,b.code.len() as int)),
+{
+    let start=a.code.len() as int;
+    let words=choose |words:(Instruction,Option<Instruction>)| table_tail(a,b,words)
+        && table_words_shape(false,dest,values.len() as int,stored,words);
+    let w=words.0.0;
+    assert(code[start]==b.code[start]==w);
+    assert(1u32<<15u32==32768u32) by(bit_vector);
+    assert(table::extended(w)==words.1.is_some());
+    if words.1.is_some() { assert(code[start+1]==b.code[start+1]==words.1.unwrap().0); }
+    let hi=table::high(w,code,start);
+    assert(hi==stored/1024);
+    assert(stored==(stored/1024)*1024+stored%1024);
+    table::admit_setlist(&x.l,c.0,c.1,c.2,w,hi);
+    table::setlist_publish(&x.l,c.0,c.1,c.2,w,hi,values);
+    once(x.l,code,c);
+}
+
+// One completed batch iteration: the list expression is evaluated only
+// once and all queued values are then published at their source positions.
+proof fn list_batch_finishes(a:Gen,m:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snapshot,
+                             dest:int,id:usize,stored:int,values:Seq<Value>)
+    -> (done:Snapshot)
+    requires
+        grows(a,m), a.top<=dest,
+        emits(a,m,e,dest+1+values.len(),dest+1+values.len(),false),
+        table_emitted(m,b,false,dest,values.len() as int+1,stored),
+        starts(a.code.len() as int,b,x,code,c), list_window(c.0,dest,id,values),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+        eval(e,a.scope,x,store(a,x,c)).unwrap().1.log.len()+values.len()+1<=usize::MAX,
+    ensures ({
+        let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,done) && done.3==b.code.len()
+        &&& list_window(done.0,dest,id,values.push(v))
+        &&& frame(x,c.0,done.0,dest+1+values.len(),0,false)
+        &&& store(b,x,done)==Store { log:table::publish_values(s.log,id,stored,values.push(v),values.len()+1), ..s }
+    }),
+{
+    let start=a.code.len() as int;
+    let next=dest+1+values.len();
+    earlier(start,m,b,x,code,c);
+    let d=list_field_evaluates(a,m,e,x,code,c,dest,id,values);
+    let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    resume(start,m,b,x,code,c,(v,s),d,next,next);
+    let queued=values.push(v);
+    flush_list_window(m,b,x,code,d,dest,id,stored,queued);
+    let done=(d.0,table::publish_values(s.log,id,stored,queued,queued.len()),d.2,b.code.len() as int);
+    join(x.l,code,c,d,done);
+    done
+}
+
 pub(crate) closed spec fn specialized_key(b:Gen,e:Expr,op:Op,i:usize) -> bool {
     i<=255 && exists |source:Expr| #[trigger] stands_for(source,e) && (
         (op is Setfield && source is Bytes && i<b.constants.len()

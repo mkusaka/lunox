@@ -70,6 +70,30 @@ spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entr
     }
 }
 
+// Source publication of a batch, in list order, without reference to registers.
+pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat) -> Seq<Entry>
+    decreases n,
+{
+    if n==0 { log }
+    else {
+        let at=Address{table:id,key:Value::Int((base+n) as i64)};
+        publish_values(log,id,base,values,(n-1) as nat).push(Entry{at,value:values[n-1]})
+    }
+}
+
+proof fn stores_publish(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,values:Seq<Value>)
+    requires 0<=a<=a+n<cells.len(), cells[a] is Table, n<=values.len(),
+        forall |i:int| 0<=i<n ==> #[trigger] cells[a+1+i]==values[i],
+    ensures stores(log,cells,a,base,n)==publish_values(log,cells[a]->Table_0,base,values,n),
+    decreases n,
+{
+    if n>0 {
+        stores_publish(log,cells,a,base,(n-1) as nat,values);
+        let i=n as int-1;
+        assert(cells[a+1+i]==values[i]);
+    }
+}
+
 pub(super) closed spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
     if addr.table == cells[a]->Table_0 && addr.key is Int
         && base < addr.key->Int_0 <= base+n {
@@ -163,6 +187,25 @@ pub(super) proof fn setlist_readback(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,i
 {
     assert(((w>>16u32)&63u32)<=63) by(bit_vector);
     readback(log,cells,a_of(w),offset(w,hi),count(w) as nat,at);
+}
+
+pub(super) proof fn admit_setlist(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int)
+    requires tag(w)==78, l.regs.len()<=cells.len(), 0<=hi<=4194303,
+        (w & (1u32 << 15) != 0)==(hi!=0), count(w)>0,
+        a_of(w)+count(w)<l.regs.len(), cells[a_of(w)] is Table, log.len()+count(w)<=usize::MAX,
+    ensures admitted(l,cells,log,id,w,hi),
+{
+}
+
+// Unlike readback, this also identifies the full append log. The
+// expression trace threads that log into the next field evaluation.
+pub(super) proof fn setlist_publish(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,values:Seq<Value>)
+    requires admitted(l,cells,log,id,w,hi), tag(w)==78, values.len()==count(w),
+        forall |i:int| 0<=i<values.len() ==> #[trigger] cells[a_of(w)+1+i]==values[i],
+    ensures effect(cells,log,id,w,hi)==(cells,
+        publish_values(log,cells[a_of(w)]->Table_0,offset(w,hi),values,values.len()),id),
+{
+    stores_publish(log,cells,a_of(w),offset(w,hi),values.len(),values);
 }
 
 pub(super) fn apply(l:&Layout,s:&mut State,w:u32,hi:usize)
