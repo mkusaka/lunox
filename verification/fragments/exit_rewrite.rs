@@ -145,6 +145,15 @@ pub(super) proof fn rewritten_return(l: Layout, c: Snapshot, first: Snapshot, d:
     assert(return_at(l, d, new, top) == return_at(l, d, old, top));
 }
 
+pub(super) proof fn rewritten_reaches(l:Layout,c:Snapshot,d:Snapshot,old:Seq<u32>,new:Seq<u32>)
+    requires reaches(l,old,c,d), old.len()==new.len(),
+        forall |i:int| 0<=i<old.len() ==> rewritten(old[i],#[trigger] new[i]),
+    ensures reaches(l,new,c,d),
+{
+    let n=choose |n:nat| #[trigger] world_trace(l,c,old,n)==Some(d);
+    rewritten_prefix(l,c,old,new,n);
+}
+
 fn specialize_preserves(flags: u8, children: &[Proto], code: &mut Vec<u32>,
                         Ghost(frame): Ghost<(Layout, Snapshot, Snapshot, Seq<Value>, Heap)>) -> (ok: bool)
     requires return_trace(frame.0, old(code)@, frame.1, frame.2, frame.3, frame.4),
