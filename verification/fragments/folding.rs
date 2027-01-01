@@ -70,6 +70,29 @@ pub(crate) open spec fn arithmetic_inputs(e:usize,l:Value,r:Value) -> bool {
     else { 6<=e<=12 && model_number(l) && model_number(r) }
 }
 
+pub(crate) open spec fn negative_zero(v:Value) -> bool { v==Value::FloatBits(0x8000_0000_0000_0000u64) }
+
+pub(crate) open spec fn nan_value(v:Value) -> bool {
+    v is FloatBits && (v->FloatBits_0 & 0x7fff_ffff_ffff_ffffu64)>0x7ff0_0000_0000_0000u64
+}
+
+pub(crate) open spec fn numeral_rank(v:Value) -> int {
+    match v {
+        Value::Int(i) => i as int,
+        Value::FloatImmediate(i) => 0x1_0000_0000_0000_0000int+(i as int),
+        Value::FloatBits(b) => 0x2_0000_0000_0000_0000int+(b as int),
+        _ => 0,
+    }
+}
+
+// The binary64 adapter preserves addition/multiplication under exchange
+// with at most one NaN. Keep the order when both operands are NaNs.
+pub(crate) open spec fn binary64_result(e:usize,l:Value,r:Value) -> Option<Value> {
+    if (e==6 || e==8) && !(nan_value(l) && nan_value(r)) && numeral_rank(l)<numeral_rank(r) {
+        numeric_binary_reply(e,r,l)
+    } else { numeric_binary_reply(e,l,r) }
+}
+
 pub(crate) open spec fn numeric_binary(e:usize, l:Value, r:Value) -> Option<Value> {
     if !arithmetic_inputs(e,l,r) { None }
     else if 13<=e<=17 {
@@ -78,8 +101,41 @@ pub(crate) open spec fn numeric_binary(e:usize, l:Value, r:Value) -> Option<Valu
     else if l is Int && r is Int && e!=10 && e!=11 {
         if (e==9 || e==12) && r->Int_0==0 { None }
         else { Some(lowering::binary(e,l,r)) }
+    } else if e==7 && r is Int && -127<=r->Int_0<=127 {
+        if negative_zero(l) && r->Int_0==0 { Some(l) }
+        else {
+            match binary64_result(6,l,Value::Int((-r->Int_0) as i64)) {
+                Some(v) if model_number(v) => Some(v), _ => None,
+            }
+        }
     } else {
-        match numeric_binary_reply(e,l,r) { Some(v) if model_number(v) => Some(v), _ => None }
+        match binary64_result(e,l,r) { Some(v) if model_number(v) => Some(v), _ => None }
+    }
+}
+
+pub(super) proof fn numeric_commutes(e:usize,a:Value,b:Value)
+    requires (e==6 || e==8) && !(nan_value(a) && nan_value(b)) || 13<=e<=15,
+    ensures numeric_binary(e,a,b)==numeric_binary(e,b,a),
+{
+    if e==6 || e==8 {
+        if a is Int && b is Int { lowering::commute(e,a->Int_0,b->Int_0); }
+        else if model_number(a) && model_number(b) && numeral_rank(a)==numeral_rank(b) {
+            assert(a==b);
+        }
+    } else if arithmetic_inputs(e,a,b) {
+        lowering::commute(e,as_exact_integer(a).unwrap()->Int_0,as_exact_integer(b).unwrap()->Int_0);
+    }
+}
+
+pub(super) proof fn numeric_shift_negation(a:Value,k:i64)
+    requires -127<=k<=127,
+    ensures numeric_binary(16,a,Value::Int(k))==numeric_binary(17,a,Value::Int((-k) as i64)),
+{
+    if let Some(i)=as_exact_integer(a) {
+        assert(i is Int);
+        lowering::binary_integer(16,i->Int_0,k);
+        lowering::binary_integer(17,i->Int_0,(-k) as i64);
+        assert(0i64.wrapping_sub((-k) as i64)==k) by(bit_vector) requires -127<=k<=127;
     }
 }
 
@@ -156,6 +212,14 @@ pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
     }
 }
 
+pub(super) proof fn variable_does_not_fold(e:Expr)
+    requires bare(e) is Var,
+    ensures unfolded_number(e).is_none(),
+    decreases e,
+{
+    if let Expr::Paren(inner)=e { variable_does_not_fold(*inner); }
+}
+
 pub(super) proof fn constructor_does_not_fold(e:Expr)
     requires bare(e) is Table,
     ensures unfolded_number(e).is_none(),
@@ -175,6 +239,7 @@ pub(super) proof fn unfolded_atom(e:Expr)
         Expr::Int(i)=>unfolded_number(e)==Some(Value::Int(i)),
         Expr::Float(f)=>unfolded_number(e)==Some(float_result(f.to_bits_spec())),
         Expr::Paren(inner)=>unfolded_number(e)==unfolded_number(*inner),
+        Expr::Call(..)=>unfolded_number(e).is_none(),
         _=>true,
     },
 {}
@@ -213,23 +278,65 @@ pub(super) proof fn unfolded_chain_prefix(first:Value, steps:Seq<(&'static str,E
     }
 }
 
+proof fn keep_number_is_not_nan(v:Option<Value>)
+    requires v.is_some(), keep_number(v)==v,
+    ensures !nan_value(v.unwrap()),
+{
+    if let Value::FloatBits(bits)=v.unwrap() { super::float_literals::foldable_magnitude(bits); }
+}
+
+pub(super) proof fn folded_literal_not_nan(e:Expr,g:Scope,x:Ctx,s:Store,n:Value)
+    requires unfolded_number(e)==Some(n), eval(e,g,x,s).is_some(),
+    ensures !nan_value(n),
+    decreases e,
+{
+    match e {
+        Expr::Paren(inner) => folded_literal_not_nan(*inner,g,x,s,n),
+        Expr::Unary(op,inner) => {
+            let v=numeric_unary(op@,unfolded_number(*inner).unwrap());
+            assert(keep_number(v)==Some(n) && v==Some(n));
+            keep_number_is_not_nan(v);
+        },
+        Expr::Binary(op,l,r,_) => {
+            let v=numeric_binary(event(op@).unwrap(),unfolded_number(*l).unwrap(),unfolded_number(*r).unwrap());
+            assert(keep_number(v)==Some(n) && v==Some(n));
+            keep_number_is_not_nan(v);
+        },
+        Expr::Chain(first,steps) => {
+            reveal_with_fuel(unfolded_number,2);
+            let v=unfolded_number(*first).unwrap();
+            assert(unfolded_number(*first)==Some(v) && unfolded_chain(v,steps@)==Some(n));
+            if steps@.len()==0 {
+                assert(v==n);
+                folded_literal_not_nan(*first,g,x,s,n);
+            } else {
+                let a=unfolded_chain(v,steps@.drop_last()).unwrap();
+                let (op,r)=steps@.last();
+                let v=numeric_binary(event(op@).unwrap(),a,unfolded_number(r).unwrap());
+                assert(keep_number(v)==Some(n) && v==Some(n));
+                keep_number_is_not_nan(v);
+            }
+        },
+        _ => {},
+    }
+}
+
 pub(super) proof fn unfolded_refines(e:Expr,k:Constant)
     requires unfolded_number(e)==Some(number_constant(k)), k is Int || k is Float,
     ensures folds_to(e,k), !(bare(e) is Var),
-        forall |g:Scope,x:Ctx,s:Store| x.native_numbers ==> #[trigger] eval(e,g,x,s)==Some((number_constant(k),s)),
     decreases e,
 {
     if let Expr::Paren(inner)=e {
         unfolded_refines(*inner,k);
     }
-    assert forall |g:Scope,x:Ctx,s:Store| x.native_numbers || (#[trigger] eval(e,g,x,s)).is_some()
+    assert forall |g:Scope,x:Ctx,s:Store| (#[trigger] eval(e,g,x,s)).is_some()
         implies eval(e,g,x,s)==Some((number_constant(k),s)) by {
         unfolded_agrees(e,g,x,s,number_constant(k));
     }
 }
 
 proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
-    requires unfolded_number(e)==Some(k), x.native_numbers || eval(e,g,x,s).is_some(),
+    requires unfolded_number(e)==Some(k), eval(e,g,x,s).is_some(),
     ensures eval(e,g,x,s)==Some((k,s)),
     decreases e, 1int,
 {
@@ -247,10 +354,9 @@ proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
             assert(event(op@).is_some() && !logical(op@) && op@!=".."@);
             unfolded_agrees(*l,g,x,s,a);
             assert(eval(e,g,x,s)==combine(op@,a,*r,g,x,s)) by {};
-            assert(x.native_numbers || eval(*r,g,x,s).is_some()) by { reveal(combine); };
+            assert(eval(*r,g,x,s).is_some()) by { reveal(combine); };
             unfolded_agrees(*r,g,x,s,b);
-            assert(combine(op@,a,*r,g,x,s)==binary_effect(x,op@,a,b,s)) by { reveal(combine); };
-            arithmetic_agrees(op@,a,b,x,s,k);
+            fold_combines(op@,a,b,*r,g,x,s,k);
         },
         Expr::Chain(first,steps) => {
             let a=unfolded_number(*first).unwrap();
@@ -261,16 +367,34 @@ proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
     }
 }
 
-proof fn arithmetic_agrees(op:Seq<char>,a:Value,b:Value,x:Ctx,s:Store,k:Value)
-    requires event(op).is_some(), numeric_binary(event(op).unwrap(),a,b)==Some(k),
-        x.native_numbers || binary_effect(x,op,a,b,s).is_some(),
-    ensures binary_effect(x,op,a,b,s)==Some((k,s)),
+proof fn fold_combines(op:Seq<char>,a:Value,b:Value,rhs:Expr,g:Scope,x:Ctx,s:Store,k:Value)
+    requires event(op).is_some(), literal_binary(event(op).unwrap(),a,b)==Some(k),
+        unfolded_number(rhs)==Some(b), eval(rhs,g,x,s)==Some((b,s)),
+    ensures combine(op,a,rhs,g,x,s)==Some((k,s)),
 {
+    let i=source_arithmetic::subtraction_literal(op,Some(b));
     assert(model_number(a) && model_number(b));
+    if i.is_some() {
+        words();
+        assert(event(op)==Some(7usize) && b==Value::Int(i.unwrap()));
+        if let Value::Int(n)=a {
+            source_arithmetic::integer_selection(op,None,Some(source_arithmetic::LiteralNumber::Integer(i.unwrap())),n,b->Int_0);
+        } else if negative_zero(a) && b==Value::Int(0) {
+            assert(numeric_binary(7,a,b)==Some(a));
+            let bits=0x8000_0000_0000_0000u64;
+            super::float_literals::foldable_magnitude(bits);
+            assert(bits & 0x7fff_ffff_ffff_ffffu64==0) by(bit_vector)
+                requires bits==0x8000_0000_0000_0000u64;
+            assert(!may_fold_float(bits));
+            assert(keep_number(Some(a)).is_none());
+            assert(false);
+        }
+    }
+    assert(combine(op,a,rhs,g,x,s)==source_binary_effect(x,op,a,b,s,i)) by { reveal(combine); };
 }
 
 proof fn unfolded_steps_agree(steps:Seq<(&'static str,Expr)>, a:Value,g:Scope,x:Ctx,s:Store,k:Value)
-    requires unfolded_chain(a,steps)==Some(k), x.native_numbers || apply(steps,a,g,x,s).is_some(),
+    requires unfolded_chain(a,steps)==Some(k), apply(steps,a,g,x,s).is_some(),
     ensures apply(steps,a,g,x,s)==Some((k,s)),
     decreases steps, 2int,
 {
@@ -282,10 +406,9 @@ proof fn unfolded_steps_agree(steps:Seq<(&'static str,Expr)>, a:Value,g:Scope,x:
         unfolded_steps_agree(steps.drop_last(),a,g,x,s,l);
         assert(event(op).is_some() && !logical(op) && op!=".."@);
         assert(apply(steps,a,g,x,s)==combine(op,l,e,g,x,s)) by {};
-        assert(x.native_numbers || eval(e,g,x,s).is_some()) by { reveal(combine); };
+        assert(eval(e,g,x,s).is_some()) by { reveal(combine); };
         unfolded_agrees(e,g,x,s,r);
-        assert(combine(op,l,e,g,x,s)==binary_effect(x,op,l,r,s)) by { reveal(combine); };
-        arithmetic_agrees(op,l,r,x,s,k);
+        fold_combines(op,l,r,e,g,x,s,k);
     }
 }
 
@@ -348,10 +471,25 @@ pub(super) proof fn folded_unary(e:Expr,i:i64,n:i64)
     }
 }
 
+proof fn integer_combine(op:Seq<char>,l:i64,r:i64,v:Value,rhs:Expr,g:Scope,x:Ctx,s:Store)
+    requires event(op).is_some(), !logical(op), operate(op,Value::Int(l),Value::Int(r))==Some(v),
+        unfolded_number(rhs)==Some(Value::Int(r)), eval(rhs,g,x,s)==Some((Value::Int(r),s)),
+    ensures combine(op,Value::Int(l),rhs,g,x,s)==Some((v,s)),
+{
+    let i=source_arithmetic::subtraction_literal(op,Some(Value::Int(r)));
+    if i.is_some() {
+        source_arithmetic::integer_selection(op,None,Some(source_arithmetic::LiteralNumber::Integer(r)),l,r);
+    }
+    assert(combine(op,Value::Int(l),rhs,g,x,s)==source_binary_effect(x,op,Value::Int(l),Value::Int(r),s,i)) by {
+        reveal(combine);
+    };
+}
+
 pub(super) proof fn folded_binary(e:Expr,a:Constant,b:Constant,r:Constant)
     requires e is Binary,
         integral_tree(e) ==> a is Int && b is Int && r is Int
             && integer_evaluates(*e->Binary_1,a->Int_0) && integer_evaluates(*e->Binary_2,b->Int_0)
+            && unfolded_number(*e->Binary_2)==Some(Value::Int(b->Int_0))
             && operate(e->Binary_0@,Value::Int(a->Int_0),Value::Int(b->Int_0))==Some(Value::Int(r->Int_0)),
     ensures integral_tree(e) ==> r is Int && integer_evaluates(e,r->Int_0),
 {
@@ -362,7 +500,7 @@ pub(super) proof fn folded_binary(e:Expr,a:Constant,b:Constant,r:Constant)
         assert forall |g:Scope,x:Ctx,s:Store| #[trigger] eval(e,g,x,s)==Some((Value::Int(r->Int_0),s)) by {
             assert(eval(*e->Binary_1,g,x,s)==Some((Value::Int(a->Int_0),s)));
             assert(eval(*e->Binary_2,g,x,s)==Some((Value::Int(b->Int_0),s)));
-            assert(binary_effect(x,op,Value::Int(a->Int_0),Value::Int(b->Int_0),s)==Some((Value::Int(r->Int_0),s)));
+            integer_combine(op,a->Int_0,b->Int_0,Value::Int(r->Int_0),*e->Binary_2,g,x,s);
             assert(eval(e,g,x,s)==combine(op,Value::Int(a->Int_0),*e->Binary_2,g,x,s));
         }
     }
@@ -392,6 +530,7 @@ pub(super) proof fn folded_chain_step(e:Expr,i:int,a:Constant,b:Constant,r:Const
     requires e is Chain, 0<=i<e->Chain_1.len(),
         integral_tree(e) ==> a is Int && b is Int && r is Int && integer_chain(e,i,a->Int_0)
             && integer_evaluates(e->Chain_1@[i].1,b->Int_0)
+            && unfolded_number(e->Chain_1@[i].1)==Some(Value::Int(b->Int_0))
             && operate(e->Chain_1@[i].0@,Value::Int(a->Int_0),Value::Int(b->Int_0))==Some(Value::Int(r->Int_0)),
     ensures integral_tree(e) ==> r is Int && integer_chain(e,i+1,r->Int_0),
 {
@@ -408,7 +547,7 @@ pub(super) proof fn folded_chain_step(e:Expr,i:int,a:Constant,b:Constant,r:Const
             ==Some((Value::Int(r->Int_0),s)) by {
             assert(chained(first,steps.take(i),g,x,s)==Some((Value::Int(a->Int_0),s)));
             assert(eval(steps[i].1,g,x,s)==Some((Value::Int(b->Int_0),s)));
-            assert(binary_effect(x,op,Value::Int(a->Int_0),Value::Int(b->Int_0),s)==Some((Value::Int(r->Int_0),s)));
+            integer_combine(op,a->Int_0,b->Int_0,Value::Int(r->Int_0),steps[i].1,g,x,s);
             let (v,t)=eval(first,g,x,s).unwrap();
             assert(apply(steps.take(i),v,g,x,t)==Some((Value::Int(a->Int_0),s)));
             assert(apply(steps.take(i+1),v,g,x,t)==combine(op,Value::Int(a->Int_0),steps[i].1,g,x,s));

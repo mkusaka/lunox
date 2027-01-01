@@ -2808,8 +2808,19 @@ Arithmetic and its fallback carry the operator line, as does a binary
 concatenation; comparison and its jump carry the right operand's end
 line. `scripts/opcode_cases.py` compares the emitted words, decoded source
 lines and error lines against the reference across four line-break
-placements. The selection is not yet substituted into the ordinary
-lowering theorem.
+placements. Ordinary expression and statement lowering use the selected
+subtraction primitive and the original ordered fallback in the same
+model. `immediate_signed_zero_word` checks the source result and the
+emitted interval; `native_division_examples` checks folded, local,
+pooled and register operands. Integer results are concrete. The numbers
+adapter supplies binary64 results, including equality under exchange for
+addition and multiplication with at most one NaN; the model keeps the
+original order when both inputs are NaNs. A source numeral cannot spell
+a NaN, but the word model still accepts and preserves arbitrary
+binary64 literal bits. The string adapter identifies the selected
+built-in arithmetic method and parses its bytes; unsuccessful coercion
+or a replaced method uses the ordinary ordered reply, not an assumed
+number.
 
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before

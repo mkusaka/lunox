@@ -39,8 +39,7 @@ verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
 // A finished prototype: its layout and the names of its upvalues.
-pub(crate) struct Ctx { l: Layout, cap: Seq<String>, native_numbers: bool }
-pub(crate) closed spec fn has_native_numbers(x:Ctx) -> bool { x.native_numbers }
+pub(crate) struct Ctx { l: Layout, cap: Seq<String> }
 
 // Locals are visible by slot. Every other binding lives outside the frame.
 pub(crate) struct Store { locals: Seq<Value>, outside: Seq<Value>, log: Seq<Entry>, id: usize }
@@ -245,7 +244,10 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Nil => Some((Value::Nil, s)),
         Expr::Bool(b) => Some((Value::Bool(b), s)),
         Expr::Int(i) => Some((Value::Int(i), s)),
-        Expr::Float(f) => Some((float_result(f.to_bits_spec()), s)),
+        Expr::Float(f) => {
+            let v=float_result(f.to_bits_spec());
+            if folding::nan_value(v) { None } else { Some((v,s)) }
+        },
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
         Expr::Table(fields) => match g.table_slot {
             Some(dest) => table_lowering::eval_table(fields@,dest,Scope { table_slot:None,..g },x,s),
@@ -408,7 +410,7 @@ pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope
     if logical(op) && live(v) == (op == "or"@) { Some((v, s)) } else {
         match eval(right, g, x, s) {
             Some((w, t)) => if logical(op) { Some((w, t)) } else {
-                binary_effect(x, op, v, w, t)
+                source_binary_effect(x,op,v,w,t,source_arithmetic::subtraction_literal(op,folding::unfolded_number(right)))
             },
             None => None,
         }
@@ -516,10 +518,19 @@ pub(crate) closed spec fn hidden_name(name: Seq<char>, g: Scope) -> bool {
 
 pub(crate) closed spec fn meaning(e: Expr, g: Scope) -> M { |x: Ctx, s: Store| eval(e, g, x, s) }
 
+closed spec fn source_binary_effect(x:Ctx,op:Seq<char>,a:Value,b:Value,s:Store,immediate:Option<i64>) -> Option<(Value,Store)> {
+    if immediate.is_some() && folding::arithmetic_inputs(7,a,b) {
+        match source_arithmetic::selected_numeric(op,None,
+            Some(source_arithmetic::LiteralNumber::Integer(immediate.unwrap())),a,b) {
+            Some(v) => Some((v,s)), None => None,
+        }
+    } else { binary_effect(x,op,a,b,s) }
+}
+
 pub(crate) closed spec fn binary_effect(x: Ctx, op: Seq<char>, a: Value, b: Value, s: Store) -> Option<(Value, Store)> {
     if op == ".."@ { concat_result(x, seq![a, b], s) } else {
         let primitive=match event(op) {
-            Some(e) if x.native_numbers => folding::numeric_binary(e,a,b),
+            Some(e) => folding::numeric_binary(e,a,b),
             _ => operate(op,a,b),
         };
         match primitive {
@@ -597,10 +608,38 @@ pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Opti
     }
 }
 
+// These are adapters for the selected string-library handler and the
+// byte parser in stdlib::numeric. Replaced handlers use the ordinary reply.
+pub(crate) uninterp spec fn builtin_string_arithmetic(e:usize,args:Seq<Value>,h:Heap) -> bool;
+pub(crate) uninterp spec fn numeric_string_bytes(bytes:Seq<u8>) -> Option<Value>;
+
+spec fn numeric_coercion(l:Layout,v:Value) -> Option<Value> {
+    if folding::model_number(v) { Some(v) }
+    else if v is Text {
+        match numeric_string_bytes(super::super::strings::data(&l,v)) {
+            Some(n) if folding::model_number(n) => Some(n), _ => None,
+        }
+    } else { None }
+}
+
+closed spec fn binary_reply(l:Layout,event:usize,args:Seq<Value>,h:Heap) -> Option<(Seq<Value>,Heap)> {
+    if event<7 && args.len()==2 && (args[0] is Text || args[1] is Text)
+        && builtin_string_arithmetic(event,args,h) {
+        match (numeric_coercion(l,args[0]),numeric_coercion(l,args[1])) {
+            (Some(a),Some(b)) => match folding::numeric_binary((event+6) as usize,a,b) {
+                Some(v) => Some((seq![v],h)), None => None,
+            },
+            _ => ask(Request::Arithmetic(event),args,h),
+        }
+    } else { ask(Request::Arithmetic(event),args,h) }
+}
+
 // A requested value cannot write any cell of the current register frame.
 pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, s: Store) -> Option<(Value, Store)> {
     if super::super::capture::detached(&x.l, 0) {
-        match ask(req, args, Heap { outside: s.outside, log: s.log, id: s.id }) {
+        let h=store_heap(s);
+        let out=if let Request::Arithmetic(e)=req { binary_reply(x.l,e,args,h) } else { ask(req,args,h) };
+        match out {
             Some((vs, h)) => Some((first_result(vs), Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
             None => None,
         }
@@ -956,6 +995,7 @@ pub(crate) closed spec fn math_answer(l: Layout, a: Snapshot, code: Seq<u32>) ->
     else {
         let packet = if unary_tag(code[a.3]) { unary_packet(l, a, code) } else { arithmetic_packet(l, a, code) };
         match packet {
+            Some((Request::Arithmetic(event),args)) => binary_reply(l,event,args,heap(l,a)),
             Some((request, args)) => ask(request, args, heap(l, a)),
             None => None,
         }
@@ -1418,7 +1458,7 @@ proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left:
     requires
         !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest,
         arithmetic_packet(l, a, code) == Some((Request::Arithmetic(event), seq![left, right])),
-        ask(Request::Arithmetic(event), seq![left, right], heap(l, a)) == Some((vs, h)),
+        binary_reply(l,event,seq![left,right],heap(l,a))==Some((vs,h)),
     ensures reaches(l, code, a,
         (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)),
 {
@@ -1560,11 +1600,7 @@ pub(crate) closed spec fn prefix<T>(a: Seq<T>, b: Seq<T>) -> bool {
     a.len() <= b.len() && forall |i: int| 0 <= i < a.len() ==> #[trigger] b[i] == a[i]
 }
 
-// The legacy whole-expression simulation covers only exact integer
-// arithmetic. Native observations use the same layout separately: an
-// optimized ADDI and an unfolded SUB do not agree on negative zero.
 pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
-    &&& !x.native_numbers
     &&& prefix(g.captured, x.cap) && x.cap.len() == x.l.up.len()
     &&& forall |i: int| 0 <= i < x.cap.len() ==> visible(g.outer, #[trigger] x.cap[i]@)
     &&& g.constants.len() <= x.l.constants.len()
@@ -2208,25 +2244,13 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
     }
 }
 
-closed spec fn unfolded_meaning(e:Expr,g:Scope) -> M {
-    |x:Ctx,s:Store| eval(e,g,Ctx { native_numbers:true,..x },s)
-}
-
 proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), stands_constant(e, k) || folds_to(e, k), dest < 255,
         yields(begin.code.len() as int, b, constant(k), dest, 255, true),
     ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
-        (k is Int || k is Float) && folding::unfolded_number(e)==Some(folding::number_constant(k)) ==>
-            yields(a.code.len() as int,b,unfolded_meaning(e,a.scope),dest,255,true),
 {
     grown(a, begin, b);
-    if (k is Int || k is Float) && folding::unfolded_number(e)==Some(folding::number_constant(k)) {
-        folding::unfolded_refines(e,k);
-        let u=unfolded_meaning(e,a.scope);
-        assert forall |x:Ctx,s:Store| (#[trigger] u(x,s)).is_some() implies constant(k)(x,s)==u(x,s) by {};
-        weaken(a.code.len() as int,b,constant(k),u,dest,255,true);
-    }
     let m = meaning(e, a.scope);
     assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies constant(k)(x, s) == m(x, s) by {
         assert(eval(e, a.scope, x, s).is_some());
@@ -2824,6 +2848,37 @@ proof fn immediate_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize,
     assert(a.0.take(l.regs.len() as int)[reg as int] == a.0[reg as int]);
 }
 
+// In the subtraction case, the primary immediate is the negated literal.
+// Keep the helper's original value for the fallback instead.
+proof fn selected_subtraction_word(x:Ctx,code:Seq<u32>,d:Snapshot,s:Store,k:i64,
+                                  w:lowering::Immediate,dest:u8,reg:u8,prior:Seq<u32>,v:Value)
+    requires
+        lowering::encodable(7,false,k), lowering::correct(w,7,false,k),
+        0<=d.3==prior.len(), d.3+1<code.len(), x.l.regs.len()<=d.0.len(),
+        dest<x.l.regs.len(), reg<x.l.regs.len(), heap(x.l,d)==store_heap(s),
+        code[d.3]==lowering::emitted(prior,w,dest,reg)[d.3],
+        code[d.3+1]==lowering::emitted(prior,w,dest,reg)[d.3+1],
+        source_arithmetic::selected_numeric("-"@,None,Some(source_arithmetic::LiteralNumber::Integer(k)),
+            d.0[reg as int],Value::Int(k))==Some(v),
+    ensures completed_value(x,code,d,s,(v,s),dest as int,d.3+2),
+{
+    words();
+    lowering::emitted_words(prior,w,dest,reg);
+    lowering::immediate_fields(w,7,false,k,dest,reg);
+    let a=d.0[reg as int];
+    assert(folding::numeric_binary(6,a,Value::Int((-k) as i64))==Some(v));
+    if let Value::Int(i)=a {
+        let regs=d.0.take(x.l.regs.len() as int);
+        source_arithmetic::integer_selection("-"@,None,Some(source_arithmetic::LiteralNumber::Integer(k)),i,k);
+        lowering::immediate_math(w,7,false,k,dest,reg,prior,regs,x.l.constants@,code,d.3);
+        write_value(x,code,d,dest as int,v,d.3+2);
+        primitive_completed(x,code,d,v,s,dest as int,d.3+2);
+    } else {
+        assert(numeric_answer(x.l,d,code)==Some(v));
+        numeric_completed(x,code,d,s,dest as int,v);
+    }
+}
+
 proof fn indexed_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, flip: bool, dest: int, reg: int, k: int)
     requires
         6 <= event <= 15, 0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(),
@@ -2858,8 +2913,7 @@ proof fn arithmetic_completed(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, op:
         binary_effect(x, op, left, right, s).is_some(),
     ensures completed_value(x, code, d, s, binary_effect(x, op, left, right, s).unwrap(), dest, d.3 + 2),
 {
-    let req = Request::Arithmetic((event_id - 6) as usize);
-    let (vs, h) = ask(req, seq![left, right], heap(x.l, d)).unwrap();
+    let (vs, h) = binary_reply(x.l,(event_id-6) as usize,seq![left,right],heap(x.l,d)).unwrap();
     answer_math(x.l, d, code, (event_id - 6) as usize, left, right, dest, vs, h);
 }
 
@@ -2878,7 +2932,7 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
         let s = store(b, x, d);
         let (left, right) = (d.0[l], d.0[r]);
-        if let Some(v) = operate(op, left, right) {
+        if let Some(v) = folding::numeric_binary(e,left,right) {
             canonical_numeric_pair(x,code,d,s,e,dest as u8,l as u8,r as u8,v);
         } else {
             register_request(x.l,d,code,e,dest as u8,l as u8,r as u8);
@@ -3099,8 +3153,12 @@ proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id:
     assert(eval(e, g, x, s) == combine("-"@, Value::Table(id), Expr::Int(17), g, x, s));
 }
 
+pub(super) closed spec fn plain_binary(op:Seq<char>,rhs:Expr) -> bool {
+    source_arithmetic::subtraction_literal(op,folding::unfolded_number(rhs)).is_none()
+}
+
 proof fn applied_meaning(e: Expr, g: Scope)
-    requires e is Binary, !logical(e->Binary_0@),
+    requires e is Binary, !logical(e->Binary_0@), plain_binary(e->Binary_0@,*e->Binary_2),
     ensures refines(meaning(e, g), applied(e->Binary_0@, meaning(*e->Binary_1, g), meaning(*e->Binary_2, g))),
 {
     let m = applied(e->Binary_0@, meaning(*e->Binary_1, g), meaning(*e->Binary_2, g));
@@ -3127,6 +3185,7 @@ proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
     same(a);
     pair(start, a, a, m1, m2, l, r, 255, 255, 255);
     operate_pair(start, a, b, e->Binary_0@, m1, m2, l, r, 255, dest);
+    folding::variable_does_not_fold(*e->Binary_2);
     applied_meaning(e, a.scope);
     weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, 255, true);
 }
@@ -3135,7 +3194,7 @@ proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Ex
     requires
         grows(a, begin), a.code == begin.code, e is Binary, !logical(e->Binary_0@), grows(begin, first), grows(first, second),
         placed(begin, first, *e->Binary_1, l, dest, n1), placed(first, second, *e->Binary_2, r, n1, n2),
-        operated(second, b, e->Binary_0@, dest, l, r), a.top <= dest < b.stack,
+        plain_binary(e->Binary_0@,*e->Binary_2), operated(second, b, e->Binary_0@, dest, l, r), a.top <= dest < b.stack,
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
 {
     let (m1, m2) = (meaning(*e->Binary_1, a.scope), meaning(*e->Binary_2, a.scope));
@@ -3156,7 +3215,7 @@ proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, n
         if e->Binary_0@ == ".."@ { l == dest && next == dest + 1 && emits(a, first, *e->Binary_1, dest, dest, false) }
         else { placed(a, first, *e->Binary_1, l, dest, next) },
         emits(first, second, *e->Binary_2, next, next, false), dest <= next,
-        operated(second, b, e->Binary_0@, dest, l, next), a.top <= dest < b.stack,
+        plain_binary(e->Binary_0@,*e->Binary_2), operated(second, b, e->Binary_0@, dest, l, next), a.top <= dest < b.stack,
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
 {
     let (m1, m2) = (meaning(*e->Binary_1, a.scope), meaning(*e->Binary_2, a.scope));
@@ -3179,13 +3238,18 @@ pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> ValueAct
 spec fn against_constant(op: Seq<char>, flip: bool, k: Constant) -> ValueAction {
     |x: Ctx, v: Value, s: Store| {
         let n=constant_value(k,x.l);
-        if flip { binary_effect(x,op,n,v,s) } else { binary_effect(x,op,v,n,s) }
+        if flip {
+            if folding::nan_value(n) { None } else { binary_effect(x,op,n,v,s) }
+        } else { source_binary_effect(x,op,v,n,s,source_arithmetic::subtraction_literal(op,Some(n))) }
     }
 }
 
 proof fn against_meaning(e: Expr, g: Scope, flip: bool, k: Constant)
     requires
         e is Binary, event(e->Binary_0@).is_some(),
+        flip ==> e->Binary_0@!="-"@,
+        folding::unfolded_number(if flip { *e->Binary_1 } else { *e->Binary_2 })==Some(folding::number_constant(k)),
+        k is Int || k is Float,
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, k),
     ensures refines(meaning(e, g),
         acted(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against_constant(e->Binary_0@, flip, k))),
@@ -3196,6 +3260,7 @@ proof fn against_meaning(e: Expr, g: Scope, flip: bool, k: Constant)
         let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
         assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
         assert(eval(*e->Binary_2, g, x, u).is_some());
+        if flip { folding::folded_literal_not_nan(*e->Binary_1,g,x,s,folding::number_constant(k)); }
     }
 }
 
@@ -3209,6 +3274,8 @@ pub(crate) closed spec fn math_done(a: Gen, b: Gen, e: Expr, dest: int) -> bool 
 proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool, k: Constant, reg: int, dest: int, next: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, read), e is Binary, event(e->Binary_0@).is_some(),
+        flip ==> e->Binary_0@!="-"@, k is Int || k is Float,
+        folding::unfolded_number(if flip { *e->Binary_1 } else { *e->Binary_2 })==Some(folding::number_constant(k)),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, k),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(begin, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
@@ -3244,11 +3311,23 @@ proof fn immediate_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, fli
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
         let s = store(b, x, d);
         let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
-        if let Some(v) = operate(op, left, right) {
-            let regs = d.0.take(x.l.regs.len() as int);
-            lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
-            write_value(x, code, d, dest, v, d.3 + 2);
-            primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+        if folding::arithmetic_inputs(event_id,left,right) {
+            let v=f(x,d.0[reg],s).unwrap().0;
+            if event_id == 7 {
+                assert(op=="-"@ && !flip);
+                selected_subtraction_word(x,code,d,s,i,w,dest as u8,reg as u8,read.code,v);
+            } else if d.0[reg] is Int {
+                let regs = d.0.take(x.l.regs.len() as int);
+                lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
+                write_value(x, code, d, dest, v, d.3 + 2);
+                primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+            } else {
+                lowering::immediate_fields(w,event_id,flip,i,dest as u8,reg as u8);
+                if event_id==6 && flip { folding::numeric_commutes(6,left,right); }
+                if event_id==16 && !flip { folding::numeric_shift_negation(left,i); }
+                assert(numeric_answer(x.l,d,code)==Some(v));
+                numeric_completed(x,code,d,s,dest,v);
+            }
         } else {
             immediate_request(x.l, d, code, event_id, flip, i, w, dest as u8, reg as u8);
             arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
@@ -3260,6 +3339,7 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
                         reg: int, dest: int, next: int)
     requires
         sane(a), grows(a, read), e is Binary, event(e->Binary_0@) == Some(event_id),
+        folding::unfolded_number(if flip { *e->Binary_1 } else { *e->Binary_2 })==Some(Value::Int(i)),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(a, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
@@ -3278,6 +3358,7 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
                         index: int, reg: int, dest: int, w: u32, helper: u32)
     requires
         event(op) == Some(event_id), lowering::allowed(event_id, flip, value is Int), grows(read, b),
+        value is Int ==> !lowering::encodable(event_id,flip,value->Int_0),
         0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
         0 <= index <= 255, index < read.constants.len(), same_constant(read.constants[index], value),
         b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
@@ -3297,12 +3378,18 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
             assert(x.l.constants@[index] == operand);
             let s = store(b, x, d);
             let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
-            if let Some(v) = operate(op, left, right) {
-                let regs = d.0.take(x.l.regs.len() as int);
-                lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
-                    code, d.3);
-                write_value(x, code, d, dest, v, d.3 + 2);
-                primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+            if let Some(v) = folding::numeric_binary(event_id,left,right) {
+                if left is Int && right is Int && event_id!=10 && event_id!=11 {
+                    let regs = d.0.take(x.l.regs.len() as int);
+                    lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
+                        code, d.3);
+                    write_value(x, code, d, dest, v, d.3 + 2);
+                    primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+                } else {
+                    if flip { folding::numeric_commutes(event_id,left,right); }
+                    assert(numeric_answer(x.l,d,code)==Some(v));
+                    numeric_completed(x,code,d,s,dest,v);
+                }
             } else {
                 indexed_request(x.l, d, code, event_id, flip, dest, reg, index);
                 arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
@@ -3315,6 +3402,9 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
                       index: int, reg: int, dest: int, next: int, w: u32, helper: u32)
     requires
         extended(a, pooled), grows(pooled, read), e is Binary, event(e->Binary_0@) == Some(event_id),
+        value is Int || value is Float,
+        value is Int ==> !lowering::encodable(event_id,flip,value->Int_0),
+        folding::unfolded_number(if flip { *e->Binary_1 } else { *e->Binary_2 })==Some(folding::number_constant(value)),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, value),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(pooled, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
@@ -3389,7 +3479,7 @@ proof fn chain_logical(a: Gen, left: Gen, t: Gen, right: Gen, b: Gen, first: Exp
 
 proof fn chain_binary(a: Gen, left: Gen, begin: Gen, right: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>, i: int, dest: int)
     requires
-        0 <= i < steps.len(), !logical(steps[i].0@), grows(a, left),
+        0 <= i < steps.len(), !logical(steps[i].0@), plain_binary(steps[i].0@,steps[i].1), grows(a, left),
         yields(a.code.len() as int, left, folded(first, steps.take(i), a.scope), dest, dest, false),
         extended(left, begin), grows(begin, right), emits(begin, right, steps[i].1, dest + 1, dest + 1, false),
         operated(right, b, steps[i].0@, dest, dest, dest + 1), a.top <= dest < b.stack,
@@ -3416,6 +3506,7 @@ proof fn chain_literal(a: Gen, left: Gen, b: Gen, first: Expr, steps: Seq<(&'sta
     requires
         0 <= i < steps.len(), event(steps[i].0@).is_some(), grows(a,left), 0 <= a.top <= dest < left.stack,
         yields(a.code.len() as int,left,folded(first,steps.take(i),a.scope),dest,dest,false),
+        value is Int || value is Float, folding::unfolded_number(steps[i].1)==Some(folding::number_constant(value)),
         folds_to(steps[i].1,value), stepped(left,b,against_constant(steps[i].0@,false,value),dest,dest),
     ensures grows(a,b), yields(a.code.len() as int,b,folded(first,steps.take(i+1),a.scope),dest,dest,false),
 {

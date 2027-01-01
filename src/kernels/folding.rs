@@ -102,7 +102,6 @@ fn binary(
         let k=out.unwrap();
         &&& unfolded_number(*expr)==Some(number_constant(k))
         &&& folds_to(*expr,k) && !(bare(*expr) is Var)
-        &&& forall |g:Scope,x:Ctx,s:Store| has_native_numbers(x) ==> #[trigger] eval(*expr,g,x,s)==Some((number_constant(k),s))
         &&& k is Int || k is Float
         &&& integral_tree(*expr) ==> k is Int && integer_evaluates(*expr,k->Int_0)
     }),

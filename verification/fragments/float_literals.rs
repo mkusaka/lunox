@@ -191,7 +191,7 @@ fn lower_float_literal(g:&mut Generator<'_>, f:f64, dest:usize) -> (out:Result<(
                 Some((regs.update(dest as int,float_result(f.to_bits_spec())),b.code.len() as int))
         &&& forall |x:Ctx,code:Seq<u32>,c:Snapshot|
             #[trigger] starts(start,b,x,code,c) ==>
-            lands(b,x,code,c,eval(Expr::Float(f),old(g)@.scope,x,store(b,x,c)).unwrap(),
+            lands(b,x,code,c,(float_result(f.to_bits_spec()),store(b,x,c)),
                 (c.0.update(dest as int,float_result(f.to_bits_spec())),c.1,c.2,b.code.len() as int),dest as int,255,true)
     }),
 {
@@ -207,7 +207,7 @@ fn lower_float_literal(g:&mut Generator<'_>, f:f64, dest:usize) -> (out:Result<(
         let bits=f.to_bits_spec();
         assert forall |x:Ctx,code:Seq<u32>,c:Snapshot|
             #[trigger] starts(start,g@,x,code,c) implies
-            lands(g@,x,code,c,eval(Expr::Float(f),old(g)@.scope,x,store(g@,x,c)).unwrap(),
+            lands(g@,x,code,c,(float_result(bits),store(g@,x,c)),
                 (c.0.update(dest as int,float_result(bits)),c.1,c.2,g@.code.len() as int),dest as int,255,true) by {
             literal_in_mixed_frame(g@,start,dest as int,bits,x,code,c);
         }

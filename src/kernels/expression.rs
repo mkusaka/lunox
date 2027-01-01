@@ -343,7 +343,7 @@ fn local_operand(g: &Generator<'_>, expr: &Expr) -> Option<usize> {
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         &&& reads_local(*expr->Binary_1, old(g)@.scope) || reads_local(*expr->Binary_2, old(g)@.scope) ==>
             emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
-    } else { final(g)@.code == old(g)@.code },
+    } else { final(g)@.code == old(g)@.code && plain_binary(expr->Binary_0@,*expr->Binary_2) },
     decreases expr, 0int,
 ))]
 fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> Result<bool> {
@@ -643,8 +643,9 @@ pub(crate) fn binary(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@,final(g)@),
-        out==Ok(false) ==> extended(old(g)@,final(g)@),
+        out==Ok(false) ==> extended(old(g)@,final(g)@) && plain_binary(op@,*rhs),
         out==Ok(true) ==> event(op@).is_some() && exists |k:Constant| #[trigger] folds_to(*rhs,k)
+            && (k is Int || k is Float) && folding::unfolded_number(*rhs)==Some(folding::number_constant(k))
             && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int),
 ))]
 fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) -> Result<bool> {
@@ -739,6 +740,7 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
             #[cfg(verus_keep_ghost)]
             proof! {
                 let k=choose |k:Constant| #[trigger] folds_to(*rhs,k)
+                    && (k is Int || k is Float) && folding::unfolded_number(*rhs)==Some(folding::number_constant(k))
                     && stepped(left,g@,against_constant(op@,false,k),dest as int,dest as int);
                 chain_literal(start,left,g@,**first,steps@,i as int,dest as int,k);
             }
@@ -761,6 +763,7 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
+        *expr is Binary, event(expr->Binary_0@).is_none(),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
     decreases expr, 1int,
@@ -1307,7 +1310,6 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
-                assert(yields(start.code.len() as int,g@,unfolded_meaning(*expr,start.scope),dest as int,255,true));
                 if start.top<=dest && (*expr matches Expr::Binary(_,_,_,Some(_))) {
                     binary_span_erasure(start,g@,*expr,dest as int);
                 }

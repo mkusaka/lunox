@@ -136,7 +136,7 @@ fn hidden_vararg_float_key() {
     let ghost a = left;
     let ghost b = right;
     let index = Expr::Index(Box::new(left), Box::new(right));
-    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false };
+    let ghost x = Ctx { l, cap: Seq::empty() };
     let ghost g = Scope { locals: seq![(vararg, 0usize), (name, 1usize)],
         vararg: Some("args"@), fixed: 0, flags: 1, table_slot: None };
     let ghost key = Value::FloatBits(0x40f0_0010_0000_0000u64);
@@ -212,6 +212,127 @@ fn unanswered_table_index()
     }
 }
 
+fn immediate_signed_zero_word(Ghost(x): Ghost<Ctx>)
+    requires x.l.regs.len()==2,
+        folding::numeric_binary_reply(6,Value::FloatBits(1u64<<63),Value::Int(0))==Some(Value::FloatImmediate(0)),
+        folding::numeric_binary_reply(7,Value::FloatBits(1u64<<63),Value::Int(0))==Some(Value::FloatBits(1u64<<63)),
+{
+    let w=lowering::immediate(7,false,0).unwrap();
+    let name="x".to_string();
+    let left=Expr::Var("x".to_string());
+    let right=Expr::Int(0);
+    let ghost a=left;
+    let ghost b=right;
+    let e=Expr::Binary("-",Box::new(left),Box::new(right),None);
+    proof {
+        let prior=Seq::<u32>::empty();
+        let code=lowering::emitted(prior,w,1,0);
+        assert(1u64<<63 == 0x8000_0000_0000_0000u64) by(bit_vector);
+        let negative=Value::FloatBits(1u64<<63);
+        let positive=Value::FloatImmediate(0);
+        let d:Snapshot=(seq![negative,Value::Nil],Seq::empty(),0usize,0int);
+        let s=Store { locals:seq![negative],outside:Seq::empty(),log:Seq::empty(),id:0 };
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        assert(d.0.skip(2) =~= s.outside);
+        reveal_strlit("x"); reveal_strlit("-"); words();
+        assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(eval(a,g,x,s)==Some((negative,s)));
+        assert(eval(b,g,x,s)==Some((Value::Int(0),s)));
+        folding::unfolded_atom(b);
+        lowering::emitted_words(prior,w,1,0);
+        source_arithmetic::signed_zero_selection(negative,positive);
+        assert(combine("-"@,negative,b,g,x,s)==Some((positive,s))) by { reveal(combine); };
+        assert(eval(e,g,x,s)==Some((positive,s)));
+        selected_subtraction_word(x,code,d,s,0,w,1,0,prior,positive);
+        assert(completed_value(x,code,d,s,(positive,s),1,2));
+    }
+}
+
+fn native_division_examples(Ghost(x):Ghost<Ctx>)
+    requires folding::numeric_binary_reply(11,Value::Int(7),Value::Int(2))
+        ==Some(Value::FloatBits(0x400c_0000_0000_0000u64)),
+{
+    let name="x".to_string();
+    let other="y".to_string();
+    let read_y=Expr::Var("y".to_string());
+    let local_x=Expr::Var("x".to_string());
+    let ghost y=read_y;
+    let ghost ax=local_x;
+    let locals=Expr::Binary("/",Box::new(local_x),Box::new(read_y),None);
+    let left=Expr::Var("x".to_string());
+    let right=Expr::Var("x".to_string());
+    let ghost a=left;
+    let ghost b=right;
+    let folded=Expr::Binary("/",Box::new(Expr::Int(7)),Box::new(Expr::Int(2)),None);
+    let register=Expr::Binary("/",Box::new(Expr::Int(7)),Box::new(right),None);
+    let local=Expr::Binary("/",Box::new(left),Box::new(Expr::Int(2)),None);
+    proof {
+        words(); reveal_strlit("/"); reveal_strlit("x"); reveal_strlit("y");
+        let g=Scope { locals:seq![(name,0usize),(other,1usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let s=Store { locals:seq![Value::Int(7),Value::Int(2)],outside:Seq::empty(),log:Seq::empty(),id:0 };
+        let t=Store { locals:seq![Value::Int(2),Value::Int(2)],..s };
+        assert("x"@[0]!="y"@[0]);
+        assert(lookup(g.locals,"x"@,2)==Some(0usize)) by { reveal_with_fuel(lookup,3); };
+        assert(lookup(g.locals,"y"@,2)==Some(1usize));
+        let v=Value::FloatBits(0x400c_0000_0000_0000u64);
+        assert(binary_effect(x,"/"@,Value::Int(7),Value::Int(2),s)==Some((v,s)));
+        assert(binary_effect(x,"/"@,Value::Int(7),Value::Int(2),t)==Some((v,t)));
+        assert(eval(a,g,x,s)==Some((Value::Int(7),s))) by {
+            assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
+            assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
+        };
+        assert(eval(b,g,x,t)==Some((Value::Int(2),t))) by {
+            assert(variable("x"@,g.locals,x,t)==Some(Ref::Slot(0)));
+            assert(place_of(b,g,x,t)==Some((Ref::Slot(0),t)));
+        };
+        assert(eval(Expr::Int(7),g,x,t)==Some((Value::Int(7),t)));
+        assert(eval(Expr::Int(7),g,x,s)==Some((Value::Int(7),s)));
+        assert(eval(Expr::Int(2),g,x,s)==Some((Value::Int(2),s)));
+        assert(combine("/"@,Value::Int(7),b,g,x,t)==Some((v,t))) by { reveal(combine); };
+        assert(combine("/"@,Value::Int(7),Expr::Int(2),g,x,s)==Some((v,s))) by { reveal(combine); };
+        assert(eval(register,g,x,t)==Some((v,t)));
+        assert(eval(local,g,x,s)==Some((v,s)));
+        assert(eval(folded,g,x,s)==Some((v,s)));
+        assert(variable("y"@,g.locals,x,s)==Some(Ref::Slot(1)));
+        assert(place_of(y,g,x,s)==Some((Ref::Slot(1),s)));
+        assert(eval(y,g,x,s)==Some((Value::Int(2),s)));
+        assert(combine("/"@,Value::Int(7),y,g,x,s)==Some((v,s))) by { reveal(combine); };
+        assert(place_of(ax,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(eval(ax,g,x,s)==Some((Value::Int(7),s)));
+        assert(eval(locals,g,x,s)==Some((v,s)));
+    }
+}
+
+fn default_string_subtraction(Ghost(x):Ghost<Ctx>)
+    requires super::super::super::capture::detached(&x.l,0), x.l.strings.len()>0,
+        x.l.strings@[0]@==seq![45u8,48u8,46u8,48u8],
+        numeric_string_bytes(seq![45u8,48u8,46u8,48u8])==Some(Value::FloatBits(0x8000_0000_0000_0000u64)),
+        builtin_string_arithmetic(1,seq![Value::Text(0,4),Value::Int(0)],
+            Heap { outside:Seq::empty(),log:Seq::empty(),id:0 }),
+{
+    let name="x".to_string();
+    let left=Expr::Var("x".to_string());
+    let right=Expr::Int(0);
+    let ghost a=left;
+    let ghost b=right;
+    let e=Expr::Binary("-",Box::new(left),Box::new(right),None);
+    proof {
+        words(); reveal_strlit("-"); reveal_strlit("x");
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let s=Store { locals:seq![Value::Text(0,4)],outside:Seq::empty(),log:Seq::empty(),id:0 };
+        let negative=Value::FloatBits(0x8000_0000_0000_0000u64);
+        strings::token_bytes(&x.l,0);
+        assert(numeric_coercion(x.l,Value::Text(0,4))==Some(negative));
+        assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(eval(a,g,x,s)==Some((Value::Text(0,4),s)));
+        assert(eval(b,g,x,s)==Some((Value::Int(0),s)));
+        assert(combine("-"@,Value::Text(0,4),b,g,x,s)==Some((negative,s))) by { reveal(combine); };
+        assert(eval(e,g,x,s)==Some((negative,s)));
+    }
+}
+
 fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
     requires super::super::super::capture::detached(&x.l,0),
         ask(Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],
@@ -256,7 +377,7 @@ fn float_concat()
     let ghost a = left;
     let ghost b = right;
     let expr = Expr::Binary("..", Box::new(left), Box::new(right), None);
-    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false };
+    let ghost x = Ctx { l, cap: Seq::empty() };
     let ghost g = Scope { locals: seq![(name, 0usize), (suffix, 1usize)], vararg: None, fixed: 0,
         flags: 0, table_slot: None };
     let ghost v = Value::FloatBits(0x3ff8_0000_0000_0000u64);
