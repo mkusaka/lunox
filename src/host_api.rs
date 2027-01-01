@@ -1288,6 +1288,42 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_code(&mut self, closure: usize, lineinfo: bool) -> Result<()> {
+        let wire = *self
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
+            .ok_or("missing parser closure")?;
+        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+            return Ok(());
+        }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+            return Ok(());
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_finish_short_parser(&mut self, instructions: usize) -> Result<()> {
+        // Larger vectors require modeling their growth during parsing first.
+        if !(1..=4).contains(&instructions) {
+            return Ok(());
+        }
+        let payload = [instructions as u8];
+        // Lua closes code, line information and then the _ENV descriptors.
+        for vector in 1..=3 {
+            if !Self::host_reserve(Reply::ParserFinish, vector, &payload)? {
+                self.host_parser_retry()?;
+                if !Self::host_reserve(Reply::ParserFinish, vector, &payload)? {
+                    return self.host_quota_error();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn host_parser_upvalues(&mut self, closure: usize, finish: bool) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
         if !peer.custom_allocator {
@@ -1301,11 +1337,9 @@ impl Lua {
         if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
             return Ok(());
         }
-        if finish {
-            self.host_parser_retry()?;
-            if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
-                return Ok(());
-            }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+            return Ok(());
         }
         self.host_quota_error()
     }

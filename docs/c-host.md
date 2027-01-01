@@ -88,9 +88,14 @@ Two differences remain, and the script normalizes only those.
   buffer is released at the protected load boundary. The short and long
   source name tests cover allocator retry, a nested load, collection from
   a reader and the published function's debug source. The main text
-  prototype reserves its initial 16-byte instruction vector before the
-  next reader call. Guest text loads also reserve the first scanner-anchor
-  rehash before refilling the reader.
+  prototype reserves its initial 16-byte instruction vector followed by
+  its 4-byte line-info vector and 64-byte `_ENV` descriptor vector for
+  C and guest loads before reading the first token. The comparison covers
+  contiguous and streamed input, terminal refusal and a successful retry.
+  Streamed inputs verify that emergency collection reclaims a reader's
+  temporary userdata before retry and terminal refusal prevents a reader
+  refill. Guest text loads also reserve the first scanner-anchor rehash
+  before refilling the reader.
   Streamed C and guest text loads reserve each child prototype header
   on entry to its body, before parsing the parameter list. The comparison
   refuses the second child allocation and checks whether the reader
@@ -106,19 +111,20 @@ Two differences remain, and the script normalizes only those.
   byte. The loader matrix checks lengths that grow the buffer from 32
   through 48 and 72 to 108 bytes. It checks contiguous inputs and split
   readers, emergency reclamation before retry, and release of the old
-  buffer after a second refusal. Guest instruction buffers,
-  instruction-vector resizing, child prototype lifetimes, contiguous
-  child prototypes, child arrays and other scanner allocations remain open.
+  buffer after a second refusal. Instruction-vector resizing, child
+  prototype lifetimes, contiguous child prototypes, child arrays and
+  other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 19 for the guest reader
-  and ordinal 18 for the C reader compare raw ordinals, sizes, request
-  counts, status, stack values and finalizers. The three recovered rows
-  in each calling mode compare the same fields with the total request
-  count omitted. The guest parser reserves the initial 32-byte lexer
+  for the full trace. Hard refusals through ordinal 22 for the guest
+  source reader and ordinal 23 for the C source reader compare raw
+  ordinals, sizes, request counts, status, stack values and finalizers.
+  For binary readers the corresponding cutoffs are 19 and 18. The three
+  recovered rows in each calling mode compare the same fields with the
+  total request count omitted. The guest parser reserves the initial 32-byte lexer
   buffer and 48-byte main constant-cache table header after the source
   name and before growing the scanner anchor. A refusal of these allocations
   or the anchor growth runs emergency GC before retry. The parser releases
@@ -131,15 +137,18 @@ Two differences remain, and the script normalizes only those.
   reader holds the anchor. The matrix checks nested reads, contiguous
   buffers, both outcomes of a retry, and heap balance. For C and guest
   readers it checks reclamation before retrying the 48-byte anchor growth.
-  The main prototype reserves a 64-byte
-  descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
-  The late refusal compares request sizes, retry count, status, stack
-  values and finalizers. The quota fixture also checks heap balance
-  after accepting the shrink immediately, accepting its retry, and
-  refusing both attempts. In the no-refusal rows Lua makes 31 and 24
-  requests. Lunox makes 26 and 18. The guest reader next differs at
-  ordinal 20, where Lua first grows the main instruction vector. The C
-  reader next differs at ordinal 19, where Lua grows the line delta vector.
+  The main prototype reserves a 64-byte descriptor vector for `_ENV`.
+  On C text loads whose main code fits in the initial vectors, closing the
+  parser resizes code and line info to the lowered instruction count and
+  shrinks the descriptor vector to 16 bytes. The final vector fixture
+  verifies immediate success, reclaiming userdata before a successful retry,
+  permanent refusal and heap balance. Guest text loads also shrink the
+  descriptor vector after EOF. Their late refusal checks request sizes,
+  retry count, status, stack values and finalizers. In the no-refusal
+  rows Lua makes 31 and 24 requests for guest and C readers, respectively.
+  Lunox makes 28 and 23. The next unmatched guest request is the code resize
+  after the EOF reader. The C reader still lacks Lua's final 40-byte
+  upvalue-object allocation.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the

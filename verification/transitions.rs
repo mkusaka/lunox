@@ -3029,6 +3029,57 @@ pub(crate) trait ChildLoop<C, A, R, S>: Sized {
         ensures final(self).ready(remaining@), final(self).context() == old(self).context();
 }
 
+// The request index is also the child ticket on success. The observation
+// carries the inputs to admission before that request changes the table.
+struct ResumeObservation {
+    caller: usize,
+    state: Option<State>,
+    native: usize,
+    args: Values,
+    outcome: Result<(Stack, ByteExit), &'static str>,
+}
+
+spec fn observed_resume(events: Seq<HeapMove>, root: usize, started: Set<nat>,
+    index: nat, receipt: ResumeObservation) -> bool
+{
+    match events[index as int] {
+        HeapMove::Resume(id, _) => {
+            &&& receipt.outcome.is_ok() == started.contains(index)
+            &&& root == 0
+            &&& receipt.args@.len() == 0
+            &&& resume_outcome(id, receipt.caller, false, receipt.state, true, receipt.native,
+                receipt.args, receipt.outcome)
+            &&& (receipt.outcome.is_ok() <==>
+                id != root && id != receipt.caller && receipt.native < 200
+                    && (receipt.state matches Some(state) && (state is New || state is Suspended)))
+        },
+        _ => false,
+    }
+}
+
+#[verifier::opaque]
+spec fn observed_resumes(events: Seq<HeapMove>, root: usize, started: Set<nat>,
+    observations: Map<nat, ResumeObservation>, i: nat) -> bool
+{
+    &&& forall |k: nat| #[trigger] observations.contains_key(k)
+        <==> k < i && events[k as int] is Resume
+    &&& forall |k: nat| #[trigger] observations.contains_key(k)
+        ==> observed_resume(events, root, started, k, observations[k])
+}
+
+proof fn observe_resume(events: Seq<HeapMove>, root: usize, started: Set<nat>,
+    observations: Map<nat, ResumeObservation>, i: nat, receipt: Option<ResumeObservation>)
+    requires observed_resumes(events, root, started, observations, i),
+        i < events.len(), receipt.is_some() == (events[i as int] is Resume),
+        receipt matches Some(out) ==> observed_resume(events, root,
+            if out.outcome.is_ok() { started.insert(i) } else { started }, i, out),
+    ensures observed_resumes(events, root,
+        if receipt matches Some(out) && out.outcome.is_ok() { started.insert(i) } else { started },
+        match receipt { Some(out) => observations.insert(i, out), None => observations }, i + 1),
+{
+    reveal(observed_resumes);
+}
+
 struct HeapTrace<'a> {
     events: &'a Vec<HeapMove>,
     i: usize,
@@ -3045,22 +3096,25 @@ struct HeapTrace<'a> {
     yield_depth: Option<usize>,
     started: Ghost<Set<nat>>,
     left: Ghost<Set<nat>>,
+    observations: Ghost<Map<nat, ResumeObservation>>,
 }
 
 enum HeapStop { Yield, Return, Raise, Reset }
 
-impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
+impl<'a> ChildLoop<Waiting, (), (), HeapStop> for HeapTrace<'a> {
     type Context = (Seq<HeapMove>, usize, (usize, usize), Option<usize>, usize);
     spec fn context(&self) -> Self::Context {
         (self.events@, self.root, self.base, self.base_yield, self.here)
     }
     spec fn done(&self) -> bool { self.i == self.events.len() }
     spec fn ready(&self, children: Seq<Waiting>) -> bool {
+        &&& self.root == 0
         &&& self.i <= self.events.len() < usize::MAX / 2 && children.len() <= self.i
         &&& hash_map_inv(&self.states) && self.states@.dom().len() <= self.i
         &&& hash_map_inv(&self.frame_logs) && saved_frame_logs(self.states@, self.frame_logs@)
         &&& parked_children(children, self.states@, self.root, self.base, self.base_yield, self.here)
         &&& lifecycle(children, self.started@, self.left@, self.i as nat)
+        &&& observed_resumes(self.events@, self.root, self.started@, self.observations@, self.i as nat)
         &&& self.current == current_of(children, self.root)
         &&& self.yield_depth == yield_of(children, self.base_yield, self.here)
         &&& children.len() == 0 ==> (self.native, self.sync) == self.base && self.close_floor == 0
@@ -3069,34 +3123,38 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         &&& (self.base.0 as int + self.base.1 as int) < usize::MAX
     }
 
-    fn step(&mut self, children: &mut Vec<Waiting>, _: ()) -> ChildStep<&'a HeapMove, HeapStop> {
+    fn step(&mut self, children: &mut Vec<Waiting>, _: ()) -> ChildStep<(), HeapStop> {
         if self.i == self.events.len() {
             // Explicitly drain the input trace, not a fairness claim.
             return ChildStep::Stop(HeapStop::Reset);
         }
         let event = &self.events[self.i];
         if children.is_empty() {
-            return ChildStep::Resume(event);
+            return ChildStep::Resume(());
         }
         match event {
             HeapMove::Yield => ChildStep::Stop(HeapStop::Yield),
             HeapMove::Return => ChildStep::Stop(HeapStop::Return),
             HeapMove::Raise => ChildStep::Stop(HeapStop::Raise),
             HeapMove::Reset(id) if *id == self.current => ChildStep::Stop(HeapStop::Reset),
-            _ => ChildStep::Resume(event),
+            _ => ChildStep::Resume(()),
         }
     }
 
     #[verifier::rlimit(60)]
-    fn push_child(&mut self, children: &mut Vec<Waiting>, event: &'a HeapMove) {
+    fn push_child(&mut self, children: &mut Vec<Waiting>, _: ()) {
         broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
         if self.i == self.events.len() { return; }
         let i = self.i;
+        let event = &self.events[i];
         let (root, here) = (self.root, self.here);
         let ghost (base, base_yield) = (self.base, self.base_yield);
         let ghost s = children@;
         let ghost table = self.states@;
         let ghost logs = self.frame_logs@;
+        let ghost started = self.started@;
+        let ghost mut receipt: Option<ResumeObservation> = None;
+        assert(*event == self.events@[i as int]);
         let ghost mut added = false;
         match event {
             HeapMove::New(id) => {
@@ -3112,12 +3170,21 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             },
             HeapMove::Resume(id, moves) => {
                 let saved_depth = enter_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor);
-                let resumed = if *id != root {
-                    let out = resume_thread_state(&mut self.states, Vec::new(), *id, self.current, false, true, self.native);
-                    assert(out is Ok ==> table.contains_key(*id) && !(table[*id] is Active) && self.native < 200);
-                    out.ok()
-                } else { None };
-                if let Some((stack, action)) = resumed {
+                let args = Vec::new();
+                let resumed = resume_thread_state(&mut self.states, args, *id, self.current, false, true, self.native);
+                assert(resumed is Ok ==> *id != root && table.contains_key(*id)
+                    && !(table[*id] is Active) && self.native < 200);
+                proof {
+                    let out = ResumeObservation {
+                        caller: self.current, state: table.get(*id), native: self.native, args, outcome: resumed,
+                    };
+                    assert(observed_resume(self.events@, root,
+                        if resumed.is_ok() { started.insert(i as nat) } else { started }, i as nat, out)) by {
+                        reveal(lifecycle);
+                    }
+                    receipt = Some(out);
+                }
+                if let Ok((stack, action)) = resumed {
                     assert(self.states@ == table.insert(*id, State::Active));
                     let caller = exchange(&mut self.current, *id);
                     let saved_yield = exchange(&mut self.yield_depth, Some(here));
@@ -3204,6 +3271,12 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         assert(self.current == current_of(children@, root));
         assert(self.yield_depth == yield_of(children@, base_yield, here));
         proof { if !added { ticket_advance(children@, self.started@, self.left@, i as nat); } }
+        proof {
+            observe_resume(self.events@, root, started, self.observations@, i as nat, receipt);
+            if let Some(out) = receipt {
+                self.observations = Ghost(self.observations@.insert(i as nat, out));
+            }
+        }
         self.i += 1;
     }
 
@@ -3277,25 +3350,31 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             assert(parked_children(remaining, self.states@, self.root, self.base, self.base_yield, self.here));
         }
         self.left = Ghost(self.left@.insert(child.ticket@));
-        if self.i < self.events.len() {
-            proof { ticket_advance(remaining, self.started@, self.left@, self.i as nat); }
+        if self.i < self.events.len() && !matches!(&self.events[self.i], HeapMove::Resume(..)) {
+            proof {
+                ticket_advance(remaining, self.started@, self.left@, self.i as nat);
+                observe_resume(self.events@, self.root, self.started@, self.observations@, self.i as nat, None);
+            }
             self.i += 1;
         }
     }
 }
 
 fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
-    base_yield: Option<usize>, here: usize)
-    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
+    base_yield: Option<usize>, here: usize) -> (result: Ghost<(Set<nat>, Map<nat, ResumeObservation>)>)
+    requires root == 0, events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
+    ensures observed_resumes(events@, root, result@.0, result@.1, events.len() as nat),
 {
     broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
     let mut trace = HeapTrace { events, i: 0, states: HashMap::new(), frame_logs: HashMap::new(),
         root, base, base_yield, here, current: root, native: base.0, sync: base.1, close_floor: 0,
-        yield_depth: base_yield, started: Ghost(Set::empty()), left: Ghost(Set::empty()) };
-    proof { reveal(parked_children); reveal(lifecycle); reveal(saved_frame_logs); }
+        yield_depth: base_yield, started: Ghost(Set::empty()), left: Ghost(Set::empty()),
+        observations: Ghost(Map::empty()) };
+    proof { reveal(parked_children); reveal(lifecycle); reveal(saved_frame_logs); reveal(observed_resumes); }
     drive_children(&mut trace, ());
     assert((trace.native, trace.sync, trace.current, trace.yield_depth) == (base.0, base.1, root, base_yield));
     assert(forall |ticket: nat| #[trigger] trace.started@.contains(ticket) ==> trace.left@.contains(ticket));
+    Ghost((trace.started@, trace.observations@))
 }
 
 proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)

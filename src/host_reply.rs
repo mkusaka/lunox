@@ -113,4 +113,8 @@ pub(crate) enum Reply {
     ParserCache = 237,
     #[cfg(target_os = "linux")]
     ParserResize = 238,
+    #[cfg(target_os = "linux")]
+    ParserCode = 239,
+    #[cfg(target_os = "linux")]
+    ParserFinish = 240,
 }
