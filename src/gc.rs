@@ -1303,6 +1303,30 @@ fn finalizer_membership_changes_only_the_requested_id() {
     assert_eq!((next >> i) & 1 != 0, expected);
 }
 
+// The order laws verification/reachability.rs assumes as lawful(), on the
+// derived impls, for every variant and index.
+#[cfg(kani)]
+#[kani::proof]
+fn object_order_is_lawful() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let any = || {
+        let (tag, id): (u8, usize) = (kani::any(), kani::any());
+        match tag % 3 {
+            0 => Object::Table(id),
+            1 => Object::Function(id),
+            _ => Object::Thread(id),
+        }
+    };
+    let (a, b, c) = (any(), any(), any());
+    assert!(a.cmp(&a) == Equal);
+    assert!((a.cmp(&b) == Equal) == (a == b));
+    assert!((a.cmp(&b) == Less) == (b.cmp(&a) == Greater));
+    assert!(a.partial_cmp(&b) == Some(a.cmp(&b)));
+    if a.cmp(&b) == Less && b.cmp(&c) == Less {
+        assert!(a.cmp(&c) == Less);
+    }
+}
+
 impl Lua {
     pub(super) fn install_metatable(&mut self, id: usize, mt: usize) {
         if let Some(obs) = &mut self.collector.observations {
