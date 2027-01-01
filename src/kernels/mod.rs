@@ -74,6 +74,7 @@ pub(crate) mod sequence;
 pub(crate) mod stack;
 pub(crate) mod statement;
 pub(crate) mod string_batch;
+pub(crate) mod table_lowering;
 pub(crate) mod table_move;
 pub(crate) mod table_sort;
 pub(crate) mod transitions;

@@ -4578,4 +4578,13 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat};
+pub(crate) use kernels::{call, concat, store_field};
+
+verus! {
+pub(crate) proof fn constructor_places(t:usize,k:usize)
+    ensures field_of(Op::Settable,t,k)==Some(Place::Index(t,k)),
+        field_of(Op::Seti,t,k)==Some(Place::Integer(t,k)),
+        field_of(Op::Setfield,t,k)==Some(Place::Field(t,k)),
+{
+}
+}

@@ -197,34 +197,6 @@ impl Instruction {
         self.ax() as i64 - 16777215
     }
 
-    // vABC has six count bits. Reject excess bits rather than letting
-    // them alias the low bits of the array hint or SETLIST offset.
-    pub(crate) fn table_words(
-        new: bool,
-        dest: u8,
-        count: u8,
-        offset: u32,
-    ) -> Option<(Self, Option<Self>)> {
-        if count >= 64 {
-            return None;
-        }
-        let extra = offset >> 10;
-        let tag = if new {
-            Opcode::Newtable
-        } else {
-            Opcode::Setlist
-        };
-        // The fields occupy disjoint 7/8/1/6/10-bit intervals. Addition
-        // cannot carry between them, even with the maximum legal inputs.
-        let word = tag as u32
-            + (u32::from(dest) << 7)
-            + (u32::from(extra != 0) << 15)
-            + (u32::from(count) << 16)
-            + ((offset & 1023) << 22);
-        let suffix = (new || extra != 0).then_some(Self(Opcode::Extraarg as u32 + (extra << 7)));
-        Some((Self(word), suffix))
-    }
-
     pub(crate) fn table_offset(self, extra: usize) -> Option<usize> {
         if self.k() {
             extra.checked_mul(1024)?.checked_add(self.vc())

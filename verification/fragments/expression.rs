@@ -17,6 +17,9 @@ use vstd::prelude::*;
 mod float_literals;
 use float_literals::*;
 
+#[path = "table_lowering.rs"]
+mod table_lowering;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 

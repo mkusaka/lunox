@@ -6,17 +6,19 @@ use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::{
-    expression, fallthrough_operand, global, immediate_key, operand, read,
-};
+use crate::kernels::expression::{expression, global, read};
+#[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
     adjust, call, generic_loop, local_declaration, parameter_slots, return_statement, statements,
-    store, store_field,
+    store,
 };
+use crate::kernels::table_lowering::constructor_shape;
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
-use crate::opcode::{Instruction, Opcode as Op};
+#[cfg(any(test, kani))]
+use crate::opcode::Instruction;
+use crate::opcode::Opcode as Op;
 use std::collections::HashSet;
 
 #[path = "lowering.rs"]
@@ -786,49 +788,12 @@ impl Generator<'_> {
         call(self, expr, base, count)
     }
 
-    // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and
-    // SETLIST offsets. NEWTABLE always consumes the following EXTRAARG.
-    fn table_instruction(
-        &mut self,
-        new: bool,
-        dest: usize,
-        count: usize,
-        offset: usize,
-    ) -> Result<()> {
-        let offset = u32::try_from(offset).map_err(|_| "table too large")?;
-        let (word, suffix) = Instruction::table_words(new, byte(dest)?, byte(count)?, offset)
-            .ok_or("table count overflow")?;
-        self.proto.code.push(word.0);
-        if let Some(extra) = suffix {
-            self.proto.code.push(extra.0);
-        }
-        Ok(())
-    }
-
-    // A literal key can travel in the opcode itself. All other keys must
-    // still be evaluated once before the value expression.
-    fn key_operand(&mut self, key: &Expr) -> Option<(Op, usize)> {
-        let key = fallthrough_operand(key);
-        if let Expr::Bytes(s) = key
-            && s.len() <= crate::chunk::MAX_SHORT_STRING
-        {
-            let index = self.constant(Constant::Bytes(s.clone()));
-            return short_constant(index).then_some((Op::Setfield, index));
-        }
-        immediate_key(key).map(|i| (Op::Seti, usize::from(i)))
-    }
-
     pub(crate) fn constructor(
         &mut self,
         fields: &[(Option<Expr>, Expr)],
         dest: usize,
     ) -> Result<()> {
-        let array = fields.iter().filter(|(key, _)| key.is_none()).count();
-        let hash = fields.len() - array;
-        let open = matches!(
-            fields.last(),
-            Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
-        );
+        let (hash, array, open) = constructor_shape(fields);
         let (bits, fixed) = constructor_hints(hash, array, open).ok_or("table too large")?;
         self.table_instruction(true, dest, bits, fixed)?;
         // Match maxtostore in Lua's lparser.c. Keep list values in
@@ -839,13 +804,7 @@ impl Generator<'_> {
         for (i, (key, value)) in fields.iter().enumerate() {
             let next = dest + 1 + pending;
             if let Some(key) = key {
-                if let Some((store, index)) = self.key_operand(key) {
-                    store_field(self, store, dest, index, value, next)?;
-                } else {
-                    let mut next = next;
-                    let index = operand(self, key, &mut next)?;
-                    store_field(self, Op::Settable, dest, index, value, next)?;
-                }
+                self.constructor_field(dest, key, value, next)?;
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 // Publishing open results continues on the final call
                 // line when the closing brace shares that line.

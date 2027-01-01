@@ -5552,8 +5552,11 @@ impl ProtectedHandler {
     if name == "constant_words":
         emitter = "".join(rust.split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
+        table = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or emitter.count("immediate_key(key).map(|i|(Op::Seti,usize::from(i)))") != 1
+                or table.count("letindex=immediate_key(source)?;") != 1
+                or table.count("Some((Op::Seti,usize::from(index)))") != 1
+                or emitter.count("self.constructor_field(dest,key,value,next)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
                 or emitter.count("read(self,temp,check)?;") != 1):
