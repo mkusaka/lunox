@@ -545,6 +545,10 @@ verus! {
 // if let Value::Function(id) = target {
 //     frame.owner = Some(id);
 // }
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// {
+//     frame.inactive = self.enter_call_window(frame.owner);
+// }
 // stack.push(Activation::Lua(Box::new(frame)));
 // END heap_boundary_push_lua
 
@@ -563,6 +567,8 @@ verus! {
 // closing: None,
 // mark: None,
 // regs: Rc::new(regs),
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// inactive: None,
 // END heap_boundary_fresh_mark
 
 // BEGIN heap_boundary_step_refresh
@@ -625,6 +631,9 @@ verus! {
 //         closing: _,
 //         mark: _,
 //         regs: _,
+//         // Inactive slots are roots only after the failed frame exposes them.
+//         #[cfg(all(feature = "c-host", target_os = "linux"))]
+//             inactive: _,
 //         pc: _,
 //         top: _,
 //         // Scalars only.
@@ -1237,6 +1246,14 @@ verus! {
 
 // BEGIN heap_hook_protected_recovery
 // let Some((index, base)) = catching_boundary(stack, closing) else {
+//     #[cfg(all(feature = "c-host", target_os = "linux"))]
+//     if self.unrecoverable() {
+//         for entry in &mut *stack {
+//             if let Activation::Lua(frame) = entry {
+//                 frame.reveal_inactive();
+//             }
+//         }
+//     }
 //     return Err(message);
 // };
 // // xpcall inspects the failing frames before unwinding. A

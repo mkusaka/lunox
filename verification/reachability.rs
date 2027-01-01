@@ -694,14 +694,39 @@ spec fn in_arena(tables:usize,functions:usize,x:Object) -> bool {
     }
 }
 
-trait Marks {
+trait Marks: Sized {
     spec fn rest(&self) -> Seq<Object>;
+    fn from_set(marked:BTreeSet<Object>) -> (out:Self)
+        ensures forall |x:Object| #[trigger] out.rest().contains(x)==marked@.contains(x);
     fn next_mark(&mut self) -> (out:Option<Object>)
         ensures match out {
             Some(x) => old(self).rest().len()>0 && x==old(self).rest()[0]
                 && final(self).rest()==old(self).rest().skip(1),
             None => old(self).rest().len()==0 && final(self).rest()==old(self).rest(),
         };
+}
+
+proof fn sweep_marks(tables:usize,functions:usize,free_tables:Seq<usize>,free_functions:Seq<usize>,
+                     marked:Set<Object>,rest:Seq<Object>)
+    requires
+        forall |x:Object| #[trigger] rest.contains(x)==marked.contains(x),
+        forall |x:Object| #[trigger] marked.contains(x) ==> in_arena(tables,functions,x),
+    ensures
+        forall |i:int| 0<=i<rest.len() ==> in_arena(tables,functions,#[trigger] rest[i]),
+        excluded(free_tables,free_functions,rest)
+            ==excluded(free_tables,free_functions,Seq::empty()).union(marked),
+{
+    assert forall |i:int| 0<=i<rest.len() implies in_arena(tables,functions,#[trigger] rest[i]) by {
+        assert(rest.contains(rest[i]));
+    }
+    assert(excluded(free_tables,free_functions,rest)
+        =~= excluded(free_tables,free_functions,Seq::empty()).union(marked)) by {
+        assert forall |x:Object| #[trigger] excluded(free_tables,free_functions,rest).contains(x)
+            ==excluded(free_tables,free_functions,Seq::empty()).union(marked).contains(x) by {
+            excluded_member(free_tables,free_functions,rest,x);
+            excluded_member(free_tables,free_functions,Seq::empty(),x);
+        }
+    }
 }
 
 proof fn taken(ids:Seq<usize>,i:int)
@@ -1531,6 +1556,11 @@ spec fn resurrecting(s:System,minor:bool,dead:Seq<Registration>) -> Heap<Object>
     Heap { roots: h.roots.union(objects(dead)), edges: h.edges, weak_keys: h.weak_keys }
 }
 
+spec fn mark_victims(s:System,marks:Set<Object>) -> Seq<Object> {
+    victims(s.tables,excluded(s.free_tables,s.free_functions,Seq::empty()).union(marks),
+        (s.tables+s.functions) as int)
+}
+
 // One atomic mark, as collect ensures it, followed by the sweep list.
 spec fn marking(a:System,b:System,minor:bool,full:bool,generational:bool,marks:Set<Object>) -> bool {
     let dead=a.registered.filter(unreached(a,minor));
@@ -1538,9 +1568,7 @@ spec fn marking(a:System,b:System,minor:bool,full:bool,generational:bool,marks:S
     &&& a.batch.len()==0
     &&& forall |x:Object| #[trigger] marks.contains(x)
             == reachable(resurrecting(a,minor,dead)).contains(x)
-    &&& b.work==victims(a.tables,
-            excluded(a.free_tables,a.free_functions,Seq::empty()).union(marks),
-            (a.tables+a.functions) as int)
+    &&& b.work==mark_victims(a,marks)
     &&& a.tables+a.functions<=usize::MAX
     &&& b.free_tables==a.free_tables && b.free_functions==a.free_functions
     &&& b.tables==a.tables && b.functions==a.functions
@@ -1998,6 +2026,8 @@ fn mark_step<H:Collectable>(heap:&mut H,Ghost(s):Ghost<System>,Ghost(minor):Ghos
         out is None ==> *final(heap)==*old(heap) && transition(s,s,Transition::Mutate),
         out matches Some(o) ==> {
             &&& s.work.len()==0 && s.batch.len()==0
+            &&& btree_set_inv(&o.0)
+            &&& forall |x:Object| #[trigger] o.0@.contains(x) ==> old(heap).arena().contains(x)
             &&& o.1@==s.registered.filter(unreached(s,minor)).map_values(|r:Registration| r.0)
             &&& final(heap).registered()
                     ==s.registered.filter(reached(s,minor)).map_values(|r:Registration| r.0)
@@ -2015,9 +2045,67 @@ fn mark_step<H:Collectable>(heap:&mut H,Ghost(s):Ghost<System>,Ghost(minor):Ghos
         if out is Some {
             let o=out->0;
             collected_is_mark(&*old(heap),&*heap,o.0@,o.1@,s,minor,s.registered);
+            collected_in_arena(&*old(heap),&*heap,o.0@,o.1@);
         }
     }
     out
+}
+
+// The sweep list is built from the actual collector marks, including
+// resurrection roots. A skipped mark leaves the existing list intact.
+fn mark_and_build_sweep<H:Collectable,M:Marks>(heap:&mut H,tables:usize,functions:usize,
+    free_tables:&[usize],free_functions:&[usize],work:&mut Vec<Object>,
+    Ghost(s):Ghost<System>,Ghost(minor):Ghost<bool>) -> (out:(Option<Vec<usize>>,Ghost<Set<Object>>))
+    requires
+        lawful(), bounded(old(heap)), safe(s),
+        graph(old(heap),roots(old(heap)))==lanes(s,minor),
+        old(heap).registered()==s.registered.map_values(|r:Registration| r.0),
+        old(heap).unswept()==s.work.len(), old(heap).unrun()==s.batch.len(),
+        old(work)@==s.work, free_tables@==s.free_tables, free_functions@==s.free_functions,
+        tables==s.tables, functions==s.functions, tables+functions<=usize::MAX,
+        free_tables.len()+free_functions.len()<=usize::MAX,
+        in_bounds(tables,free_tables@), in_bounds(functions,free_functions@),
+        forall |x:Object| #[trigger] old(heap).arena().contains(x) ==> in_arena(tables,functions,x),
+    ensures
+        out.0 is None <==> s.work.len()>0 || s.batch.len()>0,
+        out.0 is None ==> *final(heap)==*old(heap) && final(work)@==s.work,
+        out.0 matches Some(dead) ==> {
+            &&& final(work)@==mark_victims(s,out.1@)
+            &&& forall |x:Object| #[trigger] out.1@.contains(x)
+                ==reachable(resurrecting(s,minor,s.registered.filter(unreached(s,minor)))).contains(x)
+            &&& dead@==s.registered.filter(unreached(s,minor)).map_values(|r:Registration| r.0)
+            &&& final(heap).registered()
+                ==s.registered.filter(reached(s,minor)).map_values(|r:Registration| r.0)
+        },
+{
+    let Some((marked,dead))=mark_step(heap,Ghost(s),Ghost(minor)) else {
+        return (None,Ghost(Set::empty()));
+    };
+    let ghost marks=marked@;
+    assert forall |x:Object| #[trigger] marks.contains(x) implies in_arena(tables,functions,x) by {
+        assert(old(heap).arena().contains(x));
+    }
+    build_sweep_list::<M>(tables,functions,free_tables,free_functions,marked,work);
+    assert(s.work =~= Seq::<Object>::empty());
+    (Some(dead),Ghost(marks))
+}
+
+proof fn collected_in_arena<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Seq<usize>)
+    requires bounded(before), collected(before,after,marked,dead),
+    ensures forall |x:Object| #[trigger] marked.contains(x) ==> before.arena().contains(x),
+{
+    let kept=ISet::new(|x:Object| roots(before).contains(x)
+        || exists |id:usize| #[trigger] dead.contains(id) && x==Object::Table(id));
+    assert forall |x:Object| #[trigger] kept.contains(x) implies before.arena().contains(x) by {
+        if !roots(before).contains(x) {
+            let id=choose |id:usize| #[trigger] dead.contains(id) && x==Object::Table(id);
+            let live=reachable(graph(before,roots(before)));
+            before.registered().lemma_filter_contains_rev(|id:usize| !live.contains(Object::Table(id)),id);
+            let j=before.registered().lemma_contains_to_index(id);
+            assert(before.arena().contains(Object::Table(before.registered()[j])));
+        }
+    }
+    confined(before,kept);
 }
 
 // The mark step is what collect ensures, for a heap whose lanes are those of

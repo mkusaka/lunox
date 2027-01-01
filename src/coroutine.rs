@@ -1200,6 +1200,10 @@ impl Lua {
                         if let Value::Function(id) = target {
                             frame.owner = Some(id);
                         }
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        {
+                            frame.inactive = self.enter_call_window(frame.owner);
+                        }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
                         // A reader catches errors locally. Synchronous library
@@ -1493,6 +1497,10 @@ impl Lua {
                         self.debug_state.pop();
                     }
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if matches!(exit, ByteExit::Return(_)) && self.shares_call_window() {
+                        frame.save_return_window(self);
+                    }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if matches!(exit, ByteExit::Return(_))
                         && self.shares_call_window()
                         && let Some(owner) = frame.owner
@@ -1567,6 +1575,14 @@ impl Lua {
             // Closing the running thread bypasses pcall recovery points.
             let closing = self.threads.closing_self();
             let Some((index, base)) = catching_boundary(stack, closing) else {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.unrecoverable() {
+                    for entry in &mut *stack {
+                        if let Activation::Lua(frame) = entry {
+                            frame.reveal_inactive();
+                        }
+                    }
+                }
                 return Err(message);
             };
             // xpcall inspects the failing frames before unwinding. A

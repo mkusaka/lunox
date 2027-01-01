@@ -54,12 +54,7 @@ local function run(kind, depth, failure, protection, edit)
             while true do
                 local name, v = debug.getlocal(t, level, slot)
                 if not name then break end
-                -- When the leaf fails, these registers still hold values from
-                -- matrix_guard's finished call. Lunox reads them as nil.
-                local stale = info.func == matrix_fail
-                    and (failure == 'runtime' and slot > 1 and slot < 6
-                    or failure == 'metamethod' and slot == 5)
-                if dump and not stale then print('slot', slot, name, value(v)) end
+                if dump then print('slot', slot, name, value(v)) end
                 -- Such a register may still hold the old guard. Clear it so
                 -- the collection below only sees live references.
                 if replace and thread and info.what == 'Lua' and name == '(temporary)'
@@ -194,4 +189,46 @@ for _, kind in ipairs{'Lua', 'C', 'alternating'} do
     end
 end
 assert(cases == 480)
+
+-- A returned frame can leave an object at a physical position above the
+-- next call's arguments. A collection there clears the inactive slots.
+local function collect_inactive()
+    local weak = setmetatable({}, {__mode='v'})
+    local finalized = 0
+    local mt = {__gc=function() finalized = finalized + 1 end}
+    local function prepare()
+        local a, b, c
+        local item = setmetatable({}, mt)
+        weak[1] = item
+    end
+    local function fail()
+        if weak[1] == nil then return 1 // 0 end
+        local a, b, c, d, e
+        return a
+    end
+    local function loader()
+        prepare()
+        collectgarbage('collect')
+        assert(weak[1] == nil and finalized == 1)
+        local result = fail()
+        return result
+    end
+    package.searchers = {function() return loader end}
+    local co = coroutine.create(function()
+        local result = require('collect-inactive')
+        return result
+    end)
+    local status, _, err = matrix_resume(co)
+    assert(status == 2 and err:find('divide by zero', 1, true))
+    assert(weak[1] == nil and finalized == 1)
+    local slot = 1
+    while true do
+        local name, value = debug.getlocal(co, 0, slot)
+        if not name then break end
+        assert(getmetatable(value) ~= mt)
+        slot = slot + 1
+    end
+    assert(matrix_reset(co) == 2)
+end
+collect_inactive()
 print('loader matrix ok', cases)

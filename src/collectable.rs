@@ -34,6 +34,7 @@ pub(crate) trait Sweeping {
 
 /// The marked objects, in whatever order the set yields them.
 pub(crate) trait Marks {
+    fn from_set(marked: BTreeSet<Object>) -> Self;
     fn next_mark(&mut self) -> Option<Object>;
 }
 

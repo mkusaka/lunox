@@ -86,6 +86,42 @@ impl Lua {
             && self.threads.yield_depth == Some(self.depth + 1)
     }
 
+    // A direct Lua CALL contributes the caller's function slot and the
+    // registers below the callee. The API base already includes the first
+    // Lua function, so stop at the first non-Lua or non-CALL boundary.
+    #[cfg(target_os = "linux")]
+    fn hook_call_prefix(&self) -> usize {
+        let mut frames = self
+            .debug_state
+            .stack
+            .iter()
+            .zip(&self.debug_state.locals)
+            .rev();
+        let Some((Function(owner), _)) = frames.next() else {
+            return 0;
+        };
+        if self
+            .byte_functions
+            .get(owner)
+            .is_none_or(|f| f.proto.flags & 3 != 0)
+        {
+            return 0;
+        }
+        let mut owner = *owner;
+        let mut prefix = 0;
+        for (caller, locals) in frames {
+            let Function(caller) = caller else { break };
+            if !self.byte_functions.contains_key(caller)
+                || locals.registered_call_base(owner).is_none()
+            {
+                break;
+            }
+            prefix += locals.caller_slots() + 1;
+            owner = *caller;
+        }
+        prefix
+    }
+
     // A native hook runs in the interrupted frame, with no call/return
     // events or debug-visible trampoline between it and the interrupted code.
     pub(in super::super) fn host_hook(
@@ -115,7 +151,12 @@ impl Lua {
             } else {
                 base
             };
-            if !self.callback_space(thread, prefix, values.len())? {
+            let nested = if event == "call" {
+                self.hook_call_prefix()
+            } else {
+                0
+            };
+            if !self.callback_space(thread, prefix + nested, values.len())? {
                 self.host_quota_error()?;
             }
         }

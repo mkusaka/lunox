@@ -507,6 +507,48 @@ pub(crate) fn clear_weak_values<H: Collectable>(heap: &mut H, marked: &BTreeSet<
     }
 }
 
+/// Appends the unmarked, allocated slots in arena order.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        lawful(), btree_set_inv(&marked), tables+functions<=usize::MAX,
+        free_tables.len()+free_functions.len()<=usize::MAX,
+        in_bounds(tables,free_tables@), in_bounds(functions,free_functions@),
+        forall |x:Object| #[trigger] marked@.contains(x) ==> in_arena(tables,functions,x),
+    ensures
+        final(work)@==old(work)@+victims(tables,
+            excluded(free_tables@,free_functions@,Seq::empty()).union(marked@),
+            tables+functions),
+))]
+#[inline]
+pub(crate) fn build_sweep_list<M: Marks>(
+    tables: usize,
+    functions: usize,
+    free_tables: &[usize],
+    free_functions: &[usize],
+    marked: BTreeSet<Object>,
+    work: &mut Vec<Object>,
+) {
+    // A short-lived large graph leaves many free slots. Re-inserting them
+    // into the ordered mark set on every later cycle costs O(free * log(free)).
+    if free_tables.len() + free_functions.len() > 512 {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost all = marked@; }
+        let mut marks = M::from_set(marked);
+        #[cfg(verus_keep_ghost)]
+        proof! { sweep_marks(tables,functions,free_tables@,free_functions@,all,marks.rest()); }
+        sweep_list_dense(
+            tables,
+            functions,
+            free_tables,
+            free_functions,
+            &mut marks,
+            work,
+        );
+    } else {
+        sweep_list_sparse(tables, functions, free_tables, free_functions, marked, work);
+    }
+}
+
 /// The sweep list of a large free set: one byte per slot instead of
 /// inserting the free slots into the ordered mark set.
 #[allow(clippy::while_let_loop)]

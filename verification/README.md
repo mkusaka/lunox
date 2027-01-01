@@ -5310,12 +5310,12 @@ weaker kernel contract fails the unit:
 | one `Call` per finalizer begun, then `Defer` or `Drop` | `run_step` | `run_batch` |
 
 `collect` gives `mark_step` the reached and separated registrations, the
-marks and the two empty lists. The sweep list that follows and ageing are
-still restated from `sweep_list_*` and `age_marks`, not derived. A skipped
-mark is a `Mutate` step that changes nothing. Two paths do not call
-`collect`: `T.gcstate("enteratomic")` propagates marks for observation and
-builds no sweep list, and the stable branch of `string_loop_checkpoint`
-traces nothing.
+marks and the two empty lists. `mark_and_build_sweep` feeds those marks
+to the same `build_sweep_list` kernel the VM calls. It derives the mark
+step's ordered sweep list, including when the first mark is extended by
+finalizer roots. A skipped mark is a `Mutate` step that changes nothing.
+`T.gcstate("enteratomic")` propagates marks for observation only, and
+`string_loop_checkpoint` bypasses tracing on its stable branch.
 
 A mark is only a step while the sweep list is empty and every finalizer of a
 running batch has started. `collect` tests both in release builds and
@@ -5328,8 +5328,8 @@ contracts say.
 
 What the kernels do not see stays a premise: the heap after a release, that a
 slot being allocated holds no edge and keys no weak row, the other lists, and
-that the lists of `System` are those of the VM. The sweep list and ageing
-clauses of the mark step restate `sweep_list_*` and `age_marks`.
+that the lists of `System` are those of the VM. The ageing clause of the mark
+step still restates `age_marks`.
 
 The remaining assumptions are claims about the whole VM: running code can
 root and link only what it can reach, what a running batch hands it or what it
@@ -5429,11 +5429,12 @@ With the C host, scanning a thread can clear the registers of a failed
 frame, so `scan` does not keep the graph exactly. Marks made before the
 clearing remain, which only retains more.
 
-`Trace` builds the sweep list with `sweep_list_dense` when more than 512
-slots are free and with `sweep_list_sparse` otherwise. Both append to the
-work list exactly the slots that are neither marked nor free, in slot
-order. `victims_exact` shows that each appears once and `listed_apart` that
-no listed slot is also free.
+`build_sweep_list` uses `sweep_list_dense` when more than 512 slots are free
+and `sweep_list_sparse` otherwise. Its contract for either case is to append
+exactly the unmarked, non-free slots in slot order. `victims_exact` shows
+that each appears once and `listed_apart` that no listed slot is also free.
+The proof assumes that `SetMarks` enumerates the set supplied to it and
+that the concrete free lists and allocated slots are within their arenas.
 
 The runtime releases that list in slices through `sweep_slice`, which
 releases exactly a suffix of it, last entry first, and makes progress on a
