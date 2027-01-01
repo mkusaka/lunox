@@ -71,6 +71,14 @@ pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
     }
 }
 
+pub(super) proof fn constructor_does_not_fold(e:Expr)
+    requires bare(e) is Table,
+    ensures unfolded_number(e).is_none(),
+    decreases e,
+{
+    if let Expr::Paren(inner)=e { constructor_does_not_fold(*inner); }
+}
+
 pub(super) proof fn unfolded_atom(e:Expr)
     ensures match e {
         Expr::Int(i)=>unfolded_number(e)==Some(Value::Int(i)),

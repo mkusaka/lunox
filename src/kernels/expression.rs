@@ -220,7 +220,9 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int),
+        && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int)
+        && (table_lowering::fixed_table(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
+            && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int)),
     decreases expr, 4int,
 ))]
 pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {

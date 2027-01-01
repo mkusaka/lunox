@@ -309,24 +309,26 @@ pub(crate) closed spec fn keeps_receivers(x: Ctx, refs: Seq<Ref>, before: Store,
 // Evaluate the value above the place's registers, then store it.
 pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr, lo: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
-        && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-        && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
-        && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
-            eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() ==>
-        exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-            eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo)
+        && (table_lowering::fixed_table(e) ==> table_lowering::fresh_path(x.l,code,c))
+        && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
+        && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
+        && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
+            eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0).is_some() ==>
+        exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0,
+            eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo)
 }
 
 pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p: Place, r: Ref,
                                      e: Expr, lo: int, v: Value, s: Store) -> (d: Snapshot)
     requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r),
-        eval(e,a.scope,x,store(b,x,c))==Some((v,s)), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
+        eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,s)),
+        table_lowering::fixed_table(e) ==> table_lowering::fresh_path(x.l,code,c), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
         p is Upfield ==> keeps_receiver(x,r,store(b,x,c).outside,s.outside),
     ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c.0,d.0,lo,0,false),
         store(b,x,d)==put_ref(x,s,r,v).unwrap(),
 {
     let d=choose |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,s,b.code.len() as int,lo);
-    eval_locals(e,a.scope,x,store(b,x,c));
+    eval_locals(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c));
     assert(s.locals==c.0.take(b.top));
     assert(c.0.take(b.top).len()==b.top && d.0.take(b.top).len()==b.top);
     assert forall |j:int| 0<=j<b.top implies #[trigger] d.0.take(b.top)[j]==s.locals[j] by {
@@ -339,24 +341,25 @@ pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: S
 proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int, lo: int)
     requires
         sane(a), extended(a, mid), stands_constant(e, k), 0 <= at < mid.constants.len(), same_constant(mid.constants[at], k),
+        !table_lowering::fixed_table(e),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
     ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
 {
     grown(a, mid, b);
     if let Some(p) = field_of(op, t, i) {
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
-            && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-            && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
-            && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
-                eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
-            exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
+            && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
+            && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
+            && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
+                eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0).is_some() implies
+            exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0,
+                eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
             assert(code[c.3] == b.code[c.3]);
             assert(b.constants[at] == mid.constants[at]);
             assert(x.l.constants@[at] == constant_value(b.constants[at], x.l));
             store_step(b, x, code, c, p, r, at, true);
             let d = written(x, c, r, x.l.constants@[at], c.3 + 1);
-            let out = eval(e, a.scope, x, store(b, x, c)).unwrap();
+            let out = eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap();
             field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, lo);
         }
     }
@@ -366,6 +369,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
     requires
         grows(a, begin), a.code == begin.code, grows(begin, read), placed(begin, read, e, reg, lo, next), a.top <= lo,
         emitted(read, b, op.number(), t as int, i as int, reg, false),
+        table_lowering::fixed_table(e) ==> table_lowering::placed_table(begin,read,e,lo) && reg==lo && next==lo+1,
     ensures
         grows(a, b),
         forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) && settled(p, lo) ==> field_stored(a, b, p, e, lo),
@@ -377,16 +381,17 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
     if let Some(p) = field_of(op, t, i) {
         if settled(p, lo) {
             assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(start, b, x, code, c)
-                && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-                && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
-                && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
-                    eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
-                exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                    eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
+                && (table_lowering::fixed_table(e) ==> table_lowering::fresh_path(x.l,code,c))
+                && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
+                && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
+                && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
+                    eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0).is_some() implies
+                exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0,
+                    eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
                 let s = store(b, x, c);
                 earlier(start, read, b, x, code, c);
-                let d = run(start, read, meaning(e, a.scope), reg, low, false, x, code, c);
-                let out = eval(e, a.scope, x, s).unwrap();
+                let d = table_lowering::run_at_slot(begin,read,e,x,code,c,reg,low,lo);
+                let out = eval(e, table_lowering::at_slot(e,a.scope,lo), x, s).unwrap();
                 assert(code[d.3] == b.code[d.3]);
                 kept_place(x, c.0, d.0, p, r, low);
                 store_step(b, x, code, d, p, r, reg, false);
@@ -1307,6 +1312,10 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: in
         assert(values.last() == values[0]);
         assert(refs[0] is Field);
         let (v, u) = eval(values[0], a.scope, x, s).unwrap();
+        if table_lowering::fixed_table(values[0]) {
+            table_lowering::unplaced_table(values[0],a.scope,x,s);
+            assert(false);
+        }
         let vs = padded(assignment_values(refs, values, a.scope, x, s).unwrap().0, 1);
         assert(vs[0] == v);
         assert(keeps_receiver(x, refs[0], s.outside, u.outside));
@@ -4093,7 +4102,7 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
 // captures its enclosing functions have.
 pub(crate) closed spec fn made(g: Gen, locals: Seq<(String, usize)>, count: int) -> bool {
     &&& g.scope.locals == locals && g.top == count && locals.len() == count && g.stack <= 255 && g.hashed
-    &&& g.constants.len() == 0 && g.index is None
+    &&& g.constants.len() == 0 && g.index is None && g.scope.table_slot.is_none()
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
 }
 
