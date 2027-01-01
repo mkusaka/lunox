@@ -16,6 +16,33 @@ pub(crate) struct Label {
     pub(crate) jumps: Vec<usize>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Label {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).pc==pc, final(self).level==old(self).level,
+            final(self).jumps@==old(self).jumps@,
+    ))]
+    pub(crate) fn mark(&mut self, pc: usize) {
+        self.pc = pc;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).pc==old(self).pc, final(self).level==old(self).level,
+            final(self).jumps@==old(self).jumps@.push(pc),
+    ))]
+    pub(crate) fn record(&mut self, pc: usize) {
+        self.jumps.push(pc);
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires forall |i:int| 0<=i<self.jumps.len() ==> start<=#[trigger] self.jumps@[i]<old(code).len(),
+        ensures out.is_ok() ==> patched_label(old(code)@,final(code)@,self.jumps@,self.pc as int),
+    ))]
+    pub(crate) fn patch(&self, code: &mut [u32], start: usize) -> Result<()> {
+        patch_label(code, &self.jumps, start, self.pc)
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures repeat ==> out==body.len(), !repeat ==> last_statement(body@,out as int),
 ))]

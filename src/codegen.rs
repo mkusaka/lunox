@@ -10,7 +10,7 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::{Label, collect_labels, label_scope, patch_label};
+use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
@@ -478,7 +478,7 @@ impl Generator<'_> {
             .ok_or("missing label scope")?
             .into_values()
         {
-            patch_label(&mut self.proto.code, &label.jumps, start, label.pc)?;
+            label.patch(&mut self.proto.code, start)?;
         }
         Ok(())
     }
@@ -586,7 +586,7 @@ impl Generator<'_> {
             .last_mut()
             .and_then(|m| m.get_mut(name))
             .ok_or("missing label")?;
-        label.pc = self.proto.code.len();
+        label.mark(self.proto.code.len());
         Ok(())
     }
 
@@ -598,8 +598,7 @@ impl Generator<'_> {
         self.labels[scope]
             .get_mut(name)
             .ok_or("missing label")?
-            .jumps
-            .push(pc);
+            .record(pc);
         Ok(())
     }
 
