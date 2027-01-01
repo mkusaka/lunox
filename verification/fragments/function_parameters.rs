@@ -4,7 +4,7 @@ use super::statement::{begins, block_run, parameter_slots};
 use super::function_body::{body_adjustment, body_returns, compiled_block_returns, function_body_words};
 
 #[path = "../../src/kernels/function_parameters.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 verus! {
 

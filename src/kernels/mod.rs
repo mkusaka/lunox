@@ -93,5 +93,7 @@ pub(crate) mod table_sort;
 pub(crate) mod transitions;
 pub(crate) mod unpack;
 pub(crate) mod upvalues;
+pub(crate) mod vararg_entry;
+pub(crate) mod vararg_scan;
 pub(crate) mod varint;
 pub(crate) mod writer;

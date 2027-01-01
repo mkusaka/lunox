@@ -2,7 +2,6 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::closure_lowering::child_vararg_flags;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
@@ -22,6 +21,8 @@ use crate::kernels::statement::statements;
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
 use crate::kernels::upvalues::descriptors;
+use crate::kernels::vararg_entry::child_vararg_entry;
+use crate::kernels::vararg_scan::select_child_vararg;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -306,7 +307,7 @@ impl Generator<'_> {
         source: Option<Vec<u8>>,
         outer: HashSet<String>,
     ) -> Result<Lowered> {
-        let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
+        let (indexed, flags) = select_child_vararg(variadic, body);
         let (num_params, locals) = parameter_layout(params)?;
         let mut child = Generator {
             children: Vec::new(),
@@ -323,7 +324,7 @@ impl Generator<'_> {
                 line_defined: info.first,
                 last_line_defined: info.last,
                 num_params,
-                flags: child_vararg_flags(variadic, indexed.is_some()),
+                flags,
                 max_stack: byte(params.len().max(2))?,
                 ..Proto::default()
             },
@@ -337,20 +338,7 @@ impl Generator<'_> {
             outer,
         };
         child.reserve_body();
-        // Fixed parameters are visible at PC zero to debug.getlocal(f,n).
-        // The vararg table is bound only once VARARGPREP has executed.
-        child.begin_locals();
-        if let Some(name) = variadic {
-            child.register(params.len())?;
-            child.emit_vararg_prep()?;
-            let label = if name.is_empty() {
-                "(vararg table)"
-            } else {
-                name
-            };
-            child.bind_child_slot(label);
-        }
-        child.begin_locals();
+        child_vararg_entry(&mut child, variadic)?;
         lower_child_words(&mut child, body, info.return_line)?;
         byte(child.captured.len())?;
         child.proto.upvalues = descriptors(

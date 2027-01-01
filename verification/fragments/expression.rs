@@ -35,6 +35,15 @@ mod function_body;
 #[path = "function_parameters.rs"]
 mod function_parameters;
 
+#[path = "vararg_entry.rs"]
+mod vararg_entry;
+
+#[path = "vararg_scan.rs"]
+mod vararg_scan;
+
+#[path = "reply_frame.rs"]
+mod reply_frame;
+
 #[path = "goto_lowering.rs"]
 mod goto_lowering;
 
@@ -226,7 +235,7 @@ pub(crate) enum Stmt {
     For(String, Expr, Expr, Box<Expr>, Block),
     ForIn(Vec<String>, Vec<Expr>, Block),
 }
-pub(crate) struct FunctionLines { first: u32 }
+pub(crate) struct FunctionLines { pub(crate) first: u32, pub(crate) captures: Rc<Vec<String>> }
 pub(crate) enum Expr {
     Nil,
     Bool(bool),

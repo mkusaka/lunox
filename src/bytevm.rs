@@ -7,7 +7,6 @@ pub(crate) use super::meta::{Operation, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
-use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
@@ -22,7 +21,6 @@ use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
     fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
 };
-use crate::kernels::function_parameters::{install_fixed_iter, install_fixed_prefix};
 use crate::kernels::live_close::rebind_closers;
 #[cfg(kani)]
 use crate::kernels::open_results::{adopt_prefix, return_len};
@@ -32,6 +30,7 @@ use crate::kernels::pending::{advance_close, commit_return, pending_count};
 use crate::kernels::register::primitive_integer;
 use crate::kernels::stack::{self, Spill, clear_from};
 use crate::kernels::upvalues::bind_slots;
+use crate::kernels::vararg_entry::bind_arguments;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
@@ -199,34 +198,6 @@ pub(crate) struct Frame {
     // CALL clears everything above its arguments. Retain the logical
     // extent for debug hooks without rewriting an already-cleared tail.
     spill_extent: usize,
-}
-
-// Binding fixed parameters consumes a prefix of the argument vector.
-// Where the varargs start with nils, keep them in the vacated slots and
-// shift only the suffix after the run. No register or debug view aliases
-// this owned buffer until after binding.
-pub(super) fn bind_arguments<R>(
-    mut args: Values,
-    fixed: usize,
-    variadic: bool,
-    regs: &mut Vec<R>,
-    wrap: impl Fn(Value) -> R,
-) -> Values {
-    if variadic && fixed != 0 && fixed < args.len() {
-        let holes = hole_prefix(&args[fixed..]);
-        if holes != 0 {
-            install_fixed_prefix(&mut args, fixed, regs, &wrap);
-            // The first fixed + holes elements are now all nil. Removing
-            // the last fixed of them leaves exactly holes before the suffix.
-            args.drain(argument_gap(fixed, holes));
-            return args;
-        }
-    }
-    let args = install_fixed_iter(args, fixed, regs, &wrap);
-    if !variadic {
-        return Vec::new();
-    }
-    args.collect()
 }
 
 #[cfg(kani)]

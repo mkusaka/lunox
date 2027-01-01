@@ -2875,6 +2875,27 @@ receives its supplied argument or nil. The argument sequence may come
 from a fixed or open call window, and variadic functions use the same
 fixed prefix. The model observes the contents of the new register cells.
 
+The **replies** premise permits ordinary call and metamethod effects. A
+reply neither observes nor changes a fresh table unreachable from its
+operands, outside cells, globals, and the existing heap. The
+[reply frame](fragments/reply_frame.rs) states this as a relation on
+replies with and without the private table, not an axiom about `world`.
+Its witness writes to a table passed to the callee while leaving an
+unrelated private table untouched. Debugger-local interference is under
+**observers**, not this condition.
+
+[Variadic entry](fragments/vararg_entry.rs) checks the production argument
+binder and named-table packing cursor. Its frame model relates the packed
+and hidden entry states to `block_run` via the shared body theorem. The
+fresh packed fields agree with hidden indexed reads, including after a
+framed key reply. The production `indexed_only` scanner proves lexical
+confinement: only a direct indexed read uses the receiver itself, writes
+use only the evaluated key/base, and a nested function's capture list
+cannot include that binding. Shadowing starts after local initializers
+and also applies to a `repeat` condition. This is a lexical certificate,
+not a proof that every parser capture list or `world` satisfies its own
+contract.
+
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
 child index. Debug finalization moves the exact constants and children;

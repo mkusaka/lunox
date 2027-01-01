@@ -332,7 +332,9 @@ These premises may stay, by name, in any rule:
 - syntax: the parser builds the stated tree from the tokens. Name
   resolution, attributes and labels are not part of this premise;
 - replies: calls and metamethods answer as a `world` that may change the
-  heap. The dispatch entry covers how they are requested and delivered;
+  heap. A reply neither observes nor changes a fresh table unreachable
+  from its operands, outside cells, globals, and the existing heap. The
+  dispatch entry covers how replies are requested and delivered;
 - closing: leaving a scope runs its close methods under the `Closing`
   contract. The suspension entry covers their execution;
 - numbers: conversion between decimal text and binary64 is exact;

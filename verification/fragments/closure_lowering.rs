@@ -3,7 +3,7 @@ use super::*;
 use crate::bindings::{capture,interleave as vm};
 
 #[path = "../../src/kernels/closure_lowering.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 #[path = "main_lowering.rs"]
 mod main_lowering;
@@ -17,6 +17,13 @@ pub(crate) closed spec fn binds_child_slot(a:Gen,b:Gen,name:Seq<char>) -> bool {
     &&& b.scope.locals.last().0@==name && b.scope.locals.last().1==a.top
     &&& slot(name,b.scope)==Some(a.top as usize)
 }
+
+pub(super) proof fn child_slot_layout(a:Gen,b:Gen,name:Seq<char>)
+    requires binds_child_slot(a,b,name),
+    ensures b.top==a.top+1, b.code==a.code,
+        b.scope.locals.drop_last()==a.scope.locals,
+        b.scope.locals.last().0@==name, b.scope.locals.last().1==a.top,
+{ reveal(binds_child_slot); }
 
 pub(super) proof fn local_for_child(a:Gen,b:Gen,name:Seq<char>)
     requires sane(a), b.scope.locals.len()==a.scope.locals.len()+1,
