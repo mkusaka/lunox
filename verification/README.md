@@ -3283,9 +3283,11 @@ gives back the same stack with its protected calls and handlers
 (`yield_and_resume`), and an error leaves them for the reset. A hook callback
 ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
 lets hooks run again after a return or an error. The message handler of a
-synchronous protected call is swapped out and back in straight-line code that
-no theorem covers. The remaining events (enter, register, normal close, raise,
-self-close and drop) are inputs of the machine without a refinement.
+synchronous protected call is installed and put back through `exchange`, and
+`exchange_round_trip` shows the slot returns to its value whatever the call
+wrote to it. The remaining events (register, normal close, self-close and
+drop) are inputs of the machine without a refinement, and `any_sequence`
+below covers them on the frame stack only.
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth
 below its floor. The runtime restores the entry value by assignment. The
@@ -3293,27 +3295,39 @@ debt of nested frames is a separate model, see
 [Error recovery](protected-errors.md).
 
 The levels that frames hold move through
-[accounting.rs](../src/kernels/accounting.rs): a metamethod call charges its
-caller, the callee's return and a protected call's exit repay, and
-`repay_region` repays everything above a catching boundary. `balanced` says
-the depth is at least the level a run entered at and at most that level plus
-the charges its frames hold. The unit shows that a call and return restore
-the depth and the stack, that a returning or catching protected call keeps
-`balanced` for what remains, that a resume which charges only protected calls
-starts balanced, and that an empty stack is back at its floor. The upper
-bound is not an equality because a yield leaves stale charges on frames.
-`boundary_catches` truncates where the runtime pops one frame at a time
-through `unwind_step`. `depth_trace` runs any sequence of frame entry, metamethod call and return,
-protected call, its return and a caught error on one stack, keeping
-`balanced`, so the depth is the floor whenever no frame remains. It does not
-show that a catch returns to the depth the protected call started at, only the
-bound. It leaves out `pairs`, synchronous substitution, yields and close
-methods, and `boundary_catches` is the branch without `coroutine_resume`,
-which assigns the floor.
+[accounting.rs](../src/kernels/accounting.rs) and the transition kernels: a
+metamethod call charges its caller, the callee's return repays,
+`enter_pairs` and `enter_protected` push and charge, `leave_frame` pops and
+repays, `catching_boundary` picks the protected call that catches and
+`repay_region` repays everything above it.
 
-The push sites of protected and `pairs` calls, the `depth += 1` beside them
-and, for the runtime, `floor <= depth`, the substitution count and the
-absence of overflow that the kernels require are assumed.
+`any_sequence` runs any sequence of frame entry and exit, metamethod call and
+return, protected call, `pairs`, substitution, registration, normal close,
+error, close method return, yield and resume, self-close and reset from an
+empty thread, and resets it at the end. Steps that do not apply are skipped.
+`good` holds after every step:
+
+- Every frame that entered has left exactly once or is still on the stack.
+- Every registration is pending or has run, never both and never twice. A
+  step that runs closers takes them newest first, each newer than everything
+  still pending, also across an error or a yield inside a close method.
+- The depth is the floor plus exactly the levels frames took since the last
+  resume. A frame with an older charge has no such level at or below it, so
+  repaying it finds the floor.
+
+`raise` adds that once a catch has run its close methods the depth is the
+depth at which the protected call began. If the thread was resumed in
+between, and in every catch of a coroutine run, which recovers at the
+resumer's level as Lua does, the depth is the floor.
+
+The theorem is about the order of kernel calls written in the unit. Lua and
+substitution frame pushes and pops, the resume's stores, `finish_close`'s
+loop and the charge of a coroutine's close method are copies of straight-line
+runtime code. API close lists run in the order `vec::IntoIter::next_back`
+gives, a standard library property. A close method's own frames are more
+steps of the same sequence. A parked callee appended by `park_api` and frames
+rejoined from `unwound` are not steps. Also assumed are the absence of
+overflow and that `floor <= depth` when a run is entered.
 
 ### Progress
 
