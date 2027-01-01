@@ -3,16 +3,17 @@ use super::bytevm::{ByteExit, Frame, Step};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
+use crate::kernels::accounting::{charge_call, repay_boundary, repay_call, repay_region};
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{
-    charged_boundary, charged_depth, normal_close_depth, protected_boundary, repay_native,
-    resume_closer, suspend_closer,
+    charged_depth, normal_close_depth, protected_boundary, repay_native, resume_closer,
+    suspend_closer,
 };
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
-    Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count,
+    Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count, publish,
     rejoin_unwound, unwind_step,
 };
 
@@ -61,7 +62,7 @@ impl Activation {
     }
 }
 
-pub(crate) struct PairsSlots(Bindings, bool);
+pub(crate) struct PairsSlots(Bindings, pub(crate) bool);
 
 impl Drop for PairsSlots {
     fn drop(&mut self) {
@@ -1335,8 +1336,11 @@ impl Lua {
                 }
                 ByteExit::Return(mut values) => match stack.last_mut() {
                     Some(Activation::Lua(frame)) => {
-                        let charged = std::mem::take(&mut frame.native_dispatch);
-                        repay_native(&mut self.native_depth, native_floor, charged);
+                        repay_call(
+                            &mut self.native_depth,
+                            native_floor,
+                            &mut frame.native_dispatch,
+                        );
                         self.collector.charge_result(&values);
                         frame.accept(values)?;
                     }
@@ -1412,8 +1416,12 @@ impl Lua {
                             }
                             Some(Activation::Protected(_, base)) => {
                                 self.debug_state.drop_guard();
-                                let charged = charged_boundary(stack.len(), base);
-                                repay_native(&mut self.native_depth, native_floor, charged);
+                                repay_boundary(
+                                    &mut self.native_depth,
+                                    native_floor,
+                                    stack.len(),
+                                    base,
+                                );
                                 values.insert(0, Value::Bool(true));
                                 if base.is_some() {
                                     action = ByteExit::Return(values);
@@ -1474,8 +1482,7 @@ impl Lua {
                             }
                             return Err(self.operand_error(site, "C stack overflow".into(), None));
                         }
-                        self.native_depth += 1;
-                        frame.native_dispatch = true;
+                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
                     }
                     name = call_name;
                     ByteExit::TailCall(target, args)
@@ -1615,19 +1622,13 @@ impl Lua {
                     }
                 }
             } else {
-                for entry in &mut stack[index + 1..] {
-                    if let Activation::Substitution(frame) = entry
-                        && std::mem::take(&mut frame.charged)
-                    {
-                        self.sync_dispatches -= 1;
-                    }
-                    let charged = match entry {
-                        Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-                        Activation::Pairs(row) => std::mem::take(&mut row.1),
-                        _ => false,
-                    };
-                    repay_native(&mut self.native_depth, native_floor, charged);
-                }
+                repay_region(
+                    stack,
+                    index + 1,
+                    &mut self.native_depth,
+                    native_floor,
+                    &mut self.sync_dispatches,
+                );
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
@@ -1680,8 +1681,7 @@ impl Lua {
             // still observable. An error there belongs to the outer caller.
             leave_boundary(stack, base);
             self.debug_state.drop_guard();
-            let charged = charged_boundary(index, base);
-            repay_native(&mut self.native_depth, native_floor, charged);
+            repay_boundary(&mut self.native_depth, native_floor, index, base);
             action = ByteExit::Return(vec![Value::Bool(false), error]);
         }
     }
@@ -1809,7 +1809,7 @@ impl Lua {
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
-        let (state, result) = match outcome {
+        let outcome = match outcome {
             Ok(Stop::Yield(values)) => {
                 // Ordinary coroutine yields need no continuation scan.
                 if self.test_heap.is_some() {
@@ -1819,9 +1819,9 @@ impl Lua {
                         }
                     }
                 }
-                (State::Suspended(stack), Ok(values))
+                Ok((values, true))
             }
-            Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
+            Ok(Stop::Return(values)) => Ok((values, false)),
             Err(msg) => {
                 let memory_error = self.pending_error.is_none() && msg == "not enough memory";
                 let error = self.take_protected_error(&msg);
@@ -1838,9 +1838,10 @@ impl Lua {
                 } else {
                     Failure::Runtime
                 };
-                (State::Failed(stack, error.clone(), kind), Err(error))
+                Err((error, kind))
             }
         };
+        let (state, result) = publish(stack, outcome);
         self.threads.states.insert(id, state);
         result
     }

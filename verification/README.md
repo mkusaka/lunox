@@ -1052,16 +1052,24 @@ assumed method. Each either follows the contract of the kernel it calls or
 returns an arbitrary answer from the initial state. `primitive_math` and the
 two numeric loop steps are arbitrary functions of their arguments.
 
-The theorem therefore assumes that the runtime methods behave like those
+The register window of the model frame is joined to the transfer kernels of
+the next section. The unit compiles the same
+[fragments/stack_unit.rs](fragments/stack_unit.rs) with its own Value, and
+`transfer_refines` shows that `range`, `transfer_range`, the spill clip,
+dead slot clearing and both result stores, over any `Cells`, leave a window
+that the model methods' contracts allow. It assumes regs + extent + stored
+values fits in usize and that each runtime `Frame` method is that kernel call.
+
+The theorem therefore assumes that the other runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
 error text, hooks and GC, and that the shared cells of a frame behave like
-its vector of registers. Closer calls, GC polls, the native select and
-resumption beyond the next paragraph are arbitrary answers or outside this
-unit.
+its vector of registers. GC polls, the native select, the choice of the
+next closer and resumption beyond the next paragraph are arbitrary answers or
+outside this unit.
 
 Composition is two functions of the unit that call the kernels. `trace` runs
 any sequence of validated steps of one frame, including the delivery of a
-returned value, and shows that the constants, code length and frame size do
+returned value, a CONCAT reduction and the call of a __close method, and shows that the constants, code length and frame size do
 not change, the registers never shrink below the frame size, the pc stays in
 the code and every step that leaves for a call or a hook has a destination to
 resume with. It stops at the first error. `call_then_resume` shows that a
@@ -1093,7 +1101,23 @@ The registers are behind the `Cells` trait. Its five contracts are assumed of
 [src/cells.rs](../src/cells.rs): one value per index, and a write changes
 only that index. Who else holds a cell (an open upvalue, a parked root) is
 outside them. The unit does not cover `Spill::select`, the detachment of
-captured cells or the callers that compute the bounds.
+captured cells (next section but one) or the callers that compute the bounds.
+
+## Register cells and upvalues
+
+Run `verus --crate-type lib verification/aliasing.rs`. A closure holds the
+cells of the registers it captured, so a live register and the upvalue are one
+value and no second register shares it (`alias`). The unit verifies
+[src/kernels/detach.rs](../src/kernels/detach.rs), CLOSE, and
+[src/kernels/detach_listed.rs](../src/kernels/detach_listed.rs), RETURN with
+pending closers. Both give the chosen registers new cells with their old
+values and change no existing cell, so no register holds a cell an earlier
+closure took from a released position and writes on either side are not seen
+by the other (`close`, `returning`, `separated`). The runtime releases one
+child prototype after another, which `composed` adds up. Assumed: the
+`Detach` contract of [src/cells.rs](../src/cells.rs), distinct register
+cells at frame entry, and that a closure's cells are the ones `bind_slots`
+returns. RETURN without closers releases nothing: the frame is dropped.
 
 ## Dispatch coverage and limits
 
@@ -3267,13 +3291,42 @@ these steps. The functions `resume`, `reset`, `recover`,
 `closer_returned` and `reset_step` compose them in the runtime's order
 and refine one machine step each. The order of the calls in
 `resume_with_depth`, `resume_traced` and `finish_close` is not proved. The
-remaining events (enter, register, normal close, yield, raise,
+run's end goes through `publish`: a yield parks the very frames, so a resume
+gives back the same stack with its protected calls and handlers
+(`yield_and_resume`), and an error leaves them for the reset. A hook callback
+ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
+lets hooks run again after a return or an error. The message handler of a
+synchronous protected call is swapped out and back in straight-line code that
+no theorem covers. The remaining events (enter, register, normal close, raise,
 self-close and drop) are inputs of the machine without a refinement.
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth
 below its floor. The runtime restores the entry value by assignment. The
 debt of nested frames is a separate model, see
 [Error recovery](protected-errors.md).
+
+The levels that frames hold move through
+[accounting.rs](../src/kernels/accounting.rs): a metamethod call charges its
+caller, the callee's return and a protected call's exit repay, and
+`repay_region` repays everything above a catching boundary. `balanced` says
+the depth is at least the level a run entered at and at most that level plus
+the charges its frames hold. The unit shows that a call and return restore
+the depth and the stack, that a returning or catching protected call keeps
+`balanced` for what remains, that a resume which charges only protected calls
+starts balanced, and that an empty stack is back at its floor. The upper
+bound is not an equality because a yield leaves stale charges on frames.
+`boundary_catches` truncates where the runtime pops one frame at a time
+through `unwind_step`. `depth_trace` runs any sequence of frame entry, metamethod call and return,
+protected call, its return and a caught error on one stack, keeping
+`balanced`, so the depth is the floor whenever no frame remains. It does not
+show that a catch returns to the depth the protected call started at, only the
+bound. It leaves out `pairs`, synchronous substitution, yields and close
+methods, and `boundary_catches` is the branch without `coroutine_resume`,
+which assigns the floor.
+
+The push sites of protected and `pairs` calls, the `depth += 1` beside them
+and, for the runtime, `floor <= depth`, the substitution count and the
+absence of overflow that the kernels require are assumed.
 
 ### Progress
 
@@ -5189,6 +5242,41 @@ native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.
 
+## Collector transitions
+
+`collector_safe` in `verification/reachability.rs` composes the mark, sweep
+slices, allocation, stores, registration, the finalizer batch (offer, call,
+defer, drop) and mode switches. Over any run from a safe state, a sweep slice
+releases nothing that the program or a running batch can reach, and no
+registration is called twice. This is a model: `System` and each step
+predicate are stated in Verus, not executed. `collected_is_mark` derives the
+marks and the registration split of the mark step from what `collect`
+ensures. The rest of that step and the sweep, allocation, offer and call steps
+restate `sweep_list_*`, `age_marks`, `sweep_slice`, `take_slot`, `offer` and
+`run_batch` without a lemma that derives them. It assumes that no mark runs while the sweep list or
+a batch is nonempty (the `finalizers.busy` guards and the drain in
+`gc_step`, `collect_live` and `control_gc`), and that running code can root
+and link only what it can reach, what a batch hands it or what it allocated.
+The reordering in `host_gc_step` is a step that keeps the same entries.
+
+## Refused allocations
+
+`verus --crate-type lib verification/refusal.rs` proves `staged` and `offer`
+in `src/kernels/refusal.rs`, which the runtime calls. `staged` orders one
+change as approval, reservation and write: a refusal leaves the table's
+entries as they were and a success leaves what the write intended. Raw
+stores (`checked_set`), list growth and every path of the hash growth go
+through it. `offer` hands a finalizer batch back to run only when both
+reservations succeed; otherwise the batch is on the deferred list, which is
+a root lane, and no registration changed.
+
+Assumed: `approve` and `reserve` change no entry and `commit` makes the
+intended one without allocating (std containers within reserved capacity).
+The limit's emergency collection is an ordinary collection and can clear
+weak entries as Lua's does. Free lists and the sweep list are out of reach
+of a storage change. Marking allocates with the Rust allocator, which
+aborts, so it has no refusal to handle.
+
 ## Atomic mark from the root lanes
 
 `verus --crate-type lib verification/reachability.rs` proves
@@ -5223,13 +5311,17 @@ splits the registration list against the first mark, keeping the order of
 both halves. `clear_weak_values` leaves only marked values in every
 weak-valued table that was listed when the second pass starts, and
 `collect` asserts that there, before anything is resurrected.
-`admit_rows` admits every row its iterator yields. `admit_function` admits
-the wrapped thread of a function and every object its cell iterator yields.
-`Threads::trace` goes through `scan_thread`, which reads every
+`admit_rows` admits every row its iterator yields. `admit_cells` admits
+every object its iterator yields and each root lane that is a container
+goes through it; single roots and the two visitor closures use
+`queue_object`. `scan_table` admits the metatable of a table and its rows.
+`admit_function` admits the wrapped thread of a function and its cells.
+`age_marks` keeps a mark as the old set only in a generational cycle that is
+not full. `Threads::trace` goes through `scan_thread`, which reads every
 `ThreadPart`; the reader of each part matches the enum without a wildcard.
 
 The assumptions are the contracts of `Collectable`, `Rows`, `Cells` and
-`ThreadParts`: `next_cell` yields each cell of one function once, `part`
+`ThreadParts`: `next_cell` yields what its iterator yields, `part`
 reports every value of one source of a thread, `lane`
 reports all roots of its lane, `scan` all edges of one object, `tenure`
 replaces the old set only by marks, `take_registrations` hands out the

@@ -58,3 +58,20 @@ pub(crate) trait Collectable {
     fn weak_table(&self, index: usize) -> (usize, bool);
     fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>);
 }
+
+/// One change that an allocator can refuse, split where refusal ends.
+/// verification/refusal.rs gives each step a contract.
+pub(crate) trait Staged {
+    type Error;
+    fn approve(&mut self) -> Result<(), Self::Error>;
+    fn reserve(&mut self) -> Result<(), Self::Error>;
+    fn commit(&mut self);
+}
+
+/// The VM as it accepts or refuses a finalizer batch.
+pub(crate) trait Reserving {
+    fn running(&self) -> bool;
+    fn reserve_frames(&mut self) -> bool;
+    fn reserve_host(&mut self) -> bool;
+    fn defer(&mut self, pending: Vec<usize>);
+}

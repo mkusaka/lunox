@@ -665,24 +665,24 @@ verus! {
 // END heap_boundary_thread_seed
 
 // BEGIN heap_boundary_active_queue
-// Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+// Lane::Values => admit_cells(
+//     &mut Items(lua.roots.objects.iter().copied().map(Some)),
+//     queue,
+// ),
 // Lane::HostStacks =>
 // {
 //     #[cfg(feature = "c-host")]
 //     for stack in &lua.roots.host_stacks {
-//         queue.extend(stack.objects.iter().copied());
+//         admit_cells(&mut Items(stack.objects.iter().copied().map(Some)), queue);
 //     }
 // }
 // Lane::Varargs => {
 //     for extra in &lua.roots.extras {
-//         queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+//         let extra = extra.borrow();
+//         admit_cells(&mut Items(extra.iter().map(Object::from_value)), queue);
 //     }
 // }
-// Lane::Cells => {
-//     for slot in &lua.roots.slots {
-//         queue.extend(Object::from_value(&slot.borrow()));
-//     }
-// }
+// Lane::Cells => admit_cells(&mut Items(lua.roots.slots.iter().map(held)), queue),
 // END heap_boundary_active_queue
 
 // BEGIN heap_boundary_parked_queue
@@ -694,7 +694,7 @@ verus! {
 //         frame.clear_error_tail();
 //     }
 //     lua.threads
-//         .trace(id, |v| queue.extend(Object::from_value(v)));
+//         .trace(id, |v| queue_object(Object::from_value(v), queue));
 // }
 // END heap_boundary_parked_queue
 
@@ -733,7 +733,7 @@ verus! {
 // self.threads.yield_depth = depth;
 // self.roots.restore(mark);
 // self.threads.leave(caller, &mut self.debug_state);
-// let (state, result) = match outcome {
+// let outcome = match outcome {
 //     Ok(Stop::Yield(values)) => {
 //         // Ordinary coroutine yields need no continuation scan.
 //         if self.test_heap.is_some() {
@@ -743,9 +743,9 @@ verus! {
 //                 }
 //             }
 //         }
-//         (State::Suspended(stack), Ok(values))
+//         Ok((values, true))
 //     }
-//     Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
+//     Ok(Stop::Return(values)) => Ok((values, false)),
 //     Err(msg) => {
 //         let memory_error = self.pending_error.is_none() && msg == "not enough memory";
 //         let error = self.take_protected_error(&msg);
@@ -762,9 +762,10 @@ verus! {
 //         } else {
 //             Failure::Runtime
 //         };
-//         (State::Failed(stack, error.clone(), kind), Err(error))
+//         Err((error, kind))
 //     }
 // };
+// let (state, result) = publish(stack, outcome);
 // self.threads.states.insert(id, state);
 // END resume_state_publication
 
@@ -1202,8 +1203,12 @@ verus! {
 //         }
 //         Some(Activation::Protected(_, base)) => {
 //             self.debug_state.drop_guard();
-//             let charged = charged_boundary(stack.len(), base);
-//             repay_native(&mut self.native_depth, native_floor, charged);
+//             repay_boundary(
+//                 &mut self.native_depth,
+//                 native_floor,
+//                 stack.len(),
+//                 base,
+//             );
 //             values.insert(0, Value::Bool(true));
 //             if base.is_some() {
 //                 action = ByteExit::Return(values);
@@ -1286,19 +1291,13 @@ verus! {
 //         }
 //     }
 // } else {
-//     for entry in &mut stack[index + 1..] {
-//         if let Activation::Substitution(frame) = entry
-//             && std::mem::take(&mut frame.charged)
-//         {
-//             self.sync_dispatches -= 1;
-//         }
-//         let charged = match entry {
-//             Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-//             Activation::Pairs(row) => std::mem::take(&mut row.1),
-//             _ => false,
-//         };
-//         repay_native(&mut self.native_depth, native_floor, charged);
-//     }
+//     repay_region(
+//         stack,
+//         index + 1,
+//         &mut self.native_depth,
+//         native_floor,
+//         &mut self.sync_dispatches,
+//     );
 // }
 // // Keep the register frames for pending closers, but remove
 // // failed activations from the debugger before entering __close.
@@ -1354,8 +1353,11 @@ verus! {
 
 // BEGIN heap_marker_accept
 // Some(Activation::Lua(frame)) => {
-//     let charged = std::mem::take(&mut frame.native_dispatch);
-//     repay_native(&mut self.native_depth, native_floor, charged);
+//     repay_call(
+//         &mut self.native_depth,
+//         native_floor,
+//         &mut frame.native_dispatch,
+//     );
 //     self.collector.charge_result(&values);
 //     frame.accept(values)?;
 // }
@@ -1391,8 +1393,7 @@ verus! {
 //                 }
 //                 return Err(self.operand_error(site, "C stack overflow".into(), None));
 //             }
-//             self.native_depth += 1;
-//             frame.native_dispatch = true;
+//             charge_call(&mut self.native_depth, &mut frame.native_dispatch);
 //         }
 //         name = call_name;
 //         ByteExit::TailCall(target, args)
@@ -1412,19 +1413,13 @@ verus! {
 //         }
 //     }
 // } else {
-//     for entry in &mut stack[index + 1..] {
-//         if let Activation::Substitution(frame) = entry
-//             && std::mem::take(&mut frame.charged)
-//         {
-//             self.sync_dispatches -= 1;
-//         }
-//         let charged = match entry {
-//             Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-//             Activation::Pairs(row) => std::mem::take(&mut row.1),
-//             _ => false,
-//         };
-//         repay_native(&mut self.native_depth, native_floor, charged);
-//     }
+//     repay_region(
+//         stack,
+//         index + 1,
+//         &mut self.native_depth,
+//         native_floor,
+//         &mut self.sync_dispatches,
+//     );
 // }
 // END heap_marker_repay_recovery
 

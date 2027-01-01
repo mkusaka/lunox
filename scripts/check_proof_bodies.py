@@ -1805,7 +1805,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if handle < 0 {"""
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         if (threads.count("if let Some(values) = threads.test_slots.get(&id) {\n                    values.iter().for_each(visit);") != 1
-                or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
+                or gc.count(".trace(id, |v| queue_object(Object::from_value(v), queue));") != 1):
             raise ValueError("review parked caller row collection roots")
         resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
                     args.insert(0, f);
@@ -2939,15 +2939,9 @@ impl HostStrings {
         if pending.is_empty() {
             return;
         }
-        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-            self.finalizers.deferred = pending;
+        let Some(pending) = offer(self, pending) else {
             return;
-        }
-        #[cfg(feature = "c-host")]
-        if !self.reserve_host_finalizers().unwrap_or(false) {
-            self.finalizers.deferred = pending;
-            return;
-        }
+        };
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.
@@ -3011,52 +3005,68 @@ impl HostStrings {
     fn lane(&self, lane: Lane, queue: &mut Vec<Object>) {
         let lua = &*self.lua;
         match lane {
-            Lane::Exported => queue.extend(lua.exported.iter().copied()),
-            Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+            Lane::Exported => {
+                admit_cells(&mut Items(lua.exported.iter().copied().map(Some)), queue)
+            }
+            Lane::Values => admit_cells(
+                &mut Items(lua.roots.objects.iter().copied().map(Some)),
+                queue,
+            ),
             Lane::HostStacks =>
             {
                 #[cfg(feature = "c-host")]
                 for stack in &lua.roots.host_stacks {
-                    queue.extend(stack.objects.iter().copied());
+                    admit_cells(&mut Items(stack.objects.iter().copied().map(Some)), queue);
                 }
             }
             Lane::Varargs => {
                 for extra in &lua.roots.extras {
-                    queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+                    let extra = extra.borrow();
+                    admit_cells(&mut Items(extra.iter().map(Object::from_value)), queue);
                 }
             }
-            Lane::Cells => {
-                for slot in &lua.roots.slots {
-                    queue.extend(Object::from_value(&slot.borrow()));
-                }
-            }
-            Lane::PendingError => {
-                queue.extend(lua.pending_error.as_ref().and_then(Object::from_value))
-            }
+            Lane::Cells => admit_cells(&mut Items(lua.roots.slots.iter().map(held)), queue),
+            Lane::PendingError => admit_cells(
+                &mut Items(lua.pending_error.iter().map(Object::from_value)),
+                queue,
+            ),
             Lane::Debug => lua
                 .debug_state
-                .trace(|value| queue.extend(Object::from_value(value))),
-            Lane::Globals => queue.push(Object::Table(0)),
-            Lane::Primitives => queue.extend(
-                lua.primitive_metatables
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .map(Object::Table),
+                .trace(|value| queue_object(Object::from_value(value), queue)),
+            Lane::Globals => queue_object(Some(Object::Table(0)), queue),
+            Lane::Primitives => admit_cells(
+                &mut Items(
+                    lua.primitive_metatables
+                        .iter()
+                        .map(|mt| mt.map(Object::Table)),
+                ),
+                queue,
             ),
-            Lane::MainThread => queue.push(Object::Thread(0)),
+            Lane::MainThread => queue_object(Some(Object::Thread(0)), queue),
             Lane::Streams => {
-                queue.push(Object::Table(lua.stdout_id));
-                queue.extend(lua.readers.roots().map(Object::Table));
+                queue_object(Some(Object::Table(lua.stdout_id)), queue);
+                let readers = lua.readers.roots().map(|id| Some(Object::Table(id)));
+                admit_cells(&mut Items(readers), queue);
             }
-            Lane::Registry => queue.push(Object::Table(lua.registry)),
-            Lane::Modules => queue.extend(lua.modules.map(Object::Table)),
+            Lane::Registry => queue_object(Some(Object::Table(lua.registry)), queue),
+            Lane::Modules => {
+                let modules = lua.modules.into_iter().map(|id| Some(Object::Table(id)));
+                admit_cells(&mut Items(modules), queue);
+            }
             Lane::Deferred => {
-                queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+                let deferred = lua.finalizers.deferred.iter();
+                admit_cells(
+                    &mut Items(deferred.map(|&id| Some(Object::Table(id)))),
+                    queue,
+                );
             }
             Lane::Tenured => {
                 if self.minor {
-                    queue.extend(lua.collector.old.iter().copied());
+                    queue.reserve(lua.collector.old.len());
+                    admit_cells(
+                        &mut Items(lua.collector.old.iter().copied().map(Some)),
+                        queue,
+                    );
                 }
             }
         }
@@ -3074,20 +3084,18 @@ impl HostStrings {
         match object {
             Object::Table(id) => {
                 let mut weak = (false, false);
-                if let Some(&mt) = lua.metatables.get(&id) {
-                    queue.push(Object::Table(mt));
-                    if let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key) {
-                        weak = edges::weak_mode(&mode);
-                    }
+                let metatable = lua.metatables.get(&id).copied();
+                if let Some(mt) = metatable
+                    && let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key)
+                {
+                    weak = edges::weak_mode(&mode);
                 }
-                let Some(table) = TableSlot::get(&lua.tables[id]) else {
-                    return;
-                };
-                if weak.0 || weak.1 {
+                let table = TableSlot::get(&lua.tables[id]);
+                if table.is_some() && (weak.0 || weak.1) {
                     self.weak_tables.push((id, weak.1));
                 }
-                let mut rows = TableRows(table.stored_entries());
-                admit_rows(weak, &mut rows, marked, queue, pending);
+                let rows = table.map(|table| TableRows(table.stored_entries()));
+                scan_table(metatable, weak, rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -3097,13 +3105,13 @@ impl HostStrings {
                     frame.clear_error_tail();
                 }
                 lua.threads
-                    .trace(id, |v| queue.extend(Object::from_value(v)));
+                    .trace(id, |v| queue_object(Object::from_value(v), queue));
             }
             Object::Function(id) => {
                 let captures = lua.callback_slots.get(&id).into_iter().flatten();
                 let upvalues = lua.byte_functions.get(&id).into_iter();
                 let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
-                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
+                admit_function(lua.threads.wrapper(id), &mut Items(cells.map(held)), queue);
             }
         }
     }"""
@@ -3114,8 +3122,8 @@ impl HostStrings {
         let lua = &mut *self.lua;
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        let kept = !self.full && lua.collector.mode == Mode::Generational;
-        age(&mut lua.collector.old, kept.then_some(marked));
+        let generational = lua.collector.mode == Mode::Generational;
+        age_marks(&mut lua.collector.old, marked, self.full, generational);
     }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
         let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(
@@ -4099,32 +4107,20 @@ impl Sweeping for Lua {
         Ok(())
     }"""
         dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        cells = """    pub(crate) fn detach(&mut self, n: usize) {
-        let cell = &mut Rc::make_mut(&mut self.regs)[n];
+        cells = """    fn detach(&mut self, n: usize) {
+        let cell = &mut Rc::make_mut(self)[n];
         let value = cell.borrow().clone();
-        *cell = slot(value);
+        *cell = Rc::new(RefCell::new(value));
     }"""
-        walk = """pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
-    let mut i = from;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant from <= i,
-            *r == (Frame { detached: r.detached, ..*old(r) }),
-            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
-        decreases r.regs.len() - i,
-    ))]
-    while i < r.width() {
-        r.detach(i);
-        i += 1;
-    }
-}"""
         arm = """        Opcode::Close => {
-            detach_registers(r, a);
+            detach_from(r, a);
             // Debugger writes now address the new register cells, as do
             // later closes.
             vm.start_close(r, a)?;
         }"""
-        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or rust.count(cells) != 1
-                or dispatch.count(walk) != 1 or dispatch.count(arm) != 1):
+        cells_rs = (ROOT / "src/cells.rs").read_text(encoding="utf8")
+        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or cells_rs.count(cells) != 1
+                or dispatch.count(arm) != 1):
             raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
@@ -4419,10 +4415,11 @@ impl Sweeping for Lua {
                 or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
             raise ValueError("review message handler and coroutine recovery depth")
         exit_states = (
-            "let (state, result) = match outcome {",
-            "(State::Suspended(stack), Ok(values))",
-            "(State::Dead, Ok(values))",
-            "(State::Failed(stack, error.clone(), kind), Err(error))",
+            "let outcome = match outcome {",
+            "Ok((values, true))",
+            "Ok((values, false))",
+            "Err((error, kind))",
+            "let (state, result) = publish(stack, outcome);",
         )
         restore = "self.native_depth = outer_depth;"
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
@@ -4565,8 +4562,7 @@ impl Sweeping for Lua {
                     }"""
         caught_protect = """            leave_boundary(stack, base);
             self.debug_state.drop_guard();
-            let charged = charged_boundary(index, base);
-            repay_native(&mut self.native_depth, native_floor, charged);"""
+            repay_boundary(&mut self.native_depth, native_floor, index, base);"""
         admission_steps = (
             protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
         )
@@ -4692,29 +4688,25 @@ impl ProtectedHandler {
                             }
                             return Err(self.operand_error(site, "C stack overflow".into(), None));
                         }
-                        self.native_depth += 1;
-                        frame.native_dispatch = true;
+                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
                     }
                     name = call_name;"""
-        leave_dispatch = """                        let charged = std::mem::take(&mut frame.native_dispatch);
-                        repay_native(&mut self.native_depth, native_floor, charged);
+        leave_dispatch = """                        repay_call(
+                            &mut self.native_depth,
+                            native_floor,
+                            &mut frame.native_dispatch,
+                        );
                         self.collector.charge_result(&values);
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        sync_unwind = """                for entry in &mut stack[index + 1..] {
-                    if let Activation::Substitution(frame) = entry
-                        && std::mem::take(&mut frame.charged)
-                    {
-                        self.sync_dispatches -= 1;
-                    }
-                    let charged = match entry {
-                        Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-                        Activation::Pairs(row) => std::mem::take(&mut row.1),
-                        _ => false,
-                    };
-                    repay_native(&mut self.native_depth, native_floor, charged);
-                }
+        sync_unwind = """                repay_region(
+                    stack,
+                    index + 1,
+                    &mut self.native_depth,
+                    native_floor,
+                    &mut self.sync_dispatches,
+                );
             }"""
         error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
         let result = self.call_named(method, args, name);
@@ -4820,15 +4812,14 @@ impl ProtectedHandler {
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
-                or bytevm.count('Some(("close", "metamethod")),') != 1
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('\n    Step::Call(handler, args, Some(("close", "metamethod")))\n') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
-        if (rust.count("charged_boundary(") != 2
-                or rust.count("let charged = charged_boundary(stack.len(), base);\n"
-                              "                                repay_native(&mut self.native_depth, native_floor, charged);") != 1
-                or rust.count("let charged = charged_boundary(index, base);\n"
-                              "            repay_native(&mut self.native_depth, native_floor, charged);") != 1
+        if (rust.count("repay_boundary(") != 2
+                or rust.count("                                    stack.len(),\n"
+                              "                                    base,\n") != 1
+                or rust.count("repay_boundary(&mut self.native_depth, native_floor, index, base);") != 1
                 or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
         for call in ("protected_boundary(stack) else {",
@@ -5252,19 +5243,13 @@ impl ProtectedHandler {
                     }
                 }
             } else {
-                for entry in &mut stack[index + 1..] {
-                    if let Activation::Substitution(frame) = entry
-                        && std::mem::take(&mut frame.charged)
-                    {
-                        self.sync_dispatches -= 1;
-                    }
-                    let charged = match entry {
-                        Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-                        Activation::Pairs(row) => std::mem::take(&mut row.1),
-                        _ => false,
-                    };
-                    repay_native(&mut self.native_depth, native_floor, charged);
-                }
+                repay_region(
+                    stack,
+                    index + 1,
+                    &mut self.native_depth,
+                    native_floor,
+                    &mut self.sync_dispatches,
+                );
             }"""
         heap_pairs_park = """        self.native_depth = outer_depth;
         for entry in &mut stack {
@@ -5306,7 +5291,7 @@ impl ProtectedHandler {
                 slots.finish(self);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
-        if (coroutine.count("struct PairsSlots(Bindings, bool);") != 1
+        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
                 or coroutine.count(heap_pairs_recover) != 1
@@ -6361,24 +6346,18 @@ let method = method?;
         if rust.count(histogram) != 1:
             raise ValueError("review sparse, pending and array histogram inputs")
         migrate_route = """        sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
-        approve(capacity, sparse)?;
-        if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
-            let additional = sparse - self.sparse.len();
-            self.index_mut()
-                .try_reserve(additional)
-                .map_err(|_| "not enough memory")?;
-            self.sparse
-                .try_reserve_exact(sparse - self.sparse.len())
-                .map_err(|_| "not enough memory")?;
-            self.reset_length_hint();
-            return Ok(());
-        }
-        self.migrate(capacity, sparse, Self::reserve)"""
+        let plan = if capacity == self.array.capacity()
+            && self.holes == 0
+            && sparse >= self.sparse.len()
+        {
+            Plan::Index
+        } else {
+            Plan::Migrate(Self::reserve)
+        };
+        self.change(plan, capacity, sparse, approve)"""
         if rust.count(migrate_route) != 1:
             raise ValueError("review rounded growth hints and the physical migration route")
-        reservation = """        let mut fresh = Self::new();
-        reserve(&mut fresh, capacity, sparse)?;
-        fresh.newindex_unknown = self.newindex_unknown;
+        reservation = """        fresh.newindex_unknown = self.newindex_unknown;
         let index = fresh.index.get_mut().expect("reserved index");
         debug_assert!(fresh.array.capacity() >= capacity);
         debug_assert!(fresh.sparse.capacity() >= sparse);
@@ -6513,7 +6492,7 @@ let method = method?;
             raise ValueError("record_bucket mismatch between storage and migration")
         marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
         blocks = re.findall(marker, verus, re.M | re.S)
-        methods = re.findall(r"^    fn migrate\(.*?^    \}", rust, re.M | re.S)
+        methods = re.findall(r"^    fn adopt\(.*?^    \}", rust, re.M | re.S)
         if len(blocks) != 1 or len(methods) != 1:
             raise ValueError("expected one migration loop and one model excerpt")
         excerpt = "".join(line.removeprefix("// ") for line in blocks[0].splitlines(True))
@@ -6521,7 +6500,7 @@ let method = method?;
             raise ValueError("review table layout model against migration loop")
         publication = """        debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
-        Ok(())"""
+    }"""
         if methods[0].count(publication) != 1:
             raise ValueError("review publication of migrated table")
     if name == "weak_mode":

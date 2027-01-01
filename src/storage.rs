@@ -2,6 +2,7 @@
 //! index and an iteration vector. Deleted keys are retained until insertion,
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, KeyRef, Result, Value};
+use crate::collectable::Staged;
 use crate::kernels::bitmap::guest_storage;
 #[cfg(any(feature = "c-host", kani))]
 use crate::kernels::bitmap::traversal_charge;
@@ -10,6 +11,7 @@ use crate::kernels::deferred::{
 };
 use crate::kernels::identity::dense_run;
 use crate::kernels::migration::migration_slot;
+use crate::kernels::refusal::staged;
 use std::cell::{Cell, OnceCell};
 
 #[path = "table_growth.rs"]
@@ -387,6 +389,127 @@ fn traversal_charge_fits_rust_capacities() {
     assert_eq!(charge as u128, 1 + array as u128 + hash);
 }
 
+type Reserve = fn(&mut Table, usize, usize) -> Result<()>;
+
+enum Plan {
+    // Empty array slots of a range: swap in a new reservation.
+    Range,
+    Array,
+    Index,
+    Migrate(Reserve),
+}
+
+struct Change<'a, F> {
+    table: &'a mut Table,
+    // The capacities the change asks for.
+    array: usize,
+    sparse: usize,
+    plan: Plan,
+    approve: Option<F>,
+    empty: Vec<Value>,
+    fresh: Option<Table>,
+}
+
+impl<F: FnOnce(usize, usize) -> Result<()>> Staged for Change<'_, F> {
+    type Error = String;
+
+    #[inline]
+    fn approve(&mut self) -> Result<()> {
+        self.approve
+            .take()
+            .map_or(Ok(()), |f| f(self.array, self.sparse))
+    }
+
+    fn reserve(&mut self) -> Result<()> {
+        let table = &mut *self.table;
+        match self.plan {
+            // The old allocation contains no initialized slots. A realloc
+            // may still copy all its pages. Prefer an empty reservation and
+            // fall back to in-place growth under address-space pressure.
+            Plan::Range => {
+                if self.empty.try_reserve_exact(self.array).is_err() {
+                    table
+                        .array
+                        .try_reserve_exact(self.array)
+                        .map_err(|_| "not enough memory")?;
+                }
+            }
+            Plan::Array => table
+                .array
+                .try_reserve_exact(self.array - table.array.len())
+                .map_err(|_| "not enough memory")?,
+            Plan::Index => {
+                let additional = self.sparse - table.sparse.len();
+                table
+                    .index_mut()
+                    .try_reserve(additional)
+                    .map_err(|_| "not enough memory")?;
+                table
+                    .sparse
+                    .try_reserve_exact(additional)
+                    .map_err(|_| "not enough memory")?;
+            }
+            // Complete every reservation before moving any live entry.
+            Plan::Migrate(reserve) => {
+                let mut fresh = Table::new();
+                reserve(&mut fresh, self.array, self.sparse)?;
+                self.fresh = Some(fresh);
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self) {
+        match self.plan {
+            Plan::Range => {
+                if self.empty.capacity() != 0 {
+                    self.table.array = std::mem::take(&mut self.empty);
+                }
+            }
+            Plan::Array | Plan::Index => {}
+            Plan::Migrate(_) => {
+                if let Some(fresh) = self.fresh.take() {
+                    self.table.adopt(fresh, self.array, self.sparse);
+                }
+                return;
+            }
+        }
+        self.table.reset_length_hint();
+    }
+}
+
+// List growth is its own change, so that it does not reach the hash code.
+struct List<'a, F> {
+    table: &'a mut Table,
+    size: usize,
+    sparse: usize,
+    approve: Option<F>,
+}
+
+impl<F: FnOnce(usize, usize) -> Result<()>> Staged for List<'_, F> {
+    type Error = String;
+
+    #[inline]
+    fn approve(&mut self) -> Result<()> {
+        self.approve
+            .take()
+            .map_or(Ok(()), |f| f(self.size, self.sparse))
+    }
+
+    fn reserve(&mut self) -> Result<()> {
+        Ok(self
+            .table
+            .array
+            .try_reserve_exact(self.size - self.table.array.len())
+            .map_err(|_| "not enough memory")?)
+    }
+
+    fn commit(&mut self) {
+        self.table.pad_array(self.size);
+        self.table.reset_length_hint();
+    }
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     #[cfg(feature = "c-host")]
@@ -651,21 +774,8 @@ impl Table {
         if self.is_range() && offset == Some(self.live) {
             let total = self.live.checked_add(1).ok_or("table overflow")?;
             let target = growth::round_slots(total, false).ok_or("table overflow")?;
-            approve(target, self.sparse.capacity())?;
-            // The old allocation contains no initialized slots. A realloc
-            // may still copy all its pages. Prefer an empty reservation and
-            // fall back to in-place growth under address-space pressure.
-            let mut empty = Vec::new();
-            if empty.try_reserve_exact(target).is_ok() {
-                self.array = empty;
-                self.reset_length_hint();
-                return Ok(());
-            }
-            self.array
-                .try_reserve_exact(target)
-                .map_err(|_| "not enough memory")?;
-            self.reset_length_hint();
-            return Ok(());
+            let sparse = self.sparse.capacity();
+            return self.change(Plan::Range, target, sparse, approve);
         }
         self.materialize();
         let dense = offset == Some(self.array.len())
@@ -674,12 +784,8 @@ impl Table {
         let total = self.live.checked_add(1).ok_or("table overflow")?;
         if dense {
             let target = growth::round_slots(total, false).ok_or("table overflow")?;
-            approve(target, self.sparse.capacity())?;
-            self.array
-                .try_reserve_exact(target - self.live)
-                .map_err(|_| "not enough memory")?;
-            self.reset_length_hint();
-            return Ok(());
+            let sparse = self.sparse.capacity();
+            return self.change(Plan::Array, target, sparse, approve);
         }
         let mut counts = [0usize; usize::BITS as usize];
         let mut record = |k: &Key| {
@@ -704,30 +810,43 @@ impl Table {
             (capacity, sparse) = growth::select_prefix(&counts, total);
         }
         sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
-        approve(capacity, sparse)?;
-        if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
-            let additional = sparse - self.sparse.len();
-            self.index_mut()
-                .try_reserve(additional)
-                .map_err(|_| "not enough memory")?;
-            self.sparse
-                .try_reserve_exact(sparse - self.sparse.len())
-                .map_err(|_| "not enough memory")?;
-            self.reset_length_hint();
-            return Ok(());
-        }
-        self.migrate(capacity, sparse, Self::reserve)
+        let plan = if capacity == self.array.capacity()
+            && self.holes == 0
+            && sparse >= self.sparse.len()
+        {
+            Plan::Index
+        } else {
+            Plan::Migrate(Self::reserve)
+        };
+        self.change(plan, capacity, sparse, approve)
     }
 
-    fn migrate(
+    // Every refusal of a growth goes through kernels/refusal.rs.
+    fn change(
         &mut self,
-        capacity: usize,
+        plan: Plan,
+        array: usize,
         sparse: usize,
-        reserve: impl FnOnce(&mut Self, usize, usize) -> Result<()>,
+        approve: impl FnOnce(usize, usize) -> Result<()>,
     ) -> Result<()> {
-        // Complete every reservation before moving any live entry.
-        let mut fresh = Self::new();
-        reserve(&mut fresh, capacity, sparse)?;
+        staged(&mut Change {
+            table: self,
+            array,
+            sparse,
+            plan,
+            approve: Some(approve),
+            empty: Vec::new(),
+            fresh: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn migrate(&mut self, capacity: usize, sparse: usize, reserve: Reserve) -> Result<()> {
+        self.change(Plan::Migrate(reserve), capacity, sparse, |_, _| Ok(()))
+    }
+
+    // Moves every entry into storage that already has room for all of them.
+    fn adopt(&mut self, mut fresh: Table, capacity: usize, sparse: usize) {
         fresh.newindex_unknown = self.newindex_unknown;
         let index = fresh.index.get_mut().expect("reserved index");
         debug_assert!(fresh.array.capacity() >= capacity);
@@ -771,7 +890,6 @@ impl Table {
         );
         debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
-        Ok(())
     }
 
     fn pad_array(&mut self, size: usize) {
@@ -798,12 +916,13 @@ impl Table {
             if size > growth::MAX_HINT {
                 return Err("table overflow".into());
             }
-            approve(size, self.sparse.capacity())?;
-            self.array
-                .try_reserve_exact(size - self.array.len())
-                .map_err(|_| "not enough memory")?;
-            self.pad_array(size);
-            self.reset_length_hint();
+            let sparse = self.sparse.capacity();
+            staged(&mut List {
+                table: self,
+                size,
+                sparse,
+                approve: Some(approve),
+            })?;
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 //! Functions compiled by the runtime and verified in place by Verus.
 //! See "Shared kernels" in verification/README.md.
+pub(crate) mod accounting;
 pub(crate) mod arguments;
 pub(crate) mod assignment;
 pub(crate) mod at;
@@ -16,6 +17,8 @@ pub(crate) mod copies;
 pub(crate) mod countdown;
 pub(crate) mod debug_indices;
 pub(crate) mod deferred;
+pub(crate) mod detach;
+pub(crate) mod detach_listed;
 pub(crate) mod dispatch;
 pub(crate) mod edges;
 pub(crate) mod emitter;
@@ -61,6 +64,7 @@ pub(crate) mod queue;
 pub(crate) mod radix;
 pub(crate) mod reachability;
 pub(crate) mod redirect;
+pub(crate) mod refusal;
 pub(crate) mod register;
 pub(crate) mod retry;
 pub(crate) mod selection;

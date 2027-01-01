@@ -2,7 +2,9 @@
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
 use crate::kernels::debug_indices::upvalue_replacement;
 pub(super) use crate::kernels::frame_lookup::frame_index;
-use crate::kernels::hook_count::{count_event, hook_flags, hook_top, take_named, transfer_status};
+use crate::kernels::hook_count::{
+    count_event, end_hook, hook_flags, hook_top, take_named, transfer_status,
+};
 use crate::kernels::host_entries::short_span;
 use crate::kernels::host_upvalues::next_upvalue;
 use crate::kernels::info_options::info_extent;
@@ -583,11 +585,13 @@ impl Lua {
                 self.debug_state.hook_window = None;
                 self.roots.restore(mark);
             }
-            self.debug_state.yieldable_hook = false;
-            if result.is_err() {
-                self.debug_state.hook_yield = false;
-            }
-            self.debug_state.busy = false;
+            let state = &mut self.debug_state;
+            end_hook(
+                &mut state.busy,
+                &mut state.yieldable_hook,
+                &mut state.hook_yield,
+                result.is_err(),
+            );
             result?;
         }
         Ok(())

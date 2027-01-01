@@ -5,14 +5,16 @@ pub(crate) mod register_loop;
 use super::locals::{extra_field, shared_extra, with_extra};
 pub(crate) use super::meta::{Operation, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
+use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
 use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
+use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
-    call, complete, concat_step, execute, retry_arithmetic, return_values, set_list, vararg,
-    vararg_prep,
+    call, close_call, complete, concat_step, execute, retry_arithmetic, return_values, set_list,
+    vararg, vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -237,6 +239,18 @@ impl Spill {
 #[cfg(kani)]
 #[path = "bytevm_proofs.rs"]
 mod verification;
+
+impl Detach for Frame {
+    #[inline]
+    fn width(&self) -> usize {
+        self.regs.len()
+    }
+
+    #[inline(always)]
+    fn detach(&mut self, n: usize) {
+        self.regs.detach(n);
+    }
+}
 
 impl Frame {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -697,16 +711,6 @@ impl Frame {
         usize::from(self.function.proto.max_stack)
     }
 
-    pub(crate) fn width(&self) -> usize {
-        self.regs.len()
-    }
-
-    pub(crate) fn detach(&mut self, n: usize) {
-        let cell = &mut Rc::make_mut(&mut self.regs)[n];
-        let value = cell.borrow().clone();
-        *cell = slot(value);
-    }
-
     fn reg(&self, n: usize) -> Result<&Slot> {
         self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
@@ -792,13 +796,7 @@ impl Frame {
     // in the closures keep the old one.
     pub(crate) fn detach_captured(&mut self) -> Result<()> {
         for child in &self.function.proto.protos {
-            for upvalue in child.upvalues.iter().filter(|u| u.in_stack) {
-                let cell = Rc::make_mut(&mut self.regs)
-                    .get_mut(usize::from(upvalue.index))
-                    .ok_or("invalid captured register")?;
-                let value = cell.borrow().clone();
-                *cell = slot(value);
-            }
+            detach_listed(&mut self.regs, &child.upvalues).ok_or("invalid captured register")?;
         }
         Ok(())
     }
@@ -1492,12 +1490,7 @@ impl Lua {
                         r.closing = None;
                         return Err("attempt to call a nil value (metamethod 'close')".into());
                     };
-                    r.suspension.waiting = Some(Destination::Discard);
-                    return Ok(Step::Call(
-                        handler,
-                        super::close_arguments(value, None),
-                        Some(("close", "metamethod")),
-                    ));
+                    return Ok(close_call(r, handler, super::close_arguments(value, None)));
                 }
                 CloseAction::Return(count) => {
                     let mut values = vec![Value::Nil; count];
