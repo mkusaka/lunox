@@ -2071,6 +2071,19 @@ mod tests {
     // Exhaust all four-operation histories over three integer positions
     // and a binary string key. Start from the compact representation and
     // compare every prefix, including after a failed reservation.
+    // The collector traces what stored_entries yields: every entry once,
+    // except the integers a range holds implicitly.
+    fn stored_entries_yield_each_once(table: &Table, model: &BTreeMap<Key, Value>) {
+        let implicit = if table.is_range() { table.live } else { 0 };
+        let mut expected = model.clone();
+        expected.retain(|k, _| !matches!(k, Key::Int(i) if (1..=implicit as i64).contains(i)));
+        let mut yielded = BTreeMap::new();
+        for (key, value) in table.stored_entries() {
+            assert!(yielded.insert(key, value.clone()).is_none());
+        }
+        assert!(yielded == expected);
+    }
+
     #[test]
     fn bounded_table_migrations_preserve_each_prefix() -> Result<()> {
         let keys = [
@@ -2096,6 +2109,7 @@ mod tests {
                     model.insert(key, value);
                 }
                 trace /= 8;
+                stored_entries_yield_each_once(&table, &model);
                 let storage = table.storage_bytes();
                 let before = table
                     .stored_entries()
@@ -2114,6 +2128,7 @@ mod tests {
                         .eq(before.iter().map(|(k, v)| (k.clone(), v)))
                 );
                 table.migrate(4, 8, Table::reserve)?;
+                stored_entries_yield_each_once(&table, &model);
                 assert_eq!(table.len(), model.len());
                 for key in &keys {
                     assert_eq!(table.get(key).as_ref(), model.get(key));
