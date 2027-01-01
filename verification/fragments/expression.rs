@@ -637,6 +637,15 @@ pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: H
     } else { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
 }
 
+proof fn write_keeps_registrations(l: Layout, at: Address, v: Value, h: Heap, out: Heap)
+    requires write_field(l,at,v,h) == Some(out),
+    ensures bind::close_slots(out.log) == bind::close_slots(h.log),
+{
+    if !needs_field(Request::NewIndex,at,h) {
+        bind::close_slots_after(h.log,Entry::Write{at,value:v});
+    }
+}
+
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
     Heap { outside: a.0.skip(l.regs.len() as int), log: a.1, id: a.2 }
 }
@@ -1242,6 +1251,16 @@ pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n:
 // Reachability in that trace, with the number of dispatches hidden.
 pub(crate) closed spec fn reaches(l: Layout, code: Seq<u32>, a: Snapshot, b: Snapshot) -> bool {
     exists |n: nat| #[trigger] world_trace(l, a, code, n) == Some(b)
+}
+
+proof fn concat_keeps_registrations(l: Layout, vs: Seq<Value>, h: Heap, reply: (Value,Heap))
+    requires concat_reduce(l,vs,h) == Some(reply),
+    ensures bind::close_slots(reply.1.log) == bind::close_slots(h.log),
+    decreases vs.len(),
+{
+    if vs.len() >= 2 {
+        concat_keeps_registrations(l,vs.skip(1),h,concat_reduce(l,vs.skip(1),h).unwrap());
+    }
 }
 
 proof fn split(l: Layout, code: Seq<u32>, a: Snapshot, n: nat, m: nat)
@@ -3799,11 +3818,13 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
 
 // Calls can change the heap but cannot write this frame's locals.
 proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
-    ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals,
+    ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals
+        && registrations(eval(e,g,x,s).unwrap().1) == registrations(s),
     decreases e, 1int,
 {
     reveal(combine);
-    let preserved = eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals;
+    let preserved = eval(e,g,x,s).is_some() ==> eval(e,g,x,s).unwrap().1.locals == s.locals
+        && registrations(eval(e,g,x,s).unwrap().1) == registrations(s);
     match e {
         Expr::Table(fields) => if let Some(dest)=g.table_slot {
             table_lowering::table_keeps_locals(fields@,dest,Scope { table_slot:None,..g },x,s);
@@ -3823,6 +3844,12 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             eval_locals(*left, g, x, s);
             if let Some((v, t)) = eval(*left, g, x, s) {
                 eval_locals(*right, g, x, t);
+                if let Some((r,u)) = eval(*right,g,x,t) {
+                    let vs = seq![v,r];
+                    if let Some(reply) = concat_reduce(x.l,vs,store_heap(u)) {
+                        concat_keeps_registrations(x.l,vs,store_heap(u),reply);
+                    }
+                }
                 assert(eval(e, g, x, s) == combine(op@, v, *right, g, x, t));
             }
             assert(preserved);
@@ -3834,6 +3861,12 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
         },
         Expr::Concat(parts) => {
             evals_locals(parts@, g, x, s);
+            if let Some((vs,t)) = evals(parts@,g,x,s) {
+                let h = store_heap(t);
+                if let Some(reply) = concat_reduce(x.l,vs,h) {
+                    concat_keeps_registrations(x.l,vs,h,reply);
+                }
+            }
             assert(eval(e, g, x, s) == concatenate(parts@, g, x, s));
             assert(preserved);
         },
@@ -3847,7 +3880,8 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn call_window_locals(e: Expr, g: Scope, x: Ctx, s: Store)
-    ensures call_window(e, g, x, s).is_some() ==> call_window(e, g, x, s).unwrap().1.locals == s.locals,
+    ensures call_window(e, g, x, s).is_some() ==> call_window(e, g, x, s).unwrap().1.locals == s.locals
+        && registrations(call_window(e,g,x,s).unwrap().1) == registrations(s),
     decreases e, 0int,
 {
     match e {
@@ -3868,7 +3902,8 @@ proof fn call_window_locals(e: Expr, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn args_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
-    ensures argument_values(es, g, x, s).is_some() ==> argument_values(es, g, x, s).unwrap().1.locals == s.locals,
+    ensures argument_values(es, g, x, s).is_some() ==> argument_values(es, g, x, s).unwrap().1.locals == s.locals
+        && registrations(argument_values(es,g,x,s).unwrap().1) == registrations(s),
     decreases es, 4int,
 {
     if es.len() > 0 && statement::opens(es[es.len() - 1]) {
@@ -3881,7 +3916,8 @@ proof fn args_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
-    ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1.locals == s.locals,
+    ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1.locals == s.locals
+        && registrations(apply(steps,v,g,x,s).unwrap().1) == registrations(s),
     decreases steps, 3int,
 {
     if steps.len() > 0 {
@@ -3889,13 +3925,20 @@ proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: C
         assert(steps.last() == steps[steps.len() - 1]);
         if let Some((w, t)) = apply(steps.drop_last(), v, g, x, s) {
             eval_locals(steps.last().1, g, x, t);
+            if let Some((right,u)) = eval(steps.last().1,g,x,t) {
+                let vs = seq![w,right];
+                if let Some(reply) = concat_reduce(x.l,vs,store_heap(u)) {
+                    concat_keeps_registrations(x.l,vs,store_heap(u),reply);
+                }
+            }
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, t));
         }
     }
 }
 
 proof fn evals_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
-    ensures evals(es, g, x, s).is_some() ==> evals(es, g, x, s).unwrap().1.locals == s.locals,
+    ensures evals(es, g, x, s).is_some() ==> evals(es, g, x, s).unwrap().1.locals == s.locals
+        && registrations(evals(es,g,x,s).unwrap().1) == registrations(s),
     decreases es, 3int,
 {
     if es.len() > 0 {

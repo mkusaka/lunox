@@ -352,13 +352,17 @@ spec fn record_at_slot(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_
     } }
 }
 
+spec fn record_slots(f:(Option<Expr>,Expr),next:int) -> (Option<int>,Option<int>) {
+    // A constructor-valued key is never specialized or a reusable local.
+    if f.0.is_some() && fixed_table(f.0.unwrap()) { (Some(next),Some(next+1)) }
+    else { (None,None) }
+}
+
 spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int) -> Option<Store>
     decreases f,1int,
 {
-    if f.0.is_some() && fixed_table(f.0.unwrap()) {
-        // A constructor-valued key is never specialized or a reusable local.
-        record_at_slot(g,x,id,f,s,Some(next),Some(next+1))
-    } else { record_at_slot(g,x,id,f,s,None,None) }
+    let (key,value) = record_slots(f,next);
+    record_at_slot(g,x,id,f,s,key,value)
 }
 
 proof fn literal_key_value(g:Gen,x:Ctx,key:Expr,op:Op,i:usize,s:Store)
@@ -506,6 +510,15 @@ spec fn publish_pending(id:usize,p:Progress) -> Store {
     Store { log:table::publish_values(p.mem.log,id,p.stored,p.queued,p.queued.len()), ..p.mem }
 }
 
+spec fn queue_field(id:usize,dest:int,p:Progress,v:Value,mem:Store) -> Option<Progress> {
+    let q = Progress { mem, queued:p.queued.push(v), ..p };
+    let width = batch_width(dest);
+    if q.queued.len()==width {
+        if q.mem.log.len()+q.queued.len()>usize::MAX { None }
+        else { Some(Progress { mem:publish_pending(id,q), stored:q.stored+width, queued:Seq::empty() }) }
+    } else { Some(q) }
+}
+
 spec fn field_progress(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress>
     decreases f,2int,
 {
@@ -515,14 +528,7 @@ spec fn field_progress(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr
             None => None,
         },
         None => match eval(f.1,at_slot(f.1,g,dest+1+p.queued.len()),x,p.mem) {
-            Some((v,mem)) => {
-                let q=Progress { mem, queued:p.queued.push(v), ..p };
-                let width=batch_width(dest);
-                if q.queued.len()==width {
-                    if q.mem.log.len()+q.queued.len()>usize::MAX { None }
-                    else { Some(Progress { mem:publish_pending(id,q), stored:q.stored+width, queued:Seq::empty() }) }
-                } else { Some(q) }
-            },
+            Some((v,mem)) => queue_field(id,dest,p,v,mem),
             None => None,
         },
     }
@@ -571,9 +577,138 @@ pub(super) closed spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scop
     }
 }
 
-pub(super) proof fn table_keeps_locals(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:Store)
-    ensures eval_table(fs,dest,g,x,s).is_some() ==> eval_table(fs,dest,g,x,s).unwrap().1.locals==s.locals,
+proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)
+    ensures record_at_slot(g,x,id,f,s,key_slot,value_slot) == ({
+        let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
+        let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
+        if f.0.is_none() { None } else { match eval(f.0.unwrap(),kg,x,s) {
+            Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
+                (Some(r),Some((v,u))) => put_ref(x,u,r,v),
+                _ => None,
+            },
+            None => None,
+        } }
+    }),
 {
+}
+
+#[verifier::spinoff_prover]
+proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)
+    requires f.0.is_some(), record_at_slot(g,x,id,f,s,key_slot,value_slot).is_some(),
+    ensures registrations(record_at_slot(g,x,id,f,s,key_slot,value_slot).unwrap()) == registrations(s),
+    decreases f,0int,
+{
+    hide(eval);
+    hide(record_at_slot);
+    record_view(g,x,id,f,s,key_slot,value_slot);
+    let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
+    let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
+    if let Some((k,t)) = eval(f.0.unwrap(),kg,x,s) {
+        if let (Some(r),Some((v,u))) = (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
+            eval_locals(f.0.unwrap(),kg,x,s);
+            eval_locals(f.1,vg,x,t);
+            statement::field_put_keeps_registrations(x,u,r,v);
+        }
+    }
+}
+
+proof fn record_progress_view(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr))
+    requires f.0.is_some(),
+    ensures field_progress(id,dest,g,x,p,f) == (match record_value(g,x,id,f,p.mem,dest+1+p.queued.len()) {
+        Some(mem) => Some(Progress { mem, ..p }), None => None,
+    }),
+{
+    hide(eval);
+}
+
+proof fn array_progress_view(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,e:Expr)
+    ensures field_progress(id,dest,g,x,p,(None,e)) == (match eval(e,at_slot(e,g,dest+1+p.queued.len()),x,p.mem) {
+        Some((v,mem)) => queue_field(id,dest,p,v,mem),
+        None => None,
+    }),
+{
+}
+
+#[verifier::spinoff_prover]
+proof fn array_field_keeps_registrations(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,e:Expr,v:Value,t:Store)
+    requires eval(e,at_slot(e,g,dest+1+p.queued.len()),x,p.mem) == Some((v,t)),
+        field_progress(id,dest,g,x,p,(None,e)).is_some(), registrations(t) == registrations(p.mem),
+    ensures registrations(field_progress(id,dest,g,x,p,(None,e)).unwrap().mem) == registrations(p.mem),
+{
+    hide(field_progress);
+    hide(eval);
+    array_progress_view(id,dest,g,x,p,e);
+    let q = p.queued.push(v);
+    table::publish_keeps_registrations(t.log,id,p.stored,q,q.len());
+}
+
+#[verifier::spinoff_prover]
+proof fn record_value_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int)
+    requires f.0.is_some(), record_value(g,x,id,f,s,next).is_some(),
+    ensures registrations(record_value(g,x,id,f,s,next).unwrap()) == registrations(s),
+    decreases f,1int,
+{
+    let (key,value) = record_slots(f,next);
+    assert(record_value(g,x,id,f,s,next) == record_at_slot(g,x,id,f,s,key,value));
+    record_keeps_registrations(g,x,id,f,s,key,value);
+}
+
+#[verifier::spinoff_prover]
+proof fn prefix_keeps_registrations(fs:Seq<(Option<Expr>,Expr)>,i:nat,dest:int,g:Scope,x:Ctx,s:Store)
+    requires source_prefix(fs,i,dest,g,x,s).is_some(),
+    ensures registrations(source_prefix(fs,i,dest,g,x,s).unwrap().mem) == registrations(s),
+    decreases fs,2int,i,
+{
+    hide(field_progress);
+    hide(source_prefix);
+    if i > 0 {
+        assert(i <= fs.len()) by { reveal_with_fuel(source_prefix,1); }
+        source_prefix_next(fs,(i-1) as nat,dest,g,x,s);
+        let p = source_prefix(fs,(i-1) as nat,dest,g,x,s).unwrap();
+        prefix_keeps_registrations(fs,(i-1) as nat,dest,g,x,s);
+        let f = fs[i-1];
+        if f.0.is_some() {
+            record_progress_view(s.id,dest,g,x,p,f);
+            record_value_keeps_registrations(g,x,s.id,f,p.mem,dest+1+p.queued.len());
+        }
+        else {
+            let e = f.1;
+            assert(f == (None,e));
+            array_progress_view(s.id,dest,g,x,p,e);
+            let scope = at_slot(e,g,dest+1+p.queued.len());
+            let (v,t) = eval(e,scope,x,p.mem).unwrap();
+            assert(decreases_to!(fs => f));
+            assert(decreases_to!(f => e));
+            eval_locals(e,scope,x,p.mem);
+            array_field_keeps_registrations(s.id,dest,g,x,p,e,v,t);
+        }
+    } else {
+        assert(source_prefix(fs,i,dest,g,x,s).unwrap().mem.log == s.log) by { reveal_with_fuel(source_prefix,1); }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn table_keeps_locals(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:Store)
+    ensures eval_table(fs,dest,g,x,s).is_some() ==> eval_table(fs,dest,g,x,s).unwrap().1.locals==s.locals
+        && registrations(eval_table(fs,dest,g,x,s).unwrap().1) == registrations(s),
+    decreases fs,4int,
+{
+    if eval_table(fs,dest,g,x,s).is_some() {
+        if open_field(fs) {
+            let i = (fs.len()-1) as nat;
+            let p = source_prefix(fs,i,dest,g,x,s).unwrap();
+            prefix_keeps_registrations(fs,i,dest,g,x,s);
+            assert(fs.last() == fs[fs.len()-1]);
+            let e = fs.last().1;
+            call_window_locals(e,g,x,p.mem);
+            let (vs,h) = eval_all(e,g,x,p.mem).unwrap();
+            table::publish_keeps_registrations(h.log,s.id,p.stored,p.queued+vs,p.queued.len()+vs.len());
+        } else {
+            let p = source_prefix(fs,fs.len(),dest,g,x,s).unwrap();
+            prefix_keeps_registrations(fs,fs.len(),dest,g,x,s);
+            table::publish_keeps_registrations(p.mem.log,s.id,p.stored,p.queued,p.queued.len());
+        }
+    }
 }
 
 spec fn header_written(a:Gen,h:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {

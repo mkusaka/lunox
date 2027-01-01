@@ -1484,7 +1484,7 @@ pub(crate) fn while_words(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
-        && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left(turned(*body, *until, old(g)@.scope, n))),
+        && forall |n: nat| runs(old(g)@,final(g)@,#[trigger] repeat_finished(*body,*until,old(g)@.scope,n)),
     decreases body, 3int,
 ))]
 #[inline(never)]
@@ -1497,7 +1497,7 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     let locals = g.locals.len();
     let previous = g.inside_closing_scope;
     let first_child = g.child_count();
-    statements(g, body, true)?;
+    let direct_close = statements(g, body, true)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost inner = g@; }
     let test = literal_truth(until) != Some(true);
@@ -1511,7 +1511,7 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     proof_decl! { let ghost read = g@; }
     // The condition is inside the iteration's lexical scope and can
     // itself create the first closure over a loop-local register.
-    let cleanup = g.inside_closing_scope || g.captures_since(first_child);
+    let cleanup = direct_close || g.inside_closing_scope || g.captures_since(first_child);
     if test {
         // Test while the locals are live. A close handler may call
         // back into Lua or mutate an upvalue used in the condition.
@@ -1535,6 +1535,7 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
         proof! {
             assert(pushed(kept, backed, back));
             retried_words(start, inner, read, tested, jumped, kept, backed, g@, *until);
+            assert(direct_close ==> retry_has_close(read,g@));
         }
     }
     #[cfg(verus_keep_ghost)]

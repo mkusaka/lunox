@@ -88,6 +88,17 @@ pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values
     }
 }
 
+pub(super) proof fn publish_keeps_registrations(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat)
+    ensures super::close_slots(publish_values(log,id,base,values,n)) == super::close_slots(log),
+    decreases n,
+{
+    if n > 0 {
+        publish_keeps_registrations(log,id,base,values,(n-1) as nat);
+        super::close_slots_after(publish_values(log,id,base,values,(n-1) as nat),
+            Entry::Write { at: Address{table:id,key:Value::Int((base+n) as i64)}, value:values[n-1] });
+    }
+}
+
 pub(super) proof fn publish_empty(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>)
     ensures publish_values(log,id,base,values,0)==log,
 {

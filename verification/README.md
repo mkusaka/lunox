@@ -2853,8 +2853,13 @@ adopts its CLOSE reply. It reaches the join on success and propagates a
 close error without running the continuation.
 
 A loop passes the store after its test to the body or exit. A repeat
-evaluates its condition in the scope the body ends
-in. A numeric for evaluates its three control expressions in order and
+reads its condition while the iteration locals are still in scope.
+`repeat_tested` drains the reached CLOSE before a retry and stops on a
+close error. For a true test or a break, `repeat_left` carries the live
+register prefix to the final CLOSE, then projects it out of the ordinary
+statement result. A break does not evaluate the condition.
+
+A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two

@@ -255,8 +255,10 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         assert(clip(clip(v, p.top), base).locals =~= clipped.locals);
         assert(clip(clipped, base).locals =~= clipped.locals);
         if o is Broke {
+            assert(reached_with_locals(p,x,code,d,z,v,o->Broke_0));
             assert(store(a, x, z).locals =~= store(p, x, z).locals.take(base));
             assert(store(a, x, z) == clipped);
+            assert(reached_with_locals(a,x,code,d,z,clipped,o->Broke_0));
         } else {
             assert(z.0.take(base) =~= clipped.locals);
         }
