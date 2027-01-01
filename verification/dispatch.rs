@@ -82,6 +82,15 @@ mod continuation_kernel;
 #[path = "../src/kernels/fetch_at.rs"]
 mod fetch_kernel;
 use fetch_kernel::fetch_at;
+#[path = "../src/kernels/suffix.rs"]
+mod suffix_kernel;
+use suffix_kernel::{SuffixKind, extra_payload, list_offset, next_suffix, suffix_kind};
+#[path = "../src/kernels/operands.rs"]
+mod operands_kernel;
+use operands_kernel::{branch_target, result_end};
+#[path = "../src/kernels/concat.rs"]
+mod concat_window_kernel;
+use concat_window_kernel::concat_window;
 #[path = "../src/kernels/handler_frames.rs"]
 mod handler_limits;
 use handler_limits::{native_call_full, native_call_error_at};
@@ -124,19 +133,20 @@ pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(usi
     Userdata(u64), Native(u64), Function(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
+#[repr(u8)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Loadnil,
     Getupval, Setupval, Gettabup, Gettable, Geti, Getfield, Settabup, Settable, Seti, Setfield,
     Newtable, SelfOp, Addi, Addk, Subk, Mulk, Modk, Powk, Divk, Idivk, Bandk, Bork, Bxork,
-    Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl, Shr,
+    Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl, Shr, Mmbin, Mmbini, Mmbink,
     Unm, Bnot, Not, Len, Concat, Close, Tbc, Jmp, Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
-    Test, Testset, Return0, Return1, Forloop, Forprep, Tforprep, Tforcall, Tforloop, Closure,
-    Getvarg, Errnnil, Call, Tailcall, Return, Setlist, Vararg, Varargprep,
-    Mmbin, Mmbini, Mmbink, Extraarg }
+    Test, Testset, Call, Tailcall, Return, Return0, Return1, Forloop, Forprep, Tforprep, Tforcall,
+    Tforloop, Setlist, Closure, Vararg, Getvarg, Errnnil, Varargprep, Extraarg }
 
 // Decoded operands. The decoder itself is proved in instruction.rs.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-struct Instruction { ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
-    uvb: usize, offset: Option<usize>, tag: Option<Opcode> }
+struct Instruction { raw: u32, ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
+    uvb: usize, tag: Option<Opcode> }
+type Word = (Opcode, Instruction);
 
 // The values the spill may hold.
 pub open spec fn scalar_value(v: Value) -> bool { v is Nil || v is Bool || v is Int || v is Float }
@@ -159,8 +169,9 @@ impl Instruction {
     fn opcode(self) -> (op: Result<Opcode>)
         ensures op == if self.tag is Some { Ok(self.tag->0) } else { Err(raw()) },
     { if let Some(op) = self.tag { Ok(op) } else { fail() } }
-    // Where SETLIST writes start. The decoder is not modelled.
-    fn table_offset(self, extra: usize) -> (n: Option<usize>) ensures n == self.offset { self.offset }
+    fn table_offset(self, extra: usize) -> (n: Option<usize>) ensures n == list_base(self, extra) {
+        list_offset(self.flag, extra, ((self.raw >> 22) & 1023) as usize)
+    }
 }
 
 // Where a failure was blamed. cause keeps the original error object and
@@ -230,11 +241,8 @@ impl Suspension {
 }
 
 struct Frame {
-    regs: Vec<Value>, consts: Vec<Value>, pc: usize, codelen: usize, max_stack: usize,
+    regs: Vec<Value>, consts: Vec<Value>, pc: usize, code: Vec<Word>, max_stack: usize,
     top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>, closing: PendingClose,
-    // The words at pc: the offset if it is a JMP, the argument if it is an
-    // EXTRAARG and the word itself if it is an MMBIN.
-    pair_jmp: Option<i64>, extra_word: Option<usize>, helper_word: Option<Instruction>,
     stored: Ghost<Option<(usize,usize,Seq<Value>)>>, store_ok: bool, detached: Ghost<Set<int>>,
     // Open results past the registers that are not yet cells, and what a
     // result store may leave behind.
@@ -286,16 +294,39 @@ spec fn cleared(s: Seq<Value>, from: int) -> Seq<Value> {
 spec fn got(s: Seq<Value>, n: int) -> Result<Value> {
     if 0 <= n < s.len() { Ok(s[n]) } else { Err(raw()) }
 }
-spec fn target(r: Frame, off: int) -> bool { 0 <= r.pc + off < r.codelen }
+spec fn target(r: Frame, off: int) -> bool { 0 <= r.pc + off < r.code.len() }
 spec fn moved(r: Frame, pc: int) -> Frame { Frame { pc: pc as usize, ..r } }
 // A fetched word is consumed even when it has the wrong opcode.
-spec fn fetched(r: Frame) -> Frame { if r.pc < r.codelen { moved(r, r.pc + 1) } else { r } }
-spec fn pairs(r: Frame) -> bool {
-    r.pc < r.codelen && r.pair_jmp is Some && 0 <= r.pc + 1 + r.pair_jmp->0 < r.codelen
+spec fn fetched(r: Frame) -> Frame { if r.pc < r.code.len() { moved(r, r.pc + 1) } else { r } }
+spec fn suffix_at(r: Frame, kind: SuffixKind) -> Option<Instruction> {
+    if r.pc < r.code.len() && suffix_kind(r.code@[r.pc as int].1.raw) == kind {
+        Some(r.code@[r.pc as int].1)
+    } else { None }
 }
-// The JMP paired with a test, as paired_jump leaves it.
+spec fn extra_at(r: Frame) -> Option<usize> {
+    match suffix_at(r, SuffixKind::Extra) {
+        Some(w) => Some(((w.raw >> 7) & 33554431u32) as usize),
+        None => None,
+    }
+}
+spec fn helper_at(r: Frame) -> Option<Instruction> { suffix_at(r, SuffixKind::Arithmetic) }
+spec fn pair_target(r: Frame) -> int {
+    r.pc + 1 + ((((suffix_at(r, SuffixKind::Jump)->0).raw >> 7) & 33554431u32) as int) - 16777215
+}
+spec fn pairs(r: Frame) -> bool {
+    suffix_at(r, SuffixKind::Jump) is Some && 0 <= pair_target(r) < r.code.len()
+}
 spec fn paired(r: Frame) -> Frame {
-    if pairs(r) { moved(r, r.pc + 1 + r.pair_jmp->0) } else { fetched(r) }
+    if pairs(r) { moved(r, pair_target(r)) } else { fetched(r) }
+}
+spec fn list_base(i: Instruction, extra: usize) -> Option<usize> {
+    let low = ((i.raw >> 22) & 1023u32) as int;
+    if !i.flag { Some(low as usize) }
+    else if extra * 1024 + low <= usize::MAX { Some((extra * 1024 + low) as usize) }
+    else { None }
+}
+spec fn raw_words(code: Seq<Word>) -> Seq<u32> {
+    Seq::new(code.len(), |i: int| code[i].1.raw)
 }
 spec fn consumed(r: Frame, count: usize) -> Frame {
     if count == 0 { Frame { top: None, ..r } } else { r }
@@ -460,43 +491,48 @@ impl Frame {
         ensures (out is Ok) == target(*old(self), offset as int),
             *final(self) == if out is Ok { moved(*old(self), old(self).pc + offset) } else { *old(self) },
     {
-        let next = self.pc as i128 + offset as i128;
-        if 0 <= next && next < self.codelen as i128 { self.pc = next as usize; Ok(()) } else { fail() }
+        let Some(next) = branch_target(self.pc, offset, self.code.len()) else { return fail(); };
+        self.pc = next;
+        Ok(())
+    }
+    fn fetch_suffix(&mut self, expected: SuffixKind) -> (out: Result<Instruction>)
+        requires expected != SuffixKind::Invalid,
+        ensures *final(self) == fetched(*old(self)),
+            out == match suffix_at(*old(self), expected) { Some(i) => Ok(i), None => Err(raw()) },
+    {
+        let word_bits = |w: Word| -> (bits: u32) ensures bits == w.1.raw { w.1.raw };
+        match next_suffix(self.code.as_slice(), &mut self.pc, expected, word_bits, Ghost(raw_words(self.code@))) {
+            Ok((_, word)) => Ok(word),
+            Err(_) => fail(),
+        }
     }
     fn next_jump(&mut self) -> (out: Result<()>)
         ensures (out is Ok) == pairs(*old(self)), *final(self) == paired(*old(self)),
     {
-        if self.pc >= self.codelen { return fail(); }
-        self.pc = self.pc + 1;
-        match self.pair_jmp { Some(d) => self.jump(d), None => fail() }
+        let w = self.fetch_suffix(SuffixKind::Jump)?;
+        let ax = extra_payload(w.raw);
+        self.jump(ax as i64 - 16777215)
     }
     fn extra(&mut self) -> (out: Result<usize>)
         ensures *final(self) == fetched(*old(self)),
-            out == if old(self).pc < old(self).codelen && old(self).extra_word is Some {
-                Ok::<usize,Error>(old(self).extra_word->0)
-            } else { Err::<usize,Error>(raw()) },
+            out == match extra_at(*old(self)) { Some(n) => Ok(n), None => Err(raw()) },
     {
-        if self.pc >= self.codelen { return fail(); }
-        self.pc = self.pc + 1;
-        match self.extra_word { Some(w) => Ok(w), None => fail() }
+        let w = self.fetch_suffix(SuffixKind::Extra)?;
+        Ok(extra_payload(w.raw))
     }
     fn helper(&mut self) -> (out: Result<Instruction>)
         ensures *final(self) == fetched(*old(self)),
-            out == if old(self).pc < old(self).codelen && old(self).helper_word is Some {
-                Ok::<Instruction,Error>(old(self).helper_word->0)
-            } else { Err::<Instruction,Error>(raw()) },
-    {
-        if self.pc >= self.codelen { return fail(); }
-        self.pc = self.pc + 1;
-        match self.helper_word { Some(w) => Ok(w), None => fail() }
-    }
+            out == match helper_at(*old(self)) { Some(i) => Ok(i), None => Err(raw()) },
+    { self.fetch_suffix(SuffixKind::Arithmetic) }
     fn size(&self) -> (n: usize) ensures n == self.max_stack { self.max_stack }
     fn width(&self) -> (n: usize) ensures n == self.regs.len() { self.regs.len() }
     fn save_concat(&mut self, start: usize, end: usize) -> (out: Result<()>)
         ensures (out is Ok) == (start + 2 <= end <= u16::MAX),
             *final(self) == if out is Ok { Frame { concat: Some((start,end)), ..*old(self) } } else { *old(self) },
     {
-        if start < end && end - start >= 2 && end <= u16::MAX as usize { self.concat = Some((start,end)); Ok(()) } else { fail() }
+        let Some((a, b)) = concat_window(start, end) else { return fail(); };
+        self.concat = Some((a as usize, b as usize));
+        Ok(())
     }
     fn end(&mut self, start: usize, count: usize) -> (out: Result<usize>)
         requires start + count <= usize::MAX,
@@ -504,8 +540,7 @@ impl Frame {
             out == if count != 0 { Ok::<usize,Error>((start + count - 1) as usize) }
                 else if old(self).top is Some { Ok(old(self).top->0) } else { Err(raw()) },
     {
-        if count != 0 { return Ok(start + count - 1); }
-        match self.top.take() { Some(t) => Ok(t), None => fail() }
+        match result_end(&mut self.top, start, count) { Some(t) => Ok(t), None => fail() }
     }
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> (out: Result<()>)
         ensures store_allowed(*old(self), *final(self), start, count, vals@, out is Ok),
@@ -516,10 +551,9 @@ impl Frame {
         let width = self.regs.len();
         std::mem::swap(&mut self.regs, &mut self.stored_regs);
         while self.regs.len() < width
-            invariant self.consts == old(self).consts, self.pc == old(self).pc, self.codelen == old(self).codelen,
+            invariant self.consts == old(self).consts, self.pc == old(self).pc, self.code == old(self).code,
                 self.max_stack == old(self).max_stack, self.suspension == old(self).suspension,
-                self.concat == old(self).concat, self.closing == old(self).closing, self.pair_jmp == old(self).pair_jmp,
-                self.extra_word == old(self).extra_word, self.helper_word == old(self).helper_word,
+                self.concat == old(self).concat, self.closing == old(self).closing,
                 self.store_ok == old(self).store_ok, self.detached == old(self).detached,
                 self.stored@ == Some((start, count, vals@)), self.is_variadic == old(self).is_variadic,
                 self.is_vatab == old(self).is_vatab, self.params == old(self).params,
@@ -1800,10 +1834,10 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
     let rhs = math_rhs(r0, name, ins);
     if op is None || lhs is Err || rhs is Err {
         upfront(r0, r1, v1, out) && v1.log@ == v0.log@
-    } else if r0.pc >= r0.codelen || r0.helper_word is None {
+    } else if helper_at(r0) is None {
         out is Err && r1 == fetched(r0) && v1.log@ == v0.log@
     } else {
-        let h = r0.helper_word->0;
+        let h = helper_at(r0)->0;
         let rh = moved(r0, r0.pc + 1);
         let l = lhs->Ok_0;
         let x = rhs->Ok_0;
@@ -1964,14 +1998,15 @@ spec fn list_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out:
     let a = ins.ra as int;
     let silent = v1.log@ == v0.log@;
     let r2 = if ins.flag { fetched(r0) } else { r0 };
-    let extra = if ins.flag { r0.extra_word->0 } else { 0usize };
+    let extra = if ins.flag { extra_at(r0)->0 } else { 0usize };
+    let offset = list_base(ins, extra);
     let rt = if ins.uvb == 0 { consumed(r2, 0) } else { r2 };
     let end = if ins.uvb == 0 { r2.top->0 } else { (a + 1 + ins.uvb) as usize };
     if !(a < r0.regs@.len()) || v0.target is Err {
         out is Err && r1 == r0 && silent
-    } else if ins.flag && (r0.pc >= r0.codelen || r0.extra_word is None) {
+    } else if ins.flag && extra_at(r0) is None {
         out is Err && r1 == r2 && silent
-    } else if ins.offset is None || (ins.uvb == 0 && r2.top is None) {
+    } else if offset is None || (ins.uvb == 0 && r2.top is None) {
         out is Err && r1 == r2 && silent
     } else {
         &&& r1 == rt
@@ -1980,7 +2015,7 @@ spec fn list_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out:
             } else {
                 let values = stack(r0).subrange(a + 1, end as int);
                 let id = v0.target->Ok_0;
-                let base = ins.offset->0;
+                let base = offset->0;
                 if values.len() == 0 {
                     out is Ok && silent
                 } else if base + values.len() > usize::MAX {
@@ -2132,15 +2167,36 @@ spec fn prep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<()>) -> bo
 
 // ---- Traces ----
 
+// Decoder boundary: the operands describe the same raw word the suffix
+// kernel reads, not an independent answer about the next PC.
+spec fn decoded(word: Word) -> bool {
+    let (name, ins) = word;
+    let w = ins.raw;
+    &&& name as u32 == w & 127u32
+    &&& ins.tag == Some(name)
+    &&& ins.ra == ((w >> 7) & 255u32) as usize
+    &&& ins.rb == ((w >> 16) & 255u32) as usize
+    &&& ins.rc == ((w >> 24) & 255u32) as usize
+    &&& ins.ubx == ((w >> 15) & 131071u32) as usize
+    &&& ins.uvb == ((w >> 16) & 63u32) as usize
+    &&& ins.flag == (w & (1u32 << 15) != 0)
+    &&& ins.ssb == ins.rb - 127
+    &&& ins.ssc == ins.rc - 127
+    &&& ins.ssbx == ins.ubx - 65535
+    &&& ins.ssj == (((w >> 7) & 33554431u32) as int) - 16777215
+    &&& ins_ok(ins)
+}
+
 // What no step of a frame changes, and what only grows.
 spec fn inv(r: Frame) -> bool {
-    r.codelen < 1_000_000_000 && r.pc <= r.codelen && r.max_stack <= r.regs@.len()
+    &&& r.code.len() < 1_000_000_000 && r.pc <= r.code.len() && r.max_stack <= r.regs@.len()
+    &&& forall |i: int| 0 <= i < r.code.len() ==> decoded(#[trigger] r.code@[i])
 }
 spec fn kept(r0: Frame, r1: Frame) -> bool {
-    r0.pc <= r0.codelen ==> {
-    &&& r1.consts == r0.consts && r1.codelen == r0.codelen && r1.max_stack == r0.max_stack
+    r0.pc <= r0.code.len() ==> {
+    &&& r1.consts == r0.consts && r1.code == r0.code && r1.max_stack == r0.max_stack
     &&& r1.regs@.len() >= r0.regs@.len()
-    &&& r1.pc <= r1.codelen
+    &&& r1.pc <= r1.code.len()
     }
 }
 // A step that leaves the frame for a call or a hook leaves a destination.
@@ -2194,15 +2250,47 @@ spec fn fetched_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, code: Seq<(Opcode, 
 // fetches raw words with fetch_word (which calls fetch_at), then decodes.
 // This theorem assumes decoding and the hook/GC prologue are done at the
 // specified boundaries; it does not treat the requested opcode as independent of PC.
-fn register_step(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)])
-    -> (out: Result<Option<Step>>)
-    requires inv(*old(r)), code.len() == old(r).codelen,
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out),
+fn register_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
+    requires inv(*old(r)),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out),
 {
-    let Some((name, ins)) = fetch_at(code, &mut r.pc) else { return fail(); };
+    let Some((name, ins)) = fetch_at(r.code.as_slice(), &mut r.pc) else { return fail(); };
     assert(*r == fetched(*old(r)));
     dispatch_decoded(vm, r, name, ins)
+}
+
+spec fn consuming_suffix(name: Opcode, ins: Instruction) -> Option<SuffixKind> {
+    if arith_name(name) is Some { Some(SuffixKind::Arithmetic) }
+    else if name == Opcode::Loadkx || name == Opcode::Newtable || (name == Opcode::Setlist && ins.flag) {
+        Some(SuffixKind::Extra)
+    } else { None }
+}
+
+spec fn reaches_suffix(v: Lua, r: Frame, name: Opcode, ins: Instruction) -> bool {
+    if arith_name(name) is Some {
+        got(r.regs@, ins.rb as int) is Ok && math_rhs(r, name, ins) is Ok
+    } else if name == Opcode::Setlist {
+        got(r.regs@, ins.ra as int) is Ok && v.target is Ok
+    } else { true }
+}
+
+// The suffix step belongs to the instruction at pc, not to an independent
+// dispatch at pc+1. Even an unexpected word is consumed if we reach it.
+fn register_suffix_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        consuming_suffix(old(r).code@[old(r).pc as int].0, old(r).code@[old(r).pc as int].1) is Some,
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out),
+        ({
+            let (name, ins) = old(r).code@[old(r).pc as int];
+            let kind = consuming_suffix(name, ins)->0;
+            let at = fetched(*old(r));
+            if reaches_suffix(*old(vm), at, name, ins) {
+                &&& final(r).pc == fetched(at).pc
+                &&& suffix_at(at, kind) is None ==> out is Err
+            } else { final(r).pc == at.pc && out is Err }
+        }),
+{
+    register_step(vm, r)
 }
 
 spec fn routed(step: Result<Option<Step>>, action: Option<Follow<Error>>,
@@ -2243,15 +2331,13 @@ fn follow_result(step: Result<Option<Step>>, depth: &mut usize, pending: usize, 
 
 // Gate the actual step output at the heap-loop boundary. On an error the
 // error token returned by the instruction itself becomes Raise's payload.
-fn register_follow(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)],
-                   depth: &mut usize, pending: usize, charged: &mut bool)
+fn register_follow(vm: &mut Lua, r: &mut Frame, depth: &mut usize, pending: usize, charged: &mut bool)
     -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
-    requires inv(*old(r)), code.len() == old(r).codelen,
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out.1@),
+    requires inv(*old(r)),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out.1@),
         routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
 {
-    let step = register_step(vm, r, code);
+    let step = register_step(vm, r);
     let ghost result = step;
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
@@ -2282,23 +2368,20 @@ fn concat_follow(vm: &mut Lua, r: &mut Frame, start: usize, end: usize,
 
 // Any sequence of validated steps of one frame, including the delivery of a
 // returned value after a call. It stops at the first error.
-fn trace(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], steps: &Vec<Action>) -> (ok: bool)
-    requires inv(*old(r)), code.len() == old(r).codelen,
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-        forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
+fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
+    requires inv(*old(r)), forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
     ensures ok ==> inv(*final(r)) && kept(*old(r), *final(r)),
 {
     let mut i = 0;
     while i < steps.len()
-        invariant i <= steps.len(), inv(*r), kept(*old(r), *r), code.len() == r.codelen,
-            forall |j: int| 0 <= j < code.len() ==> ins_ok(#[trigger] code@[j].1),
+        invariant i <= steps.len(), inv(*r), kept(*old(r), *r),
             forall |j: int| 0 <= j < steps.len() ==> validated(#[trigger] steps@[j]),
         decreases steps.len() - i,
     {
         let ghost before = *r;
         match &steps[i] {
             Action::Word => {
-                let out = register_step(vm, r, code);
+                let out = register_step(vm, r);
                 if out.is_err() { return false; }
                 assert(kept(before, *r));
                 assert(parked(out, *r));
@@ -2366,14 +2449,13 @@ fn return_after_call(r: &mut Frame, step: &Result<Option<Step>>, values: Values)
 }
 
 // An exiting tail call is not a call returning to this frame.
-fn register_call_and_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], values: Values)
+fn register_call_and_return(vm: &mut Lua, r: &mut Frame, values: Values)
     -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
-    requires inv(*old(r)), code.len() == old(r).codelen,
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, code@, out.0),
+    requires inv(*old(r)),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, old(r).code@, out.0),
         answered(out.0, out.2@, *final(r), values@, out.1),
 {
-    let step = register_step(vm, r, code);
+    let step = register_step(vm, r);
     let ghost parked_frame = *r;
     let returned = return_after_call(r, &step, values);
     (step, returned, Ghost(parked_frame))
@@ -2409,12 +2491,10 @@ struct Admission {
     step: Result<Option<Step>>, frame: Frame, depth: usize, charged: bool,
 }
 
-fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)],
-                            depth: usize, pending: usize, charged: bool, values: Values)
+fn register_admitted_return(vm: &mut Lua, r: &mut Frame, depth: usize, pending: usize, charged: bool, values: Values)
     -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Admission>))
-    requires inv(*old(r)), code.len() == old(r).codelen,
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@.frame, code@, out.2@.step),
+    requires inv(*old(r)),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@.frame, old(r).code@, out.2@.step),
         routed(out.2@.step, out.0, depth, out.2@.depth, pending, charged, out.2@.charged),
         if out.0 matches Some(Follow::Enter(..)) {
             out.1 is Some && delivered(out.2@.frame, *final(r), values@, out.1->0)
@@ -2423,7 +2503,7 @@ fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instru
         },
 {
     let (mut next_depth, mut next_charge) = (depth, charged);
-    let (action, Ghost(step)) = register_follow(vm, r, code, &mut next_depth, pending, &mut next_charge);
+    let (action, Ghost(step)) = register_follow(vm, r, &mut next_depth, pending, &mut next_charge);
     let ghost admission = Admission { step, frame: *r, depth: next_depth, charged: next_charge };
     let result = if matches!(&action, Some(Follow::Enter(..))) { Some(deliver_lua_return(r, values)) }
         else { None };
@@ -2432,12 +2512,10 @@ fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instru
 
 // A tail transfer has no destination in the departing frame. The next
 // lower Lua receiver (supplied by the scheduler) consumes the result.
-fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame,
-                        code: &[(Opcode, Instruction)], values: Values)
+fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame, values: Values)
     -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Result<Option<Step>>>))
-    requires inv(*old(r)), code.len() == old(r).codelen,
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out.2@),
+    requires inv(*old(r)),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out.2@),
         (out.0 matches Some(Follow::Leave(ByteExit::TailCall(f, args))))
             == (out.2@ matches Ok(Some(Step::End(ByteExit::TailCall(..))))),
         match out.0 {
@@ -2450,7 +2528,7 @@ fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame,
 {
     let mut depth = 0;
     let mut charged = false;
-    let (action, step) = register_follow(vm, r, code, &mut depth, 0, &mut charged);
+    let (action, step) = register_follow(vm, r, &mut depth, 0, &mut charged);
     let returned = if matches!(&action, Some(Follow::Leave(ByteExit::TailCall(..)))) {
         Some(deliver_lua_return(receiver, values))
     } else { None };
@@ -2577,10 +2655,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Loadi => silent && put(Value::Int(ins.ssbx)),
         Opcode::Loadf => silent && put(float(ins.ssbx)),
         Opcode::Loadk => silent && load(got(r0.consts@, ins.ubx as int)),
-        Opcode::Loadkx => silent && done && if r0.pc >= r0.codelen || r0.extra_word is None {
+        Opcode::Loadkx => silent && done && if extra_at(r0) is None {
             out is Err && r1 == fetched(r0)
         } else {
-            match got(r0.consts@, r0.extra_word->0 as int) {
+            match got(r0.consts@, extra_at(r0)->0 as int) {
                 Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
                 Err(_) => out is Err && r1 == fetched(r0),
             }
@@ -2608,10 +2686,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             read_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield =>
             write_post(v0, v1, r0, r1, name, ins, out),
-        Opcode::Newtable => done && if r0.pc >= r0.codelen || r0.extra_word is None {
+        Opcode::Newtable => done && if extra_at(r0) is None {
             silent && out == Err::<Option<Step>, Error>(raw()) && r1 == fetched(r0)
         } else {
-            logged(v0, v1, Ev::Table(ins, r0.extra_word->0)) && match v0.made {
+            logged(v0, v1, Ev::Table(ins, extra_at(r0)->0)) && match v0.made {
                 Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
                 Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == fetched(r0),
             }

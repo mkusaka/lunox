@@ -7733,6 +7733,10 @@ def check_register_fragment():
     if len(variants) != 1:
         raise ValueError("expected one register proof opcode enum")
     expected = [name.strip() for name in variants[0].split(",") if name.strip()]
+    decoded = (ROOT / "verification/dispatch.rs").read_text(encoding="utf8")
+    wire_order, = re.findall(r"#\[repr\(u8\)\]\nenum Opcode \{([^}]+)\}", decoded)
+    if [name.strip() for name in wire_order.split(",") if name.strip()] != names:
+        raise ValueError("dispatch proof wire opcode order changed")
     if sorted(name for _, name in tags) != sorted(expected * 2):
         raise ValueError("register proof wire tag coverage mismatch")
     bindings = ["Getupval", "Setupval", "Gettabup", "Gettable", "Geti",

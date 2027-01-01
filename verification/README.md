@@ -1150,9 +1150,15 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   fails (206/1). The earlier inline-function form increased Callgrind
   `step_frame_inner` instructions; expansion with a separate exit in
   each arm restores the exact count in all five source benchmark cases.
-  The proof uses decoded code and the Frame/VM models. MMBIN, MMBINI,
-  MMBINK and EXTRAARG still need their suffix reads tied to that code,
-  rather than an independent arm.
+  The proof uses the Frame/VM models and a single code sequence carrying
+  both raw words and their validated decoding. **S** is
+  `register_suffix_step`: after the opcode fetch, the runtime `next_suffix`
+  reads the word at the resulting PC. It consumes a present word even on
+  a tag mismatch, leaves PC unchanged on missing suffix, and passes the
+  actual MMBIN/MMBINI/MMBINK operands or EXTRAARG Ax to the consumer.
+  LOADKX uses Ax as the constant index, NEWTABLE passes it to allocation,
+  and wide SETLIST combines it with vC using the shared `list_offset`.
+  `register_step` also covers rejecting standalone suffixes.
 - NEWTABLE, TFORCALL and TFORLOOP now state failed suffix consumption,
   allocation failure, iterator rejection and missing operands, and
   success for a valid iterator loop target. Removing allocation,
@@ -1172,8 +1178,9 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   scheduling effects are outside this register theorem. **H** names
   `helper_call_and_return` for a decoded arithmetic helper, and **K** names
   `concat_call_and_return` for one pending reduction. Both use the same
-  return route and consumer. Fetching the suffix from the code and taking
-  the pending CONCAT window remain separate obligations. **T** is
+  return route and consumer. S and `math_post` establish the fetched
+  helper and its operands; consuming the pending CONCAT window is a
+  separate adapter boundary. **T** is
   `tail_call_and_return` with `follow_step`'s tail-transfer case: the
   departing frame leaves, the replacement has the same prefix, and
   the lower Lua caller accepts the result, not the departing frame
@@ -1247,7 +1254,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 1 LOADI | `register_step` | — | — | — |
 | 2 LOADF | `register_step` | — | — | integer-to-float representation |
 | 3 LOADK | `register_step` | — | — | constant materialization |
-| 4 LOADKX | `register_step` | — | — | constant materialization |
+| 4 LOADKX | S | — | `step_post` + E | constant materialization |
 | 5 LOADFALSE | `register_step` | — | — | — |
 | 6 LFALSESKIP | `register_step` | — | — | — |
 | 7 LOADTRUE | `register_step` | — | — | — |
@@ -1262,7 +1269,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
 | 17 SETI | `register_step` | R | `write_post` + E | integer key, cache/storage replies, blame |
 | 18 SETFIELD | `register_step` | R | `write_post` + E | constant key, cache/storage replies, blame |
-| 19 NEWTABLE | `register_step` | — | `step_post` + E | allocation |
+| 19 NEWTABLE | S | — | `step_post` + E | allocation |
 | 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
 | 22 ADDK | `register_step` | R, H | `math_post` | arithmetic answers |
@@ -1289,9 +1296,9 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 43 BXOR | `register_step` | R, H | `math_post` | arithmetic answers |
 | 44 SHL | `register_step` | R, H | `math_post` | arithmetic answers |
 | 45 SHR | `register_step` | R, H | `math_post` | arithmetic answers |
-| 46 MMBIN | | H | `helper_selected` | arithmetic answers; register helper |
-| 47 MMBINI | | H | `helper_selected` | arithmetic answers; immediate helper |
-| 48 MMBINK | | H | `helper_selected` | arithmetic answers; constant helper |
+| 46 MMBIN | S + `math_post` | R, H | `helper_selected` + `helper_follow`; E for standalone | arithmetic answers; register helper |
+| 47 MMBINI | S + `math_post` | R, H | `helper_selected` + `helper_follow`; E for standalone | arithmetic answers; immediate helper |
+| 48 MMBINK | S + `math_post` | R, H | `helper_selected` + `helper_follow`; E for standalone | arithmetic answers; constant helper |
 | 49 UNM | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
 | 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
 | 51 NOT | `register_step` | — | — | — |
@@ -1321,26 +1328,30 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 75 TFORPREP | `register_step` | — | `step_post` + E | ScopeSlot, iterator close registration |
 | 76 TFORCALL | `register_step` | R | `step_post` + E | Cells, iterator callability/admission |
 | 77 TFORLOOP | `register_step` | — | — | — |
-| 78 SETLIST | `register_step` | — | `list_post` + E | Cells, list target/reserve/element writes |
+| 78 SETLIST | `register_step`, S when wide | — | `list_post` + E | Cells, list target/reserve/element writes |
 | 79 CLOSURE | `register_step` | — | `step_post` + E | Cells, closure capture/allocation |
 | 80 VARARG | `register_step` | — | `vararg_post` + E | Cells, variadic table expansion, blame |
 | 81 GETVARG | `register_step` | — | `step_post` + E | hidden argument lookup |
 | 82 ERRNNIL | `register_step` | — | `step_post` + E | global diagnostic |
 | 83 VARARGPREP | `register_step` | — | `prep_post` + E | Cells, hook varargs, table packing |
-| 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
+| 84 EXTRAARG | S + `step_post` | — | E for standalone | allocation/list answers belong to the consuming tag |
 
-Binary answers: raw metatable presence and field values, callable
-admission, primitive arithmetic/comparison/concat or no-method results,
-and diagnostic construction. Arithmetic additionally assumes
-`primitive_math`, float integrality, hook yield/error and intervening
-register edits, and arithmetic blame. All tags assume validated code
-and frame entry, concrete Cells/ScopeSlot/Closing contracts where used,
-and hooks and GC between steps. Calling rows also depend on publication
-of the caller site, the selected VM/callee's effects, and the answer
-(return, yield or error) that the call driver supplies. Concrete error
-object construction, message formatting and hook delivery are not
-proved by the dispatch model. Assumed VM answers do not justify copying
-runtime control flow into a proof model.
+The dispatch and transition units assume the following adapter contracts.
+The named executable checks exercise them; they are not refinement proofs.
+
+| Adapter contract | Executable coverage |
+| --- | --- |
+| Decoder/entry: wire operands match the decoded word, and entry supplies validated code and live registers. | `typed_dispatch_preserves_wire_discriminants`, `signed_operands_preserve_every_bit`, `table_fields_are_disjoint_and_decode_exactly`, `fallback_pairs_respect_wire_events`, `paired_test_jumps_over_a_complete_extended_load` |
+| Cells/upvalues/spill: indexes denote distinct cells except for their captured aliases; spill publication and writes preserve the logical register range. | `deep_non_tail_calls_preserve_capture_and_unwind`, `pending_return_traces_only_live_temporaries_after_a_spill` |
+| Constants and scalar VM answers: materialization, integer-to-float representation, scalar equality, float integrality/bitwise conversion, numeric loop control and acceleration agree with the concrete values and bounds. | `numeric-edges.lua`, `numeric-fallback.lua`, `for-errors.lua` |
+| Field effects: normalize the original key, supply actual raw fields and metatables, implement negative-cache reads/updates and commit the selected write. | `metatable_chains_use_raw_access_and_preserve_identity`, `assignment-setters.lua`, `chain-capacity.lua`, `lowering-index.lua` |
+| Allocation and table-list effects: table/closure creation, list target/reservation/element writes and closure capture return the actual result or error. | `allocation_budgets_cover_library_constructors_and_recycled_slots`, `open_results_cross_calls_varargs_and_table_constructors`, `deep_non_tail_calls_preserve_capture_and_unwind` |
+| Primitive and metamethod answers: concrete arithmetic, unary, comparison and CONCAT results, primitive suffix reduction/text charge, raw method fields and callable resolution; pending CONCAT supplies the installed window. | `ltm-coverage.lua`, `unary-metamethod-errors.lua`, `pending_concat_fits_every_instruction_and_its_reductions` |
+| Variadics and select: packing, expansion, hidden argument lookup and selected values agree with the actual arguments and hooks. | `named_varargs_track_updates_across_both_execution_paths`, `select_open_suffix_and_rebound_callee` |
+| ScopeSlot/Closing: registration, live slots, detach/mark effects, pending close state and method lookup reflect the actual frame. | `backward_goto_rebinds_locals_and_unwinds_close_handlers`, `removed_close_method_dispatches_nil_or_raises_a_new_error`, `failed_close_discards_the_return_and_unwinds_outer_resources_once` |
+| Call driver: publish the caller site and live roots, retain the correct lower receiver, and supply actual callee/handler returns, yields, errors and effects. | `call_roots_follow_transfer_hooks_and_open_results`, `mutual_tail_calls_through_methods_reach_host_callbacks`, `protected_calls_preserve_error_objects_and_multiple_results`, `close_can_suspend_during_return_and_protected_error` |
+| Diagnostics: construct the actual error object and message, including blame/site and global or local names. | `binary_close_error_names_the_offending_local`, `unary-metamethod-errors.lua`, `protected_calls_preserve_error_objects_and_multiple_results` |
+| Surrounding VM: instruction hooks, intervening edits, budgets, GC and scheduling/repayment preserve the step and transfer adapter boundaries. | `hooks_and_budget_observe_each_iteration`, `band_helper_preserves_operand_order_after_count_hook_edits`, `resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick`, `cyclic_values_reachable_only_through_a_metatable_stay_live`, `protected_overflow_restores_the_full_caller_stack` |
 
 ## Register transfer kernel
 
