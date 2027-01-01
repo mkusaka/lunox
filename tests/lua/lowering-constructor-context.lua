@@ -27,6 +27,13 @@ assert((not function() error('closure body ran') end) == false)
 local evaluated = false
 assert((not {(function() evaluated = true end)()}) == false and evaluated)
 
+local function declared()
+  local x = {1}
+  return x
+end
+local first = declared()
+assert(first[1] == 1 and first ~= declared())
+
 -- A record write overlapping a list slot sees Lua's actual flush order.
 local fields = '{1,2,3,4,5,6,7,8,9,10,11,12,[1]="record"}'
 local function from_params(n)

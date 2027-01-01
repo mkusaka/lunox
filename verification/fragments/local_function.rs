@@ -113,7 +113,7 @@ proof fn defined_fresh(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store)
     local_preserves_closing(name,rhs,g,x,s);
 }
 
-proof fn return_bound(ret:Vec<Expr>,name:String,g:Scope,x:Ctx,s:Store,base:int,value:Value)
+pub(super) proof fn return_bound(ret:Vec<Expr>,name:String,g:Scope,x:Ctx,s:Store,base:int,value:Value)
     requires ret@==seq![Expr::Var(name)], 0<=base<s.locals.len()<=usize::MAX, s.locals[base]==value,
         lookup(g.locals,name@,g.locals.len())==Some(base as usize),
     ensures stmt_step(Stmt::Return(ret),g,x,s)==Some((g,Outcome::Returned(seq![value],s.locals),s)),

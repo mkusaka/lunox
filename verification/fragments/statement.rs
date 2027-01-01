@@ -3733,6 +3733,74 @@ proof fn declared_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, values: Vec
     }
 }
 
+proof fn constructor_single_value(es:Seq<Expr>,g:Scope,x:Ctx,s:Store)
+    requires es.len()==1, es[0] is Table, es[0]->Table_0@==seq![(None,Expr::Int(1))],
+        s.id<usize::MAX, s.log.len()<usize::MAX,
+    ensures ({
+        let out=Some((seq![Value::Table(s.id)],Store {id:(s.id+1) as usize,
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s}));
+        given(es,1,g,x,s)==out && argument_values(es,g,x,s)==out
+    }),
+{
+    assert(es.last()==es[0] && es.drop_last() =~= Seq::<Expr>::empty());
+    reveal(given);
+    reveal(argument_values);
+    reveal_with_fuel(evals,2);
+    table_lowering::singleton_table_value(es[0]->Table_0@,g,x,s,1);
+}
+
+proof fn constructor_local_step(names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,v:Value,t:Store)
+    requires names@.len()==1, given(es@,1,g,x,s)==Some((seq![v],t)), t.locals==s.locals, no_live_exit(s,t),
+    ensures stmt_step(Stmt::Local(names,es),g,x,s)==Some((bound(g,names@,s.locals.len() as int),
+        Outcome::Normal,Store {locals:s.locals.push(v),..t})),
+{
+    assert(padded(seq![v],1) =~= seq![v]) by { reveal(padded); }
+    let next=Store {locals:t.locals+padded(seq![v],1),..t};
+    assert(next.locals =~= s.locals.push(v));
+    assert(no_live_exit(s,next)) by { reveal(no_live_exit); }
+    reveal(stmt_step);
+    reveal(step_in);
+}
+
+#[verifier::spinoff_prover]
+proof fn constructor_local_returned(body:Block,names:Vec<String>,es:Vec<Expr>,ret:Vec<Expr>,name:String,g:Scope,x:Ctx,s:Store)
+    requires names@==seq![name], es@.len()==1, es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))],
+        ret@==seq![Expr::Var(name)], body@==seq![Stmt::Local(names,es),Stmt::Return(ret)],
+        s.id<usize::MAX, s.log.len()<usize::MAX, s.locals.len()<usize::MAX, !close_pending(s.log,s.locals.len() as int),
+    ensures ({
+        let v=Value::Table(s.id);
+        block_run(body,g,x,s)==Some((Outcome::Returned(seq![v],s.locals.push(v)),Store {
+            id:(s.id+1) as usize,
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s
+        }))
+    }),
+{
+    let base=s.locals.len() as int;
+    let (head,tail)=(Stmt::Local(names,es),Stmt::Return(ret));
+    let v=Value::Table(s.id);
+    let u=Store {id:(s.id+1) as usize,
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s};
+    constructor_single_value(es@,g,x,s);
+    assert(given(es@,1,g,x,s)==Some((seq![v],u)));
+    let t=Store {locals:s.locals.push(v),..u};
+    let h=bound(g,names@,base);
+    assert(h.locals =~= g.locals.push((name,base as usize))) by { reveal(bound); }
+    assert(lookup(h.locals,name@,h.locals.len())==Some(base as usize));
+    bind::close_slots_after(s.log,u.log.last());
+    assert(no_live_exit(s,u)) by { reveal(no_live_exit); }
+    constructor_local_step(names,es,g,x,s,v,u);
+    local_functions::return_bound(ret,name,h,x,t,base,v);
+    singleton_run(head,g,x,s);
+    assert(body@.drop_last() =~= seq![head]);
+    reveal_with_fuel(stmt_run,1);
+    reveal(linear_block_run);
+    reveal(run_block);
+    reveal(clip);
+    assert(t.locals.take(base) =~= s.locals);
+    assert(linear_block_run(body,g,x,s).is_some());
+    linear_agrees(body,g,x,s);
+}
+
 proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     requires sane(a), st == Stmt::Return(es), grows(a, b), returned_values(a,b,es@,closing),
     ensures entered(a, b), steps(a, b, one(st, a.scope)),
