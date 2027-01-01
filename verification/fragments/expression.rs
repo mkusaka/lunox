@@ -3049,9 +3049,13 @@ proof fn patch_grows(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen)
     grown(a, t, second);
 }
 
+spec fn constructor_or(e:Expr) -> bool {
+    e is Binary && e->Binary_0@=="or"@ && *e->Binary_1 is Bool && *e->Binary_2 is Table
+        && (*e->Binary_2)->Table_0@==seq![(None,Expr::Int(1))]
+}
+
 proof fn short_circuit_constructor(e:Expr,g:Scope,x:Ctx,s:Store)
-    requires e is Binary, e->Binary_0@=="or"@, *e->Binary_1 is Bool, *e->Binary_2 is Table,
-        (*e->Binary_2)->Table_0@==seq![(None,Expr::Int(1))], s.id<usize::MAX, s.log.len()<usize::MAX,
+    requires constructor_or(e), s.id<usize::MAX, s.log.len()<usize::MAX,
     ensures eval(e,g,x,s)==(if (*e->Binary_1)->Bool_0 { Some((Value::Bool(true),s)) } else {
         Some((Value::Table(s.id),Store {
             log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),
@@ -3130,6 +3134,7 @@ proof fn negated_logical(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Exp
             let entry=(d.0,d.1,d.2,p+2);
             assert(regs+d.0.skip(x.l.regs.len() as int) =~= d.0);
             join(x.l,probe,c,d,entry);
+            allocation_schedule_reached(x,probe,c,entry);
             assert(d.0.take(second.top) =~= c.0.take(second.top));
             assert(starts(t.code.len() as int,second,x,probe,entry));
             assert(store(second,x,entry)==out.1);
@@ -3141,6 +3146,22 @@ proof fn negated_logical(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Exp
             retarget::lift_probe(x.l,code,c,at,hit);
         }
     }
+}
+
+proof fn not_logical_constructor(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Unary, e->Unary_0@=="not"@, *e->Unary_1 is Paren,
+        constructor_or(*(*e->Unary_1)->Paren_0),
+        s.id<usize::MAX, s.log.len()<usize::MAX,
+    ensures eval(e,g,x,s)==Some((Value::Bool(false),eval(*e->Unary_1,g,x,s).unwrap().1)),
+        eval(*e->Unary_1,g,x,s).is_some(),
+{
+    let p=*e->Unary_1;
+    let b=*p->Paren_0;
+    short_circuit_constructor(b,g,x,s);
+    assert(eval(p,g,x,s)==eval(b,g,x,s));
+    let (v,t)=eval(p,g,x,s).unwrap();
+    assert(live(v));
+    assert(eval(e,g,x,s)==unary_action("not"@)(x,v,t));
 }
 
 proof fn double_negation(a: Gen, b: Gen, e: Expr, inner: Expr, dest: int)
