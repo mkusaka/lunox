@@ -145,6 +145,114 @@ pub(super) proof fn threaded_reaches(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d
     replay_to_visible(l,a,b,s,s,d,steps);
 }
 
+proof fn threaded_open_run(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,top:Option<int>,n:nat)
+    requires same_jump_exits(a,b),
+    ensures open_run(l,s,a,top,n)==open_run(l,s,b,top,n),
+    decreases n,
+{
+    reveal_with_fuel(open_run,2);
+    if n>0 {
+        unchanged_non_jump(a,b,s.3);
+        unchanged_non_jump(a,b,0);
+        assert(open_step(l,s,a,top)==open_step(l,s,b,top));
+        if let Some((next,hi))=open_step(l,s,a,top) {
+            threaded_open_run(l,a,b,next,Some(hi),(n-1) as nat);
+        }
+    }
+}
+
+pub(super) proof fn threaded_return(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot,vs:Seq<Value>,h:Heap)
+    requires same_jump_exits(a,b), return_trace(l,a,s,d,vs,h), l.regs.len()<=s.0.len(),
+    ensures return_trace(l,b,s,d,vs,h),
+{
+    reveal(return_trace);
+    let (first, top, n)=choose |first:Snapshot,top:Option<int>,n:nat|
+        #![trigger open_run(l,first,a,None,n),return_at(l,d,a,top)]
+        reaches(l,a,s,first) && open_run(l,first,a,None,n)==Some((d,top)) && return_at(l,d,a,top)==Some((vs,h));
+    reveal_with_fuel(open_run,2);
+    assert(0<=d.3<a.len() && !is_jump(a,d.3)) by { reveal(return_at); }
+    if n==0 { assert(first==d); }
+    else {
+        assert(open_step(l,first,a,None).is_some());
+        assert(0<=first.3<a.len() && !is_jump(a,first.3)) by { reveal(open_step); }
+    }
+    let k=choose |k:nat| #[trigger] world_trace(l,s,a,k)==Some(first);
+    if k>0 { trace_entry_size(l,a,s,k); }
+    else { assert(first==s); }
+    threaded_reaches(l,a,b,s,first);
+    threaded_open_run(l,a,b,first,None,n);
+    unchanged_non_jump(a,b,d.3);
+    assert(return_at(l,d,b,top)==Some((vs,h))) by { reveal(return_at); reveal(call_limit); }
+}
+
+proof fn drain_pc(l:Layout,d:Snapshot,code:Seq<u32>,top:Option<int>,n:nat)
+    requires 0<=d.3, drain_calls(l,d,code,top,n).is_some(),
+    ensures 0<=drain_calls(l,d,code,top,n).unwrap().3,
+    decreases n,
+{
+    reveal_with_fuel(drain_calls,2);
+    if let Some((f,hi))=open_step(l,d,code,top) {
+        assert(f.3==d.3+1) by { reveal(open_step); }
+        drain_pc(l,f,code,Some(hi),(n-1) as nat);
+    } else { reveal(close_open); }
+}
+
+proof fn error_dispatch(l:Layout,d:Snapshot,code:Seq<u32>)
+    requires world_enabled(l,d,code), world_step(l,d,code).3==-1,
+    ensures 0<=d.3<code.len(), tag(code[d.3])==54 && close_pending(d.1,a_of(code[d.3]))
+        || tag(code[d.3])==55 && !valid(&l,d.0,d.1,d.2,d.3,code),
+{
+    let w=code[d.3];
+    assert(world_trace(l,d,code,1)==Some(world_step(l,d,code))) by { reveal_with_fuel(world_trace,2); }
+    trace_entry_size(l,code,d,1);
+    reveal(world_step);
+    if tag(w)==54 && close_pending(d.1,a_of(w)) {} else if let Some(out)=indexed_answer(l,d,code) {
+        assert(out.3==d.3+1) by { reveal(indexed_answer); }
+    } else if numeric_answer(l,d,code).is_some() { reveal(math_answered); }
+    else if valid(&l,d.0,d.1,d.2,d.3,code) {
+        super::super::valid_pc_nonnegative(&l,d.0,d.1,d.2,d.3,code);
+    } else if asks(l,d,code) { reveal(answered); }
+    else if tag(w)==55 {}
+    else if tag(w)==76 { reveal(iterator_answer); }
+    else if tag(w)==68 || tag(w)==80 {
+        reveal(drained);
+        drain_pc(l,d,code,None,(code.len()-d.3) as nat);
+    } else if tag(w)==53 { reveal(concat_answered); }
+    else if 57<=tag(w)<=65 { reveal(compare_answer); }
+    else { reveal(math_answered); }
+}
+
+proof fn trace_prefix_exists(l:Layout,code:Seq<u32>,c:Snapshot,n:nat,m:nat)
+    requires world_trace(l,c,code,n+m).is_some(),
+    ensures world_trace(l,c,code,n).is_some(),
+    decreases n,
+{
+    reveal_with_fuel(world_trace,2);
+    if n>0 { trace_prefix_exists(l,code,world_step(l,c,code),(n-1) as nat,m); }
+}
+
+pub(super) proof fn threaded_rejection(l:Layout,a:Seq<u32>,b:Seq<u32>,c:Snapshot,d:Snapshot)
+    requires same_jump_exits(a,b), reaches(l,a,c,d), 0<=c.3, d.3==-1,
+    ensures reaches(l,b,c,d),
+{
+    let n=choose |n:nat| #[trigger] world_trace(l,c,a,n)==Some(d);
+    assert(n>0);
+    trace_prefix_exists(l,a,c,(n-1) as nat,1);
+    let prev=world_trace(l,c,a,(n-1) as nat).unwrap();
+    split(l,a,c,(n-1) as nat,1);
+    assert(world_trace(l,prev,a,1)==Some(d));
+    reveal_with_fuel(world_trace,2);
+    error_dispatch(l,prev,a);
+    trace_entry_size(l,a,prev,1);
+    assert(!is_jump(a,prev.3));
+    threaded_reaches(l,a,b,c,prev);
+    unchanged_non_jump(a,b,prev.3);
+    threaded_world_step(l,a,b,prev,prev.3);
+    assert(world_step(l,prev,b)==d) by { reveal(world_step); reveal(indexed_answer); reveal(numeric_answer); }
+    assert(world_trace(l,prev,b,1)==Some(d));
+    join(l,b,c,prev,d);
+}
+
 // Positions and their stores are observable at non-JMP dispatches, even
 // when execution stops at a terminal instruction. Count/line hooks are not.
 closed spec fn observations(l:Layout,code:Seq<u32>,s:Snapshot,prefix:Seq<Snapshot>) -> bool

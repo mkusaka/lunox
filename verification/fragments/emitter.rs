@@ -23,6 +23,7 @@ mod line_records;
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;
+pub(crate) use prototype_lines::{published_header, same_executable};
 
 verus! {
 pub(crate) enum Op {
@@ -142,6 +143,7 @@ fn same_key(a: &Literal, b: &Literal) -> (out: bool)
 }
 
 pub(crate) struct Proto {
+    pub(crate) source: Option<Vec<u8>>,
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
     pub(crate) flags: u8,
     pub(crate) upvalues: Vec<crate::lowering::fixed::sequence::Upvalue>,

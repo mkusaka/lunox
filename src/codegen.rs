@@ -2,20 +2,23 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
+use crate::kernels::function_body::{lower_function_body, lower_main_prototype};
 use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
-use crate::kernels::main_lowering::main_environment;
+#[cfg(test)]
+use crate::kernels::main_lowering::main_generator;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{has_closer, specialize_code};
-use crate::kernels::statement::{parameter_slots, statements};
+use crate::kernels::sequence::has_closer;
+use crate::kernels::statement::parameter_slots;
+#[cfg(test)]
+use crate::kernels::statement::statements;
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
 use crate::kernels::upvalues::descriptors;
@@ -27,7 +30,7 @@ use std::collections::HashSet;
 mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
-const PF_VAHID: u8 = 1;
+pub(crate) const PF_VAHID: u8 = 1;
 pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
@@ -239,7 +242,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    labels: Vec<std::collections::HashMap<String, Label>>,
+    pub(crate) labels: Vec<std::collections::HashMap<String, Label>>,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
@@ -270,30 +273,11 @@ impl Generator<'_> {
     }
 
     fn finish(self) -> Lowered {
-        self.finish_with_names(String::into_bytes, |captures| {
-            captures
-                .into_iter()
-                .map(|name| Some(name.into_bytes()))
-                .collect()
-        })
+        self.finish_with_names(String::into_bytes, capture_debug_bytes)
     }
 
     pub(crate) fn return_adjustment(&self) -> usize {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
-    }
-
-    // Specialize after lowering the whole body. Even a later closure can
-    // capture a local before a backwards jump reaches an earlier return.
-    fn specialize_returns(&mut self) -> Result<()> {
-        if specialize_code(self.proto.flags, &self.proto.protos, &mut self.proto.code) {
-            Ok(())
-        } else {
-            Err("invalid opcode".into())
-        }
-    }
-
-    fn thread_jumps(&mut self) -> Result<()> {
-        Ok(thread_jumps(&mut self.proto.code)?)
     }
 
     pub(crate) fn closure(
@@ -370,16 +354,8 @@ impl Generator<'_> {
             child.bind_child_slot(label);
         }
         child.begin_locals();
-        // The terminal RETURN belongs to the function scope. Leave
-        // local debug ranges open through that instruction. A pending
-        // to-be-closed slot prevents shortening this return.
-        statements(&mut child, body, false)?;
-        child.line = info.return_line;
-        // A also bounds the visible temporary registers in a stripped
-        // return hook, even though B=1 transfers no values.
-        child.emit_implicit_return(child.return_adjustment())?;
-        child.specialize_returns()?;
-        child.thread_jumps()?;
+        let adjustment = child.return_adjustment();
+        lower_function_body(&mut child, body, info.return_line, adjustment, false)?;
         byte(child.captured.len())?;
         child.proto.upvalues = descriptors(
             &self.locals,
@@ -486,34 +462,6 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
     lower(&block, Some(&lines), Some(name.to_vec()))
 }
 
-fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
-    let (captured, upvalues) = main_environment();
-    Generator {
-        children: Vec::new(),
-        literals: Default::default(),
-        debug_slots: Vec::new(),
-        indexed_vararg: None,
-        lines,
-        line: u32::from(lines.is_some()),
-        previous_line: 0,
-        last_line: 0,
-        labels: Vec::new(),
-        proto: Proto {
-            source,
-            flags: PF_VAHID,
-            max_stack: 2,
-            upvalues,
-            ..Proto::default()
-        },
-        top: 0,
-        locals: Vec::new(),
-        exits: Vec::new(),
-        inside_closing_scope: false,
-        captured,
-        outer: Default::default(),
-    }
-}
-
 pub(crate) fn lower(
     block: &Block,
     info: Option<&FunctionLines>,
@@ -522,24 +470,26 @@ pub(crate) fn lower(
     Ok(lower_main(block, info, source)?.proto)
 }
 
+fn capture_debug_bytes(captures: Vec<String>) -> Vec<Option<Vec<u8>>> {
+    captures
+        .into_iter()
+        .map(|name| Some(name.into_bytes()))
+        .collect()
+}
+
 pub(crate) fn lower_main(
     block: &Block,
     info: Option<&FunctionLines>,
     source: Option<Vec<u8>>,
 ) -> Result<Lowered> {
-    let mut generator = main_generator(info.map(|info| info.statements.as_slice()), source);
-    generator.reserve_body();
-    generator.emit_vararg_prep()?;
-    // As for nested functions, the implicit return still sees locals.
-    statements(&mut generator, block, false)?;
-    if !generator.exits.is_empty() {
-        return Err("break outside loop".into());
-    }
-    generator.line = info.map_or(0, |info| info.return_line);
-    generator.emit_implicit_return(generator.return_adjustment())?;
-    generator.specialize_returns()?;
-    generator.thread_jumps()?;
-    Ok(generator.finish())
+    lower_main_prototype(
+        block,
+        info.map(|info| info.statements.as_slice()),
+        info.map_or(0, |info| info.return_line),
+        source,
+        String::into_bytes,
+        capture_debug_bytes,
+    )
 }
 
 #[cfg(kani)]
@@ -615,7 +565,7 @@ mod tests {
     #[test]
     fn closing_register_suffixes_moves_only_their_names() {
         for gap in [0, 2, 3] {
-            let mut generator = main_generator(Some(&[]), None);
+            let (mut generator, _) = main_generator(Some(&[]), None);
             generator.locals.push(("outer".to_owned(), 0));
             generator.begin_locals();
             let outer = generator.locals[0].0.as_ptr();
@@ -646,7 +596,7 @@ mod tests {
 
     #[test]
     fn finishing_a_prototype_moves_capture_bytes_in_order() {
-        let mut generator = main_generator(None, None);
+        let (mut generator, _) = main_generator(None, None);
         let mut second = String::with_capacity(128);
         second.push_str("other");
         generator.captured.push(second);
@@ -1740,7 +1690,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn borrowed_names_and_string_literals_share_indices_across_promotion() {
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         for i in 0..12 {
             let name = format!("name{i}");
             let value = Constant::Bytes(name.as_bytes().to_vec().into());
@@ -1757,7 +1707,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn literal_pool_preserves_exact_keys_across_promotion() {
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         let items = [
             Constant::Nil,
             Constant::Bool(false),
@@ -1900,7 +1850,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     #[test]
     fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
         let block = compile(b"do local x=1 if x then print(x) end end")?;
-        let mut generator = main_generator(None, None);
+        let (mut generator, _) = main_generator(None, None);
         statements(&mut generator, &block, false)?;
         assert_eq!(generator.labels.capacity(), 0);
         Ok(())

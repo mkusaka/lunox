@@ -33,6 +33,16 @@ pub(super) proof fn begins_frame(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
 {
 }
 
+pub(super) proof fn begins_recode(start:int,a:Gen,b:Gen,x:Ctx,c:Snapshot,old:Seq<u32>,new:Seq<u32>)
+    requires begins(start,a,x,old,c), starts(start,b,x,new,c),
+    ensures begins(start,b,x,new,c),
+{ reveal(begins); }
+
+pub(super) proof fn begins_pc(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
+    requires begins(c.3,a,x,code,c), d.0==c.0, 0<=d.3<=a.code.len(), c.3<=d.3,
+    ensures begins(d.3,a,x,code,d),
+{ reveal(begins); reveal(starts); }
+
 pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store) -> bool {
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
 }
@@ -2768,6 +2778,34 @@ pub(super) proof fn global_block_view(body:Block,names:Vec<String>,es:Vec<Expr>,
     }
 }
 
+pub(super) proof fn function_block_view(body:Block,g:Scope,x:Ctx,s:Store)
+    requires block_run(body,g,x,s).is_some(), s.locals.len()<=usize::MAX,
+        !close_pending(s.log,s.locals.len() as int),
+    ensures !declares_label(body@), stmt_run(body@,g,x,s).is_some(),
+        ({ let (_,o,t)=stmt_run(body@,g,x,s).unwrap();
+            if o is Normal {
+                let drained=drain_scope(s.locals.len() as usize,t.locals,store_heap(t),None);
+                &&& drained.is_some()
+                &&& block_run(body,g,x,s)==Some((
+                    if drained.unwrap().0.is_none() { Outcome::Normal } else { Outcome::Raised(drained.unwrap().0.unwrap()) },
+                    Store { locals:clip(t,s.locals.len() as int).locals, outside:drained.unwrap().1.outside,
+                        log:drained.unwrap().1.log, id:drained.unwrap().1.id }))
+            } else { block_run(body,g,x,s)==Some((o,clip(t,s.locals.len() as int))) }
+        }),
+{
+    reveal(block_run);
+    reveal(leave_store);
+    if body@.len()==0 {
+        reveal(stmt_run);
+        reveal(drain_scope);
+        assert(drain_scope(s.locals.len() as usize,s.locals,store_heap(s),None)==Some((None,store_heap(s))));
+        assert(clip(s,s.locals.len() as int)==s) by {
+            reveal(clip);
+            assert(s.locals.take(s.locals.len() as int) =~= s.locals);
+        }
+    }
+}
+
 pub(crate) closed spec fn block_meaning(b: Block, g: Scope) -> Blocks { |x: Ctx, s: Store| block_run(b, g, x, s) }
 
 pub(super) proof fn block_means(b:Block,g:Scope,x:Ctx,s:Store)
@@ -2864,6 +2902,34 @@ pub(crate) closed spec fn steps(a: Gen, b: Gen, act: Steps) -> bool {
         }
 }
 
+pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot)
+    -> (d:Snapshot)
+    requires steps(a,b,upto(body@,a.scope,body@.len() as int)), a.exits==b.exits,
+        begins(a.code.len() as int,b,x,code,c), stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
+    ensures ({ let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
+        &&& arrived(a,b,x,code,c,d,o,t,b.code.len() as int)
+        &&& !(o is Broke) && !(o is Goto)
+        &&& o is Normal ==> ended(b,x,code,c,d,t)
+        &&& o is Returned ==> return_trace(x.l,code,c,d,o->Returned_0,store_heap(t))
+            && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
+        &&& o is Raised ==> reaches(x.l,code,c,d) && d.3 == -1
+            && d.1.len()>0 && d.1.last()==Entry::CloseError(o->Raised_0) && store(a,x,d)==clip(t,a.top)
+    }),
+{
+    reveal(halts);
+    reveal(aim);
+    reveal(upto);
+    reveal(steps);
+    reveal(stepped);
+    let n=b.code.len() as int;
+    assert(halts(a,b,x,code,c,n));
+    assert(body@.take(body@.len() as int) =~= body@);
+    let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
+    let d=choose |d:Snapshot| #[trigger] arrived(a,b,x,code,c,d,o,t,n);
+    reveal(arrived);
+    d
+}
+
 pub(crate) closed spec fn one(st: Stmt, g: Scope) -> Steps { |x: Ctx, s: Store| stmt_step(st, g, x, s) }
 
 pub(crate) closed spec fn upto(ss: Seq<Stmt>, g: Scope, k: int) -> Steps {
@@ -2879,6 +2945,11 @@ pub(crate) closed spec fn chain(first: Steps, then: spec_fn(Scope) -> Steps) -> 
 
 // The new names have registers inside the frame.
 pub(crate) closed spec fn housed(a: Gen, b: Gen) -> bool { b.top == a.top || b.top <= b.stack }
+
+pub(super) proof fn housed_top(a:Gen,b:Gen,n:int)
+    requires housed(a,b), a.top<=n, b.stack<=n,
+    ensures b.top<=n,
+{ reveal(housed); }
 
 proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> Steps)
     requires
@@ -4080,6 +4151,12 @@ pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& prefix(a.exits, b.exits)
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> a.code.len() <= #[trigger] b.exits[j] < b.code.len()
 }
+
+pub(super) proof fn entered_sane(a:Gen,b:Gen)
+    requires entered(a,b),
+    ensures sane(b), a.scope.fixed==b.scope.fixed, a.scope.flags==b.scope.flags, a.top<=b.top,
+        prefix(a.code,b.code), prefix(a.exits,b.exits),
+{ reveal(entered); reveal(prefix); }
 
 // entered, with the scope and the frontier of the start.
 pub(crate) closed spec fn widened(a: Gen, b: Gen) -> bool { entered(a, b) && a.scope == b.scope && a.top == b.top }
@@ -5873,7 +5950,7 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{adjust, call, concat, multiple, scope, store as emit_store, store_field};
+pub(crate) use kernels::{adjust, call, concat, multiple, scope, statements, store as emit_store, store_field};
 
 verus! {
 pub(crate) proof fn constructor_places(t:usize,k:usize)

@@ -1,5 +1,7 @@
 //! Transfer a straight-line callee through a fixed-arity call.
 use super::*;
+// Specialization and publication inspect the same model prototype.
+pub(crate) use crate::bindings::LoweringProto as Proto;
 
 #[path = "../../src/kernels/sequence.rs"]
 mod kernels;
@@ -43,7 +45,6 @@ proof fn same_results(w:u32,v:u32,regs:Seq<Value>,j:int)
 
 // Only direct children and the in_stack bit affect specialization.
 pub(crate) struct Upvalue { pub(crate) in_stack:bool, pub(crate) index:u8, pub(crate) kind:u8 }
-pub(crate) struct Proto { pub(crate) upvalues:Vec<Upvalue> }
 
 pub(crate) open spec fn uncaptured(slots:Seq<Upvalue>) -> bool {
     forall |j:int| 0<=j<slots.len() ==> !slots[j].in_stack

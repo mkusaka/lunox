@@ -7,6 +7,7 @@ mod kernels;
 
 #[path = "main_lowering.rs"]
 mod main_lowering;
+pub(super) use main_lowering::kernels::main_generator;
 
 verus! {
 
@@ -39,9 +40,19 @@ pub(crate) closed spec fn emits_vararg_prep(a:Gen,b:Gen) -> bool {
     emitted(a,b,83,0,0,0,false)
 }
 
+pub(super) proof fn vararg_prep_grows(a:Gen,b:Gen)
+    requires emits_vararg_prep(a,b),
+    ensures grows(a,b), b.code==a.code.push(b.code.last()), word(b.code.last(),83,0,0,0,false),
+{ reveal(emits_vararg_prep); }
+
 pub(crate) closed spec fn implicit_return(a:Gen,b:Gen,adjustment:int) -> bool {
     emitted(a,b,70,a.top,1,adjustment,true)
 }
+
+pub(super) proof fn implicit_return_grows(a:Gen,b:Gen,adjustment:int)
+    requires implicit_return(a,b,adjustment),
+    ensures grows(a,b), word(b.code.last(),70,a.top,1,adjustment,true), b.code==a.code.push(b.code.last()),
+{ reveal(implicit_return); }
 
 proof fn nothing_returned(a:Gen,b:Gen,adjustment:int,regs:Seq<Value>,i:int)
     requires implicit_return(a,b,adjustment), i>=0,

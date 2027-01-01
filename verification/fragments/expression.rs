@@ -29,6 +29,9 @@ mod declarations;
 #[path = "global_declaration.rs"]
 mod global_declaration;
 
+#[path = "function_body.rs"]
+mod function_body;
+
 #[path = "goto_lowering.rs"]
 mod goto_lowering;
 

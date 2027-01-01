@@ -900,12 +900,14 @@ def check(module, model, name):
     if name == "vararg_adjustment":
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         kernel = "".join((ROOT / "src/kernels/statement.rs").read_text().split())
+        body = "".join((ROOT / "src/kernels/function_body.rs").read_text().split())
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
                 or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("child.emit_implicit_return(child.return_adjustment())?;") != 1
-                or emitter.count("generator.emit_implicit_return(generator.return_adjustment())?;") != 1
+                or emitter.count("letadjustment=child.return_adjustment();lower_function_body(&mutchild,body,info.return_line,adjustment,false)?;") != 1
+                or body.count("lower_function_body(g,body,return_line,1,true)?;") != 1
+                or body.count("g.emit_implicit_return(adjustment)?;") != 1
                 or kernel.count("letadjustment=g.return_adjustment();") != 2
                 or kernel.count("emit_call(g,&exprs[0],base,argc,adjustment,true)") != 1):
             raise ValueError("review return and tail-call frame adjustment")
@@ -8448,8 +8450,12 @@ pub(crate) fn binary64(
             let value = r.read(a)?;
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }"""
+    function_body = (ROOT / "src/kernels/function_body.rs").read_text(encoding="utf8")
     if (closure_lowering.count(logical_return_emit) != 1
-            or codegen.count(".emit_implicit_return(") != 2
+            or function_body.count("g.emit_implicit_return(adjustment)?;") != 1
+            or function_body.count("lower_function_body(g, body, return_line, 1, true)?;") != 1
+            or codegen.count("lower_function_body(&mut child, body, info.return_line, adjustment, false)?;") != 1
+            or codegen.count("    lower_main_prototype(\n") != 1
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:

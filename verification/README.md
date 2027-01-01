@@ -2857,6 +2857,17 @@ caller's protected unwind or its source-location prefix. The source
 premises are syntax, replies and resources; the frame relates the literal
 bytes to the VM string pool.
 
+[Function-body compilation](fragments/function_body.rs) uses the same
+body emitter for the main chunk and children. `lower_main_prototype`
+refines a main chunk to `block_run` at its hidden-argument entry frame:
+`VARARGPREP` leaves the cells intact, normal fallthrough reaches the
+implicit empty return and consumes the ordinary close reply, and an
+explicit return or a reached close error survives both finalization
+passes. The statement theorem uses the live-scope projection rather than
+requiring the child's descriptors to avoid stack captures. The model
+observes a return window or an error exit, not host stack unwinding;
+syntax, replies, closing, resources and observers delimit the claim.
+
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
 child index. Debug finalization moves the exact constants and children;
