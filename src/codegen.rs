@@ -3,16 +3,16 @@
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
-pub(crate) use crate::kernels::constants::can_emit_self;
 use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{
-    expression, fallthrough_operand, global, immediate_key, operand, read, unparen,
+    expression, fallthrough_operand, global, immediate_key, operand, read,
 };
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, generic_loop, local_declaration, parameter_slots, statements, store, store_field,
+    adjust, call, concat, generic_loop, local_declaration, parameter_slots, return_statement,
+    statements, store, store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -380,7 +380,7 @@ impl Generator<'_> {
         self.line = line;
     }
 
-    fn return_adjustment(&self) -> usize {
+    pub(crate) fn return_adjustment(&self) -> usize {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }
 
@@ -674,7 +674,7 @@ impl Generator<'_> {
                 local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Return(exprs) => self.return_statement(exprs),
+            Stmt::Return(exprs) => return_statement(self, exprs),
             Stmt::Call(expr) => self.call(expr, self.top, 1),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
@@ -730,30 +730,6 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
-        if let [expr] = exprs
-            && let Expr::Var(name) = unparen(expr)
-            && let Some(reg) = self.local(name)
-        {
-            return self.return_values(reg, 2);
-        }
-        let base = self.top;
-        self.register(base)?;
-        // Only a bare, single call can transfer its frame. An iterator
-        // may still have a pending close operation, even in nested blocks.
-        if !self.inside_closing_scope
-            && let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs
-        {
-            let argc = self.call_operands(call, base)?;
-            self.emit_call(call, base, argc, self.return_adjustment(), true)?;
-            self.return_values(base, 0)?;
-        } else {
-            let b = self.list(exprs, base)?;
-            self.return_values(base, b)?;
-        }
-        Ok(())
-    }
-
     #[cold]
     fn mark_label(&mut self, name: &str) -> Result<()> {
         let label = self
@@ -796,25 +772,8 @@ impl Generator<'_> {
         has_closer(&self.proto.code[start..])
     }
 
-    // Lua's open lists encode B=0. Otherwise the operand is the count plus one.
-    fn list(&mut self, exprs: &[Expr], base: usize) -> Result<usize> {
-        for (i, expr) in exprs.iter().enumerate() {
-            if i + 1 == exprs.len() && self.multiple(expr, base + i, 0)? {
-                return Ok(0);
-            }
-            expression(self, expr, base + i)?;
-        }
-        Ok(exprs.len() + 1)
-    }
-
     pub(crate) fn concat(&mut self, parts: &[Expr], dest: usize) -> Result<()> {
-        if parts.len() < 2 {
-            return Err("invalid concatenation".into());
-        }
-        for (i, part) in parts.iter().enumerate() {
-            expression(self, part, dest + i)?;
-        }
-        self.emit(Op::Concat, dest, parts.len(), 0)
+        concat(self, parts, dest)
     }
 
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
@@ -836,63 +795,7 @@ impl Generator<'_> {
     }
 
     pub(crate) fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
-        let b = self.call_operands(expr, base)?;
-        self.emit_call(expr, base, b, count, false)
-    }
-
-    fn emit_call(
-        &mut self,
-        expr: &Expr,
-        base: usize,
-        argc: usize,
-        count: usize,
-        tail: bool,
-    ) -> Result<()> {
-        let line = match expr {
-            Expr::Call(_, _, line) | Expr::Method(_, _, _, line) => *line,
-            _ => return Err("function call expected".into()),
-        };
-        let previous = self.line;
-        self.flush_lines();
-        self.line = line;
-        self.emit_k(
-            if tail { Op::Tailcall } else { Op::Call },
-            base,
-            argc,
-            count,
-            tail,
-        )?;
-        self.flush_lines();
-        self.line = previous;
-        Ok(())
-    }
-
-    fn call_operands(&mut self, expr: &Expr, base: usize) -> Result<usize> {
-        let (args, offset) = match expr {
-            Expr::Call(func, args, _) => {
-                expression(self, func, base)?;
-                (args, 1)
-            }
-            Expr::Method(obj, key, args, _) => {
-                let mut next = base;
-                let receiver = operand(self, obj, &mut next)?;
-                self.register(base + 1)?;
-                let k = self.name_constant(key);
-                if can_emit_self(k, key.len()) {
-                    self.emit(Op::SelfOp, base, receiver, k)?;
-                } else {
-                    // Keep the receiver intact if evaluating it used the call base.
-                    self.register(base + 2)?;
-                    self.load_index(base + 2, k)?;
-                    self.emit(Op::Move, base + 1, receiver, 0)?;
-                    self.emit(Op::Gettable, base, receiver, base + 2)?;
-                }
-                (args, 2)
-            }
-            _ => return Err("function call expected".into()),
-        };
-        let n = self.list(args, base + offset)?;
-        Ok(if n == 0 { 0 } else { n + offset - 1 })
+        call(self, expr, base, count)
     }
 
     // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and

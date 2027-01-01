@@ -10,6 +10,7 @@ use crate::{
     compiler::{Block, Expr, Stmt},
     kernels::{
         assignment::{Place, adjusted_arity, rewrite_conflict},
+        constants::can_emit_self,
         emitter::{byte, jump},
         expression::{
             compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
@@ -209,6 +210,305 @@ pub(crate) fn adjust(
         proof! { enough(start, g@, exprs@, base as int, count as int); }
     }
     Ok(())
+}
+
+// A value list from base. An open last item leaves all its values and
+// gives 0, as Lua's open B does; otherwise the count plus one.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= base <= 255,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int),
+))]
+pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result<usize> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); no_values(start, g@, exprs@, base as int); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= exprs.len(), start == old(g)@, sane(start), start.top <= base <= 255,
+            i > 0 ==> base + i <= 255, grows(start, g@),
+            i == exprs.len() ==> !tail_open(exprs@),
+            computed(start, g@, exprs@.take(i as int), base as int),
+        decreases exprs.len() - i,
+    ))]
+    while i < exprs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = g@; }
+        if i + 1 == exprs.len() && g.multiple(&exprs[i], base + i, 0)? {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                grown(start, before, g@);
+                assert(exprs@.take(i as int) =~= exprs@.drop_last());
+                assert(prefixed(start, before, g@, exprs@.drop_last(), base as int));
+            }
+            return Ok(0);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost begin = g@; }
+        expression(g, &exprs[i], base + i)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            grown(before, begin, g@);
+            grown(start, before, g@);
+            next_value(start, before, begin, g@, exprs@, i as int, base as int);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(exprs@.take(i as int) =~= exprs@); }
+    match exprs.len().checked_add(1) {
+        Some(b) => Ok(b),
+        None => failure("bytecode operand overflow"),
+    }
+}
+
+// The callee in base and the arguments above it. Gives the B of the CALL.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= base <= 255,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int),
+))]
+pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> Result<usize> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost mut callee = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    let (args, offset) = match expr {
+        Expr::Call(func, args, _) => {
+            expression(g, func, base)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                callee = g@;
+                let es = seq![**func];
+                no_values(start, start, es, base as int);
+                next_value(start, start, start, callee, es, 0, base as int);
+                assert(es.take(1) =~= es);
+            }
+            (args, 1)
+        }
+        Expr::Method(obj, key, args, _) => {
+            let mut next = base;
+            let receiver = operand(g, obj, &mut next)?;
+            g.register(base + 1)?;
+            let name: &str = key;
+            let k = g.name_constant(name);
+            if can_emit_self(k, name.len()) {
+                g.emit(Op::SelfOp, base, receiver, k)?;
+            } else {
+                // Keep the receiver intact if evaluating it used the call base.
+                g.register(base + 2)?;
+                g.load_index(base + 2, k)?;
+                g.emit(Op::Move, base + 1, receiver, 0)?;
+                g.emit(Op::Gettable, base, receiver, base + 2)?;
+            }
+            (args, 2)
+        }
+        _ => return failure("function call expected"),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready = g@; }
+    let n = list(g, args, base + offset)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        grown(start, ready, g@);
+        if expr is Call {
+            let es = seq![*expr->Call_0];
+            if tail_open(args@) {
+                let m = choose|m: Gen| #[trigger] prefixed(ready, m, g@, args@.drop_last(), base + 1);
+                appended(start, ready, m, es, args@.drop_last(), base as int);
+                grown(ready, m, g@);
+                assert(prefixed(start, m, g@, es + args@.drop_last(), base as int));
+            } else {
+                appended(start, ready, g@, es, args@, base as int);
+            }
+        }
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    match n.checked_add(offset - 1) {
+        Some(b) => Ok(b),
+        None => failure("bytecode operand overflow"),
+    }
+}
+
+// The call word carries the line of the call, not of the last argument.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> appended_word(old(g)@, final(g)@, if tail { 69 } else { 68 },
+        base as int, argc as int, count as int, tail),
+))]
+pub(crate) fn emit_call(
+    g: &mut Generator<'_>,
+    expr: &Expr,
+    base: usize,
+    argc: usize,
+    count: usize,
+    tail: bool,
+) -> Result<()> {
+    let line = match expr {
+        Expr::Call(_, _, line) | Expr::Method(_, _, _, line) => *line,
+        _ => return failure("function call expected"),
+    };
+    let previous = g.current_line();
+    g.move_to_line(line);
+    g.emit_k(
+        if tail { Op::Tailcall } else { Op::Call },
+        base,
+        argc,
+        count,
+        tail,
+    )?;
+    g.leave_line(previous);
+    Ok(())
+}
+
+// count is the C of the CALL: the number of results plus one, or 0 for all.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= base <= 255,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
+))]
+pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let b = call_operands(g, expr, base)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready = g@; }
+    emit_call(g, expr, base, b, count, false)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(operands(start, ready, *expr, base as int, b as int));
+        grown(start, ready, g@);
+    }
+    Ok(())
+}
+
+// The parts in consecutive registers, then one CONCAT over them.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest <= 255,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && exists|m: Gen| grows(old(g)@, m) && #[trigger] computed(old(g)@, m, parts@, dest as int)
+            && appended_word(m, final(g)@, 53, dest as int, parts@.len() as int, 0, false),
+))]
+pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Result<()> {
+    if parts.len() < 2 {
+        return failure("invalid concatenation");
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); no_values(start, g@, parts@, dest as int); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= parts.len(), start == old(g)@, sane(start), start.top <= dest <= 255,
+            i > 0 ==> dest + i <= 255, grows(start, g@),
+            computed(start, g@, parts@.take(i as int), dest as int),
+        decreases parts.len() - i,
+    ))]
+    while i < parts.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = g@; }
+        expression(g, &parts[i], dest + i)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            grown(start, before, g@);
+            same(before);
+            next_value(start, before, before, g@, parts@, i as int, dest as int);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost listed = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(parts@.take(i as int) =~= parts@); }
+    g.emit(Op::Concat, dest, parts.len(), 0)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { grown(start, listed, g@); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> exists|adj: int| #[trigger] appended_word(old(g)@, final(g)@, 70, base as int, count as int, adj, true),
+))]
+fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let adjustment = g.return_adjustment();
+    g.emit_k(Op::Return, base, count, adjustment, true)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(appended_word(start, g@, 70, base as int, count as int, adjustment as int, true)); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= 255,
+    ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope),
+))]
+pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    if exprs.len() == 1 {
+        if let Expr::Var(name) = unparen(&exprs[0]) {
+            if let Some(reg) = g.local(name) {
+                return_values(g, reg, 2)?;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let adj = choose|adj: int| #[trigger] appended_word(start, g@, 70, reg as int, 2, adj, true);
+                    assert(bare(exprs@[0]) == Expr::Var(*name));
+                    assert(appended_word(start, g@, 70, reg as int, 2, adj, true));
+                }
+                return Ok(());
+            }
+        }
+    }
+    let base = g.top;
+    let closing = g.inside_closing_scope;
+    g.register(base)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost framed = g@; }
+    // Only a bare, single call can transfer its frame. An iterator
+    // may still have a pending close operation, even in nested blocks.
+    if !closing && exprs.len() == 1 && matches!(exprs[0], Expr::Call(..) | Expr::Method(..)) {
+        let argc = call_operands(g, &exprs[0], base)?;
+        let adjustment = g.return_adjustment();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost ready = g@; }
+        emit_call(g, &exprs[0], base, argc, adjustment, true)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost called = g@; }
+        return_values(g, base, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reframed(start, framed, ready, exprs@[0], exprs@, base as int, argc as int);
+            assert(calls_with(start, called, exprs@[0], base as int, 69, adjustment as int, true));
+            let adj = choose|adj: int| #[trigger] appended_word(called, g@, 70, base as int, 0, adj, true);
+            assert(calls_with(start, called, exprs@[0], start.top, 69, adjustment as int, true));
+            assert(appended_word(called, g@, 70, start.top, 0, adj, true));
+            assert(returned(start, g@, exprs@, closing));
+        }
+        Ok(())
+    } else {
+        let b = list(g, exprs, base)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost ready = g@; }
+        return_values(g, base, b)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reframed(start, framed, ready, exprs@[0], exprs@, base as int, b as int);
+            let adj = choose|adj: int| #[trigger] appended_word(ready, g@, 70, base as int, b as int, adj, true);
+            assert(valued_list(start, ready, exprs@, start.top, b as int) && grows(start, ready)
+                && appended_word(ready, g@, 70, start.top, b as int, adj, true));
+            assert(returned(start, g@, exprs@, closing));
+        }
+        Ok(())
+    }
 }
 
 // Match lparser.c's check_conflict. Stores happen in reverse order, so

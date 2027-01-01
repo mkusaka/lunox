@@ -4,6 +4,7 @@ use super::*;
 use crate::loop_words::loop_words;
 use crate::{advance_regs, countdown, prepare_regs, prepared};
 use super::byte;
+use crate::constants::can_emit_self;
 use crate::places::{adjusted_arity, key, overwritten, rewrite_conflict, rewritten, table};
 
 verus! {
@@ -1167,6 +1168,228 @@ proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Se
         assert(ended(b, x, code, c, d, act(x, s).unwrap()));
     }
 }
+// Calls, concatenation and returns. The callee is not lowered here: these
+// theorems stop before the CALL, CONCAT or RETURN word with the window it
+// reads. What the callee does with the window is any effect at all.
+
+// A call or `...` last in a list leaves all its values.
+pub(crate) closed spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
+
+pub(crate) closed spec fn tail_open(es: Seq<Expr>) -> bool { es.len() > 0 && opens(es.last()) }
+
+// The words from a to m compute es into the registers from base, and the
+// words from m to b follow them.
+pub(crate) closed spec fn prefixed(a: Gen, m: Gen, b: Gen, es: Seq<Expr>, base: int) -> bool {
+    grows(a, m) && grows(m, b) && computed(a, m, es, base)
+}
+
+// A value list from base, given the count list returns.
+pub(crate) closed spec fn valued_list(a: Gen, b: Gen, es: Seq<Expr>, base: int, n: int) -> bool {
+    if tail_open(es) {
+        n == 0 && exists|m: Gen| #[trigger] prefixed(a, m, b, es.drop_last(), base)
+    } else {
+        n == es.len() + 1 && computed(a, b, es, base) && (es.len() > 0 ==> base + es.len() <= 255)
+    }
+}
+
+// The window of a call: the callee, then the arguments left to right, given
+// the B that call_operands returns.
+pub(crate) closed spec fn operands(a: Gen, b: Gen, expr: Expr, base: int, argc: int) -> bool {
+    match expr {
+        Expr::Call(func, args, _) => if tail_open(args@) {
+            argc == 0 && exists|m: Gen| #[trigger] prefixed(a, m, b, seq![*func] + args@.drop_last(), base)
+        } else {
+            argc == args@.len() + 1 && computed(a, b, seq![*func] + args@, base)
+        },
+        // Only the arguments after the method and the receiver are stated.
+        Expr::Method(_, _, args, _) => if tail_open(args@) {
+            argc == 0
+        } else {
+            argc == args@.len() + 2
+                && exists|k: Gen| grows(a, k) && #[trigger] computed(k, b, args@, base + 2)
+        },
+        _ => false,
+    }
+}
+
+// One more word with these fields.
+pub(crate) closed spec fn appended_word(a: Gen, b: Gen, op: u32, x: int, y: int, z: int, k: bool) -> bool {
+    emitted(a, b, op, x, y, z, k)
+}
+
+// A CALL or TAILCALL whose window the words before it have filled.
+pub(crate) closed spec fn calls_with(a: Gen, b: Gen, expr: Expr, base: int, op: u32, count: int, k: bool) -> bool {
+    exists|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
+        && appended_word(m, b, op, base, argc, count, k)
+}
+
+// The words of `return es`. The C of the RETURN depends on the flags of the
+// prototype and is not stated.
+pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool) -> bool {
+    if es.len() == 1 && bare(es[0]) is Var && slot(bare(es[0])->Var_0@, a.scope).is_some() {
+        // One bare local is returned from its own register.
+        exists|adj: int| #[trigger] appended_word(a, b, 70, slot(bare(es[0])->Var_0@, a.scope).unwrap() as int, 2, adj, true)
+    } else if !closing && es.len() == 1 && (es[0] is Call || es[0] is Method) {
+        // A single call outside closing scopes is a tail call.
+        exists|m: Gen, c1: int, c2: int| #[trigger] calls_with(a, m, es[0], a.top, 69, c1, true)
+            && #[trigger] appended_word(m, b, 70, a.top, 0, c2, true)
+    } else {
+        exists|m: Gen, n: int, adj: int| #[trigger] valued_list(a, m, es, a.top, n) && grows(a, m)
+            && #[trigger] appended_word(m, b, 70, a.top, n, adj, true)
+    }
+}
+
+// A CALL with fixed arguments, run. The callee is the premise calls::valid on
+// the machine state at the word: a Lua function of the fixed-call model
+// whose body terminates. Its results are then placed as calls::writes says,
+// and the log is unchanged.
+proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx, code: Seq<u32>, c: Snapshot)
+    requires
+        calls_with(a, b, expr, base, 68, count, false), expr is Call, !tail_open(expr->Call_1@),
+        starts(a.code.len() as int, b, x, code, c),
+        evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).is_some(),
+    ensures
+        exists|d: Snapshot| {
+            &&& #[trigger] holds(x, code, c, d,
+                    evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().0,
+                    base, b.code.len() - 1)
+            &&& super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
+                    (super::super::calls::writes(&x.l, d.0, code[d.3]), d.1, d.2, b.code.len() as int))
+        },
+{
+    let es = seq![*expr->Call_0] + expr->Call_1@;
+    let (m, argc) = choose|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
+        && appended_word(m, b, 68, base, argc, count, false);
+    assert(computed(a, m, es, base));
+    earlier(a.code.len() as int, m, b, x, code, c);
+    let vs = evals(es, a.scope, x, store(m, x, c)).unwrap().0;
+    let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int);
+    assert(code[d.3] == b.code[d.3]);
+    if super::super::calls::valid(&x.l, d.0, code[d.3]) {
+        let w = code[d.3];
+        assert(tag(w) == 68);
+        assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+        once(x.l, code, d);
+        join(x.l, code, c, d, (super::super::calls::writes(&x.l, d.0, w), d.1, d.2, d.3 + 1));
+    }
+}
+
+proof fn rebased(a: Gen, e: Gen, m: Gen, es: Seq<Expr>, base: int)
+    requires computed(e, m, es, base), e.code == a.code, e.scope == a.scope,
+    ensures computed(a, m, es, base),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, m, x, code, c)
+        && evals(es, a.scope, x, store(m, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] holds(x, code, c, d, evals(es, a.scope, x, store(m, x, c)).unwrap().0, base, m.code.len() as int) by {
+        assert(starts(e.code.len() as int, m, x, code, c));
+    }
+}
+
+// Widening the frame before the window does not change what was lowered.
+proof fn reframed(a: Gen, e: Gen, m: Gen, expr: Expr, es: Seq<Expr>, base: int, n: int)
+    requires extended(a, e), a.top == e.top, e.scope == a.scope,
+    ensures
+        valued_list(e, m, es, base, n) && grows(e, m) ==> valued_list(a, m, es, base, n) && grows(a, m),
+        operands(e, m, expr, base, n) && grows(e, m) ==> operands(a, m, expr, base, n) && grows(a, m),
+{
+    if grows(e, m) {
+        grown(a, e, m);
+        if valued_list(e, m, es, base, n) {
+            if tail_open(es) {
+                let k = choose|k: Gen| #[trigger] prefixed(e, k, m, es.drop_last(), base);
+                rebased(a, e, k, es.drop_last(), base);
+                grown(a, e, k);
+                assert(prefixed(a, k, m, es.drop_last(), base));
+            } else {
+                rebased(a, e, m, es, base);
+            }
+        }
+        if operands(e, m, expr, base, n) {
+            match expr {
+                Expr::Call(func, args, _) => if tail_open(args@) {
+                    let k = choose|k: Gen| #[trigger] prefixed(e, k, m, seq![*func] + args@.drop_last(), base);
+                    rebased(a, e, k, seq![*func] + args@.drop_last(), base);
+                    grown(a, e, k);
+                    assert(prefixed(a, k, m, seq![*func] + args@.drop_last(), base));
+                } else {
+                    rebased(a, e, m, seq![*func] + args@, base);
+                },
+                Expr::Method(_, _, args, _) => if !tail_open(args@) {
+                    let k = choose|k: Gen| grows(e, k) && #[trigger] computed(k, m, args@, base + 2);
+                    grown(a, e, k);
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+proof fn evals_split(es1: Seq<Expr>, es2: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+    requires evals(es1 + es2, g, x, s).is_some(),
+    ensures
+        evals(es1, g, x, s).is_some(), evals(es2, g, x, s).is_some(),
+        evals(es1 + es2, g, x, s).unwrap().0 == evals(es1, g, x, s).unwrap().0 + evals(es2, g, x, s).unwrap().0,
+    decreases es2.len(),
+{
+    evals_pure(es1 + es2, g, x, s);
+    if es2.len() == 0 {
+        assert(es1 + es2 =~= es1);
+        assert(evals(es2, g, x, s) == Some((Seq::<Value>::empty(), s)));
+        assert(evals(es1, g, x, s).unwrap().0 + Seq::<Value>::empty() =~= evals(es1, g, x, s).unwrap().0);
+    } else {
+        let all = es1 + es2;
+        assert(all.drop_last() =~= es1 + es2.drop_last());
+        assert(all.last() == es2.last());
+        assert(evals(all.drop_last(), g, x, s).is_some());
+        evals_split(es1, es2.drop_last(), g, x, s);
+        evals_pure(es1 + es2.drop_last(), g, x, s);
+        evals_pure(es2.drop_last(), g, x, s);
+        let v1 = evals(es1, g, x, s).unwrap().0;
+        let v2 = evals(es2.drop_last(), g, x, s).unwrap().0;
+        let v = eval(es2.last(), g, x, s).unwrap().0;
+        assert((v1 + v2).push(v) =~= v1 + v2.push(v));
+    }
+}
+
+// Two lists lowered one after the other are their concatenation.
+proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: int)
+    requires
+        grows(a, m), grows(m, b), a.top <= base, 0 <= base,
+        computed(a, m, es1, base), computed(m, b, es2, base + es1.len()),
+    ensures computed(a, b, es1 + es2, base), grows(a, b),
+{
+    grown(a, m, b);
+    let start = a.code.len() as int;
+    let list = es1 + es2;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && evals(list, a.scope, x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] holds(x, code, c, d, evals(list, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int) by {
+        let s = store(b, x, c);
+        evals_split(es1, es2, a.scope, x, s);
+        evals_pure(es1, a.scope, x, s);
+        evals_pure(es2, a.scope, x, s);
+        earlier(start, m, b, x, code, c);
+        let v1 = evals(es1, a.scope, x, s).unwrap().0;
+        let v2 = evals(es2, a.scope, x, s).unwrap().0;
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, v1, base, m.code.len() as int);
+        onward(start, m, b, x, code, c, d, base);
+        assert(holds(x, code, d, choose |e: Snapshot| #[trigger] holds(x, code, d, e, v2, base + es1.len(), b.code.len() as int),
+            v2, base + es1.len(), b.code.len() as int));
+        let e = choose |e: Snapshot| #[trigger] holds(x, code, d, e, v2, base + es1.len(), b.code.len() as int);
+        moved_twice(x, code, c, d, e, m.code.len() as int, b.code.len() as int, base, base + es1.len());
+        let all = v1 + v2;
+        assert forall |i: int| 0 <= i < all.len() implies e.0[base + i] == #[trigger] all[i] by {
+            if i < v1.len() {
+                assert(d.0[base + i] == v1[i]);
+                assert(e.0[base + i] == d.0[base + i]);
+            } else {
+                assert(e.0[base + es1.len() + (i - v1.len())] == v2[i - v1.len()]);
+            }
+        }
+        assert(holds(x, code, c, e, all, base, b.code.len() as int));
+    }
+}
+
 // Blocks, Do and If.
 
 // The scope after a statement and the store it leaves, when it runs to its
@@ -2070,6 +2293,9 @@ impl Generator<'_> {
                 &&& old(self).locals@[i].1 < top ==> final(self).locals@[i] == old(self).locals@[i]
             },
     {}
+
+    // The flags of the prototype decide the C of a return.
+    pub(crate) fn return_adjustment(&self) -> usize { 0 }
 
     // The label stack and line records do not change the trace.
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> (out: Result<bool>)
