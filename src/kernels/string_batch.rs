@@ -84,3 +84,13 @@ pub(crate) fn repeat_overflow(len: usize, separator: usize, count: i64) -> Optio
     }
     (full == limit && separator == 0).then_some(true)
 }
+
+// lstrlib checks the fixed field and its alignment against MAX_SIZE
+// before writing any bytes or reading the field's argument.
+#[cfg_attr(verus_keep_ghost, verus_spec(fits =>
+    ensures fits <==> total + padding + size <= result_limit(),
+))]
+pub(crate) fn pack_field_fits(total: usize, padding: usize, size: usize) -> bool {
+    let limit = (usize::MAX as u128).min(i64::MAX as u128) as usize;
+    total <= limit && padding <= limit - total && size <= limit - total - padding
+}

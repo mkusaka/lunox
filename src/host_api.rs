@@ -1652,8 +1652,13 @@ impl Lua {
                         .saved_debug(id)
                         .is_none_or(|d| d.stack.is_empty())
                 };
+            // The C API may re-enter Lua from a native callback.  The
+            // visible debug rows then make `base_row` false, but the
+            // callback still owns an independent inactive suffix.
             #[cfg(target_os = "linux")]
-            if base_row {
+            let api_frame = self.debug_state.stack.len();
+            #[cfg(target_os = "linux")]
+            if base_row || api_frame > 0 {
                 let windows = &mut self.peer.as_mut().unwrap().windows;
                 match op.as_str() {
                     "resize" if close.is_empty() => {
@@ -1661,10 +1666,10 @@ impl Lua {
                         if let Ok(size) = count(size) {
                             match stack.values.get(size..) {
                                 Some(popped) if !popped.is_empty() => {
-                                    windows.save_api(id, size, popped);
+                                    windows.save_api(id, api_frame, size, popped);
                                 }
                                 Some(_) => {}
-                                None => windows.discard_api(id),
+                                None => windows.discard_api(id, api_frame),
                             }
                         }
                     }
@@ -1676,16 +1681,19 @@ impl Lua {
                             && let Some(Function(owner)) = stack.values.get(base - 1)
                             && self.byte_functions.contains_key(owner)
                         {
-                            windows.enter_api(id, *owner, base);
+                            windows.enter_api(id, api_frame, *owner, base);
                         } else {
-                            windows.discard_api(id);
+                            windows.discard_api(id, api_frame);
                         }
                     }
-                    "open" if a == 0 => {}
+                    "push" if matches!(a, 0 | 1 | 2 | 3 | 5) => {
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
+                    "open" => {}
                     "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
                     | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
                     | "truth" | "toint" | "tonum" | "checkstack" | "stackbytes" | "framebytes" => {}
-                    _ => windows.discard_api(id),
+                    _ => windows.discard_api(id, api_frame),
                 }
             }
 
@@ -1813,14 +1821,18 @@ impl Lua {
                 }
                 "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
                 #[cfg(target_os = "linux")]
-                "open" if a == 0 && base_row => self
-                    .on_host_thread(id, |vm| vm.host_open_empty(stack.values.len()))
+                "open" if base_row || api_frame > 0 => self
+                    .on_host_thread(id, |vm| vm.host_open_base(a, stack.values.len(), api_frame))
                     .map(|()| (0, vec![])),
                 _ => self.on_host_thread(id, |vm| vm.host_step(stack, &op, a, b, data, close)),
             };
             #[cfg(target_os = "linux")]
-            if base_row && (direct || op == "resume") {
-                self.peer.as_mut().unwrap().windows.discard_api(id);
+            if (base_row || api_frame > 0) && (direct || op == "resume") {
+                self.peer
+                    .as_mut()
+                    .unwrap()
+                    .windows
+                    .discard_api(id, api_frame);
             }
             if let Some(indices) = exposed
                 && let Some(frame) = self.threads.direct_frame(id)

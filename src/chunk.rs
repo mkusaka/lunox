@@ -93,9 +93,16 @@ const HEADER: &[u8; 40] = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n\
     \x08\x88\xa9\xff\xff\xff\xff\xff\xff\
     \x08\x00\x00\x00\x00\x00\x28\x77\xc0";
 
-// Each field is read completely before Lua checks its contents. These
-// are also the callback boundaries used when writing the header.
-const HEADER_FIELDS: [(usize, &str); 12] = [
+// Each field is read completely before Lua checks its contents. Keep
+// these read/write boundaries separate from the relocatable diagnostics.
+macro_rules! header_fields {
+    ($(($end:literal, $reason:literal)),+ $(,)?) => {
+        const HEADER_ENDS: &[u8] = &[$($end),+];
+        const HEADER_ERRORS: [&str; HEADER_ENDS.len()] = [$($reason),+];
+    };
+}
+
+header_fields![
     (4, "not a binary chunk"),
     (5, "version mismatch"),
     (6, "format mismatch"),
@@ -119,12 +126,13 @@ fn header_error(data: &[u8], exact: bool) -> &'static str {
         };
     }
     let mut start = 0;
-    for (end, reason) in HEADER_FIELDS {
+    for (i, &end) in HEADER_ENDS.iter().enumerate() {
+        let end = usize::from(end);
         if data.len() < end {
             break;
         }
         if data[start..end] != HEADER[start..end] {
-            return reason;
+            return HEADER_ERRORS[i];
         }
         start = end;
     }
@@ -943,7 +951,9 @@ fn encode_writer<const FRAMED: bool>(
         remaining_bytes: MAX_BYTES,
     };
     if FRAMED {
-        writer.ends.extend(HEADER_FIELDS.map(|(end, _)| end as u32));
+        writer
+            .ends
+            .extend(HEADER_ENDS.iter().copied().map(u32::from));
     }
     writer.byte(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
     writer.proto(proto, 0)?;
@@ -1297,7 +1307,8 @@ mod tests {
     #[test]
     fn bad_header_fields_require_their_last_byte() {
         let mut start = 1;
-        for (end, reason) in HEADER_FIELDS {
+        for (&end, reason) in HEADER_ENDS.iter().zip(HEADER_ERRORS) {
+            let end = usize::from(end);
             let mut bad = *HEADER;
             bad[start] ^= 1;
             for n in start..end {

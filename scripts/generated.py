@@ -38,7 +38,7 @@ def compare(cwd, tools, source, *args):
         # through string.dump so this check also works without luac.
         strip = "true" if flags else "false"
         dump = f'io.write(string.dump(assert(load(io.read("a"))),{strip}))'
-        reference = invoke(cwd, tools.lua, source, "-E", "-e", dump)
+        reference = invoke(cwd, tools.lua_setup, source, "-E", "-e", dump)
         if reference.returncode or not reference.stdout.startswith(b"\x1bLua\x55"):
             raise ValueError(f"{mode} reference compilation failed")
         actual = invoke(cwd, tools.lunox, reference.stdout, *args)
@@ -60,7 +60,9 @@ def main():
     parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
     parser.add_argument("--lunox", type=Path, default=ROOT / "target/release/lunox")
     parser.add_argument("--lunoxc", type=Path, default=ROOT / "target/release/lunoxc")
+    parser.add_argument("--lua-setup", type=Path, help="Lua for identity and chunk preparation")
     tools = parser.parse_args()
+    tools.lua_setup = tools.lua_setup or tools.lua
     for name, binary in vars(tools).items():
         if not binary.is_file():
             parser.error(f"missing {name} executable")
@@ -69,7 +71,7 @@ def main():
         parser.error("expected two distinct interpreters")
     failed = 0
     with tempfile.TemporaryDirectory() as cwd:
-        version = invoke(cwd, tools.lua, b"print(_VERSION)")
+        version = invoke(cwd, tools.lua_setup, b"print(_VERSION)")
         if version.returncode or version.stdout != b"Lua 5.5\n":
             parser.error("reference does not report Lua 5.5")
         for name, source in CASES.items():

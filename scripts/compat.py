@@ -265,9 +265,9 @@ for probe in ("gc-closure-delta", "gc-shared-captures", "gc-string-delta", "gc-t
 
 
 def lunox_args(name):
-    # File diagnostics and dofile hooks need the
-    # file API in memory, without access to the host filesystem.
-    return ("--temp-files",) if name in {"script-debug-options", "script-table-sites", "script-deep-dofile-hook"} else ()
+    # File probes use the in-memory file API, without host filesystem writes.
+    return ("--temp-files",) if name in {"script-base-coverage", "script-debug-options",
+                                        "script-table-sites", "script-deep-dofile-hook"} else ()
 
 
 def run(binary, source, *args):
@@ -285,13 +285,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
     parser.add_argument("--lunox", type=Path, default=ROOT / "target/release/lunox")
+    parser.add_argument("--lua-setup", type=Path, help="Lua for the identity check")
     options = parser.parse_args()
+    options.lua_setup = options.lua_setup or options.lua
     for name, binary in vars(options).items():
         if not binary.is_file():
             parser.error(f"missing {name} executable")
     if options.lua.samefile(options.lunox):
         parser.error("expected two distinct executables")
-    identity = run(options.lua, "print(_VERSION)")
+    identity = run(options.lua_setup, "print(_VERSION)")
     if identity.returncode != 0 or identity.stdout != b"Lua 5.5\n":
         parser.error("reference does not report Lua 5.5")
     failed = 0

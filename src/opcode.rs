@@ -10,6 +10,31 @@ macro_rules! opcodes {
         const OPCODES: &[Opcode] = &[$(Opcode::$op),+];
         pub const NAMES: &[&str] = &[$($name),+];
 
+        // NAMES is a table of pointers, which a start would have to relocate.
+        // Lookups inside the crate slice one string instead.
+        const TEXT: &str = concat!($($name),+);
+        const ENDS: [u16; OPCODES.len()] = {
+            assert!(TEXT.len() <= u16::MAX as usize);
+            let lengths = [$($name.len()),+];
+            let mut ends = [0; OPCODES.len()];
+            let (mut i, mut end) = (0, 0);
+            while i < lengths.len() {
+                end += lengths[i];
+                ends[i] = end as u16;
+                i += 1;
+            }
+            ends
+        };
+
+        pub(crate) fn text(tag: usize) -> Option<&'static str> {
+            let end = *ENDS.get(tag)? as usize;
+            let start = match tag.checked_sub(1) {
+                Some(previous) => usize::from(ENDS[previous]),
+                None => 0,
+            };
+            TEXT.get(start..end)
+        }
+
         // Public assembly accepts text. The compiler uses the typed
         // discriminant directly, with the same wire numbering.
         fn mnemonic(name: &str) -> Option<Opcode> {
@@ -121,10 +146,7 @@ impl Instruction {
     }
 
     pub fn name(self) -> Result<&'static str, String> {
-        NAMES
-            .get((self.0 & 127) as usize)
-            .copied()
-            .ok_or_else(|| "invalid opcode".into())
+        text((self.0 & 127) as usize).ok_or_else(|| "invalid opcode".into())
     }
 
     pub const fn a(self) -> usize {

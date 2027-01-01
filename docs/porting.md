@@ -185,6 +185,13 @@ When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name
 only, where Lua keeps the path as given.
+In the standalone `--temp-files` workspace, `print(pcall(dofile,
+"absent.lua"))` prints `false` and `no such file` for a missing file.
+The C-locale reference prints `false` and
+`cannot open absent.lua: No such file or directory`. `file_chunk` passes
+through the workspace reader's diagnostic in the standalone build; the
+C-peer path constructs Lua's file diagnostic. This is separate from errors
+reported after opening a file.
 
 ## Reproduction and triage
 
@@ -281,6 +288,14 @@ The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after
 lexical conversion and after calling `tonumber`. Change `--seed`,
 `--count` and `--hex-count` to extend the run.
+
+`python3 scripts/edge_cases.py` batches seeded library, scope and VM edge
+cases in the C locale and UTC. Use `--count 1024 --batch 32` for 1,024
+cases per family and `--binary` to run identical reference instructions in
+both VMs (always used for hook traces). The probes compare actual local
+names and transfer offsets, not raw object addresses, unspecified sort
+traces, collector phase or libc's unspecified `tm` fields after a failed
+`mktime`.
 
 The opcode check compiles a large constant table, arithmetic with
 metamethod fallback and a named variadic function with both compilers.

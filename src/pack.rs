@@ -1,5 +1,6 @@
 //! Lua binary data formats. Alignment is relative to the start of the data.
 use super::{as_float, integer, opt_int, relative};
+use crate::kernels::string_batch::pack_field_fits;
 use crate::vm::Value::{self, Bytes, Float, Int};
 use std::ffi::c_long;
 
@@ -234,6 +235,9 @@ pub(crate) fn pack_with(
 ) -> Result<()> {
     let mut fields = Format::new(format);
     while let Some(f) = fields.next(out.len())? {
+        if !pack_field_fits(out.len(), f.pad, f.len) {
+            return Err("result too long".into());
+        }
         grow(out, f.pad)?;
         if f.len > MAX_OUTPUT - out.len() {
             return Err("packed string too long".into());
@@ -286,14 +290,23 @@ pub(crate) fn packsize(format: &[u8]) -> Result<Value> {
         if matches!(f.kind, b's' | b'z') {
             return Err("variable-length format".into());
         }
-        pos = pos
-            .checked_add(f.pad)
-            .and_then(|n| n.checked_add(f.len))
-            .ok_or("format result too large")?;
+        if !pack_field_fits(pos, f.pad, f.len) {
+            return Err("format result too large".into());
+        }
+        pos += f.pad + f.len;
     }
-    Ok(Int(
-        i64::try_from(pos).map_err(|_| "format result too large")?
-    ))
+    Ok(Int(pos as i64))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn fixed_fields_fit_lua_size() {
+    let (total, padding, size): (usize, usize, usize) = kani::any();
+    let result = total as u128 + padding as u128 + size as u128;
+    assert_eq!(
+        pack_field_fits(total, padding, size),
+        result <= usize::MAX as u128 && result <= i64::MAX as u128,
+    );
 }
 
 pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {

@@ -12,6 +12,13 @@ static lua_State *hook_thread;
 static unsigned finalized;
 static int hooked;
 static int edit_root;
+static unsigned scalar_finalized;
+
+static int scalar_finalize(lua_State *L) {
+    (void)L;
+    ++scalar_finalized;
+    return 0;
+}
 
 static int finalize(lua_State *L) {
     unsigned *value = lua_touserdata(L, 1);
@@ -183,8 +190,118 @@ static void run_empty_selection(int existing, int binary) {
     lua_close(L);
 }
 
+static void hook_cached_selection(lua_State *L, lua_Debug *ar) {
+    assert(ar->event == LUA_HOOKCALL && !hooked++);
+    assert(lua_gettop(L) == 5);
+    assert(lua_istable(L, 1));
+    assert(lua_istable(L, 2));
+    assert(lua_rawequal(L, 2, 3));
+    assert(lua_type(L, 4) == LUA_TUSERDATA);
+    assert(lua_tointeger(L, 5) == 105);
+    lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+    assert(lua_rawequal(L, 1, -1));
+    lua_pop(L, 1);
+    lua_getglobal(L, "utf8");
+    assert(lua_rawequal(L, 2, -1));
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(finalized == 1);
+    printf(" collect=%u", finalized);
+}
+
+static void run_cached_selection(int binary) {
+    lua_State *L = luaL_newstate();
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    luaL_openlibs(L);
+    assert(luaL_newmetatable(L, "hook-window-root"));
+    lua_pushcfunction(L, finalize);
+    lua_setfield(L, -2, "__gc");
+    lua_pop(L, 1);
+
+    assert(luaL_loadstring(L, "return function() local a,b,c,d,e = 1,2,3,4,5 end") == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=cached-open", "b") == LUA_OK);
+    }
+    lua_call(L, 0, 1);
+    lua_pushinteger(L, 101);
+    lua_pushinteger(L, 102);
+    for (unsigned id = 1; id <= 2; ++id) {
+        unsigned *value = lua_newuserdatauv(L, sizeof(*value), 0);
+        *value = id;
+        luaL_setmetatable(L, "hook-window-root");
+    }
+    lua_pushinteger(L, 105);
+    lua_settop(L, 1);
+    luaL_openlibs(L);
+    assert(lua_gettop(L) == 1);
+
+    finalized = 0;
+    hooked = 0;
+    printf("cached openlibs binary=%d", binary);
+    lua_sethook(L, hook_cached_selection, LUA_MASKCALL, 0);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    lua_sethook(L, NULL, 0, 0);
+    assert(hooked == 1 && lua_gettop(L) == 0);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(finalized == 3);
+    printf(" exit=%u\n", finalized);
+    lua_close(L);
+}
+
+static void hook_scalar(lua_State *L, lua_Debug *ar) {
+    if (ar->event != LUA_HOOKCALL) return;
+    lua_sethook(L, NULL, 0, 0);
+    printf(" scalar top=%d marker=%lld root=%d", lua_gettop(L),
+           (long long)lua_tointeger(L, 1), lua_type(L, 3));
+    lua_gc(L, LUA_GCCOLLECT);
+    printf(" during=%u", scalar_finalized);
+}
+
+static int scalar_nested(lua_State *L) {
+    assert(lua_gettop(L) == 1);
+    lua_pushinteger(L, 10);
+    lua_pushinteger(L, 20);
+    lua_newuserdatauv(L, 1, 0);
+    luaL_setmetatable(L, "scalar-root");
+    lua_settop(L, 1);
+    lua_pushinteger(L, 77);
+    lua_pop(L, 1);
+    lua_sethook(L, hook_scalar, LUA_MASKCALL, 0);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    return 0;
+}
+
+static void run_scalar(int nested) {
+    lua_State *L = luaL_newstate();
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    scalar_finalized = 0;
+    assert(luaL_newmetatable(L, "scalar-root"));
+    lua_pushcfunction(L, scalar_finalize);
+    lua_setfield(L, -2, "__gc");
+    lua_pop(L, 1);
+    assert(luaL_dostring(L, "return function() return 1,2,3 end") == LUA_OK);
+    if (nested) {
+        lua_pushcfunction(L, scalar_nested);
+        lua_insert(L, 1);
+        assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+    } else {
+        scalar_nested(L);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    printf(" scalar nested=%d after=%u\n", nested, scalar_finalized);
+    lua_close(L);
+}
+
 int main(void) {
     for (int binary = 0; binary <= 1; ++binary) {
+        run_scalar(0);
+        run_scalar(1);
+        run_cached_selection(binary);
         for (int existing = 0; existing <= 2; ++existing)
             run_empty_selection(existing, binary);
         for (int resume = 0; resume <= 1; ++resume) {

@@ -44,15 +44,18 @@ impl Window {
 #[derive(Default)]
 pub(super) struct Windows {
     registers: Vec<Weak<RefCell<Values>>>,
-    api: HashMap<usize, (usize, Values)>,
-    entries: HashMap<usize, (usize, usize)>,
+    // C API stacks can be re-entered from a callback. Keep each native
+    // frame's retired suffix separate so an inner resize cannot overwrite
+    // the outer call's inactive registers.
+    api: HashMap<(usize, usize), (usize, Values)>,
+    entries: HashMap<(usize, usize), (usize, usize)>,
 }
 
 impl Windows {
     // Record the retired values from operations with a known footprint,
     // preserving any previous values beyond their last written slot.
-    pub(super) fn save_api(&mut self, thread: usize, top: usize, popped: &[Value]) {
-        let (start, values) = self.api.entry(thread).or_default();
+    pub(super) fn save_api(&mut self, thread: usize, frame: usize, top: usize, popped: &[Value]) {
+        let (start, values) = self.api.entry((thread, frame)).or_default();
         let end = top + popped.len();
         if values.is_empty() || end < *start || end >= *start + values.len() {
             *values = popped.to_vec();
@@ -63,27 +66,48 @@ impl Windows {
         *start = top;
     }
 
-    pub(super) fn discard_api(&mut self, thread: usize) {
-        self.api.remove(&thread);
-        self.entries.remove(&thread);
+    pub(super) fn discard_api(&mut self, thread: usize, frame: usize) {
+        self.api.remove(&(thread, frame));
+        self.entries.remove(&(thread, frame));
     }
 
-    pub(super) fn enter_api(&mut self, thread: usize, owner: usize, base: usize) {
-        if self.api.contains_key(&thread) {
-            self.entries.insert(thread, (owner, base));
+    pub(super) fn overwrite_api(
+        &mut self,
+        thread: usize,
+        frame: usize,
+        start: usize,
+        count: usize,
+    ) {
+        let Some((saved_start, values)) = self.api.get_mut(&(thread, frame)) else {
+            return;
+        };
+        let from = start.saturating_sub(*saved_start).min(values.len());
+        let to = start
+            .saturating_add(count)
+            .saturating_sub(*saved_start)
+            .min(values.len());
+        if from < to {
+            values[from..to].fill(Value::Nil);
+        }
+    }
+
+    pub(super) fn enter_api(&mut self, thread: usize, frame: usize, owner: usize, base: usize) {
+        if self.api.contains_key(&(thread, frame)) {
+            self.entries.insert((thread, frame), (owner, base));
         }
     }
 
     pub(super) fn take_api(
         &mut self,
         thread: usize,
+        frame: usize,
         owner: usize,
         limit: usize,
     ) -> (usize, Values) {
-        let Some((expected, base)) = self.entries.remove(&thread) else {
+        let Some((expected, base)) = self.entries.remove(&(thread, frame)) else {
             return (0, vec![]);
         };
-        let Some((start, mut values)) = self.api.remove(&thread) else {
+        let Some((start, mut values)) = self.api.remove(&(thread, frame)) else {
             return (0, vec![]);
         };
         if expected != owner || start < base {
