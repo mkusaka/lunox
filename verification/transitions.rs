@@ -1864,6 +1864,7 @@ fn move_leave_with_list(stack: &mut Stack, depth: usize, floor: usize, Ghost(syn
         },
     ensures good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
         final(stack)@ == old(stack)@.drop_last(), out@.left == g.left.insert(g.live.last()), out@.made == g.made,
+        out@.live == g.live.drop_last(),
 {
     let ghost s = stack@;
     proof {
@@ -1898,7 +1899,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
             _ => false,
         },
     ensures out@.made == g.made, good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
-        final(stack)@ == old(stack)@.push(frame), out@.left == g.left,
+        final(stack)@ == old(stack)@.push(frame), out@.left == g.left, out@.live == g.live.push(g.entered),
 {
     proof {
         assert(registered(frame) =~= Seq::<nat>::empty());
@@ -2242,11 +2243,13 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
             },
             // The frame leaves, after every close variable left in it ran.
             Ok(Step::End(ByteExit::Return(_))) =>
-                final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+                final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last())
+                    && out@.live == g.live.drop_last(),
             Ok(Step::End(ByteExit::TailCall(..))) => final(stack)@.len() == old(stack)@.len()
-                && final(stack)@.last() is Lua
+                && final(stack)@.last() is Lua && !final(stack)@.last()->Lua_0.native_dispatch
                 && final(stack)@.drop_last() == old(stack)@.drop_last()
-                && out@.left == g.left.insert(g.live.last()),
+                && out@.live.drop_last() == g.live.drop_last()
+                && out@.left == g.left.insert(g.live.last()) && *final(depth) == *old(depth),
             Ok(Step::HookYield) => final(stack)@.len() == old(stack)@.len() && *final(depth) == floor,
             // A failed step or a call without a level is raised; raise
             // states where it stops.
@@ -2380,6 +2383,32 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
             }
         },
     }
+}
+
+// The fetched TAILCALL has already selected the exiting branch. Supply the
+// Lua callee's entire reply at its boundary; its execution is not modeled
+// by this proof. The replacement and its return must leave the same caller.
+#[verifier::spinoff_prover]
+fn replaced_tail_reply(stack: &mut Stack, depth: &mut usize, floor: usize,sync: &mut usize,
+    target: Value,args: Values,reply: Values,coroutine: bool,Ghost(g): Ghost<Log>) -> (out: (ReturnTo,Values,Ghost<Log>))
+    requires good(*old(depth) as int,floor as int,*old(sync) as int,old(stack)@,g,coroutine),
+        0 < old(stack)@.len() < usize::MAX-1, floor < usize::MAX,
+        old(stack)@.last() is Lua && !old(stack)@.last()->Lua_0.native_dispatch,
+        *old(depth) < usize::MAX,
+    ensures good(*final(depth) as int,floor as int,*final(sync) as int,final(stack)@,out.2@,coroutine),
+        final(stack)@ == old(stack)@.drop_last(), out.2@.live == g.live.drop_last(),
+        out.2@.left.contains(g.live.last()), out.1@ == reply@,
+        (out.0 is Done) == (old(stack)@.len() == 1),
+        old(stack)@.len() > 1 && old(stack)@[old(stack)@.len()-2] is Lua ==> out.0 is Accept,
+{
+    let ghost s = stack@;
+    let h = follow_step(stack,depth,floor,sync,None,0,Ok(Step::End(ByteExit::TailCall(target,args))),Ghost(g),coroutine);
+    assert(stack@.drop_last() =~= s.drop_last());
+    let returned = reply.clone();
+    assert(returned@ == reply@);
+    let k = follow_step(stack,depth,floor,sync,None,0,Ok(Step::End(ByteExit::Return(returned))),h,coroutine);
+    proof { if s.len() > 1 { assert(stack@.last() == s[s.len()-2]); } }
+    (return_to(kind(stack.last())),reply,k)
 }
 
 // Returning to a Lua caller repays its charge before the next register

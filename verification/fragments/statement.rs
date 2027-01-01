@@ -2122,6 +2122,103 @@ pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     }
 }
 
+// A reached TAILCALL selects its callee and arguments from A/B, then the
+// reply crosses the caller's boundary rather than falling through to RETURN.
+closed spec fn tail_reply(l: Layout,code: Seq<u32>,c: Snapshot,d: Snapshot,args: Seq<Value>,vs: Seq<Value>,h: Heap) -> bool {
+    &&& 0 <= d.3 < code.len() && tag(code[d.3]) == 69
+    &&& d.0.len() == c.0.len() && d.0.take(a_of(code[d.3])) == c.0.take(a_of(code[d.3]))
+    &&& exists |first: Snapshot,top: Option<int>,n: nat| #![trigger open_run(l,first,code,None,n), return_at(l,d,code,top)]
+        reaches(l,code,c,first) && open_run(l,first,code,None,n) == Some((d,top))
+        && call_limit(l,d,code,top) == Some(a_of(code[d.3])+args.len())
+        && d.0.subrange(a_of(code[d.3]),a_of(code[d.3])+args.len()) == args
+        && return_at(l,d,code,top) == Some((vs,h))
+}
+
+pub(crate) closed spec fn tail_returned(a: Gen,b: Gen,e: Expr) -> bool {
+    forall |x: Ctx,code: Seq<u32>,c: Snapshot|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && eval_all(e,a.scope,x,store(a,x,c)).is_some() ==>
+        ({ let s = store(a,x,c);
+            let (values,t) = eval_all(e,a.scope,x,s).unwrap();
+            let args = window(e,a.scope,x,s).unwrap().0;
+            exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,values,store_heap(t))
+                && a.code.len() <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+        })
+}
+
+pub(crate) closed spec fn tail_block_result(a: Gen,b: Gen,e: Expr) -> bool {
+    forall |x: Ctx,code: Seq<u32>,c: Snapshot,body: Block|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && body@.len() == 1
+        && body@[0] is Return && body@[0]->Return_0@ == seq![e]
+        && (#[trigger] block_run(body,a.scope,x,store(a,x,c))).is_some() ==> ({
+            let s = store(a,x,c);
+            let (o,t) = block_run(body,a.scope,x,s).unwrap();
+            &&& o is Returned
+            &&& exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,window(e,a.scope,x,s).unwrap().0,
+                o->Returned_0,store_heap(t)) && a.code.len() <= d.3 < b.code.len()
+        })
+}
+
+#[verifier::spinoff_prover]
+proof fn singleton_return(body: Block,g: Scope,x: Ctx,s: Store,es: Seq<Expr>) -> (out: (Seq<Value>,Store))
+    requires body@.len() == 1 && body@[0] is Return && body@[0]->Return_0@ == es, block_run(body,g,x,s).is_some(),
+    ensures argument_values(es,g,x,s) == Some(out),
+        block_run(body,g,x,s) == Some((Outcome::Returned(out.0,out.1.locals),out.1)),
+{
+    assert(body@.drop_last() =~= Seq::<Stmt>::empty() && body@.last() == body@[0]);
+    args_locals(es,g,x,s);
+    let (vs,t) = argument_values(es,g,x,s).unwrap();
+    assert(clip(t,s.locals.len() as int).locals =~= t.locals);
+    (vs,t)
+}
+
+proof fn bare_tail_inputs(e: Expr,g: Scope,x: Ctx,s: Store)
+    requires e is Call || e is Method,
+    ensures argument_values(seq![e],g,x,s) == eval_all(e,g,x,s),
+{
+    let es = seq![e];
+    assert(es.drop_last() =~= Seq::<Expr>::empty() && es.last() == e);
+}
+
+proof fn selected_tail(a: Gen,b: Gen,e: Expr,x: Ctx,code: Seq<u32>,c: Snapshot,vs: Seq<Value>,t: Store) -> (d: Snapshot)
+    requires tail_returned(a,b,e), starts(a.code.len() as int,b,x,code,c),
+        eval_all(e,a.scope,x,store(a,x,c)) == Some((vs,t)),
+    ensures a.code.len() <= d.3 < b.code.len() && a_of(code[d.3]) == a.top,
+        tail_reply(x.l,code,c,d,window(e,a.scope,x,store(a,x,c)).unwrap().0,vs,store_heap(t)),
+{
+    let args = window(e,a.scope,x,store(a,x,c)).unwrap().0;
+    choose |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
+        && a.code.len() <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+}
+
+#[verifier::spinoff_prover]
+proof fn tail_block(a: Gen,b: Gen,e: Expr)
+    requires grows(a,b), e is Call || e is Method, tail_returned(a,b,e),
+    ensures tail_block_result(a,b,e),
+{
+    hide(tail_returned);
+    hide(tail_reply);
+    hide(block_run);
+    hide(eval_all);
+    assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,body: Block|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && body@.len() == 1
+        && body@[0] is Return && body@[0]->Return_0@ == seq![e]
+        && (#[trigger] block_run(body,a.scope,x,store(a,x,c))).is_some() implies ({
+            let s = store(a,x,c);
+            let (o,t) = block_run(body,a.scope,x,s).unwrap();
+            &&& o is Returned
+            &&& exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,window(e,a.scope,x,s).unwrap().0,
+                o->Returned_0,store_heap(t)) && a.code.len() <= d.3 < b.code.len()
+        }) by {
+        let s = store(a,x,c);
+        let (vs,t) = singleton_return(body,a.scope,x,s,seq![e]);
+        bare_tail_inputs(e,a.scope,x,s);
+        let d = selected_tail(a,b,e,x,code,c,vs,t);
+        let (o,after) = block_run(body,a.scope,x,s).unwrap();
+        assert(o is Returned && o->Returned_0 == vs && after == t);
+        assert(tail_reply(x.l,code,c,d,window(e,a.scope,x,s).unwrap().0,o->Returned_0,store_heap(after)));
+    }
+}
+
 // The return site and its selected window, not a fallthrough PC.
 pub(crate) closed spec fn returned_values(a: Gen, b: Gen, es: Seq<Expr>,closing:bool) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) ==>
@@ -2187,14 +2284,8 @@ proof fn closing_executes(a: Gen,b: Gen,es: Seq<Expr>)
             finish_block_return(block_run(body,a.scope,x,store(a,x,c))).unwrap())
             && a.code.len() <= d.3 < b.code.len() by {
         let s = store(a,x,c);
-        assert(body@.drop_last() =~= Seq::<Stmt>::empty() && body@.last() == body@[0]);
-        let (vs,t) = argument_values(es,a.scope,x,s).unwrap();
+        let (vs,t) = singleton_return(body,a.scope,x,s,es);
         let run = Some((Outcome::Returned(vs,t.locals),t));
-        assert(block_run(body,a.scope,x,s) == run) by {
-            evals_locals(es,a.scope,x,s);
-            args_locals(es,a.scope,x,s);
-            assert(clip(t,a.top).locals =~= t.locals);
-        }
         let h = store_heap(t);
         let d = choose |d: Snapshot| #[trigger] return_trace(x.l,code,c,d,vs,h)
             && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
@@ -2211,6 +2302,7 @@ proof fn closing_executes(a: Gen,b: Gen,es: Seq<Expr>)
 proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     requires sane(a), returned(a, b, es, closing),
     ensures grows(a,b), returned_values(a,b,es,closing), closing ==> closing_returned(a,b,es),
+        !closing && es.len()==1 && (es[0] is Call || es[0] is Method) ==> tail_block_result(a,b,es[0]),
 {
     let start = a.code.len() as int;
     if es.len() == 1 && bare(es[0]) is Var && slot(bare(es[0])->Var_0@, a.scope).is_some() {
@@ -2253,6 +2345,28 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
         grown(a, m, end);
         grown(m, end, b);
         grown(a, end, b);
+        assert forall |x: Ctx,code: Seq<u32>,c: Snapshot|
+            #[trigger] starts(start,b,x,code,c) && eval_all(expr,a.scope,x,store(a,x,c)).is_some() implies
+            ({ let s = store(a,x,c);
+                let (vs,t) = eval_all(expr,a.scope,x,s).unwrap();
+                let args = window(expr,a.scope,x,s).unwrap().0;
+                exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
+                    && start <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+            }) by {
+            let s = store(a,x,c);
+            let (vs,t) = eval_all(expr,a.scope,x,s).unwrap();
+            let (args,u) = window(expr,a.scope,x,s).unwrap();
+            earlier(start,m,b,x,code,c);
+            let (first,d,top,n) = prepare_input(a,m,expr,a.top,argc,x,code,c);
+            assert(code[d.3] == b.code[d.3] && b.code[d.3] == end.code.last());
+            assert(d.0[a.top] == args[0]);
+            assert(d.0.take(a.top) =~= c.0.take(a.top));
+            assert(call_limit(x.l,d,code,top) == Some(a.top+args.len()));
+            assert(return_at(x.l,d,code,top) == Some((vs,store_heap(t))));
+            assert(tail_reply(x.l,code,c,d,args,vs,store_heap(t)));
+        }
+        assert(tail_returned(a,b,expr));
+        tail_block(a,b,expr);
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
             && argument_values(es, a.scope, x, store(b, x, c)).is_some() implies
             exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d,
@@ -2265,15 +2379,11 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(es.drop_last() =~= Seq::empty() && es.last() == expr);
             let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
             assert(eval_all(expr, a.scope, x, s) == Some((vs, t)));
-            let (args, u) = window(expr, a.scope, x, s).unwrap();
-            earlier(start, m, b, x, code, c);
-            let (first, d, top, n) = prepare_input(a, m, expr, a.top, argc, x, code, c);
-            assert(code[d.3] == b.code[d.3] && b.code[d.3] == end.code.last());
-            assert(d.0[a.top] == args[0]);
-            assert(d.0.skip(x.l.regs.len() as int) =~= u.outside);
-            assert(d.0.take(a.top) =~= c.0.take(a.top));
-            assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
-            assert(return_trace(x.l, code, c, d, vs, store_heap(t)));
+            let args = window(expr,a.scope,x,s).unwrap().0;
+            let d = choose |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
+                && start <= d.3 < b.code.len() && a_of(code[d.3]) == a.top;
+            args_locals(es,a.scope,x,s);
+            assert(return_trace(x.l,code,c,d,vs,store_heap(t)));
         }
     } else {
         let (m, argc, adj) = choose |m: Gen, n: int, adj: int|

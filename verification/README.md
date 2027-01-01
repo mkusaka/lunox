@@ -831,9 +831,13 @@ successor. [`retained_tail_return`](fragments/tail_delivery.rs) uses
 `deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
 its destination with the concrete stack kernel over `Cells`, and fetches
 the matching open RETURN at the retained PC. The returned sequence is
-the entire reply, even for an empty reply or a spill. The model assumes
-no intervening observer mutation and does not compose the exiting
-transfer with physical frame replacement.
+the entire reply, even for an empty reply or a spill. For the exiting
+branch, `tail_block` connects the selected callee, open or fixed argument
+window, and reply to ordinary `block_run`. `replaced_tail_reply` in
+[transitions.rs](transitions.rs) preserves the original activation below
+the replacement; `exiting_tail_return` sends the whole reply to that
+caller's saved destination, not the popped frame. Callee execution is
+supplied by the replies premise, and hooks do not edit the values.
 
 For a validated open CALL or native TAILCALL followed by a matching
 open RETURN, `spilled_return` connects the selected PC, logical top

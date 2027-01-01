@@ -1,7 +1,34 @@
-//! Delivery to the Lua caller retained by a native tail call.
+//! Delivery for exiting tail calls and native tails that retain the Lua frame.
 use super::*;
 
 verus! {
+
+// The heap transition identifies `caller` as the surviving Lua activation.
+// Its callee reply is supplied whole, before adaptation to the caller's
+// pending destination. The popped frame never receives that reply.
+#[verifier::spinoff_prover]
+fn exiting_tail_return(vm: &mut Lua,r: &mut Frame,caller: &mut Frame,ins: Instruction,reply: Values)
+    -> (out: (Result<Option<Step>>,Result<()>))
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000, old(r).no_closers,
+        ins.ra < old(r).regs@.len(),
+        old(r).regs@[ins.ra as int] is Function || old(r).regs@[ins.ra as int] is Native || old(vm).unit is Ok,
+        ins.rb == 0 ==> old(r).top is Some,
+        in_stack(*old(r),ins.ra+1,if ins.rb == 0 { old(r).top->0 as int } else { ins.ra+ins.rb }),
+        old(vm).keeps_caller ==> old(r).tail_return is Ok && !old(r).tail_return->Ok_0,
+        can_accept(*old(caller),reply@),
+    ensures ({
+        let base = ins.ra;
+        let callee = old(r).regs@[base as int];
+        let end = if ins.rb == 0 { old(r).top->0 as int } else { base + ins.rb };
+        &&& out.0 matches Ok(Some(Step::End(ByteExit::TailCall(f,args)))) && f == callee
+            && args@ == stack(*old(r)).subrange(base+1,end)
+        &&& delivered(*old(caller),*final(caller),reply@,out.1)
+    }),
+{
+    let exit = tail_window(vm,r,ins);
+    let result = deliver_lua_return(caller,reply);
+    (exit,result)
+}
 
 // The stack kernel realizes the destination consumed by deliver_lua_return.
 // `r` projects that stack; only the model's arbitrary result-store answer

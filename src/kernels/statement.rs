@@ -604,7 +604,9 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
     requires sane(old(g)@), old(g)@.top <= 255,
     ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope)
         && grows(old(g)@,final(g)@) && returned_values(old(g)@,final(g)@,exprs@,old(g).inside_closing_scope)
-        && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@)),
+        && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@))
+        && (!old(g).inside_closing_scope && exprs@.len()==1 && (exprs@[0] is Call || exprs@[0] is Method)
+            ==> tail_block_result(old(g)@,final(g)@,exprs@[0])),
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
     #[cfg(verus_keep_ghost)]
