@@ -1215,6 +1215,15 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   admission before a call, and the local error or parked destination.
   Wrong routing, swapped helper operands, right-first lookup and a wrong
   suffix event offset each fail Verus (217/1).
+- SETUPVAL reports the same resolution error without writing, or writes
+  the source value through the cell resolved for B. The Cells adapter
+  supplies that remapped cell, including captured/joined bindings; if
+  it aliases modeled register `k`, only `k` changes. A cell outside the
+  register window is a requested write, not a modeled heap update.
+  `example_setupval` uses B=1 with alias register 2 and checks success
+  and refusal. Dropping the `set_upvalue` status in `execute` fails the
+  targeted check (1 verified / 1 error); writing B instead of the
+  resolved alias fails the dispatch unit (335 verified / 1 error).
 - `read_post` uses `lookup_chain` for GETTABUP, GETTABLE, GETI, GETFIELD
   and SELF. It gives the first raw hit priority, resolves function-valued
   handlers with the current receiver and original key, and distinguishes
@@ -1284,7 +1293,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 7 LOADTRUE | `register_step` | — | — | — |
 | 8 LOADNIL | `register_step` | — | — | — |
 | 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
-| 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
+| 10 SETUPVAL | `register_step` | — | `step_post` + E | Cells remaps B to the writable cell or supplies the resolution error |
 | 11 GETTABUP | `register_step` | R | `read_post` (local) | Cells, upvalue read, constant key, raw probes, blame |
 | 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
 | 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |

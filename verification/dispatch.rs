@@ -21,8 +21,8 @@
 //! transfer_refines makes.
 //!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
-//! spill alone except where said: upvalue, set_upvalue (which may write the value to one
-//! register, the case of a cell shared with this frame),
+//! spill alone except where said: upvalue, set_upvalue (successful cell
+//! resolution updates exactly its alias if that cell is in this frame),
 //! new_table, new_closure, hidden_argument,
 //! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
@@ -817,9 +817,13 @@ struct Lua {
 }
 
 spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
-// r1 is r0 except that one register may now hold v.
-spec fn shared(r0: Frame, r1: Frame, v: Value) -> bool {
-    r1 == r0 || framed(r0, r1) && exists |k: int| 0 <= k < r0.regs@.len() && r1.regs@ == #[trigger] r0.regs@.update(k, v)
+// `alias` projects the remapped cell of the requested upvalue index.
+// On successful resolution, every view of that cell sees the write.
+spec fn upvalue_write(vm: Lua, r0: Frame, r1: Frame, v: Value) -> bool {
+    match vm.alias {
+        Some(k) if vm.unit is Ok && k < r0.regs.len() => written(r0, r1, k as int, v, true),
+        _ => r1 == r0,
+    }
 }
 spec fn blamed(b: Blame, e: Error, pc: usize) -> Error { Error { blame: b, cause: e.cause, pc } }
 
@@ -837,13 +841,14 @@ impl Lua {
     // the write can reach one register.
     fn set_upvalue(&mut self, r: &mut Frame, index: usize, value: Value) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::WriteUp(index, value)),
-            shared(*old(r), *final(r), value),
+            upvalue_write(*old(self), *old(r), *final(r), value),
     {
+        self.record(Ghost(Ev::WriteUp(index, value)));
+        self.unit?;
         if let Some(k) = self.alias {
             if k < r.regs.len() { r.regs.set(k, value); }
         }
-        self.record(Ghost(Ev::WriteUp(index, value)));
-        self.unit
+        Ok(())
     }
     fn lookup_op(&mut self, base: Value, key: Value) -> (out: Result<Operation>)
         ensures lookup_answer(index_answers(*old(self)), base, key, out),
@@ -2695,10 +2700,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             && (forall |i: int| 0 <= i < r0.regs.len() ==> #[trigger] r1.regs@[i]
                     == if a <= i <= a + b { Value::Nil } else { r0.regs@[i] }),
         Opcode::Getupval => logged(v0, v1, Ev::ReadUp(ins.rb)) && load(v0.up),
-        Opcode::Setupval => done && if a < r0.regs.len() {
-            logged(v0, v1, Ev::WriteUp(ins.rb, r0.regs@[a])) && shared(r0, r1, r0.regs@[a])
-        } else {
-            out is Err && r1 == r0
+        Opcode::Setupval => match got(r0.regs@, a) {
+            Ok(v) => logged(v0, v1, Ev::WriteUp(ins.rb, v)) && upvalue_write(v0, r0, r1, v)
+                && out == match v0.unit { Ok(()) => Ok::<Option<Step>, Error>(None), Err(e) => Err(e) },
+            Err(e) => silent && r1 == r0 && out == Err::<Option<Step>, Error>(e),
         },
         Opcode::Gettabup | Opcode::Gettable | Opcode::Geti | Opcode::Getfield | Opcode::SelfOp =>
             read_post(v0, v1, r0, r1, name, ins, out),

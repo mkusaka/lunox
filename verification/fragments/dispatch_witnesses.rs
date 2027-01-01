@@ -36,6 +36,24 @@ fn example_word(op: Opcode, a: u8, b: u8, c: u8) -> (w: Word)
         tag: Some(op) })
 }
 
+// A closure writes a captured cell reached through a joined binding.
+#[verifier::spinoff_prover]
+fn example_setupval(vm: &mut Lua, errors: bool) {
+    let word = example_word(Opcode::Setupval, 0, 1, 0);
+    let mut f = example_frame(vec![Value::Int(7), Value::Nil, Value::Int(42)], vec![word]);
+    let e = Error { blame: Blame::Upvalue(1), cause: 12, pc: 1 };
+    let ghost log = vm.log@;
+    vm.alias = Some(2);
+    vm.unit = if errors { Err(e) } else { Ok(()) };
+    let out = register_step(vm, &mut f);
+    assert(vm.log@ == log.push(Ev::WriteUp(1, Value::Int(7))));
+    if errors {
+        assert(out == Err(e) && f.regs@ =~= seq![Value::Int(7), Value::Nil, Value::Int(42)]);
+    } else {
+        assert(out == Ok(None) && f.regs@ =~= seq![Value::Int(7), Value::Nil, Value::Int(7)]);
+    }
+}
+
 // An open return with two closers and one result above the registers.
 #[verifier::spinoff_prover]
 fn example_open_return(vm: &mut Lua) {
