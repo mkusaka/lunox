@@ -119,4 +119,6 @@ pub(crate) enum Reply {
     ParserFinish = 240,
     #[cfg(target_os = "linux")]
     ParserCell = 241,
+    #[cfg(target_os = "linux")]
+    ReleaseParserCell = 242,
 }

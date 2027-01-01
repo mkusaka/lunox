@@ -3811,9 +3811,16 @@ The schedule drains at the end. A listed thread stays Active and is not listed t
 each successful entry leaves once in LIFO order, and each leave restores
 its caller, native depth, pending dispatches, close floor and yield depth. It carries
 `any_sequence`'s frame/registration result for the supplied frame trace of
-each started invocation. The scheduler projection does not derive those
-traces or the thread table from `run_thread`, nor does it check the child
-reply delivered to its caller, model hooks or track GC roots.
+each started invocation. After a child leaves, the projection passes the
+published result through the runtime's non-wrapper `resume_reply` kernel
+and provides the resulting action to the next scheduler step for the
+restored caller. Each admitted ticket records one reply by the end of the
+drain. The schedule uses a supplied value for yield and terminal return.
+The reply kernel preserves the entire value list after `true`, or the error
+identity after `false`.
+This proof begins with supplied child outcomes and ends at the scheduler's
+return action. It leaves wrapper errors, return hooks, delivery to live
+registers, GC roots and derivation of the trace from `run_thread` open.
 The finite drain is not a termination proof for a running guest.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack

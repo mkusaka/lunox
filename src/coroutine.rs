@@ -23,7 +23,7 @@ use crate::kernels::transitions::{
     enter_resume_guards, enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame,
     leave_protected_run, pairs_results, park_activation, park_child, pop_frame, publish,
     push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound, reset_frames,
-    resume_body_error, resume_thread_state, return_success, store_state,
+    resume_body_error, resume_reply, resume_thread_state, return_success, store_state,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::{host_entry, protected_count};
@@ -2101,15 +2101,13 @@ impl Lua {
     ) -> Result<Values> {
         // A failed wrapper resets its thread from inside the library call.
         let depth = enter_resume_level(&mut self.depth);
-        let result = match result {
-            Ok(mut values) => {
-                if !call.wrapper {
-                    values.insert(0, Value::Bool(true));
-                }
-                Ok(values)
+        let result = if call.wrapper {
+            match result {
+                Ok(values) => Ok(values),
+                Err(error) => self.wrapper_failure(thread, error, None),
             }
-            Err(error) if call.wrapper => self.wrapper_failure(thread, error, None),
-            Err(error) => Ok(vec![Value::Bool(false), error]),
+        } else {
+            Ok(resume_reply(result))
         };
         let result = self.return_hook(result);
         let result = self.leave_debug_call(result, false);

@@ -3166,7 +3166,7 @@ impl HostStrings {
         sweep_slice(self, remaining, charge_fields);
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {
-            peer.swept = true;
+            peer.record_sweep();
         }
     }
 }

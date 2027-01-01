@@ -89,6 +89,12 @@ pub(super) struct Peer {
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
     released_identities: Vec<i64>,
+    #[cfg(target_os = "linux")]
+    parser_cells: Vec<(i64, std::rc::Weak<std::cell::RefCell<Value>>)>,
+    #[cfg(target_os = "linux")]
+    next_parser_cell: i64,
+    #[cfg(target_os = "linux")]
+    released_parser_cells: Vec<i64>,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
     pub(super) closing: std::collections::HashMap<usize, Vec<usize>>,
@@ -145,6 +151,16 @@ impl Peer {
         self.next_identity = id;
         self.identities.insert(object, id);
         Ok(id)
+    }
+
+    pub(super) fn record_sweep(&mut self) {
+        self.swept = true;
+        #[cfg(target_os = "linux")]
+        self.released_parser_cells.extend(
+            self.parser_cells
+                .extract_if(.., |(_, slot)| slot.strong_count() == 0)
+                .map(|(id, _)| id),
+        );
     }
 
     pub(super) fn forget_identity(&mut self, object: super::gc::Object) {
@@ -451,6 +467,12 @@ impl Lua {
             .into(),
             next_identity: 4,
             released_identities: vec![],
+            #[cfg(target_os = "linux")]
+            parser_cells: vec![],
+            #[cfg(target_os = "linux")]
+            next_parser_cell: 0,
+            #[cfg(target_os = "linux")]
+            released_parser_cells: vec![],
             swept: false,
             disposed: vec![],
             closing: Default::default(),
@@ -1324,15 +1346,41 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_c_parser_cell(&mut self) -> Result<()> {
-        if Self::host_reserve(Reply::ParserCell, 1, &[])? {
+    pub(super) fn host_parser_cells(&mut self, slots: &[super::Slot]) -> Result<()> {
+        if !self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
             return Ok(());
         }
-        self.host_parser_retry()?;
-        if Self::host_reserve(Reply::ParserCell, 1, &[])? {
-            return Ok(());
+        let mark = self.roots.mark();
+        for slot in slots {
+            self.roots.slot(slot);
         }
-        self.host_quota_error()
+        let result = self.host_reserve_parser_cells(slots);
+        self.roots.restore(mark);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_reserve_parser_cells(&mut self, slots: &[super::Slot]) -> Result<()> {
+        for slot in slots {
+            let peer = self.peer.as_mut().ok_or("no host")?;
+            let id = peer
+                .next_parser_cell
+                .checked_add(1)
+                .ok_or("parser cell limit")?;
+            peer.next_parser_cell = id;
+            if !Self::host_reserve(Reply::ParserCell, id, &[])? {
+                self.host_parser_retry()?;
+                if !Self::host_reserve(Reply::ParserCell, id, &[])? {
+                    return self.host_quota_error();
+                }
+            }
+            self.peer
+                .as_mut()
+                .unwrap()
+                .parser_cells
+                .push((id, Rc::downgrade(slot)));
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -2196,6 +2244,10 @@ impl Lua {
 
     fn host_release_swept_identities(&mut self) -> Result<()> {
         let peer = self.peer.as_mut().ok_or("no host")?;
+        #[cfg(target_os = "linux")]
+        for id in peer.released_parser_cells.drain(..) {
+            send(Reply::ReleaseParserCell, id, &[])?;
+        }
         for id in peer.released_identities.drain(..) {
             send(Reply::ReleaseIdentity, id, &[])?;
         }

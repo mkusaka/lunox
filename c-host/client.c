@@ -48,7 +48,6 @@ typedef struct PrototypeAddress {
     struct PrototypeAddress *next_child;
     Capacity upvalues;
     Capacity lexer;
-    void *environment_cell;
 } PrototypeAddress;
 
 typedef struct {
@@ -126,7 +125,7 @@ typedef struct {
     Buffer **copies;
     size_t copy_count, copy_capacity;
     uint64_t table_layout[2];
-    Identity *upvalues, *spare_upvalues;
+    Identity *upvalues, *parser_cells;
     size_t remaining_upvalues;
     Buffer *dump;
     int64_t next_object;
@@ -333,12 +332,16 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
             client_resize(L,prototype->lineinfo.data,prototype->lineinfo.bytes,0);
         if (prototype->upvalues.data)
             client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
-        if (prototype->environment_cell)
-            client_resize(L,prototype->environment_cell,UPVALUE_BYTES,0);
         client_resize(L,prototype,PROTOTYPE_BYTES,0);
         prototype=next;
     }
     client_resize(L,fn,fn->bytes,0);
+}
+
+static void release_parser_cell(lua_State *L,Identity **slot) {
+    Identity *cell=*slot;
+    *slot=cell->next;
+    client_resize(L,cell,UPVALUE_BYTES,0);
 }
 
 static void release_identity(lua_State *L, Identity **slot) {
@@ -531,6 +534,7 @@ static void release(lua_State *L) {
             shared(L)->strings[i] = next;
         }
     }
+    while (shared(L)->parser_cells) release_parser_cell(L,&shared(L)->parser_cells);
     while (shared(L)->upvalues) {
         Identity *node=shared(L)->upvalues;
         shared(L)->upvalues=node->next;
@@ -1592,11 +1596,12 @@ retry_request:
                 if (n!=1 || !transfer(L->fd,&lineinfo,1,0) || lineinfo>1) abort();
                 accepted=reserve_parser_code(L,value,lineinfo);
             } else if (status == LX_PARSER_CELL) {
-                PrototypeAddress *main=reader && reader->pending ? reader->pending->prototype : NULL;
-                if (!main || main->environment_cell) abort();
-                /* Keep the reservation with the unpublished closure through retry. */
-                main->environment_cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
-                accepted=main->environment_cell!=NULL;
+                Identity *cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
+                if (cell) {
+                    *cell=(Identity){shared(L)->parser_cells,value};
+                    shared(L)->parser_cells=cell;
+                }
+                accepted=cell!=NULL;
             } else if (status == LX_PARSER_FINISH) {
                 unsigned char instructions;
                 if (!transfer(L->fd,&instructions,1,0) || !instructions ||
@@ -1661,6 +1666,13 @@ retry_request:
         }
         if (status == LX_POLL_HOOKS && !n) {
             send_hook_updates(L);
+            continue;
+        }
+        if (status == LX_RELEASE_PARSER_CELL) {
+            Identity **slot=&shared(L)->parser_cells;
+            while (*slot && (*slot)->id!=value) slot=&(*slot)->next;
+            if (!*slot) abort();
+            release_parser_cell(L,slot);
             continue;
         }
         if (status == LX_RELEASE_IDENTITY && !n) {
@@ -2305,7 +2317,8 @@ static void *try_upvalue_address(lua_State *L, int64_t id) {
         if (node->id==id || node->id==-id) return node;
     Identity *node;
     if (shared(main)->remaining_upvalues) {
-        node=&shared(main)->spare_upvalues[--shared(main)->remaining_upvalues];
+        StateBox *box=lua_getextraspace(main);
+        node=&box->initial_upvalues[--shared(main)->remaining_upvalues];
     } else {
         node=client_resize(L,NULL,0,sizeof(*node));
         if (!node) return NULL;

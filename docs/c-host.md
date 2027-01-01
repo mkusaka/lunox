@@ -142,15 +142,18 @@ Two differences remain, and the script normalizes only those.
   parser resizes code and line info to the lowered instruction count and
   shrinks the descriptor vector to 16 bytes. The final vector fixture
   verifies immediate success, reclaiming userdata before a successful retry,
-  permanent refusal and heap balance. The C text closure then reserves
-  its 40-byte closed environment cell. The quota fixture checks that the
-  cell stays allocated while the closure is reachable and is reclaimed
-  when it becomes unreachable. The no-refusal C source reader row matches
-  all 24 requests. Guest text loads also shrink the descriptor vector
-  after EOF. Their late refusal checks request sizes, retry count, status,
-  stack values and finalizers. The no-refusal guest row makes 28 requests
-  in Lunox and 31 in Lua. Its next unmatched request is the code resize
-  after EOF.
+  permanent refusal and heap balance. Under a custom allocator, C and
+  guest text and binary loads reserve each 40-byte closed upvalue cell
+  after parsing. The allocator matrix refuses the sole source cell or
+  the second binary cell. It compares recovery, permanent refusal, and
+  reclamation of the first binary cell on a later sweep. The same matrix
+  joins the loaded closure's cell to a surviving closure, collects the
+  donor, and checks that the shared cell remains allocated until its last
+  owner disappears. The no-refusal C source reader row matches all 24
+  requests. Guest text loads also shrink the descriptor vector after
+  EOF. Their late refusal checks request sizes, retry count, status,
+  stack values and finalizers. The next unmatched request on successful
+  guest source loads is the code resize after EOF.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the

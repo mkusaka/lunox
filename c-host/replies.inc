@@ -71,4 +71,5 @@ enum LunoxReply {
     LX_PARSER_CODE = 239,
     LX_PARSER_FINISH = 240,
     LX_PARSER_CELL = 241,
+    LX_RELEASE_PARSER_CELL = 242,
 };

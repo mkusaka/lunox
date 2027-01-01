@@ -1028,10 +1028,123 @@ static void binary_anchor_array_quota(int streamed, const char *mode) {
     }
 }
 
+typedef struct {
+    void *cells[2];
+    int live, accepted, attempts, refusals, freed, target;
+} CellQuota;
+
+static void *cell_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    CellQuota *probe = ud;
+    if (!size) {
+        for (int i = 0; i < probe->accepted; ++i) {
+            if (ptr && ptr == probe->cells[i]) {
+                assert(old == 40);
+                probe->cells[i] = NULL;
+                probe->freed |= 1 << i;
+            }
+        }
+        if (ptr) --probe->live;
+        free(ptr);
+        return NULL;
+    }
+    int cell = probe->target && !ptr && old == LUA_NUMTYPES && size == 40;
+    if (cell) {
+        ++probe->attempts;
+        if (probe->accepted == probe->target - 1 && probe->refusals) {
+            --probe->refusals;
+            return NULL;
+        }
+    }
+    int fresh = ptr == NULL;
+    void *next = realloc(ptr, size);
+    assert(next);
+    probe->live += fresh;
+    if (cell) {
+        assert(probe->accepted < 2);
+        probe->cells[probe->accepted++] = next;
+    }
+    return next;
+}
+
+static void parser_cells(int guest, int binary, int refusals) {
+    CellQuota probe = {.refusals = refusals};
+    ParserQuota dump = {0};
+    lua_State *L = lua_newstate(cell_alloc, &probe, 42);
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
+    lua_pop(L, 1);
+    assert(luaL_loadstring(L, "return marker") == LUA_OK);
+    const char *input = "return marker";
+    size_t length = strlen(input);
+    if (binary) {
+        assert(luaL_loadstring(L, "local x,y; return function() return x,y end") == LUA_OK);
+        assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
+        assert(lua_dump(L, save_binary, &dump, 0) == LUA_OK);
+        lua_pop(L, 1);
+        input = dump.binary;
+        length = dump.length;
+    }
+
+    int count = binary + 1;
+    if (guest) {
+        assert(luaL_loadstring(L, "return load(...)") == LUA_OK);
+        lua_pushlstring(L, input, length);
+        lua_pushliteral(L, "=cells");
+        lua_pushstring(L, binary ? "b" : "t");
+        probe.target = count;
+        assert(lua_pcall(L, 3, 2, 0) == LUA_OK);
+    } else {
+        probe.target = count;
+        int status = luaL_loadbufferx(L, input, length, "=cells", binary ? "b" : "t");
+        assert(status == (refusals == 2 ? LUA_ERRMEM : LUA_OK));
+    }
+    probe.target = 0;
+    assert(lua_isfunction(L, 1));
+    assert(probe.attempts == count + (refusals != 0));
+    assert(probe.accepted == count - (refusals == 2));
+    assert(!probe.freed);
+    if (refusals == 2) {
+        if (guest) assert(lua_isnil(L, 2));
+        assert(!strcmp(lua_tostring(L, -1), "not enough memory"));
+        lua_settop(L, 1);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(probe.freed == (1 << probe.accepted) - 1);
+    } else {
+        if (guest) assert(lua_isnil(L, 3));
+        lua_settop(L, 2);
+        assert(lua_isfunction(L, 2));
+        lua_upvaluejoin(L, 1, 1, 2, 1);
+        assert(lua_upvalueid(L, 1, 1) == lua_upvalueid(L, 2, 1));
+        lua_pop(L, 1);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(probe.freed == (binary ? 2 : 0));
+        lua_newtable(L);
+        lua_pushinteger(L, 42);
+        lua_setfield(L, -2, "marker");
+        assert(lua_setupvalue(L, 1, 1));
+        assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 1) == 42);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(probe.freed == (1 << count) - 1);
+    }
+    printf("parser cells %s %s, refusals %d, requests %d, freed %d\n",
+           guest ? "guest" : "C", binary ? "binary" : "source",
+           refusals, probe.attempts, probe.freed);
+    lua_close(L);
+    assert(!probe.live);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "guest-retry-gc")) {
         guest_parser_quota(LUA_TUSERDATA);
         guest_parser_quota(LUA_TTABLE);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "parser-cells")) {
+        for (int guest = 0; guest <= 1; ++guest)
+            for (int binary = 0; binary <= 1; ++binary)
+                for (int refusals = 0; refusals <= 2; ++refusals)
+                    parser_cells(guest, binary, refusals);
         return 0;
     }
     assert(argc == 1);
