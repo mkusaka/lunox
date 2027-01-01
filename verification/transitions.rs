@@ -23,7 +23,7 @@ use accounting::*;
 
 #[path = "../src/kernels/handler_frames.rs"]
 mod handlers;
-use handlers::native_call_full;
+use handlers::{native_call_error_at, native_call_full};
 
 verus! {
 const NATIVE_LIMIT: usize = 200;
@@ -1945,7 +1945,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
             // The callee enters. A metamethod or iterator call leaves its
             // level on the caller, unless no level is left: then it raises.
             Ok(Step::Call(_, _, name)) if !(name.is_some()
-                && *old(depth) as int + *old(sync) as int + 1 >= 200) => {
+                && native_call_error_at(*old(depth) as int + *old(sync) as int + 1).is_some()) => {
                 &&& final(stack)@.len() == old(stack)@.len() + 1 && final(stack)@.last() is Lua
                 &&& final(stack)@[old(stack)@.len() - 1]->Lua_0.native_dispatch == name.is_some()
                 &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
@@ -1986,7 +1986,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     }
     match next {
         Follow::Park => resume_here(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine)),
-        Follow::Raise(_) | Follow::Overflow => raise(stack, depth, floor, sync, method, Value::Token(error),
+        Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, h),
         Follow::Enter(..) => {
             let ghost called = stack@;

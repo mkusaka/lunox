@@ -868,7 +868,7 @@ def check(module, model, name):
         if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or rust.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 5
-                or rust.count("let result = if native_call_full(self.native_depth, self.sync_dispatches)") != 1):
+                or rust.count("let result = if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches)") != 1):
             raise ValueError("review native admission threshold and reader boundary")
     if name == "binding_space":
         compact = "".join(rust.split())
@@ -4742,9 +4742,12 @@ impl ProtectedHandler {
                 transfer,
             );
         };
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            let site = self.error_location(0);
-            return Err(self.operand_error(site, "C stack overflow".into(), None));
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            if error == "C stack overflow" {
+                let site = self.error_location(0);
+                return Err(self.operand_error(site, error.into(), None));
+            }
+            return Err(error.into());
         }
         self.sync_dispatches += 1;
         let result = self.invoke_scoped_with_transfer(
@@ -4807,7 +4810,7 @@ impl ProtectedHandler {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 2):
+                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
         if (any(rust.count(piece) != 1 for piece in (leave_dispatch,))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
@@ -5101,8 +5104,9 @@ impl ProtectedHandler {
         64
     }"""
         conversion = """        let charged = vm.debug_state.locals.last().is_some();
-        if charged && super::native_call_full(vm.native_depth, vm.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if charged && let Some(error) = super::native_call_full(vm.native_depth, vm.sync_dispatches)
+        {
+            return Err(error.into());
         }
         vm.native_depth += usize::from(charged);
         let outcome = self.call(vm, method, vec![value], None, args);
@@ -5116,8 +5120,8 @@ impl ProtectedHandler {
         args: Values,
         transfer: bool,
     ) -> Result<Values> {
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         self.library_dispatches += 1;
         self.sync_dispatches += 1;
@@ -5167,8 +5171,8 @@ impl ProtectedHandler {
         let Some(method) = self.metamethod(&first, "__pairs") else {
             return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
         };
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         let mut slots = meta::NativeCallbackSlots::new(caller);
         self.sync_dispatches += 1;
@@ -5215,8 +5219,11 @@ impl ProtectedHandler {
                         self.roots.slot(slot);
                     }
                     let charged = method.is_some();
-                    if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
-                        return Err("C stack overflow".into());
+                    if charged
+                        && let Some(error) =
+                            super::native_call_full(self.native_depth, self.sync_dispatches)
+                    {
+                        return Err(error.into());
                     }
                     enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
                     action = if let Some(method) = method {
@@ -5401,8 +5408,8 @@ impl ProtectedHandler {
                 != sorted(vm.index(step) for step in direct_steps)):
             raise ValueError("review direct protection charge and handler-only overflow order")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        nested_cutoff = """        if self.native_depth + 1 >= super::NATIVE_LIMIT {
-            return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
+        nested_cutoff = """        if let Some(error) = super::native_call_full(self.native_depth, self.sync_dispatches) {
+            return Ok((false, vec![Value::Bool(false), bytes(error)]));
         }
         let original = self.debug_state.stack.len();"""
         raw_redirect = """    pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {

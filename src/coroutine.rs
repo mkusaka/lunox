@@ -1020,8 +1020,11 @@ impl Lua {
                         self.roots.slot(slot);
                     }
                     let charged = method.is_some();
-                    if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
-                        return Err("C stack overflow".into());
+                    if charged
+                        && let Some(error) =
+                            super::native_call_full(self.native_depth, self.sync_dispatches)
+                    {
+                        return Err(error.into());
                     }
                     enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
                     action = if let Some(method) = method {
@@ -1429,9 +1432,10 @@ impl Lua {
                         }
                         action = match frame.advance(self)? {
                             SubstitutionStep::Call(target, args, event) => {
-                                if super::native_call_full(self.native_depth, self.sync_dispatches)
+                                if let Some(error) =
+                                    super::native_call_full(self.native_depth, self.sync_dispatches)
                                 {
-                                    return Err("C stack overflow".into());
+                                    return Err(error.into());
                                 }
                                 charge_substitution(&mut self.sync_dispatches, &mut frame.charged);
                                 name = event.map(|event| (event, "metamethod"));
@@ -1540,7 +1544,10 @@ impl Lua {
             ) {
                 Follow::Park => return Ok(Stop::Yield(vec![])),
                 Follow::Raise(error) => return Err(error),
-                Follow::Overflow => {
+                Follow::Overflow(error) => {
+                    if error != "C stack overflow" {
+                        return Err(error.into());
+                    }
                     if let Some((f, pc)) = frame.last_instruction() {
                         self.debug_state.byte_line(f, pc);
                     }
@@ -1552,7 +1559,7 @@ impl Lua {
                     {
                         site = Some(b"?:?: ".to_vec());
                     }
-                    return Err(self.operand_error(site, "C stack overflow".into(), None));
+                    return Err(self.operand_error(site, error.into(), None));
                 }
                 Follow::Enter(target, args, call_name) => {
                     name = call_name;
@@ -3780,8 +3787,8 @@ impl Lua {
         handler_slot: Option<super::Slot>,
         protected: bool,
     ) -> Result<(bool, Values)> {
-        if self.native_depth + 1 >= super::NATIVE_LIMIT {
-            return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
+        if let Some(error) = super::native_call_full(self.native_depth, self.sync_dispatches) {
+            return Ok((false, vec![Value::Bool(false), bytes(error)]));
         }
         let original = self.debug_state.stack.len();
         let handler = match handler_slot {

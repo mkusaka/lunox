@@ -4310,10 +4310,11 @@ exactly representable. Larger magnitudes still round to at least 2^53
 without changing sign and therefore cannot cross or tie that fraction.
 
 The [native call guard](handler_frames.rs) proves the admission test for
-every pair of machine-sized counters. It rejects precisely when the
-mathematical sum of native depth, pending dispatches and one new call
-is at least 200. Short-circuit subtraction avoids overflowing the sum.
-The executable guard is shared. The source checker pins its uses in the
+every pair of machine-sized counters. For the mathematical sum of native
+depth, pending dispatches and one new call, it returns `C stack overflow`
+at 200, `error in error handling` at 220 or higher, and admits the call
+otherwise. Saturating addition preserves this classification. The
+executable guard is shared. The source checker pins its uses in the
 interpreter, register dispatcher and native conversions. Which calls
 must be charged is a separate refinement obligation.
 

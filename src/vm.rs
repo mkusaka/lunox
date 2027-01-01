@@ -7,6 +7,7 @@ use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
 use crate::kernels::closing::close_each;
 use crate::kernels::finalization::close_arguments;
+pub(super) use crate::kernels::handler_frames::native_call_full as protected_native_error;
 use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
 use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -14,7 +15,7 @@ use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
 use crate::kernels::reachability::allocate_slot;
-pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
+pub(super) use crate::kernels::retry::reject_protected_overflow;
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
 use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
@@ -1383,8 +1384,8 @@ impl Lua {
 
     // A C library function enters its callback through lua_call.
     fn with_native_call<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         self.sync_dispatches += 1;
         let result = f(self);
@@ -1398,8 +1399,8 @@ impl Lua {
         args: Values,
         transfer: bool,
     ) -> Result<Values> {
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         self.library_dispatches += 1;
         self.sync_dispatches += 1;
@@ -1472,9 +1473,12 @@ impl Lua {
                 transfer,
             );
         };
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            let site = self.error_location(0);
-            return Err(self.operand_error(site, "C stack overflow".into(), None));
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            if error == "C stack overflow" {
+                let site = self.error_location(0);
+                return Err(self.operand_error(site, error.into(), None));
+            }
+            return Err(error.into());
         }
         self.sync_dispatches += 1;
         let result = self.invoke_scoped_with_transfer(
@@ -2240,8 +2244,9 @@ impl Lua {
         self.depth += evaluator_levels;
         self.sync_dispatches += parser_levels;
         let mut calls = parser_levels;
-        let result = if native_call_full(self.native_depth, self.sync_dispatches) {
-            Err("C stack overflow".into())
+        let result = if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches)
+        {
+            Err(error.into())
         } else {
             self.sync_dispatches += 1;
             calls += 1;
@@ -3233,8 +3238,8 @@ impl Lua {
         let Some(method) = self.metamethod(&first, "__pairs") else {
             return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
         };
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         let mut slots = meta::NativeCallbackSlots::new(caller);
         self.sync_dispatches += 1;
@@ -3685,16 +3690,22 @@ mod tests {
 
     #[test]
     fn native_entry_counts_pending_calls_without_wrapping() {
-        for depth in 0..NATIVE_LIMIT {
-            let rejected = NATIVE_LIMIT - 1 - depth;
-            if rejected > 0 {
-                assert!(!native_call_full(depth, rejected - 1));
+        for level in 195..=222 {
+            let expected = match level {
+                200 => Some("C stack overflow"),
+                220.. => Some("error in error handling"),
+                _ => None,
+            };
+            for depth in 0..level {
+                assert_eq!(native_call_full(depth, level - 1 - depth), expected);
             }
-            assert!(native_call_full(depth, rejected));
-            assert!(native_call_full(depth, usize::MAX));
         }
-        assert!(native_call_full(usize::MAX, 0));
-        assert!(native_call_full(usize::MAX, usize::MAX));
+        for (depth, pending) in [(0, usize::MAX), (usize::MAX, 0), (usize::MAX, usize::MAX)] {
+            assert_eq!(
+                native_call_full(depth, pending),
+                Some("error in error handling")
+            );
+        }
     }
 
     #[test]

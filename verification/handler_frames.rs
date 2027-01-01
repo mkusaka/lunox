@@ -1122,8 +1122,11 @@ verus! {
 //         self.roots.slot(slot);
 //     }
 //     let charged = method.is_some();
-//     if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
-//         return Err("C stack overflow".into());
+//     if charged
+//         && let Some(error) =
+//             super::native_call_full(self.native_depth, self.sync_dispatches)
+//     {
+//         return Err(error.into());
 //     }
 //     enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
 //     action = if let Some(method) = method {
@@ -1396,7 +1399,10 @@ verus! {
 // ) {
 //     Follow::Park => return Ok(Stop::Yield(vec![])),
 //     Follow::Raise(error) => return Err(error),
-//     Follow::Overflow => {
+//     Follow::Overflow(error) => {
+//         if error != "C stack overflow" {
+//             return Err(error.into());
+//         }
 //         if let Some((f, pc)) = frame.last_instruction() {
 //             self.debug_state.byte_line(f, pc);
 //         }
@@ -1408,7 +1414,7 @@ verus! {
 //         {
 //             site = Some(b"?:?: ".to_vec());
 //         }
-//         return Err(self.operand_error(site, "C stack overflow".into(), None));
+//         return Err(self.operand_error(site, error.into(), None));
 //     }
 //     Follow::Enter(target, args, call_name) => {
 //         name = call_name;

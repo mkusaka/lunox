@@ -45,7 +45,7 @@ pub(crate) enum Follow<E> {
     Raise(E),
     // A metamethod or iterator call has no native level left. The frame
     // takes no charge and the run loop raises.
-    Overflow,
+    Overflow(&'static str),
     Enter(Value, Values, CallName),
     // The frame leaves and runs its remaining close methods.
     Leave(ByteExit),
@@ -58,8 +58,9 @@ pub(crate) enum Follow<E> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures match step {
         Ok(Step::Call(target, args, name)) =>
-            if name.is_some() && *old(depth) as int + pending as int + 1 >= 200 {
-                out is Overflow && *final(depth) == *old(depth) && *final(charged) == *old(charged)
+            if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
+                out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
+                    && *final(depth) == *old(depth) && *final(charged) == *old(charged)
             } else {
                 &&& out == Follow::<E>::Enter(target, args, name)
                 &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
@@ -83,8 +84,8 @@ pub(crate) fn follow<E>(
         Ok(Step::HookYield) => Follow::Park,
         Ok(Step::Call(target, args, name)) => {
             if name.is_some() {
-                if native_call_full(*depth, pending) {
-                    return Follow::Overflow;
+                if let Some(error) = native_call_full(*depth, pending) {
+                    return Follow::Overflow(error);
                 }
                 charge_call(depth, charged);
             }
