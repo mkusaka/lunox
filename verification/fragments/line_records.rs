@@ -1,6 +1,8 @@
 //! Erasure of line-buffer and local-slot records from the mixed VM trace.
 use super::*;
 use crate::bindings::interleave as vm;
+use crate::lowering::ending_binding;
+use super::super::statement;
 
 #[path = "../../src/kernels/line_records.rs"]
 mod kernels;

@@ -1139,6 +1139,7 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
         &&& *expr is Table ==> {
             let fields = (*expr)->Table_0@;
             table_lowering::constructor_header(old(g)@, final(g)@, fields, dest as int)
+                && table_lowering::contextual_table(old(g)@, final(g)@, *expr, dest as int)
                 && (!table_lowering::open_field(fields) ==>
                     table_lowering::constructed(old(g)@, final(g)@, fields, dest as int))
         }
@@ -1211,6 +1212,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
             proof! {
                 no_value(start, begin, g@, *expr, dest as int);
                 table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
+                table_lowering::table_expression_at(start, begin, g@, *expr, dest as int);
             }
             Ok(())
         }

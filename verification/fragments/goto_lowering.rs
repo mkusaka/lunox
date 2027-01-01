@@ -162,6 +162,42 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
     assert(c.0.take(a.top).take(level) =~= c.0.take(level));
 }
 
+// A close is an external boundary. Once Closing supplies its outgoing
+// state at the recorded site, the patched JMP must take that state to
+// the marked PC without another write, whether the close had effects or not.
+proof fn transfer_after_closing(a:Seq<u32>,b:Seq<u32>,sites:Seq<usize>,site:int,at:int,l:Layout,d:Snapshot)
+    requires patched_label(a,b,sites,at), 0<=site<b.len(), 0<=at<b.len(), sites.contains(site as usize),
+        d.3==site, l.regs.len()<=d.0.len(),
+    ensures reaches(l,b,d,(d.0,d.1,d.2,at)),
+{
+    assert(tag(b[site])==56 && site+1+delta(b[site])==at);
+    assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
+    once(l,b,d);
+}
+
+fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize) -> (out:Result<()>)
+    requires
+        at<old(code).len(),
+        forall |i:int| 0<=i<old(label).jumps.len() ==> start<=#[trigger] old(label).jumps@[i]<old(code).len(),
+    ensures out.is_ok() ==> ({
+        &&& final(label).level==old(label).level && final(label).pc==at && final(label).jumps@==old(label).jumps@
+        &&& forall |l:Layout,d:Snapshot| 0<=d.3<final(code).len() && l.regs.len()<=d.0.len()
+            && old(label).jumps@.contains(d.3 as usize) ==>
+                #[trigger] reaches(l,final(code)@,d,(d.0,d.1,d.2,at as int))
+    }),
+{
+    label.mark(at);
+    label.patch(code,start)?;
+    proof {
+        assert forall |l:Layout,d:Snapshot| 0<=d.3<code.len() && l.regs.len()<=d.0.len()
+            && old(label).jumps@.contains(d.3 as usize) implies
+                #[trigger] reaches(l,code@,d,(d.0,d.1,d.2,at as int)) by {
+            transfer_after_closing(old(code)@,code@,label.jumps@,d.3,at as int,l,d);
+        }
+    }
+    Ok(())
+}
+
 // At a patched site the scalar VM really transfers to the label, with
 // a non-observable CLOSE placeholder after a same-level branch.
 proof fn patched_jump_transfer(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int,pc:int,

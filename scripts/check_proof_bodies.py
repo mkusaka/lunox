@@ -8385,41 +8385,11 @@ fn primitive_math_with_mul(
         Self(abc_bits(op as u8, a, b, c, k))
     }"""
     compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-    numeric_fold_gate = """    pub(crate) fn numeric_constant(&self) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        let result = match self {
-            Self::Int(i) => return Some(Int(*i)),
-            Self::Float(n) => return Some(Float(*n)),
-            Self::Paren(inner) => return inner.numeric_constant(),
-            Self::Unary(op @ ("-" | "~"), value) => {
-                crate::ops::unary(op, value.numeric_constant()?).ok()?
-            }
-            Self::Binary(op, left, right, _) => {
-                return Self::fold_step(op, left.numeric_constant()?, right);
-            }
-            Self::Chain(first, steps) => {
-                let mut value = first.numeric_constant()?;
-                for (op, right) in steps {
-                    value = Self::fold_step(op, value, right)?;
-                }
-                return Some(value);
-            }
-            _ => return None,
-        };
-        Self::fold_result(result)
-    }"""
-    float_fold_boundary = """    fn fold_result(result: crate::Value) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        match result {
-            Int(_) => Some(result),
-            Float(n) if crate::kernels::float::foldable_float(n) => Some(result),
-            _ => None,
-        }
-    }"""
-    if (compiler.count(float_fold_boundary) != 1
-            or compiler.count('if matches!(op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {\n'
-                              '            return None;\n        }') != 1):
-        raise ValueError("review floating zero and NaN folding before comparison lowering")
+    numeric_fold_gate = """        crate::kernels::folding::fold_number(
+            self,
+            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
+            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
+        )"""
     if compiler.count(numeric_fold_gate) != 1 or opcode.count(abc_constructor) != 1:
         raise ValueError("review numeric folding and instruction emission")
     comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
