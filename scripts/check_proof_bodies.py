@@ -4241,13 +4241,25 @@ impl Sweeping for Lua {
         while let Some(step) = unwind_step(&mut stack, 0) {
             let failed = outcome.is_err();
             outcome = match step {
-                Unwound::Closer(value) => self.unwind(vec![value], outcome),
+                // The call of the close method is itself a native level.
+                Unwound::Closer(value) => {
+                    match super::protected_native_error(self.native_depth - 1, self.sync_dispatches)
+                    {
+                        Some(error) => {
+                            self.pending_error = None;
+                            Err(error.into())
+                        }
+                        None => self.unwind(vec![value], outcome),
+                    }
+                }
                 Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };
             if self.threads.closing_self() {
                 self.threads.self_close = None;
+                self.native_depth = self.threads.self_close_depth + 1;
+                self.sync_dispatches = 0;
                 self.pending_error = None;
                 interrupted.get_or_insert(failed);
                 outcome = Ok(());
@@ -4269,7 +4281,7 @@ impl Sweeping for Lua {
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
-        reset = "let closed = self.finish_close(stack, outcome, None);"
+        reset = "vm.finish_close(stack, outcome, None)"
         frame_close = "let result = vm.unwind(self.closers.values, outcome);"
         if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
                 or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
