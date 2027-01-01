@@ -36,3 +36,19 @@ not contributions to the compared totals. Denominators are for the reference's
 A process killed by a signal cannot flush gcov counters. Some GC and hash
 paths vary with the reference's seeds and process layout, even with fixed test
 inputs and deterministic compared outputs.
+
+## Coverage-driven fixtures
+
+Baseline: `05bcf6c`, GCC/gcov 13.3, amd64 Linux. For an individual library,
+“with fixture” is the union of the baseline counters and that fixture's
+separately profiled source and generated-binary comparisons.
+
+| File | Lines, before → with fixture | Branch arcs, before → with fixture | Remaining |
+| --- | --- | --- | --- |
+| `lbaselib.c` | 267/278 → 278/278 | 91/109 → 109/109 | None in this graph |
+
+`base-coverage.lua` reaches the conversion failures and signed radix paths,
+finalizer GC rejection, loading modes and environments, and the `dofile`
+continuation and syntax error. The different diagnostic when a virtual file
+cannot be opened is recorded in [porting.md](porting.md); the fixture compares
+an actual chunk syntax error, exercising `luaB_dofile`'s failure return.

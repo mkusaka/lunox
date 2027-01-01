@@ -185,6 +185,13 @@ When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name
 only, where Lua keeps the path as given.
+In the standalone `--temp-files` workspace, `print(pcall(dofile,
+"absent.lua"))` prints `false` and `no such file` for a missing file.
+The C-locale reference prints `false` and
+`cannot open absent.lua: No such file or directory`. `file_chunk` passes
+through the workspace reader's diagnostic in the standalone build; the
+C-peer path constructs Lua's file diagnostic. This is separate from errors
+reported after opening a file.
 
 ## Reproduction and triage
 
