@@ -39,7 +39,7 @@ impl Lua {
         let handle = self.native_id(NAME)?;
         let id = self.guest_function()?;
         if let Err(message) =
-            self.host_register_object(super::super::gc::Object::Function(id), [3, 1])
+            self.host_register_object(super::super::gc::Object::Function(id), [3, 1], None)
         {
             self.host_error_frame(|| {
                 let mut slots = inputs();

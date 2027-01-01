@@ -532,7 +532,7 @@ impl Lua {
     fn capture_native(&mut self, function: usize, name: &str, state: Value) -> Result<()> {
         let handle = self.native_id(name)?;
         #[cfg(target_os = "linux")]
-        self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
+        self.host_register_object(super::gc::Object::Function(function), [1, 1], None)?;
         self.callbacks.insert(function, Callback::Peer(handle));
         self.callback_slots
             .insert(function, vec![Rc::new(RefCell::new(state))]);
@@ -1022,7 +1022,12 @@ impl Lua {
     // allocate and acknowledge, but must never issue a nested VM request
     // until this exchange completes. No Rust address crosses the channel.
     #[cfg(target_os = "linux")]
-    fn host_register_object(&mut self, object: super::gc::Object, layout: [u64; 2]) -> Result<()> {
+    fn host_register_object(
+        &mut self,
+        object: super::gc::Object,
+        layout: [u64; 2],
+        child: Option<[u64; 2]>,
+    ) -> Result<()> {
         if !CHANNEL.with(|ch| ch.get().is_some()) {
             return Ok(());
         }
@@ -1034,7 +1039,21 @@ impl Lua {
         };
         let peer = self.peer.as_mut().ok_or("no host")?;
         let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
+        let accepted = if let Some(child) = child {
+            let mut payload = [0; 32];
+            for (slot, field) in payload
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(layout.into_iter().chain(child))
+            {
+                slot.copy_from_slice(&field.to_le_bytes());
+            }
+            Self::host_reserve(status, wire, &payload)?
+        } else {
+            Self::host_approve(status, wire, layout)?
+        };
+        if !accepted {
             peer.identities.remove(&object);
             return self.host_quota_error();
         }
@@ -1235,7 +1254,7 @@ impl Lua {
     #[cfg(target_os = "linux")]
     pub(super) fn host_new_table(&mut self, id: usize, array: usize, hash: usize) -> Result<()> {
         let layout = super::storage::host_capacity(array, hash)?;
-        self.host_register_object(super::gc::Object::Table(id), layout)
+        self.host_register_object(super::gc::Object::Table(id), layout, None)
     }
 
     // lua_createtable publishes the empty table after the header
@@ -1274,8 +1293,23 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_new_closure(&mut self, id: usize, slots: usize) -> Result<()> {
-        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0])
+    pub(super) fn host_new_closure(
+        &mut self,
+        id: usize,
+        slots: usize,
+        child: Option<(usize, usize)>,
+    ) -> Result<()> {
+        // Lowering may place the closure at a different index from its
+        // source prototype's position in the parent's parser vector.
+        let child = child.and_then(|(owner, index)| {
+            let wire = self
+                .peer
+                .as_ref()?
+                .identities
+                .get(&super::gc::Object::Function(owner))?;
+            Some([*wire as u64, index as u64])
+        });
+        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0], child)
     }
 
     #[cfg(target_os = "linux")]
@@ -1293,6 +1327,7 @@ impl Lua {
         self.host_register_object(
             super::gc::Object::Function(id),
             [slots as u64, *wire as u64],
+            None,
         )
     }
 

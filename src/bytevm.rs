@@ -1631,12 +1631,13 @@ impl Lua {
             .clone();
         let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;
         let id = self.guest_function()?;
+        let origin = f.origin.children()[index].clone();
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            self.host_new_closure(id, upvalues.len())?;
+            self.host_new_closure(id, upvalues.len(), r.owner.zip(origin.parser_child_index))?;
         }
         let child = ByteFn {
-            origin: f.origin.children()[index].clone(),
+            origin,
             proto,
             upvalues,
         };
