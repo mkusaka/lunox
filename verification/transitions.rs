@@ -2081,23 +2081,25 @@ fn move_protect(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
 
 // The synchronous gsub callback counts outside native_depth.
 fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &mut usize,
-    returning: bool, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>)
+    returning: bool, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (error: Option<&'static str>)
     requires good(depth as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
         old(stack)@.len() > 0, old(stack)@.last() is Substitution,
-        !returning ==> *old(sync) < usize::MAX,
+        !returning ==> !old(stack)@.last()->Substitution_0.charged,
     ensures good(depth as int, floor as int, *final(sync) as int, final(stack)@, g, coroutine),
         final(stack)@.len() == old(stack)@.len(), final(stack)@.last() is Substitution,
         final(stack)@.drop_last() == old(stack)@.drop_last(),
-        final(stack)@.last()->Substitution_0.charged == !returning,
+        error == (if returning { None } else { native_call_error_at(depth as int + *old(sync) as int + 1) }),
+        final(stack)@.last()->Substitution_0.charged == (!returning && error.is_none()),
 {
     let ghost s = stack@;
-    let Some(Activation::Substitution(frame)) = stack.last_mut() else { return; };
-    if returning {
+    let Some(Activation::Substitution(frame)) = stack.last_mut() else { return None; };
+    let error = if returning {
         assert(frame.charged ==> substitutions(s) > 0);
         repay_substitution(sync, &mut frame.charged);
+        None
     } else {
-        charge_substitution(sync, &mut frame.charged);
-    }
+        admit_substitution(depth, sync, &mut frame.charged)
+    };
     proof {
         let t = stack@;
         let top = s.len() - 1;
@@ -2112,6 +2114,7 @@ fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &
         assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies if g.began[i].1 == g.run { sum(g.fresh.take(i)) == g.began[i].0 }
                else { sum(g.fresh.take(i + 1)) == 0 && g.began[i].1 < g.run } by { assert(t[i] == s[i]); }
     }
+    error
 }
 
 // An OP_TBC registration belongs to an active Lua frame.
@@ -2528,12 +2531,15 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
         ReturnTo::RaiseMissing => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, Ghost(g), Ghost(0nat)),
         ReturnTo::Substitute => {
-            move_substitution_call(stack, *depth, floor, sync, true, Ghost(g), Ghost(coroutine));
-            if rejected || (repeat && native_call_full(*depth, *sync).is_some()) {
+            let _ = move_substitution_call(stack, *depth, floor, sync, true, Ghost(g), Ghost(coroutine));
+            if rejected {
                 raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, Ghost(g), Ghost(0nat))
             } else if repeat {
-                move_substitution_call(stack, *depth, floor, sync, false, Ghost(g), Ghost(coroutine));
-                Ghost(g)
+                if move_substitution_call(stack, *depth, floor, sync, false, Ghost(g), Ghost(coroutine)).is_some() {
+                    raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, Ghost(g), Ghost(0nat))
+                } else {
+                    Ghost(g)
+                }
             } else {
                 move_end(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine))
             }
@@ -2727,9 +2733,9 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
             } {
                 next = move_end(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
-            Move::SubstitutionCall => if sync < usize::MAX && len > 0 && matches!(&stack[len - 1], Activation::Substitution(_)) {
+            Move::SubstitutionCall => if len > 0 && matches!(&stack[len - 1], Activation::Substitution(_)) {
                 let returning = matches!(&stack[len - 1], Activation::Substitution(f) if f.charged);
-                move_substitution_call(&mut stack, depth, floor, &mut sync, returning, next, Ghost(coroutine));
+                let _ = move_substitution_call(&mut stack, depth, floor, &mut sync, returning, next, Ghost(coroutine));
             },
             Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
