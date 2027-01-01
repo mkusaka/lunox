@@ -5478,7 +5478,11 @@ The initial guest text lexer buffer uses the same delivery path between
 its two allocation attempts. The C ABI comparison checks refusal of
 both requests before the second reader call and compares the finalizer
 trace with Lua 5.5.1. The reply harness covers the lexer's identity and
-payload framing.
+eight-byte capacity payload. The C loader matrix compares identifier
+growth, including a refusal before the next refill and emergency
+reclamation before the retry. It tests both C and guest loads with a
+contiguous input or a reader. This comparison exercises reallocations
+from 32 to 48, 72 and 108 bytes and release at the parser boundary.
 
 The C ABI allocation fixture also exercises a fixed-arity Lua entry
 with a C call hook. The hook replaces the only reference to one userdata

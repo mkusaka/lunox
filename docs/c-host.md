@@ -96,7 +96,12 @@ Two differences remain, and the script normalizes only those.
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The main closure
   owns these reservations. Guest constructor retries use the constructor
-  acknowledgment path. Lexer growth, guest instruction buffers,
+  acknowledgment path. C and guest text loads resize the lexer buffer
+  when scanning an identifier beyond its current capacity. The loader
+  matrix checks lengths that grow the buffer from 32 through 48 and 72
+  to 108 bytes. It checks contiguous inputs and split readers, emergency
+  reclamation before retry, and release of the old buffer after a second
+  refusal. Buffer growth for other token classes, guest instruction buffers,
   instruction-vector resizing, child prototype lifetimes, contiguous
   child prototypes, child arrays and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the

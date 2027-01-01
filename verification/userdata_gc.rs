@@ -2066,7 +2066,7 @@ verus! {
 //     jmp_buf scope;
 //     jmp_buf *previous=L->handler;
 //     char *volatile bytes=NULL;
-//     void *volatile lexer_buffer=NULL;
+//     volatile Capacity lexer={0};
 //     FixedInput *volatile parts=NULL;
 //     FunctionAddress *volatile pending=NULL;
 //     volatile size_t capacity=0;
