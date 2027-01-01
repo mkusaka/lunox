@@ -17,7 +17,7 @@ mod label_witnesses;
 #[path = "source_layout.rs"]
 pub(crate) mod source_layout;
 use source_layout::*;
-use super::goto_lowering::{active_mark,active_mark_name,marked_active};
+use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope};
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -4802,10 +4802,12 @@ pub(super) proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: 
         &&& reaches(x.l,code,c,f) && f.0.len()==c.0.len()
         &&& f.3==if out is Raised {-1int} else {b.code.len() as int}
         &&& (f.0.take(a.top),heap(x.l,f),held_cells(detached,held)) == (s.locals,store_heap(s),held_cells(before,held))
+        &&& detached.ids().take(a.top) == before.ids().take(a.top)
         &&& forall |i: int| a.top <= i < detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
     }),
 {
     let f = scope_word(a,inner,b,x,code,c,d,t,to);
+    assert(detached.ids().take(a.top) =~= before.ids().take(a.top));
     assert(held_cells(detached,held) =~= held_cells(before,held)) by {
         assert forall |j: int| 0 <= j < held.len() implies #[trigger] held_cells(detached,held)[j] == held_cells(before,held)[j] by {
             let id = held[j];

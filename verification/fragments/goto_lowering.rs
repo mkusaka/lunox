@@ -218,8 +218,8 @@ pub(crate) closed spec fn emitted_site(a:Gen,b:Gen,old:Seq<kernels::Labels>,new:
         && new[scope as int].next_mark==old[scope as int].next_mark
         && recorded_site(old[scope as int].entries@,new[scope as int].entries@,index as int,
             SiteOrigin { name,pc,scope,level,top:a.top as usize,depth:old.len() as usize })
-        && (pending_scope(old[scope as int].entries@,scope,a.code.len() as int) ==>
-            pending_scope(new[scope as int].entries@,scope,b.code.len() as int))
+        && (forall |j:usize| j<old.len() && pending_scope(old[j as int].entries@,j,a.code.len() as int)
+            ==> #[trigger] pending_scope(new[j as int].entries@,j,b.code.len() as int))
 }
 
 proof fn selected_site(a:Gen,b:Gen,before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,name:Seq<char>,
@@ -233,9 +233,15 @@ proof fn selected_site(a:Gen,b:Gen,before:Seq<kernels::Labels>,after:Seq<kernels
             pending_scope(after[scope as int].entries@,scope,pc+1),
     ensures emitted_site(a,b,before,after,name),
 {
-    if pending_scope(before[scope as int].entries@,scope,a.code.len() as int) {
-        pending_extends(before[scope as int].entries@,scope,a.code.len() as int,pc as int);
-        pending_extends(after[scope as int].entries@,scope,pc+1,b.code.len() as int);
+    assert forall |j:usize| j<before.len() && pending_scope(before[j as int].entries@,j,a.code.len() as int)
+        implies #[trigger] pending_scope(after[j as int].entries@,j,b.code.len() as int) by {
+        if j==scope {
+            pending_extends(before[j as int].entries@,j,a.code.len() as int,pc as int);
+            pending_extends(after[j as int].entries@,j,pc+1,b.code.len() as int);
+        } else {
+            assert(after[j as int]==before[j as int]);
+            pending_extends(after[j as int].entries@,j,a.code.len() as int,b.code.len() as int);
+        }
     }
 }
 
@@ -260,6 +266,26 @@ proof fn pending_extends(a:LabelEntries,owner:usize,lo:int,hi:int)
     requires pending_scope(a,owner,lo), lo<=hi,
     ensures pending_scope(a,owner,hi),
 {}
+
+proof fn marked_preserves_scope(a:LabelEntries,b:LabelEntries,owner:usize,name:Seq<char>,pc:usize,k:int)
+    requires pending_scope(a,owner,pc as int), marked_name(a,b,name,pc,k),
+    ensures pending_scope(b,owner,pc as int),
+{
+    assert forall |i:int| 0<=i<a.len() implies ({
+        let u=#[trigger] a[i]; let v=#[trigger] b[i];
+        &&& v.0==u.0 && v.1.declaration@==u.1.declaration@ && v.1.level==u.1.level
+        &&& v.1.jumps@==u.1.jumps@ && v.1.origins@==u.1.origins@
+        &&& v.1.marked@.is_some() ==> v.1.marked@==Some(v.1.pc) && v.1.pc<=pc
+    }) by { if i!=k { assert(a[i]==b[i]); } }
+    assert forall |p:int,q:int| 0<=p<q<b.len() implies (#[trigger] b[p]).0@!=(#[trigger] b[q]).0@ by {
+        assert(b[p].0==a[p].0 && b[q].0==a[q].0);
+    }
+    assert forall |j:int,i:int| 0<=j<b.len() && 0<=i<b[j].1.jumps.len() implies ({
+        let p=b[j]; let o=#[trigger] b[j].1.origins@[i];
+        &&& o.pc==p.1.jumps@[i] && o.pc<pc && o.name==p.0@ && o.scope==owner && owner<o.depth
+        &&& o.level==p.1.level<=o.top
+    }) by { assert(b[j].1.origins@[i]==a[j].1.origins@[i]); }
+}
 
 #[verifier::spinoff_prover]
 pub(super) proof fn recorded_preserves_scope(a:LabelEntries,b:LabelEntries,k:int,o:SiteOrigin)
@@ -612,6 +638,7 @@ proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>
         &&& reaches(x.l,code,c,d) && d.3==if o is Raised {-1int} else {target}
         &&& (d.0.take(level as int),heap(x.l,d),super::statement::held_cells(detached,held))
             ==(s.locals,store_heap(s),super::statement::held_cells(before,held))
+        &&& detached.ids().take(level as int)==before.ids().take(level as int)
         &&& forall |i:int| level<=i<detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
     }),
 {
@@ -678,6 +705,7 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
         &&& reaches(x.l,code,c,d) && d.3==if o is Raised {-1int} else {label.1.pc as int}
         &&& (d.0.take(label.1.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
             ==(s.locals,store_heap(s),super::statement::held_cells(before,held))
+        &&& detached.ids().take(label.1.level as int)==before.ids().take(label.1.level as int)
         &&& super::statement::label_walk(ast,entry,base,repeat,at,a.scope,x,store(a,x,c),fuel)==
             if o is Normal {super::statement::label_walk(ast,entry,base,repeat,to+1,h,x,s,(fuel-1) as nat)}
             else {Some((h,o,s))}

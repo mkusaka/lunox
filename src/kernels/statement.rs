@@ -1099,7 +1099,10 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
         && final(layout)@.right == final(g)@.code.len()
         && (*stmt is Label ==> final(g)@==old(g)@
             && marked_active(old(g).labels@,final(g).labels@,stmt->Label_0@,old(g).proto.code.len())
-            && final(layout)@.mark==Some(active_mark(final(g).labels@)))
+            && final(layout)@.mark==Some(active_mark(final(g).labels@))
+            && (forall |j:usize| j<old(g).labels.len()
+                && pending_scope(old(g).labels@[j as int].entries@,j,old(g).proto.code.len() as int)
+                ==> #[trigger] pending_scope(final(g).labels@[j as int].entries@,j,final(g).proto.code.len() as int)))
         && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
     decreases stmt, 5int,
 ))]

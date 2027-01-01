@@ -411,6 +411,9 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures final(self)@==old(self)@, final(self).labels.len()==old(self).labels.len(),
             out.is_ok() ==> marked_active(old(self).labels@,final(self).labels@,name@,old(self).proto.code.len()),
+            out.is_ok() ==> forall |j:usize| j<old(self).labels.len()
+                && pending_scope(old(self).labels@[j as int].entries@,j,old(self).proto.code.len() as int)
+                ==> #[trigger] pending_scope(final(self).labels@[j as int].entries@,j,final(self).proto.code.len() as int),
             out.is_ok() ==> final(self).last_label_pc==if old(self).proto.code.len()>old(self).last_label_pc
                 {old(self).proto.code.len()} else {old(self).last_label_pc},
     ))]
@@ -419,12 +422,31 @@ impl Generator<'_> {
         if len == 0 {
             return failure("missing label");
         }
-        mark_named_label(
+        let out = mark_named_label(
             &mut self.labels[len - 1],
             name,
             &self.proto.code,
             &mut self.last_label_pc,
-        )
+        );
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if out.is_ok() {
+                let scope=(len-1) as usize;
+                let old_row=old(self).labels@[scope as int];
+                let row=self.labels@[scope as int];
+                let end=self.proto.code.len();
+                let before=old(self).labels@;
+                let after=self.labels@;
+                assert(after==before.update(scope as int,row));
+                assert forall |j:usize| j<len && pending_scope(before[j as int].entries@,j,end as int)
+                    implies #[trigger] pending_scope(after[j as int].entries@,j,end as int) by {
+                    if j==scope {
+                        marked_preserves_scope(old_row.entries@,row.entries@,j,name@,end,row.next_mark as int-1);
+                    } else { assert(after[j as int]==before[j as int]); }
+                }
+            }
+        }
+        out
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
