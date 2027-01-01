@@ -38,15 +38,17 @@ for name in compare extra threads streams loader_matrix boundaries; do
                     sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
             } >"$out/alloc-outcomes.$exe"
         done
-        # These hard refusals terminate before the respective traces diverge.
-        # Keep ordinal, request size, retry count and stack values.
-        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-8])|load-reader (source|binary) #([1-8]|1[2-9])|api-reader source #(19|2[0-3])|load-reader source #2[0-2]):'
+        # Compare the full successful short C source load and the hard
+        # refusals covered by the modeled allocations.
+        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-8])|load-reader (source|binary) #([1-8]|1[2-9])|api-reader source #(0|19|2[0-4])|load-reader source #2[0-2]):'
         # The intermediate optional allocations recover. Later requests
         # differ, so preserve the refused request and omit only the total.
         reader_retry='^(api-reader (source|binary) #([89]|10)|load-reader (source|binary) #(9|1[01])):'
         for exe in reference candidate; do
             grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
-            test "$(wc -l <"$out/alloc-prefix.$exe")" = 70
+            grep '^load-reader source #' "$out/alloc-callbacks.$exe" >"$out/guest-source.$exe"
+            test "$(wc -l <"$out/guest-source.$exe")" = 32
+            test "$(wc -l <"$out/alloc-prefix.$exe")" = 72
             grep -E "$reader_retry" "$out/alloc-callbacks.$exe" |
                 sed -E 's/ requests=[0-9]+//' >"$out/alloc-retries.$exe"
             test "$(wc -l <"$out/alloc-retries.$exe")" = 12
@@ -57,6 +59,7 @@ for name in compare extra threads streams loader_matrix boundaries; do
             test "$(wc -l <"$out/alloc-upvalues.$exe")" = 2
         done
         diff -u "$out/alloc-prefix.reference" "$out/alloc-prefix.candidate"
+        diff -u "$out/guest-source.reference" "$out/guest-source.candidate"
         diff -u "$out/alloc-retries.reference" "$out/alloc-retries.candidate"
         diff -u "$out/alloc-upvalues.reference" "$out/alloc-upvalues.candidate"
         diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
@@ -74,8 +77,14 @@ for name in compare extra threads streams loader_matrix boundaries; do
     if [[ $name == loader_matrix ]]; then
         for exe in reference candidate; do
             timeout 15 "$out/$exe" guest-retry-gc >"$out/guest-retry-gc.$exe"
+            timeout 15 "$out/$exe" parser-cells >"$out/parser-cells.$exe"
+            timeout 15 "$out/$exe" runtime-cells >"$out/runtime-cells.$exe"
+            timeout 15 "$out/$exe" guest-finish-vectors >"$out/guest-finish-vectors.$exe"
         done
         diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
+        diff -u "$out/parser-cells.reference" "$out/parser-cells.candidate"
+        diff -u "$out/runtime-cells.reference" "$out/runtime-cells.candidate"
+        diff -u "$out/guest-finish-vectors.reference" "$out/guest-finish-vectors.candidate"
         tail -n 1 "$out/$name.actual"
     else
         cat "$out/$name.actual"

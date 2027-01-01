@@ -58,8 +58,9 @@ typedef struct {
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
        ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, INITIAL_LINEINFO_BYTES=4,
-       ANCHOR_ARRAY_BYTES=13,
+       ANCHOR_ARRAY_BYTES=13, UPVALUE_TAG=LUA_NUMTYPES, UPVALUE_BYTES=40,
        INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16, LEXER_BUFFER_BYTES=32 };
+_Static_assert(sizeof(PrototypeAddress)<=PROTOTYPE_BYTES,"prototype allocation coverage");
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -124,7 +125,7 @@ typedef struct {
     Buffer **copies;
     size_t copy_count, copy_capacity;
     uint64_t table_layout[2];
-    Identity *upvalues, *spare_upvalues;
+    Identity *upvalues, *upvalue_cells;
     size_t remaining_upvalues;
     Buffer *dump;
     int64_t next_object;
@@ -337,6 +338,12 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
     client_resize(L,fn,fn->bytes,0);
 }
 
+static void release_upvalue_cell(lua_State *L,Identity **slot) {
+    Identity *cell=*slot;
+    *slot=cell->next;
+    client_resize(L,cell,UPVALUE_BYTES,0);
+}
+
 static void release_identity(lua_State *L, Identity **slot) {
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
@@ -527,6 +534,7 @@ static void release(lua_State *L) {
             shared(L)->strings[i] = next;
         }
     }
+    while (shared(L)->upvalue_cells) release_upvalue_cell(L,&shared(L)->upvalue_cells);
     while (shared(L)->upvalues) {
         Identity *node=shared(L)->upvalues;
         shared(L)->upvalues=node->next;
@@ -1579,7 +1587,7 @@ retry_request:
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
             status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER ||
             status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE || status == LX_PARSER_CODE ||
-            status == LX_PARSER_FINISH) {
+            status == LX_PARSER_FINISH || status == LX_UPVALUE_CELL) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
@@ -1587,18 +1595,39 @@ retry_request:
                 unsigned char lineinfo;
                 if (n!=1 || !transfer(L->fd,&lineinfo,1,0) || lineinfo>1) abort();
                 accepted=reserve_parser_code(L,value,lineinfo);
+            } else if (status == LX_UPVALUE_CELL) {
+                Identity *cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
+                if (cell) {
+                    *cell=(Identity){shared(L)->upvalue_cells,value};
+                    shared(L)->upvalue_cells=cell;
+                }
+                accepted=cell!=NULL;
             } else if (status == LX_PARSER_FINISH) {
-                unsigned char instructions;
-                if (!transfer(L->fd,&instructions,1,0) || !instructions ||
-                    instructions>INITIAL_LINEINFO_BYTES) abort();
-                PrototypeAddress *main=reader && reader->pending ? reader->pending->prototype : NULL;
-                if (!main || !main->code.data || !main->lineinfo.data || !main->upvalues.data)
-                    abort();
-                Capacity *block=value==1 ? &main->code :
-                                value==2 ? &main->lineinfo : &main->upvalues;
-                size_t bytes=value==1 ? sizeof(uint32_t)*instructions :
-                             value==2 ? instructions : MAIN_UPVALUE_BYTES;
-                accepted=resize_parser_vector(L,block,bytes);
+                unsigned char request[2];
+                if (!transfer(L->fd,request,sizeof(request),0) || request[0]<1 || request[0]>3 ||
+                    !request[1] || request[1]>INITIAL_LINEINFO_BYTES) abort();
+                PrototypeAddress *main;
+                if (value==1) {
+                    main=reader && reader->pending ? reader->pending->prototype : NULL;
+                } else {
+                    Identity *node=*identity_slot(L,value);
+                    if (!node || node->id>=0) abort();
+                    main=((FunctionAddress *)node)->prototype;
+                }
+                /* A guest reader may have installed a custom allocator after
+                 * its parser was created without materialized vectors. */
+                if (!main) {
+                    if (value==1) abort();
+                    accepted=1;
+                } else {
+                    if (!main->code.data || !main->lineinfo.data || !main->upvalues.data)
+                        abort();
+                    Capacity *block=request[0]==1 ? &main->code :
+                                    request[0]==2 ? &main->lineinfo : &main->upvalues;
+                    size_t bytes=request[0]==1 ? sizeof(uint32_t)*request[1] :
+                                 request[0]==2 ? request[1] : MAIN_UPVALUE_BYTES;
+                    accepted=resize_parser_vector(L,block,bytes);
+                }
             } else if (status == LX_PARSER_CACHE) {
                 if (n) abort();
                 accepted=register_table_header(L,value,0)!=NULL;
@@ -1651,6 +1680,13 @@ retry_request:
         }
         if (status == LX_POLL_HOOKS && !n) {
             send_hook_updates(L);
+            continue;
+        }
+        if (status == LX_RELEASE_UPVALUE_CELL) {
+            Identity **slot=&shared(L)->upvalue_cells;
+            while (*slot && (*slot)->id!=value) slot=&(*slot)->next;
+            if (!*slot) abort();
+            release_upvalue_cell(L,slot);
             continue;
         }
         if (status == LX_RELEASE_IDENTITY && !n) {
@@ -2295,7 +2331,8 @@ static void *try_upvalue_address(lua_State *L, int64_t id) {
         if (node->id==id || node->id==-id) return node;
     Identity *node;
     if (shared(main)->remaining_upvalues) {
-        node=&shared(main)->spare_upvalues[--shared(main)->remaining_upvalues];
+        StateBox *box=lua_getextraspace(main);
+        node=&box->initial_upvalues[--shared(main)->remaining_upvalues];
     } else {
         node=client_resize(L,NULL,0,sizeof(*node));
         if (!node) return NULL;

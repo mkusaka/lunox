@@ -176,14 +176,17 @@ allocations match for both source reader entry points. The focused
 matrix verifies that emergency GC reclaims a reader's temporary
 userdata before retry and that hard refusal prevents further refills. The guest source
 reader trace matches through the first token's scanner-anchor growth.
-For the short C source reader fixture, the hard-refusal trace now matches
-the final code, line-info and `_ENV` descriptor reallocations at requests
-21 through 23. A quota fixture verifies the emergency retry can reclaim
-userdata dropped at EOF for each of these requests. The next C reader
-difference is Lua's 40-byte upvalue allocation. The guest source reader
-still lacks both final instruction and line-info reallocations. Larger C
-source chunks still lack matching vector growth during parsing and the
-associated final reallocations.
+For the short C source reader fixture, all 24 requests match on the
+successful load. Hard refusals at requests 21 through 24 compare the
+final code, line-info and `_ENV` descriptor reallocations and allocation
+of the 40-byte closed environment cell. The quota fixture verifies
+reclamation of userdata dropped at EOF before retrying each request.
+The C reservation follows the loaded closure's lifetime. Matching cell
+ownership after upvalue joins and modeling cells for guest and binary
+loads remain open. The guest source reader still lacks both final
+instruction and line-info reallocations. Larger C source chunks still
+lack matching vector growth during parsing and the associated final
+reallocations.
 
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache

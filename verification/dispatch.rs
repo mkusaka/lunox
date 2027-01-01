@@ -2678,6 +2678,126 @@ fn closer_call_and_return(r: &mut Frame, slots: &mut CloseStack, handler: Option
     (step, returned, Ghost(parked_frame))
 }
 
+struct SpillCloser {
+    handler: Value,
+    edit: usize,
+    value: Value,
+    reply: Values,
+}
+
+spec fn closer_edits(window: Seq<Value>, start: usize, answers: Seq<SpillCloser>) -> Seq<Value>
+    decreases answers.len(),
+{
+    if answers.len() == 0 { window } else {
+        let answer = answers.last();
+        closer_edits(window, start, answers.drop_last()).update(answer.edit - start, answer.value)
+    }
+}
+
+// Each successful closer can edit the live bank and its results are discarded.
+fn spilled_closer_return<C: stacks::Cells>(vm: &mut Lua, r: &mut Frame, slots: &mut CloseStack,
+    cells: &mut C, spill: &mut stacks::Spill, extent: &mut usize, start: usize, end: usize,
+    answers: &Vec<SpillCloser>, scratch: Values) -> (out: (Result<Option<Step>>, Vec<Value>))
+    requires
+        refines(*old(cells), *old(spill), *old(extent), Some(end), *old(r)),
+        old(cells).view().len() + *old(extent) <= usize::MAX,
+        start <= 255 && start <= old(cells).view().len() < end,
+        end <= stacks::stack(old(cells).view(), *old(spill)).len(),
+        !old(r).no_closers, old(r).captured is Ok, old(vm).unit is Ok,
+        old(r).suspension.waiting is None,
+        0 < answers.len() == old(slots).registers.len() == old(slots).values.len(),
+        forall |j: int| 0 <= j < answers.len() ==> start <= (#[trigger] answers@[j]).edit < end,
+        scratch.len() == end - start,
+    ensures
+        (returns(out.0, closer_edits(stacks::stack(old(cells).view(), *old(spill))
+            .subrange(start as int, end as int), start, answers@))),
+        out.1@ == old(slots).values@.reverse(),
+        *final(extent) == 0, stacks::over(*final(spill)).len() == 0,
+        final(slots).registers.len() == 0, final(slots).values.len() == 0,
+        final(r).top is None, final(r).closing is None, final(r).suspension.waiting is None,
+{
+    let ghost before = stacks::stack(old(cells).view(), *old(spill));
+    let ghost window = before.subrange(start as int, end as int);
+    let ghost targets = slots.values@;
+    reveal_with_fuel(closer_edits, 2);
+    assert(stack(*r) =~= before);
+    assert(in_stack(*r, start as int, end as int));
+    let started = return_values(vm, r, start, 0);
+    assert(started == Ok::<Option<Step>, Error>(None));
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < answers.len()
+        invariant
+            i <= answers.len(), 0 < answers.len() == targets.len() == old(slots).values.len(),
+            targets == old(slots).values@,
+            slots.registers.len() == slots.values.len() == answers.len() - i,
+            slots.values@ == targets.take(answers.len() - i),
+            calls@ == targets.reverse().take(i as int),
+            old(cells).view().len() + *old(extent) <= usize::MAX,
+            end <= before.len(), before == stacks::stack(old(cells).view(), *old(spill)),
+            window == before.subrange(start as int, end as int),
+            start <= old(cells).view().len() < end,
+            scratch.len() == end - start,
+            forall |j: int| 0 <= j < answers.len() ==> start <= (#[trigger] answers@[j]).edit < end,
+            stacks::wf(*spill), r.regs@ == cells.view(),
+            r.top is None, r.closing == Some((0, Some((end - start) as usize))),
+            r.suspension.waiting is None,
+            i == 0 ==> cells.view() == old(cells).view()
+                && *spill == *old(spill) && *extent == *old(extent)
+                && stacks::over(*spill).len() <= *extent,
+            i > 0 ==> *extent == 0 && stacks::over(*spill).len() == 0
+                && end <= cells.view().len()
+                && cells.view().subrange(start as int, end as int)
+                    == closer_edits(window, start, answers@.take(i as int)),
+        decreases answers.len() - i,
+    {
+        let action = advance_close(slots, &mut r.closing);
+        let CloseAction::Call(cell) = action else { assert(false); return (fail(), calls); };
+        if *extent != 0 {
+            assert(i == 0);
+            stacks::materialize(cells, spill, extent);
+            r.regs = cells_view(cells);
+            r.spill = spill_view(spill);
+        }
+        let ghost preceding = answers@.take(i as int);
+        if i == 0 {
+            assert(preceding =~= Seq::<SpillCloser>::empty());
+            assert(cells.view().subrange(start as int, end as int) =~= window);
+        }
+        let ghost current = cells.view();
+        assert(current.subrange(start as int, end as int) == closer_edits(window, start, preceding));
+        let answer = &answers[i];
+        let value = live_result(&cell);
+        assert(value == targets[targets.len() - i - 1]);
+        assert(value == targets.reverse()[i as int]);
+        calls.push(value);
+        let call = match close_call(r, Some(answer.handler), value) {
+            Ok(step) => Ok(Some(step)),
+            Err(err) => Err(err),
+        };
+        assert(call matches Ok(Some(Step::Call(..))));
+        cells.set(answer.edit, answer.value);
+        assert(cells.view().subrange(start as int, end as int) =~=
+            current.subrange(start as int, end as int).update(answer.edit - start, answer.value));
+        r.regs = cells_view(cells);
+        assert(r.suspension.waiting == Some(Destination::Discard));
+        let ghost callback_regs = r.regs@;
+        let resumed = return_after_call(r, &call, copy(&answer.reply));
+        assert(resumed is Some && resumed->0 is Ok);
+        assert(r.regs@ == callback_regs);
+        i += 1;
+        assert(calls@ =~= targets.reverse().take(i as int));
+        assert(slots.values@ =~= targets.take(answers.len() - i));
+        assert(answers@.take(i as int).drop_last() =~= preceding);
+        assert(answers@.take(i as int).last() == *answer);
+        assert(r.regs@.subrange(start as int, end as int)
+            == closer_edits(window, start, answers@.take(i as int)));
+    }
+    assert(answers@.take(i as int) =~= answers@);
+    assert(calls@ =~= targets.reverse());
+    (normal_close_step(r, slots, None, start, scratch), calls)
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.

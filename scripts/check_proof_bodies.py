@@ -2069,7 +2069,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
             (bytevm, "origin: f.origin.children()[index].clone(),"),
-            (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,"),
+            (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => vm.new_closure(r, a, ins.bx())?,"),
         ):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
@@ -3166,7 +3166,7 @@ impl HostStrings {
         sweep_slice(self, remaining, charge_fields);
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {
-            peer.swept = true;
+            peer.record_sweep();
         }
     }
 }
