@@ -27,6 +27,8 @@ use crate::vm::coroutine::Stack;
 use crate::vm::coroutine::{ChildLoop, ProtectedHandler, ResetClosing};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{NATIVE_LIMIT, Value};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -138,13 +140,7 @@ pub(crate) enum State {
 // string. An active thread cannot be a new child, even for the host.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(error =>
-    ensures error == if (id == 0 && !remote) || (state matches Some(s) && *s is Active) {
-        Some("cannot resume non-suspended coroutine")
-    } else if !remote && (id == current || !(state matches Some(s) && (*s is New || *s is Suspended))) {
-        Some("cannot resume dead coroutine")
-    } else if counted && native >= 200 {
-        Some("C stack overflow")
-    } else { None },
+    ensures error == resume_error(id, current, remote, state, counted, native),
 ))]
 pub(crate) fn resume_refusal(
     id: usize,
@@ -281,6 +277,54 @@ pub(crate) fn begin_resume(state: &mut State, args: Values) -> Option<(Stack, By
         State::Suspended(stack) => Some((stack, ByteExit::Return(args))),
         _ => None,
     }
+}
+
+// Test admission and take the frames in the same state-slot operation.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match resume_error(id, current, remote, Some(old(state)), counted, native) {
+        Some(error) => out == Err::<(Stack, ByteExit), &str>(error) && *final(state) == *old(state),
+        None => match *old(state) {
+            State::New(value) => out matches Ok((stack, ByteExit::TailCall(target, values)))
+                && stack@.len() == 0 && target == value && values == args && *final(state) is Active,
+            State::Suspended(stack) => out == Ok::<(Stack, ByteExit), &str>((stack, ByteExit::Return(args)))
+                && *final(state) is Active,
+            _ => out == Err::<(Stack, ByteExit), &str>("cannot resume dead coroutine") && *final(state) == *old(state),
+        },
+    },
+))]
+pub(crate) fn resume_state(
+    state: &mut State,
+    args: Values,
+    id: usize,
+    current: usize,
+    remote: bool,
+    counted: bool,
+    native: usize,
+) -> Result<(Stack, ByteExit), &'static str> {
+    if let Some(error) = resume_refusal(id, current, remote, Some(state), counted, native) {
+        return Err(error);
+    }
+    begin_resume(state, args).ok_or("cannot resume dead coroutine")
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires hash_map_inv(old(states)), builds_valid_hashers::<S>(),
+    ensures hash_map_inv(final(states)), final(states)@ == old(states)@.insert(id, state),
+))]
+pub(crate) fn store_state<S: BuildHasher>(
+    states: &mut HashMap<usize, State, S>,
+    id: usize,
+    state: State,
+) {
+    #[cfg(verus_keep_ghost)]
+    verus! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = states@; }
+    states.insert(id, state);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(states@ =~= before.insert(id, state)); }
 }
 
 // What a run leaves its thread as. A yield parks the frames as they are, so

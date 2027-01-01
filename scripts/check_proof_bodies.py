@@ -6638,65 +6638,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 if let Value::Function(f) = result {
                     self.register_wrapper(f, id)?;
                 }
-                self.threads.states.insert(id, State::New(target));"""
-        accepted = """        if accepted == 0 {
-            let message = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&message);
-            return self.raise(Bytes(message)).map(|_| ());
-        }
-        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
-            peer.identities.remove(&object);
-            return self.host_quota_error();
-        }"""
-        cleanup = """            let handles = &mut peer.thread_handles;
-            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-            for id in dead {
-                peer.closing.remove(&id);
-                peer.stack_bytes.remove(&id);
-                send(Reply::ReleaseThread, id as i64, &[])?;
-            }"""
-        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
-                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
-            raise ValueError("review wrapper constructor order, refusal and child handle drain")
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        registration = """                if self.peer.is_some() {
-                    self.host_register_thread(id)?;
-                }
-                if let Value::Function(f) = result {
-                    self.register_wrapper(f, id)?;
-                }
-                self.threads.states.insert(id, State::New(target));"""
-        accepted = """        if accepted == 0 {
-            let message = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&message);
-            return self.raise(Bytes(message)).map(|_| ());
-        }
-        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
-            peer.identities.remove(&object);
-            return self.host_quota_error();
-        }"""
-        cleanup = """            let handles = &mut peer.thread_handles;
-            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-            for id in dead {
-                peer.closing.remove(&id);
-                peer.stack_bytes.remove(&id);
-                send(Reply::ReleaseThread, id as i64, &[])?;
-            }"""
-        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
-                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
-            raise ValueError("review wrapper constructor order, refusal and child handle drain")
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        registration = """                if self.peer.is_some() {
-                    self.host_register_thread(id)?;
-                }
-                if let Value::Function(f) = result {
-                    self.register_wrapper(f, id)?;
-                }
-                self.threads.states.insert(id, State::New(target));"""
+                store_state(&mut self.threads.states, id, State::New(target));"""
         accepted = """        if accepted == 0 {
             let message = Rc::new(b"not enough memory".to_vec());
             self.mark_allocation_error(&message);

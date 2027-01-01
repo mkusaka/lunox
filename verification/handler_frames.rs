@@ -776,7 +776,6 @@ verus! {
 //     }
 // };
 // let (state, result) = publish(stack, outcome);
-// self.threads.states.insert(id, state);
 // END resume_state_publication
 
 // BEGIN thread_object_from_value

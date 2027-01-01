@@ -5,7 +5,7 @@
 #![feature(proc_macro_hygiene)]
 use std::collections::HashMap;
 use vstd::prelude::*;
-use vstd::std_specs::hash::{group_hash_axioms, hash_map_inv};
+use vstd::std_specs::hash::{builds_valid_hashers, group_hash_axioms, hash_map_inv};
 
 #[path = "../src/kernels/transitions.rs"]
 mod kernels;
@@ -44,6 +44,18 @@ use closing::{Closing, close_each};
 
 verus! {
 const NATIVE_LIMIT: usize = 200;
+
+spec fn resume_error(id: usize, current: usize, remote: bool, state: Option<&State>,
+    counted: bool, native: usize) -> Option<&'static str>
+{
+    if (id == 0 && !remote) || (state matches Some(s) && *s is Active) {
+        Some("cannot resume non-suspended coroutine")
+    } else if !remote && (id == current || !(state matches Some(s) && (*s is New || *s is Suspended))) {
+        Some("cannot resume dead coroutine")
+    } else if counted && native >= 200 {
+        Some("C stack overflow")
+    } else { None }
+}
 
 // Only native_call_full of that file matters here.
 spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
@@ -2680,19 +2692,29 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         match event {
             HeapMove::New(id) => {
                 if *id != root && !self.states.contains_key(id) {
-                    self.states.insert(*id, State::New(Value::Nil));
+                    store_state(&mut self.states, *id, State::New(Value::Nil));
                     proof { parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil)); }
                 }
             },
             HeapMove::Resume(id, moves) => {
                 let saved_depth = enter_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor);
-                let admitted = *id != root && resume_refusal(*id, self.current, false,
-                    self.states.get(id), true, self.native).is_none();
-                if admitted {
-                    let mut state = self.states.remove(id).unwrap();
-                    let (stack, action) = begin_resume(&mut state, Vec::new()).unwrap();
-                    self.states.insert(*id, state);
-                    assert(self.states@ =~= table.insert(*id, State::Active));
+                // vstd has no HashMap::get_mut contract. Materialize the
+                // slot here and put it back before observing the table.
+                let resumed = if *id != root {
+                    if let Some(mut state) = self.states.remove(id) {
+                        let out = resume_state(&mut state, Vec::new(), *id, self.current, false, true, self.native);
+                        store_state(&mut self.states, *id, state);
+                        assert(out is Ok ==> self.states@ =~= table.insert(*id, State::Active));
+                        assert(out is Ok ==> !(table[*id] is Active) && self.native < 200);
+                        assert(out is Err ==> self.states@ =~= table);
+                        out.ok()
+                    } else {
+                        assert(self.states@ =~= table);
+                        None
+                    }
+                } else { None };
+                if let Some((stack, action)) = resumed {
+                    assert(self.states@ == table.insert(*id, State::Active));
                     let caller = exchange(&mut self.current, *id);
                     let saved_yield = exchange(&mut self.yield_depth, Some(here));
                     let _outer = enter_resume_level(&mut self.native);
@@ -2732,7 +2754,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
                     if begin_close(&mut state, false).is_some() { state = State::Dead; }
                     proof { parked_update(s, table, root, base, base_yield, here, *id, state); }
                     let ghost published = state;
-                    self.states.insert(*id, state);
+                    store_state(&mut self.states, *id, state);
                     assert(self.states@ =~= table.insert(*id, published));
                 }
             },
@@ -2767,7 +2789,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
         };
         let (state, _) = publish(stack, result);
         proof { parked_pop(s, table, self.root, self.base, self.base_yield, self.here, state); }
-        self.states.insert(child.id, state);
+        store_state(&mut self.states, child.id, state);
         exchange(&mut self.yield_depth, child.saved_yield);
         exchange(&mut self.current, child.caller);
         let ghost saved = child.saved_depth;

@@ -15,11 +15,11 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, begin_resume,
-    catching_boundary, drive_children, enter_pairs, enter_protected, enter_resume_guards,
-    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, park_activation,
-    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    rejoin_unwound, reset_frames, resume_body_error, resume_refusal, unwind_step,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
+    drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
+    exchange, follow, kind, leave_boundary, leave_frame, park_activation, park_child, pop_frame,
+    protected_count, publish, push_frame, rebase_pairs, recover_closer, rejoin_unwound,
+    reset_frames, resume_body_error, resume_state, store_state, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -2294,21 +2294,16 @@ impl Lua {
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        let state = self.threads.states.get_mut(&id);
-        if let Some(error) = resume_refusal(
+        let (mut stack, mut action) = resume_state(
+            self.threads.states.get_mut(&id).unwrap_or(&mut State::Dead),
+            args,
             id,
             self.threads.current,
             remote_main,
-            state.as_deref(),
             counted,
             self.native_depth,
-        ) {
-            return Err(bytes(error));
-        }
-        let Some((mut stack, mut action)) = state.and_then(|state| begin_resume(state, args))
-        else {
-            return Err(bytes("cannot resume dead coroutine"));
-        };
+        )
+        .map_err(bytes)?;
         // Only a new thread starts with a call.
         let new = matches!(action, ByteExit::TailCall(..));
         let caller = self.threads.enter(id, call_depth, &mut self.debug_state);
@@ -2477,7 +2472,7 @@ impl Lua {
             }
         };
         let (state, result) = publish(stack, outcome);
-        self.threads.states.insert(id, state);
+        store_state(&mut self.threads.states, id, state);
         result
     }
 
@@ -2596,7 +2591,7 @@ impl Lua {
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
-        self.threads.states.insert(id, State::Dead);
+        store_state(&mut self.threads.states, id, State::Dead);
         #[cfg(feature = "c-host")]
         if self.threads.peer_prefix.remove(&id).is_some() {
             self.threads.test_slots.remove(&id);
@@ -2904,7 +2899,7 @@ impl Lua {
                 if let Value::Function(f) = result {
                     self.register_wrapper(f, id)?;
                 }
-                self.threads.states.insert(id, State::New(target));
+                store_state(&mut self.threads.states, id, State::New(target));
                 self.threads.inherit_hook(id, &self.debug_state);
                 return Ok(vec![result]);
             }
