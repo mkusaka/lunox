@@ -1,13 +1,15 @@
 //! Lower supported syntax to stripped, register-based Lua 5.5 instructions.
 //! Each expression owns its destination register and all higher temporaries.
-use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
+use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
-use crate::kernels::emitter::{byte, jump};
+use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
+use crate::kernels::goto_lowering::patch_label;
+use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
@@ -260,11 +262,11 @@ impl Origin {
 pub(crate) struct Generator<'a> {
     children: Vec<Origin>,
     pub(crate) literals: Option<std::collections::HashMap<Literal, usize>>,
-    debug_slots: Vec<usize>,
+    pub(crate) debug_slots: Vec<usize>,
     pub(crate) indexed_vararg: Option<String>,
-    lines: Option<&'a [u32]>,
-    line: u32,
-    previous_line: u32,
+    pub(crate) lines: Option<&'a [u32]>,
+    pub(crate) line: u32,
+    pub(crate) previous_line: u32,
     last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
     pub(crate) proto: Proto,
@@ -289,58 +291,6 @@ impl Generator<'_> {
                 .clamp(2, 256);
             self.proto.code.reserve_exact(hint);
             self.proto.debug.line_deltas.reserve_exact(hint);
-        }
-    }
-
-    // Record instruction ranges lazily, including opcodes written directly
-    // into the code vector. Lua reserves -128 for an absolute line record.
-    fn flush_lines(&mut self) {
-        if self.lines.is_none() {
-            return;
-        }
-        let debug = &mut self.proto.debug;
-        let end = self.proto.code.len();
-        let mut pc = debug.line_deltas.len();
-        if pc == end {
-            return;
-        }
-        // savelineinfo restarts its 128-instruction counter after *any*
-        // absolute record, including one forced by a large line jump.
-        let mut anchor = debug
-            .absolute_lines
-            .last()
-            .map_or(0, |&(at, _)| at as usize);
-        let mut delta = i64::from(self.line) - i64::from(self.previous_line);
-        while pc < end {
-            if !(-127..=127).contains(&delta) || pc - anchor >= 128 {
-                debug.absolute_lines.push((pc as u32, self.line));
-                debug.line_deltas.push(i8::MIN);
-                anchor = pc;
-            } else if delta != 0 {
-                debug.line_deltas.push(delta as i8);
-            }
-            // All remaining instructions in this flush share the line.
-            pc = end.min(anchor + 128);
-            debug.line_deltas.resize(pc, 0);
-            delta = 0;
-        }
-        self.previous_line = self.line;
-    }
-
-    pub(crate) fn begin_locals(&mut self) {
-        if self.lines.is_none() {
-            return;
-        }
-        let end = self.locals.last().map_or(0, |(_, i)| *i + 1);
-        while self.debug_slots.len() < end {
-            // Reserve the location now. The name still belongs to the
-            // active binding until its scope ends.
-            self.debug_slots.push(self.proto.debug.locals.len());
-            self.proto.debug.locals.push(crate::chunk::Local {
-                name: None,
-                start_pc: self.proto.code.len() as u32,
-                end_pc: 0,
-            });
         }
     }
 
@@ -600,11 +550,7 @@ impl Generator<'_> {
             .ok_or("missing label scope")?
             .into_values()
         {
-            for pc in label.jumps {
-                // Only words of the closing block are patched.
-                debug_assert!(pc >= start);
-                self.proto.code[pc] = jump(pc, label.pc)?;
-            }
+            patch_label(&mut self.proto.code, &label.jumps, start, label.pc)?;
         }
         Ok(())
     }
@@ -724,16 +670,7 @@ impl Generator<'_> {
             .rposition(|m| m.contains_key(name))
             .ok_or("unresolved goto")?;
         let level = self.labels[scope][name].level;
-        if level > self.top {
-            return Err("goto enters a local scope".into());
-        }
-        if level < self.top {
-            self.emit(Op::Close, level, 0, 0)?;
-        }
-        let pc = self.reserve_jump()?;
-        if level == self.top {
-            self.emit(Op::Close, 0, 1, 0)?;
-        }
+        let pc = self.reserve_goto(level)?;
         self.labels[scope]
             .get_mut(name)
             .ok_or("missing label")?
@@ -829,6 +766,7 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
 }
 
 fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
+    let (captured, upvalues) = main_environment();
     Generator {
         children: Vec::new(),
         literals: Default::default(),
@@ -843,18 +781,14 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
             source,
             flags: PF_VAHID,
             max_stack: 2,
-            upvalues: vec![Upvalue {
-                in_stack: true,
-                index: 0,
-                kind: 0,
-            }],
+            upvalues,
             ..Proto::default()
         },
         top: 0,
         locals: Vec::new(),
         exits: Vec::new(),
         inside_closing_scope: false,
-        captured: vec!["_ENV".to_owned()],
+        captured,
         outer: Default::default(),
     }
 }
@@ -874,7 +808,7 @@ pub(crate) fn lower_main(
 ) -> Result<Lowered> {
     let mut generator = main_generator(info.map(|info| info.statements.as_slice()), source);
     generator.reserve_body();
-    generator.emit(Op::Varargprep, 0, 0, 0)?;
+    generator.emit_vararg_prep()?;
     // As for nested functions, the implicit return still sees locals.
     statements(&mut generator, block, false)?;
     if !generator.exits.is_empty() {
