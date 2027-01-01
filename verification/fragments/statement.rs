@@ -309,7 +309,7 @@ pub(crate) closed spec fn keeps_receivers(x: Ctx, refs: Seq<Ref>, before: Store,
 // Evaluate the value above the place's registers, then store it.
 pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr, lo: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
-        && (table_lowering::fixed_table(e) ==> table_lowering::fresh_path(x.l,code,c))
+        && (table_lowering::table_expr(e) ==> table_lowering::fresh_path(x.l,code,c))
         && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
         && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
         && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
@@ -322,7 +322,7 @@ pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: S
                                      e: Expr, lo: int, v: Value, s: Store) -> (d: Snapshot)
     requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r),
         eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,s)),
-        table_lowering::fixed_table(e) ==> table_lowering::fresh_path(x.l,code,c), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
+        table_lowering::table_expr(e) ==> table_lowering::fresh_path(x.l,code,c), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
         p is Upfield ==> keeps_receiver(x,r,store(b,x,c).outside,s.outside),
     ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c.0,d.0,lo,0,false),
         store(b,x,d)==put_ref(x,s,r,v).unwrap(),
@@ -341,7 +341,7 @@ pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: S
 proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int, lo: int)
     requires
         sane(a), extended(a, mid), stands_constant(e, k), 0 <= at < mid.constants.len(), same_constant(mid.constants[at], k),
-        !table_lowering::fixed_table(e),
+        !table_lowering::table_expr(e),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
     ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
 {
@@ -369,7 +369,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
     requires
         grows(a, begin), a.code == begin.code, grows(begin, read), placed(begin, read, e, reg, lo, next), a.top <= lo,
         emitted(read, b, op.number(), t as int, i as int, reg, false),
-        table_lowering::fixed_table(e) ==> table_lowering::placed_table(begin,read,e,lo) && reg==lo && next==lo+1,
+        table_lowering::table_expr(e) ==> table_lowering::placed_table(begin,read,e,lo) && reg==lo && next==lo+1,
     ensures
         grows(a, b),
         forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) && settled(p, lo) ==> field_stored(a, b, p, e, lo),
@@ -381,7 +381,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
     if let Some(p) = field_of(op, t, i) {
         if settled(p, lo) {
             assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(start, b, x, code, c)
-                && (table_lowering::fixed_table(e) ==> table_lowering::fresh_path(x.l,code,c))
+                && (table_lowering::table_expr(e) ==> table_lowering::fresh_path(x.l,code,c))
                 && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
                 && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
                 && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
@@ -1312,7 +1312,7 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: in
         assert(values.last() == values[0]);
         assert(refs[0] is Field);
         let (v, u) = eval(values[0], a.scope, x, s).unwrap();
-        if table_lowering::fixed_table(values[0]) {
+        if table_lowering::table_expr(values[0]) {
             table_lowering::unplaced_table(values[0],a.scope,x,s);
             assert(false);
         }
@@ -1859,10 +1859,10 @@ pub(crate) type ValuesMeaning = spec_fn(Ctx, Store) -> Option<(Seq<Value>, Store
 pub(crate) closed spec fn open_lands(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, first: Snapshot, d: Snapshot, n: nat,
                                    out: (Seq<Value>, Store), base: int) -> bool {
     &&& n > 0 && reaches(x.l, code, c, first)
-    &&& open_run(x.l, first, code, None, n) == Some((d, Some(base + out.0.len())))
+    &&& open_run(x.l, first, code, None, n) == Some((d, Some(written_top(base,x.l.regs.len() as int,out.0))))
     &&& d.3 == b.code.len() && frame(x, c.0, d.0, base, 0, false)
-    &&& 0 <= base <= base + out.0.len() <= x.l.regs.len()
-    &&& d.0.subrange(base, base + out.0.len()) == out.0
+    &&& 0 <= base < x.l.regs.len()
+    &&& open_values(x.l,d,base,written_top(base,x.l.regs.len() as int,out.0))==out.0
     &&& reflects(b, x, c, d, out.1)
 }
 
@@ -1881,9 +1881,9 @@ pub(super) proof fn open_yields_at(start:int,b:Gen,m:ValuesMeaning,base:int,x:Ct
         let (first,d,n)=r;
         let (values,t)=m(x,store(b,x,c)).unwrap();
         &&& n>0 && reaches(x.l,code,c,first)
-        &&& open_run(x.l,first,code,None,n)==Some((d,Some(base+values.len())))
+        &&& open_run(x.l,first,code,None,n)==Some((d,Some(written_top(base,x.l.regs.len() as int,values))))
         &&& d.3==b.code.len() && frame(x,c.0,d.0,base,0,false)
-        &&& 0<=base<=base+values.len()<=x.l.regs.len() && d.0.subrange(base,base+values.len())==values
+        &&& 0<=base<x.l.regs.len() && open_values(x.l,d,base,written_top(base,x.l.regs.len() as int,values))==values
         &&& reflects(b,x,c,d,t)
     }),
 {
@@ -1905,17 +1905,15 @@ proof fn open_args_emitted(a: Gen, m: Gen, b: Gen, base: int)
             meaning(x, store(b, x, c)).unwrap(), base) by {
         let w = code[c.3];
         let (vs, s) = meaning(x, store(b, x, c)).unwrap();
-        let hi = base + vs.len();
         assert(word(w, 80, base, m.scope.fixed, 0, m.scope.flags == 2));
         assert(x.l.hidden || b.scope.flags == 2);
-        assert(c.3 > 0 && hi <= x.l.regs.len());
+        assert(c.3 > 0 && base < x.l.regs.len());
         prepared_args(b, x, c, w, vs);
         assert(open_step(x.l, c, code, None).is_some());
-        let (d, end) = open_step(x.l, c, code, None).unwrap();
-        assert(end == hi);
-        open_run_extend(x.l, c, code, None, 0, c, None, d, hi);
+        let (d, top) = open_step(x.l, c, code, None).unwrap();
+        open_run_extend(x.l, c, code, None, 0, c, None, d, top);
         stay(x.l, code, c);
-        assert(d.0.subrange(base, hi) =~= vs);
+        open_reconstruct(x.l,d,base,vs);
         assert(d.0.skip(x.l.regs.len() as int) =~= s.outside);
         assert(d.0.take(b.top) =~= c.0.take(b.top));
         assert(open_lands(b, x, code, c, c, d, 1, (vs, s), base));
@@ -1993,11 +1991,12 @@ proof fn join_open(a: Gen, m: Gen, b: Gen, prefix: ValuesMeaning, tail: ValuesMe
         let (first, f, n) = choose |p: Snapshot, f: Snapshot, n: nat|
             #[trigger] open_lands(b, x, code, d, p, f, n, (ws, u), base + size);
         join(x.l, code, c, d, first);
-        assert(f.0.subrange(base, base + size + ws.len()) =~= vs + ws) by {
-            assert forall |j: int| 0 <= j < size implies #[trigger] f.0[base + j] == vs[j] by {
-                assert(f.0[base + j] == d.0[base + j]);
+        assert(f.0.subrange(base,base+size) =~= vs) by {
+            assert forall |j:int| 0<=j<size implies #[trigger] f.0[base+j]==vs[j] by {
+                assert(f.0[base+j]==d.0[base+j]);
             }
         }
+        join_top(x.l,f,base,vs,ws);
         assert forall |j: int| 0 <= j < base && j < x.l.regs.len() implies #[trigger] f.0[j] == c.0[j] by {
             assert(f.0[j] == d.0[j]);
         }
@@ -2205,7 +2204,7 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             let (first, d, top, n) = if argc == 0 {
                 let (first, d, n) = choose |p: Snapshot, d: Snapshot, n: nat|
                     #[trigger] open_lands(m, x, code, c, p, d, n, (vs, t), a.top);
-                (first, d, Some(a.top + vs.len()), n)
+                (first, d, Some(written_top(a.top,x.l.regs.len() as int,vs)), n)
             } else {
                 assert(!tail_open(es));
                 evals_len(es, a.scope, x, s);
@@ -3047,7 +3046,7 @@ proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, co
 }
 
 proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, code: Seq<u32>, c: Snapshot)
-    -> (o: (Snapshot, Snapshot, Option<int>, nat))
+    -> (o: (Snapshot, Snapshot, Option<OpenTop>, nat))
     requires
         operands(a, m, expr, base, argc), starts(a.code.len() as int, m, x, code, c), 0 <= base,
         window(expr, a.scope, x, store(m, x, c)).is_some(),
@@ -3055,9 +3054,13 @@ proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx,
         let (first, d, top, n) = o;
         let (vs, t) = window(expr, a.scope, x, store(m, x, c)).unwrap();
         &&& reaches(x.l, code, c, first) && open_run(x.l, first, code, None, n) == Some((d, top))
-        &&& if argc == 0 { n > 0 && top == Some(base + vs.len()) } else { n == 0 && top is None && argc == vs.len() }
+        &&& if argc==0 {
+            n>0 && top==Some(written_top(base,x.l.regs.len() as int,vs)) && open_values(x.l,d,base,top.unwrap())==vs
+        } else {
+            n==0 && top.is_none() && argc==vs.len() && base+argc<=x.l.regs.len() && d.0.subrange(base,base+argc)==vs
+        }
         &&& d.3 == m.code.len() && frame(x, c.0, d.0, base, 0, false)
-        &&& 0 <= base < base + vs.len() <= x.l.regs.len() && d.0.subrange(base, base + vs.len()) == vs
+        &&& 0<=base<x.l.regs.len() && vs.len()>0 && d.0[base]==vs[0]
         &&& reflects(m, x, c, d, t)
     }),
 {
@@ -3066,7 +3069,9 @@ proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx,
     assert(vs.len() > 0);
     if argc == 0 {
         let (first, d, n) = choose |p: Snapshot, q: Snapshot, n: nat| #[trigger] open_lands(m, x, code, c, p, q, n, (vs, t), base);
-        (first, d, Some(base + vs.len()), n)
+        let top=written_top(base,x.l.regs.len() as int,vs);
+        assert(d.0.subrange(base,fixed_end(top,x.l.regs.len() as int))[0]==vs[0]);
+        (first,d,Some(top),n)
     } else {
         let d = window_run(a, m, expr, base, argc, x, code, c);
         assert(d.0.subrange(base, base + argc) =~= vs);
@@ -3146,7 +3151,7 @@ proof fn fixed_call_emitted(a: Gen, b: Gen, expr: Expr, base: int, count: int)
 // Expose the prepared operands without asking for an all-results reply
 // inside the fixed window. The enclosing open consumer chooses its model.
 pub(super) proof fn open_call_input(a:Gen,b:Gen,e:Expr,base:int,x:Ctx,code:Seq<u32>,c:Snapshot)
-    -> (r:(Snapshot,Snapshot,Option<int>,nat))
+    -> (r:(Snapshot,Snapshot,Option<OpenTop>,nat))
     requires 0<=base, calls_with(a,b,e,base,68,0,false), starts(a.code.len() as int,b,x,code,c),
         call_window(e,a.scope,x,store(a,x,c)).is_some(),
         super::super::calls::external(&x.l,call_window(e,a.scope,x,store(a,x,c)).unwrap().0[0]),
@@ -3155,8 +3160,8 @@ pub(super) proof fn open_call_input(a:Gen,b:Gen,e:Expr,base:int,x:Ctx,code:Seq<u
         let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
         &&& reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
         &&& d.3==b.code.len()-1 && a_of(code[d.3])==base && c_of(code[d.3])==0
-        &&& call_limit(x.l,d,code,top)==Some(base+args.len())
-        &&& d.0.subrange(base,base+args.len())==args && heap(x.l,d)==store_heap(s)
+        &&& call_args(x.l,d,code,top)==Some(args)
+        &&& heap(x.l,d)==store_heap(s)
         &&& s.locals==store(a,x,c).locals
         &&& frame(x,c.0,d.0,base,0,false)
     }),
@@ -3197,7 +3202,7 @@ proof fn open_call_emitted(a: Gen, b: Gen, expr: Expr, base: int)
         let (f, hi) = open_step(x.l, d, code, top).unwrap();
         open_run_extend(x.l, first, code, None, n, d, top, f, hi);
         assert(f.0.skip(k) =~= out.1.outside);
-        assert(f.0.subrange(base, hi) =~= out.0);
+        open_reconstruct(x.l,f,base,out.0);
         assert forall |j: int| 0 <= j < base && j < k implies #[trigger] f.0[j] == c.0[j] by {
             assert(f.0[j] == d.0[j]);
         }

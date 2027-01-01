@@ -162,8 +162,8 @@ pub(crate) fn store_field(
         proof_decl! { let ghost constant = literal; }
         #[cfg(verus_keep_ghost)]
         proof! {
-            if table_lowering::fixed_table(*value) { folding::constructor_does_not_fold(*value); }
-            assert(!table_lowering::fixed_table(*value));
+            if table_lowering::table_expr(*value) { folding::constructor_does_not_fold(*value); }
+            assert(!table_lowering::table_expr(*value));
             literal_constant(*value, constant);
         }
         let k = g.constant(literal);

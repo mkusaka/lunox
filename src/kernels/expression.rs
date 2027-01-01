@@ -221,7 +221,7 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
     requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int)
-        && (table_lowering::fixed_table(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
+        && (table_lowering::table_expr(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
             && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int)),
     decreases expr, 4int,
 ))]
@@ -1137,7 +1137,7 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
     ensures out.is_ok() ==> ({
         &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
-        &&& table_lowering::fixed_table(*expr) ==> table_lowering::placed_table(old(g)@,final(g)@,*expr,dest as int)
+        &&& table_lowering::table_expr(*expr) ==> table_lowering::placed_table(old(g)@,final(g)@,*expr,dest as int)
         &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
         &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
         &&& *expr is Table ==> {

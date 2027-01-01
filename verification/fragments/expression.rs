@@ -327,10 +327,10 @@ pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
     decreases e, 2int,
 {
     if e is Vararg {
-        match extra_values(g, x.l, s) { Some(vs) if vs.len() <= x.l.spill => Some((vs, s)), _ => None }
+        match extra_values(g, x.l, s) { Some(vs) => Some((vs, s)), None => None }
     } else { match call_window(e, g, x, s) {
         Some((args, t)) => if super::super::calls::external(&x.l, args[0]) && super::super::capture::detached(&x.l, 0) {
-            match all_answer(x.l, args, store_heap(t)) {
+            match ask(Request::CallAll, args, store_heap(t)) {
                 Some((vs, h)) => Some((vs, Store { outside: h.outside, log: h.log, id: h.id, ..t })),
                 None => None,
             }
@@ -666,47 +666,83 @@ pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Sn
     (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
 }
 
-// The abstract window reserves a suffix beyond the highest emitted
-// static slot for dynamic results, independent of the producer's base.
-pub(crate) closed spec fn all_answer(l: Layout, args: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
-    match ask(Request::CallAll, args, h) {
-        Some(out) => if out.0.len() <= l.spill { Some(out) } else { None },
-        None => None,
-    }
+// Keep overflow separate from both the fixed frame and the outside cells.
+pub(crate) struct OpenTop { pub(crate) end:int, pub(crate) spill:Seq<Value> }
+
+pub(crate) open spec fn fixed_end(top:OpenTop,n:int) -> int {
+    if top.end<=n { top.end } else { n }
 }
 
-pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<int> {
-    let w = code[d.3];
-    let a = a_of(w);
-    if !(0 <= d.3 < code.len() && (tag(w) == 68 || tag(w) == 69) && l.regs.len() <= d.0.len()) { None }
-    else {
-        let end = if top.is_some() { top.unwrap() } else { a + b_of(w) };
-        if (b_of(w) == 0) == top.is_some() && a < end <= l.regs.len()
-            && super::super::calls::external(&l, d.0[a]) { Some(end) } else { None }
-    }
+pub(crate) closed spec fn open_values(l:Layout,d:Snapshot,base:int,top:OpenTop) -> Seq<Value> {
+    d.0.subrange(base,fixed_end(top,l.regs.len() as int))+top.spill
 }
 
-pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Snapshot, int)> {
+pub(crate) open spec fn written_top(base:int,n:int,vs:Seq<Value>) -> OpenTop {
+    let end=base+vs.len();
+    let cut=if end<=n { vs.len() as int } else { n-base };
+    OpenTop {end,spill:vs.skip(cut)}
+}
+
+proof fn open_reconstruct(l:Layout,d:Snapshot,base:int,vs:Seq<Value>)
+    requires 0<=base<=l.regs.len()<=d.0.len(),
+        forall |i:int| base<=i<base+vs.len() && i<l.regs.len() ==> #[trigger] d.0[i]==vs[i-base],
+    ensures open_values(l,d,base,written_top(base,l.regs.len() as int,vs))==vs,
+{
+    let top=written_top(base,l.regs.len() as int,vs);
+    let len=fixed_end(top,l.regs.len() as int)-base;
+    assert(d.0.subrange(base,base+len) =~= vs.take(len));
+    assert(vs.take(len)+vs.skip(len) =~= vs);
+}
+
+proof fn join_top(l:Layout,d:Snapshot,base:int,head:Seq<Value>,tail:Seq<Value>)
+    requires 0<=base<=base+head.len()<=l.regs.len()<=d.0.len(),
+        d.0.subrange(base,base+head.len())==head,
+        open_values(l,d,base+head.len(),written_top(base+head.len(),l.regs.len() as int,tail))==tail,
+    ensures written_top(base,l.regs.len() as int,head+tail)==written_top(base+head.len(),l.regs.len() as int,tail),
+        open_values(l,d,base,written_top(base,l.regs.len() as int,head+tail))==head+tail,
+{
+    let n=l.regs.len() as int;
+    let p=written_top(base+head.len(),n,tail);
+    let m=fixed_end(p,n);
+    let k=m-base;
+    assert((head+tail).skip(k) =~= tail.skip(k-head.len()));
+    assert(d.0.subrange(base,m) =~= head+d.0.subrange(base+head.len(),m));
+    assert((head+d.0.subrange(base+head.len(),m))+p.spill =~= head+(d.0.subrange(base+head.len(),m)+p.spill));
+}
+
+pub(crate) closed spec fn call_args(l:Layout,d:Snapshot,code:Seq<u32>,top:Option<OpenTop>) -> Option<Seq<Value>> {
+    let w=code[d.3];
+    let a=a_of(w);
+    let n=l.regs.len();
+    if !(0<=d.3<code.len() && (tag(w)==68 || tag(w)==69) && a<n<=d.0.len()
+        && super::super::calls::external(&l,d.0[a])) { None }
+    else if let Some(t)=top {
+        if b_of(w)==0 && a<t.end && t.spill.len()==t.end-fixed_end(t,n as int) {
+            Some(open_values(l,d,a,t))
+        } else { None }
+    } else if 0<b_of(w) && a+b_of(w)<=n { Some(d.0.subrange(a,a+b_of(w))) } else { None }
+}
+
+pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>) -> Option<(Snapshot, OpenTop)> {
     let w = code[d.3];
     let a = a_of(w);
-    if tag(w) == 80 && c_of(w) == 0 && top.is_none() && l.fixed < l.regs.len() <= d.0.len()
-        && 0 < d.3 < code.len() && tag(code[0]) == 83 {
-        match super::variadic::bulk(&l, d.0, d.1, w) {
-            Some(vs) if a + vs.len() <= l.regs.len() => {
-                let end = a + vs.len();
-                let cells = Seq::new(d.0.len(), |i: int| if a <= i < end { vs[i-a] } else { d.0[i] });
-                Some(((cells, d.1, d.2, d.3 + 1), end))
+    let n = l.regs.len();
+    if !(0<=d.3<code.len() && a<n<=d.0.len() && c_of(w)==0) { None }
+    else if tag(w)==80 && top.is_none() && l.fixed<n && d.3>0 && tag(code[0])==83 {
+        match super::variadic::bulk(&l,d.0,d.1,w) {
+            Some(vs) => {
+                let cells=Seq::new(d.0.len(),|i:int| if a<=i<n && i<a+vs.len() { vs[i-a] } else { d.0[i] });
+                Some(((cells,d.1,d.2,d.3+1),written_top(a,n as int,vs)))
             },
-            _ => None,
+            None => None,
         }
-    } else if tag(w) != 68 || c_of(w) != 0 { None } else {
-        match call_limit(l, d, code, top) {
-            Some(end) => match all_answer(l, d.0.subrange(a, end), heap(l, d)) {
-                Some((vs, h)) => {
-                    let n = l.regs.len();
-                    let regs = Seq::new(n as nat, |i: int| if i < a { d.0[i] }
-                        else if i < a + vs.len() { vs[i - a] } else { Value::Nil });
-                    Some(((regs + h.outside, h.log, h.id, d.3 + 1), a + vs.len()))
+    } else if tag(w)!=68 { None } else {
+        match call_args(l,d,code,top) {
+            Some(args) => match ask(Request::CallAll,args,heap(l,d)) {
+                Some((vs,h)) => {
+                    let regs=Seq::new(n as nat,|i:int| if i<a { d.0[i] }
+                        else if i<a+vs.len() { vs[i-a] } else { Value::Nil });
+                    Some(((regs+h.outside,h.log,h.id,d.3+1),written_top(a,n as int,vs)))
                 },
                 None => None,
             },
@@ -715,19 +751,21 @@ pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top:
     }
 }
 
-pub(crate) closed spec fn close_open(l: Layout, d: Snapshot, code: Seq<u32>, top: int) -> Option<Snapshot> {
-    let w = code[d.3];
-    let a = a_of(w);
-    let count = c_of(w) - 1;
-    let n = l.regs.len();
-    if !(tag(w) == 68 && 0 <= count && a + count <= n) { None } else {
-        match call_limit(l, d, code, Some(top)) {
-            Some(end) => match ask(Request::Call(count), d.0.subrange(a, end), heap(l, d)) {
-                Some((vs, h)) => {
-                    let regs = Seq::new(n as nat, |i: int| if a <= i < a + count {
-                        if i - a < vs.len() { vs[i - a] } else { Value::Nil }
-                    } else if end <= i { Value::Nil } else { d.0[i] });
-                    Some((regs + h.outside, h.log, h.id, d.3 + 1))
+pub(crate) closed spec fn close_open(l:Layout,d:Snapshot,code:Seq<u32>,top:OpenTop) -> Option<Snapshot> {
+    let w=code[d.3];
+    let a=a_of(w);
+    let count=c_of(w)-1;
+    let n=l.regs.len();
+    if !(0<=d.3<code.len()) { None }
+    else if tag(w)==78 { table_lowering::settle_list(l,d,code,top) }
+    else if !(tag(w)==68 && 0<=count && a+count<=n) { None } else {
+        match call_args(l,d,code,Some(top)) {
+            Some(args) => match ask(Request::Call(count),args,heap(l,d)) {
+                Some((vs,h)) => {
+                    let regs=Seq::new(n as nat,|i:int| if a<=i<a+count {
+                        if i-a<vs.len() { vs[i-a] } else { Value::Nil }
+                    } else if top.end<=i { Value::Nil } else { d.0[i] });
+                    Some((regs+h.outside,h.log,h.id,d.3+1))
                 },
                 None => None,
             },
@@ -738,8 +776,8 @@ pub(crate) closed spec fn close_open(l: Layout, d: Snapshot, code: Seq<u32>, top
 
 // The top lives through the consecutive open words, not in the closed
 // snapshot. The observable edge consumes the top at a fixed-result CALL.
-pub(crate) closed spec fn open_run(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat)
-    -> Option<(Snapshot, Option<int>)>
+pub(crate) closed spec fn open_run(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>, n: nat)
+    -> Option<(Snapshot, Option<OpenTop>)>
     decreases n,
 {
     if n == 0 { Some((d, top)) } else {
@@ -750,7 +788,7 @@ pub(crate) closed spec fn open_run(l: Layout, d: Snapshot, code: Seq<u32>, top: 
     }
 }
 
-pub(crate) closed spec fn drain_calls(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, fuel: nat) -> Option<Snapshot>
+pub(crate) closed spec fn drain_calls(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>, fuel: nat) -> Option<Snapshot>
     decreases fuel,
 {
     if fuel == 0 { None } else {
@@ -763,27 +801,30 @@ pub(crate) closed spec fn drain_calls(l: Layout, d: Snapshot, code: Seq<u32>, to
 
 // Logical return values before any cleanup. The frame layout already
 // uses logical register indices (including a vararg frame's adjustment).
-pub(crate) closed spec fn return_at(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Seq<Value>, Heap)> {
+pub(crate) closed spec fn return_at(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>) -> Option<(Seq<Value>, Heap)> {
     let w = code[d.3];
     let a = a_of(w);
     let n = l.regs.len();
     let h = heap(l, d);
     if !(0 <= d.3 < code.len() && n <= d.0.len()) { None }
     else if tag(w) == 69 {
-        match call_limit(l, d, code, top) {
-            Some(end) => all_answer(l, d.0.subrange(a, end), h),
+        match call_args(l, d, code, top) {
+            Some(args) => ask(Request::CallAll, args, h),
             None => None,
         }
     } else if tag(w) == 71 && top.is_none() { Some((Seq::empty(), h)) }
     else if tag(w) == 72 && a < n && top.is_none() { Some((seq![d.0[a]], h)) }
     else if tag(w) == 70 && (b_of(w) == 0) == top.is_some() {
-        let end = if top.is_some() { top.unwrap() } else { a + b_of(w) - 1 };
-        if a <= end <= n { Some((d.0.subrange(a, end), h)) } else { None }
+        if let Some(t)=top {
+            if a<=fixed_end(t,n as int) && t.spill.len()==t.end-fixed_end(t,n as int) {
+                Some((open_values(l,d,a,t),h))
+            } else { None }
+        } else if a+b_of(w)-1<=n { Some((d.0.subrange(a,a+b_of(w)-1),h)) } else { None }
     } else { None }
 }
 
 pub(crate) closed spec fn return_trace(l: Layout, code: Seq<u32>, c: Snapshot, d: Snapshot, values: Seq<Value>, h: Heap) -> bool {
-    exists |first: Snapshot, top: Option<int>, n: nat| #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
+    exists |first: Snapshot, top: Option<OpenTop>, n: nat| #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
         reaches(l, code, c, first) && open_run(l, first, code, None, n) == Some((d, top))
             && return_at(l, d, code, top) == Some((values, h))
 }
@@ -792,7 +833,7 @@ proof fn return_prepend(l: Layout, code: Seq<u32>, c: Snapshot, prev: Snapshot, 
     requires reaches(l, code, c, prev), return_trace(l, code, prev, d, values, h),
     ensures return_trace(l, code, c, d, values, h),
 {
-    let (first, top, n) = choose |first: Snapshot, top: Option<int>, n: nat|
+    let (first, top, n) = choose |first: Snapshot, top: Option<OpenTop>, n: nat|
         #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
         reaches(l, code, prev, first) && open_run(l, first, code, None, n) == Some((d, top))
             && return_at(l, d, code, top) == Some((values, h));
@@ -804,8 +845,8 @@ pub(crate) closed spec fn drained(l: Layout, d: Snapshot, code: Seq<u32>) -> Opt
     drain_calls(l, d, code, None, (code.len() - d.3) as nat)
 }
 
-proof fn drain_after_open(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat,
-                          last: Snapshot, hi: int, f: Snapshot, fuel: nat)
+proof fn drain_after_open(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>, n: nat,
+                          last: Snapshot, hi: OpenTop, f: Snapshot, fuel: nat)
     requires
         n < fuel, open_run(l, d, code, top, n) == Some((last, Some(hi))), close_open(l, last, code, hi) == Some(f),
     ensures drain_calls(l, d, code, top, fuel) == Some(f),
@@ -817,8 +858,8 @@ proof fn drain_after_open(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<in
     }
 }
 
-proof fn open_run_extend(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat,
-                         last: Snapshot, pending: Option<int>, next: Snapshot, hi: int)
+proof fn open_run_extend(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>, n: nat,
+                         last: Snapshot, pending: Option<OpenTop>, next: Snapshot, hi: OpenTop)
     requires open_run(l, d, code, top, n) == Some((last, pending)), open_step(l, last, code, pending) == Some((next, hi)),
     ensures open_run(l, d, code, top, n + 1) == Some((next, Some(hi))),
     decreases n,
@@ -834,7 +875,7 @@ proof fn open_run_extend(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int
     }
 }
 
-proof fn open_run_position(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat)
+proof fn open_run_position(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<OpenTop>, n: nat)
     requires open_run(l, d, code, top, n).is_some(),
     ensures open_run(l, d, code, top, n).unwrap().0.3 == d.3 + n,
     decreases n,
@@ -1219,13 +1260,17 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
 }
 
 pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
+    enabled_with_drain(l,a,code,drained(l,a,code).is_some())
+}
+
+pub(super) open spec fn enabled_with_drain(l:Layout,a:Snapshot,code:Seq<u32>,open_consumer:bool) -> bool {
     if tag(code[a.3]) == 54 {
         0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
             && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
     } else {
     valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
-        || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || drained(l,a,code).is_some()
+        || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || open_consumer
         || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
             && tbc_answer(l,a,code[a.3]).is_some())
     }
@@ -1376,24 +1421,22 @@ proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, repl
     }
 }
 
-proof fn unanswered_drain(l: Layout, a: Snapshot, code: Seq<u32>, top: Option<int>, fuel: nat)
-    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
-    ensures drain_calls(l, a, code, top, fuel).is_none(),
-    decreases fuel,
+// The scalar projection has no open consumer, including the internal
+// VARARG/SETLIST edge which needs no world reply.
+closed spec fn scalar_world_trace(l:Layout,a:Snapshot,code:Seq<u32>,n:nat) -> Option<Snapshot>
+    decreases n,
 {
-    if fuel > 0 {
-        if let Some((next, hi)) = open_step(l, a, code, top) {
-            unanswered_drain(l, next, code, Some(hi), (fuel - 1) as nat);
-        }
-    }
+    if n==0 { Some(a) }
+    else if !enabled_with_drain(l,a,code,false) { None }
+    else { scalar_world_trace(l,world_step(l,a,code),code,(n-1) as nat) }
 }
 
-// Without CLOSE or either external boundary this is the exact mixed trace.
+// Exact agreement on the pre-existing scalar observation.
 proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
         forall |a:Snapshot| (#[trigger] numeric_answer(l,a,code)).is_none(),
         forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 54,
-    ensures world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
+    ensures scalar_world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
     decreases n,
 {
     assert(!asks(l, a, code));
@@ -1406,7 +1449,6 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(indexed_answer(l, a, code).is_none());
     assert(iterator_answer(l, a, code).is_none());
     assert(tbc_answer(l, a, w).is_none()) by { reveal(tbc_answer); }
-    unanswered_drain(l, a, code, None, (code.len() - a.3) as nat);
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
@@ -1457,7 +1499,7 @@ proof fn numeric_completed(x:Ctx,code:Seq<u32>,d:Snapshot,s:Store,dest:int,v:Val
     assert(world_trace(x.l,d,code,1)==Some(b));
 }
 
-proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: nat, last: Snapshot, top: int, f: Snapshot)
+pub(super) proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: nat, last: Snapshot, top: OpenTop, f: Snapshot)
     requires
         n > 0, open_run(l, first, code, None, n) == Some((last, Some(top))),
         close_open(l, last, code, top) == Some(f),
@@ -1572,7 +1614,7 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
     &&& g.constants.len() <= x.l.constants.len()
     &&& forall |i: int| 0 <= i < g.constants.len() ==>
         x.l.constants@[i] == constant_value(#[trigger] g.constants[i], x.l)
-    &&& g.stack + x.l.spill <= x.l.regs.len() <= 255
+    &&& g.stack <= x.l.regs.len() <= 255
     &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
 }
 
