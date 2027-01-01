@@ -18,6 +18,8 @@ impl Generator<'_> {
             final(self).proto.code@==old(self).proto.code@,
             final(self).proto.constants@==old(self).proto.constants@,
             final(self).proto.protos@==old(self).proto.protos@,
+            final(self).proto.upvalues@==old(self).proto.upvalues@,
+            final(self).children@==old(self).children@,
             final(self).proto.flags==old(self).proto.flags,
             final(self).proto.max_stack==old(self).proto.max_stack,
             final(self).proto.num_params==old(self).proto.num_params,
@@ -30,6 +32,8 @@ impl Generator<'_> {
                 forall |name:String| #[trigger] bytes.requires((name,)),
                 self@==(Gen {scope:Scope {locals:self.locals@,..old(self)@.scope},..old(self)@}),
                 self.proto.protos@==old(self).proto.protos@,
+                self.proto.upvalues@==old(self).proto.upvalues@,
+                self.children@==old(self).children@,
                 forall |i:int| 0<=i<self.locals.len() ==> {
                     &&& #[trigger] self.locals@[i].1==old(self).locals@[i].1
                     &&& old(self).locals@[i].1<top ==> self.locals@[i]==old(self).locals@[i]
@@ -93,6 +97,8 @@ impl Generator<'_> {
         ensures final(self).proto.code@==old(self).proto.code@,
             final(self).proto.constants@==old(self).proto.constants@,
             final(self).proto.protos@==old(self).proto.protos@,
+            final(self).proto.upvalues@==old(self).proto.upvalues@,
+            final(self).children@==old(self).children@,
             final(self).proto.flags==old(self).proto.flags,
             final(self).proto.max_stack==old(self).proto.max_stack,
             final(self).proto.num_params==old(self).proto.num_params,
@@ -177,6 +183,7 @@ impl Generator<'_> {
     // record restarts the 128-word interval, even after a large jump.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+            final(self).proto.upvalues@ == old(self).proto.upvalues@, final(self).children@ == old(self).children@,
             debug_anchor(old(self).proto.debug.absolute_lines@) <= old(self).proto.debug.line_deltas.len()
                 ==> debug_anchor(final(self).proto.debug.absolute_lines@) <= final(self).proto.debug.line_deltas.len(),
             old(self).lines.is_some() && old(self).proto.debug.line_deltas.len() <= old(self).proto.code.len()

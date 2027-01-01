@@ -2917,7 +2917,7 @@ are outside these theorems.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
-label declaration and line records leave the trace alone. At a lexical CLOSE,
+label declaration leaves the trace alone. At a lexical CLOSE,
 `scope_boundary` identifies the register cut and `scope_projection` observes
 only surviving locals, the reply heap, and the cells retained by closures
 under the `Detach` contract. `scope_continuation` does not constrain the
@@ -2928,6 +2928,27 @@ within any number of tests.
 branch (or `else`) to its ordinary `block_run`. The selected branch alone
 adopts its CLOSE reply. It reaches the join on success and propagates a
 close error without running the continuation.
+
+[Checked global declarations](fragments/global_declaration.rs) refine the
+shared emitter to `block_run` for a singleton `Stmt::Global`. In the
+model, preparation and initializer evaluation follow the mixed machine;
+then the emitted loads, checks, and stores run in reverse declaration
+order. A wide captured receiver is saved before evaluating the values;
+the check rebuilds its lookup against the live binding. Direct field
+operands still use a live cell. Rejection stops at the reached `ERRNNIL`
+and reports the encoded global name (or `?` for a zero operand), without
+executing the store. This models the declaration's error exit, not the
+caller's protected unwind or its source-location prefix. The source
+premises are syntax, replies and resources; the frame relates the literal
+bytes to the VM string pool.
+
+[Prototype publication](fragments/prototype_lines.rs) preserves instruction
+words, constant contents, upvalue descriptors and frame sizes at every
+child index. Debug finalization moves the exact constants and children;
+rebinding debug names takes an immutable prototype. Source loading also
+installs shared scanner owners for long literals, independently of debug
+names. That step preserves constant bytes, not pointer identity when
+compared to an unbound prototype. The trace model omits debug observers.
 
 A loop passes the store after its test to the body or exit. A repeat
 evaluates its condition in the scope the body ends

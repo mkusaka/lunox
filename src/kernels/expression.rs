@@ -417,6 +417,8 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
         emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
             && tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
     } else { final(g)@.code == old(g)@.code },
+        (*expr matches Expr::Binary(_,_,_,Some(_))) && out.is_ok()
+            ==> !out.unwrap() && final(g)@ == old(g)@,
     decreases expr, 1int,
 ))]
 pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
@@ -456,6 +458,8 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         && final(g)@.code.len() > old(g)@.code.len()
         && tests(old(g)@.code.len() as int, final(g)@, meaning(*expr, old(g)@.scope), scratch as int, jump_on_true)
     } else { final(g)@.code == old(g)@.code },
+        (*expr matches Expr::Binary(_,_,_,Some(_))) && out.is_ok()
+            ==> !out.unwrap() && final(g)@ == old(g)@,
     decreases expr, 1int,
 ))]
 pub(crate) fn compare(
@@ -749,6 +753,8 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
         && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         && (event(expr->Binary_0@).is_some() ==>
             tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
+        out.is_ok() && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
+            emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false),
     decreases expr, 2int,
 ))]
 fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -815,6 +821,7 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
     proof! {
         grown(start, unread, g@);
         if event(op@).is_some() { tail_same_entry(start,unread,g@,*expr,dest as int,g@.code.len()-2); }
+        if span.is_some() { binary_span_erasure(start,g@,*expr,dest as int); }
     }
     Ok(())
 }
@@ -845,7 +852,9 @@ fn captured_table(g: &mut Generator<'_>, table: &Expr) -> Option<usize> {
         match source { TableSource::Register(reg) => reg < *old(next), _ => true },
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next) && !(out.unwrap() is Local)
         && settled(out.unwrap(), *final(next) as int) && (*final(next) <= 255 || *final(next) == *old(next))
-        && field_place(old(g)@, final(g)@, source, k as int, out.unwrap(), *old(next) as int),
+        && field_place(old(g)@, final(g)@, source, k as int, out.unwrap(), *old(next) as int)
+        && selected_field(source,k,len <= MAX_SHORT_STRING && k <= 255,
+            *old(next) as int,*final(next) as int,out.unwrap()),
 ))]
 fn string_field(
     g: &mut Generator<'_>,
@@ -856,6 +865,8 @@ fn string_field(
 ) -> Result<Place> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; let ghost lo = *next as int; }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(selected_field); }
     if len <= MAX_SHORT_STRING && short_constant(k) {
         let place = match source {
             TableSource::Register(reg) => Place::Field(reg, k),
@@ -898,6 +909,11 @@ fn string_field(
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
         && settled(out.unwrap().0, *final(next) as int) && !(out.unwrap().0 is Local)
         && (*final(next) <= 255 || *final(next) == *old(next))
+        && out.unwrap().1 < final(g)@.constants.len()
+        && constant_key(final(g)@.constants[out.unwrap().1 as int]) == Key::Bytes(vstd::utf8::encode_utf8(name@))
+        && global_place_layout(old(g)@, final(g)@, name@,out.unwrap().0,out.unwrap().1,
+            *old(next) as int,*final(next) as int)
+        && named_access(old(g)@.code.len() as int,final(g)@,name@,out.unwrap().0,*old(next) as int)
         && locates(old(g)@.code.len() as int, final(g)@, named(name@, old(g)@.scope), out.unwrap().0,
             *old(next) as int),
 ))]
@@ -922,12 +938,25 @@ pub(crate) fn global(
     let k = g.name_constant(name);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ready = g@; }
-    let place = string_field(g, source, k, name.len(), next)?;
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    let place = string_field(g, source, k, len, next)?;
     #[cfg(verus_keep_ghost)]
     proof! {
         grown(start, bound, ready);
         grown(bound, ready, g@);
         if let TableSource::Upvalue(id) = source { captures_later(bound, g@, "_ENV"@, id as int); }
+        assert(prefix(ready.constants, g@.constants));
+        assert(g@.constants[k as int] == ready.constants[k as int]);
+        reveal(constant_key);
+        assert(len == vstd::utf8::encode_utf8(name@).len());
+        assert(global_place_layout(start,g@,name@,place,k,lo,*next as int)) by {
+            reveal(global_place_layout);
+            match source {
+                TableSource::Register(r) => { assert(slot("_ENV"@,start.scope)==Some(r)); }
+                TableSource::Upvalue(id) => { assert(captures(g@,"_ENV"@,id as int)); }
+            }
+        }
         global_field(start, ready, g@, source, name@, k as int, place, lo);
     }
     Ok((place, k))
@@ -1216,6 +1245,9 @@ fn expression_with_folding(
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
                 assert(yields(start.code.len() as int,g@,unfolded_meaning(*expr,start.scope),dest as int,255,true));
+                if start.top<=dest && (*expr matches Expr::Binary(_,_,_,Some(_))) {
+                    binary_span_erasure(start,g@,*expr,dest as int);
+                }
             }
             return Ok(());
         }

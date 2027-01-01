@@ -26,6 +26,9 @@ mod closure_lowering;
 #[path = "declarations.rs"]
 mod declarations;
 
+#[path = "global_declaration.rs"]
+mod global_declaration;
+
 #[path = "goto_lowering.rs"]
 mod goto_lowering;
 
@@ -2097,6 +2100,7 @@ pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct
 pub(crate) closed spec fn expression_emitted(a:Gen,b:Gen,e:Expr,dest:int) -> bool {
     &&& grows(a,b) && dest<255 && dest<b.stack
     &&& a.top<=dest ==> emits(a,b,e,dest,dest,false)
+    &&& a.top<=dest && (e matches Expr::Binary(_,_,_,Some(_))) ==> emits(a,b,without_binary_span(e),dest,dest,false)
     &&& table_lowering::table_expr(e) ==> table_lowering::placed_table(a,b,e,dest)
     &&& (e is Index || e is Vararg) ==> tail_reached(a,b,e,dest,b.code.len()-1)
     &&& direct(e,a.scope) ==> emits(a,b,e,dest,255,true)
@@ -4222,6 +4226,27 @@ pub(crate) closed spec fn denotes(x: Ctx, cells: Seq<Value>, p: Place, r: Ref) -
     }
 }
 
+// The actual operands, including receivers handled by a metamethod.
+pub(crate) closed spec fn place_pair(x:Ctx,cells:Seq<Value>,p:Place) -> Option<(Value,Value)> {
+    let n=x.l.regs.len();
+    match p {
+        Place::Index(t,k) if t<n && k<n => Some((cells[t as int],cells[k as int])),
+        Place::Integer(t,k) if t<n && k<=255 => Some((cells[t as int],Value::Int(k as i64))),
+        Place::Field(t,k) if t<n && k<x.l.constants.len() => Some((cells[t as int],x.l.constants@[k as int])),
+        Place::Upfield(t,k) if t<x.l.up.len() && k<x.l.constants.len() =>
+            Some((cells[x.l.up@[t as int] as int],x.l.constants@[k as int])),
+        _ => None,
+    }
+}
+
+pub(crate) closed spec fn named_access(start:int,b:Gen,name:Seq<char>,p:Place,lo:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(start,b,x,code,d)
+        && binding("_ENV"@,b.scope.locals,x,store(b,x,d)).is_some() ==>
+        exists |e:Snapshot| #[trigger] moved(x,code,d,e,b.code.len() as int,lo)
+            && place_pair(x,e.0,p)==Some((deref(binding("_ENV"@,b.scope.locals,x,store(b,x,d)).unwrap(),store(b,x,d)),
+                text(x.l,vstd::utf8::encode_utf8(name)))) && heap(x.l,e)==heap(x.l,d)
+}
+
 // The registers of a place stay below the next free one, and a named
 // local is active.
 pub(crate) closed spec fn settled(p: Place, next: int) -> bool {
@@ -4270,12 +4295,31 @@ pub(crate) closed spec fn source_value(source: TableSource, x: Ctx, cells: Seq<V
     }
 }
 
+pub(crate) closed spec fn selected_field(source:TableSource,k:usize,compact:bool,lo:int,hi:int,p:Place) -> bool {
+    match source {
+        TableSource::Register(r) => if compact { hi==lo && p==Place::Field(r,k) }
+            else { hi==lo+1 && p==Place::Index(r,lo as usize) },
+        TableSource::Upvalue(id) => if compact { hi==lo && p==Place::Upfield(id,k) }
+            else { hi==lo+2 && p==Place::Index(lo as usize,(lo+1) as usize) },
+    }
+}
+
+pub(crate) closed spec fn global_place_layout(a:Gen,b:Gen,name:Seq<char>,p:Place,k:usize,lo:int,hi:int) -> bool {
+    let compact = vstd::utf8::encode_utf8(name).len()<=MAX_SHORT_STRING && k<=255;
+    match slot("_ENV"@,a.scope) {
+        Some(reg) => selected_field(TableSource::Register(reg),k,compact,lo,hi,p),
+        None => exists |id:usize| #[trigger] captures(b,"_ENV"@,id as int)
+            && selected_field(TableSource::Upvalue(id),k,compact,lo,hi,p),
+    }
+}
+
 // A constant string key of a table that is already at hand.
 pub(crate) closed spec fn field_place(a: Gen, b: Gen, source: TableSource, k: int, p: Place, lo: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
-        && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some()
         ==> exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
-            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+            && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
+            && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
+                ==> denotes(x,e.0,p,field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).unwrap()))
             && heap(x.l, e) == heap(x.l, d)
 }
 
@@ -4295,10 +4339,11 @@ proof fn direct_field(a: Gen, source: TableSource, k: int, p: Place, lo: int)
     ensures grows(a, a), field_place(a, a, source, k, p, lo), !(p is Local),
 {
     same(a);
-    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, a, x, code, d) && source_ok(source, x, lo)
-        && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some() implies
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, a, x, code, d) && source_ok(source, x, lo) implies
         exists |e: Snapshot| #[trigger] moved(x, code, d, e, a.code.len() as int, lo)
-            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+            && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
+            && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
+                ==> denotes(x,e.0,p,field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).unwrap()))
             && heap(x.l, e) == heap(x.l, d) by {
         stayed(x, code, d, lo);
         assert(x.l.constants@[k] == constant_value(a.constants[k], x.l));
@@ -4336,10 +4381,11 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
     grown(a, mid, b);
     let p = Place::Index(table as usize, key as usize);
     assert(mid.constants[k] == a.constants[k]);
-    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
-        && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some() implies
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo) implies
         exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
-            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+            && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
+            && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
+                ==> denotes(x,e.0,p,field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).unwrap()))
             && heap(x.l, e) == heap(x.l, d) by {
         let v = constant_value(a.constants[k], x.l);
         let tv = source_value(source, x, d.0);
@@ -4401,9 +4447,21 @@ proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<c
             TableSource::Upvalue(id) => slot("_ENV"@, a.scope).is_none() && captures(b, "_ENV"@, id as int),
         },
     ensures grows(a, b), locates(a.code.len() as int, b, named(name, a.scope), p, lo),
+        named_access(a.code.len() as int,b,name,p,lo),
 {
     grown(a, mid, b);
     if source is Register { slot_below(a, "_ENV"@); }
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        && binding("_ENV"@,b.scope.locals,x,store(b,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] moved(x,code,c,d,b.code.len() as int,lo)
+            && place_pair(x,d.0,p)==Some((deref(binding("_ENV"@,b.scope.locals,x,store(b,x,c)).unwrap(),store(b,x,c)),
+                text(x.l,vstd::utf8::encode_utf8(name)))) && heap(x.l,d)==heap(x.l,c) by {
+        let s=store(b,x,c);
+        if let TableSource::Upvalue(id)=source { served(x,b,"_ENV"@,id as int); }
+        let env=binding("_ENV"@,b.scope.locals,x,s).unwrap();
+        assert(deref(env,s)==source_value(source,x,c.0));
+        assert(starts(mid.code.len() as int,b,x,code,c));
+    }
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && named(name, a.scope)(x, store(b, x, c)).is_some() implies
         named(name, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
@@ -5061,6 +5119,10 @@ impl View for Generator<'_> {
 }
 
 }
+
+#[path = "binary_lines.rs"]
+mod binary_lines;
+use binary_lines::{binary_span_erasure, without_binary_span};
 
 #[path = "emitter.rs"]
 mod emitter;

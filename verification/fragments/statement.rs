@@ -196,6 +196,15 @@ pub(crate) closed spec fn put_ref(x: Ctx, s: Store, r: Ref, v: Value) -> Option<
     }
 }
 
+pub(super) proof fn field_put_keeps_frame(x:Ctx,s:Store,r:Ref,v:Value,t:Store)
+    requires r is Field, put_ref(x,s,r,v)==Some(t),
+    ensures t.locals==s.locals, t.outside.len()==s.outside.len(),
+{
+    reveal(put_ref);
+    reveal(write_field);
+    reveal(ask);
+}
+
 pub(crate) closed spec fn written(x: Ctx, d: Snapshot, r: Ref, v: Value, pc: int) -> Snapshot {
     match r {
         Ref::Slot(i) => (d.0.update(i, v), d.1, d.2, pc),
@@ -223,6 +232,11 @@ pub(crate) closed spec fn stored(a: Gen, b: Gen, p: Place, value: int) -> bool {
         pushed(a, b, b.code.last()) && store_word(b.code.last(), p, value, false)
     }
 }
+
+pub(super) proof fn emitted_store_word(a:Gen,b:Gen,p:Place,v:int)
+    requires stored(a,b,p,v), !(p is Local),
+    ensures grows(a,b), pushed(a,b,b.code.last()), store_word(b.code.last(),p,v,false),
+{ reveal(stored); }
 
 pub(crate) closed spec fn field_of(op: Op, t: usize, k: usize) -> Option<Place> {
     match op {
@@ -716,7 +730,7 @@ pub(crate) closed spec fn given(es: Seq<Expr>, count: int, g: Scope, x: Ctx, s: 
     } else { evals(es, g, x, s) }
 }
 
-proof fn given_locals(es: Seq<Expr>, count: int, g: Scope, x: Ctx, s: Store)
+pub(super) proof fn given_locals(es: Seq<Expr>, count: int, g: Scope, x: Ctx, s: Store)
     ensures given(es, count, g, x, s).is_some() ==> given(es, count, g, x, s).unwrap().1.locals == s.locals,
 {
     if tail_open(es) {
@@ -752,6 +766,11 @@ pub(crate) closed spec fn padded(vs: Seq<Value>, n: int) -> Seq<Value> {
     Seq::new(n as nat, |i: int| if i < vs.len() { vs[i] } else { Value::Nil })
 }
 
+pub(super) proof fn padded_len(vs:Seq<Value>,n:int)
+    requires n>=0,
+    ensures padded(vs,n).len()==n,
+{ reveal(padded); }
+
 pub(crate) closed spec fn holds(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, vs: Seq<Value>, base: int, pc: int) -> bool {
     &&& moved(x, code, c, d, pc, base)
     &&& vs.len() > 0 ==> base + vs.len() <= x.l.regs.len()
@@ -774,6 +793,23 @@ pub(crate) closed spec fn adjusted(a: Gen, b: Gen, es: Seq<Expr>, base: int, cou
             Some(out) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, padded(out.0, count), base, b.code.len() as int)
                 && reflects(b, x, c, d, out.1),
         }
+}
+
+pub(super) proof fn adjusted_result(a:Gen,b:Gen,es:Seq<Expr>,base:int,count:int,x:Ctx,code:Seq<u32>,c:Snapshot,
+    vs:Seq<Value>,t:Store) -> (d:Snapshot)
+    requires adjusted(a,b,es,base,count), starts(a.code.len() as int,b,x,code,c), count>=0,
+        given(es,count,a.scope,x,store(b,x,c))==Some((vs,t)),
+    ensures moved(x,code,c,d,b.code.len() as int,base),
+        count>0 ==> base+count<=x.l.regs.len(),
+        forall |i:int| 0<=i<count ==> d.0[base+i]==#[trigger] padded(vs,count)[i],
+        reflects(b,x,c,d,t),
+{
+    reveal(adjusted);
+    let d=choose |d:Snapshot| #[trigger] holds(x,code,c,d,padded(vs,count),base,b.code.len() as int)
+        && reflects(b,x,c,d,t);
+    reveal(holds);
+    padded_len(vs,count);
+    d
 }
 
 proof fn no_values(a: Gen, b: Gen, es: Seq<Expr>, base: int)
@@ -2572,6 +2608,7 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
             None => None,
         },
         Stmt::Assign(targets, values) => kept(g, normal(assignment(targets@, values@, g)(x, s))),
+        Stmt::Global(names, values) => super::global_declaration::globals(names@, values@, g, x, s),
         Stmt::CloseLocal(names, values, i) => close_init(names@,values@,g,i)(x,s),
         Stmt::Do(body) => kept(g, block_run(body, g, x, s)),
         Stmt::If(branches, fallback) => match first_true(branches@, g, x, s) {
@@ -2686,6 +2723,53 @@ pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
             // eventual destination still owns the live registration list.
             Some((_, o, t)) => Some((o, clip(t, s.locals.len() as int))),
             None => None,
+        }
+    }
+}
+
+proof fn singleton_run(st:Stmt,g:Scope,x:Ctx,s:Store)
+    ensures stmt_run(seq![st],g,x,s)==stmt_step(st,g,x,s),
+{
+    reveal_with_fuel(stmt_run,2);
+    assert(seq![st].drop_last()==Seq::<Stmt>::empty());
+    assert(seq![st].last()==st);
+}
+
+proof fn global_step_view(names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
+    requires stmt_step(Stmt::Global(names,es),g,x,s).is_some(),
+    ensures ({ let out=stmt_step(Stmt::Global(names,es),g,x,s).unwrap();
+        &&& super::global_declaration::globals(names@,es@,g,x,s)==Some(out)
+        &&& out.1 is Normal ==> no_live_exit(s,out.2)
+    }),
+{ reveal(stmt_step); }
+
+proof fn quiet_leave(s:Store,t:Store)
+    requires s.locals.len()==t.locals.len()<=usize::MAX, no_live_exit(s,t), !close_pending(s.log,s.locals.len() as int),
+    ensures leave_store(s.locals.len() as usize,t)==Some((Outcome::Normal,t)),
+{
+    reveal(no_live_exit);
+    reveal(leave_store);
+    reveal(drain_scope);
+    assert(!close_pending(t.log,s.locals.len() as int));
+    assert(t.locals.take(s.locals.len() as int) =~= t.locals);
+    reveal(clip);
+}
+
+pub(super) proof fn global_block_view(body:Block,names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
+    requires body@==seq![Stmt::Global(names,es)], s.locals.len()<=usize::MAX, block_run(body,g,x,s).is_some(),
+    ensures ({ let out=block_run(body,g,x,s).unwrap();
+        super::global_declaration::globals(names@,es@,g,x,s)==Some((g,out.0,out.1)) }),
+{
+    reveal(block_run);
+    singleton_run(Stmt::Global(names,es),g,x,s);
+    global_step_view(names,es,g,x,s);
+    let out=stmt_step(Stmt::Global(names,es),g,x,s).unwrap();
+    super::global_declaration::globals_keep_locals(names@,es@,g,x,s);
+    if out.1 is Normal { quiet_leave(s,out.2); }
+    else {
+        assert(clip(out.2,s.locals.len() as int)==out.2) by {
+            reveal(clip);
+            assert(out.2.locals.take(s.locals.len() as int) =~= out.2.locals);
         }
     }
 }
@@ -5801,7 +5885,7 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat, multiple, scope, store_field};
+pub(crate) use kernels::{adjust, call, concat, multiple, scope, store as emit_store, store_field};
 
 verus! {
 pub(crate) proof fn constructor_places(t:usize,k:usize)

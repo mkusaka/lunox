@@ -2027,15 +2027,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     }"""),
             (vm, "let (proto, origin) = lowered.into_source(lines, identifiers);"),
             (vm, "Ok(bytevm::ByteFn::with_origin(proto, env, origin))"),
-            (codegen, """    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for item in &mut proto.constants {
-            if let Constant::Bytes(bytes) = item
-                && bytes.len() > MAX_SHORT_STRING
-                && let Some(owner) = ids.get(bytes.as_ref())
-            {
-                *bytes = owner.clone();
-            }
-        }
+            (codegen, """    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
             if name.len() > MAX_SHORT_STRING {
                 self.names.push(
@@ -2048,9 +2040,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if let Some(children) = &mut self.children {
             for (child, body) in std::rc::Rc::make_mut(children)
                 .iter_mut()
-                .zip(&mut proto.protos)
+                .zip(&proto.protos)
             {
-                child.bind_identifiers(body, ids);
+                child.bind_debug_identifiers(body, ids);
             }
         }
     }"""),
@@ -2079,7 +2071,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "self.install_child(lowered.proto, dest)"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
-            (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
+            (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
+            (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
             (bytevm, "origin: f.origin.children()[index].clone(),"),
             (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,"),
@@ -4927,16 +4920,16 @@ impl Sweeping for Lua {
         if any(chunk.count(block) != 1 for block in blocks) or dump.count(call) != 1:
             raise ValueError("review writer literal tags, callback order and directory bounds")
     if name == "constant_words":
-        emitter = "".join(rust.split())
+        globals_ = "".join((ROOT / "src/kernels/global_declaration.rs").read_text().split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
         table = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
                 or table.count("letindex=immediate_key(source)?;") != 1
                 or table.count("Some((Op::Seti,usize::from(index)))") != 1
                 or table.count("self.constructor_field(dest,field,next)?;") != 1
-                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
-                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
-                or emitter.count("read(self,temp,check)?;") != 1):
+                or globals_.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
+                or globals_.count("global(g,name,&mutscratch)?.0") != 1
+                or globals_.count("read(g,temp,check)?;") != 1):
             raise ValueError("review long names and global declarations")
     if name == "callback_target":
         resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
