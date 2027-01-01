@@ -1,10 +1,10 @@
 //! Cooperative suspension of register frames. No replay or host threads.
-use super::bytevm::{ByteExit, Frame, Step};
+use super::bytevm::{ByteExit, Frame};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    charge_call, charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
+    charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -12,9 +12,9 @@ pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
-    Failure, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, forget_pairs, leave_boundary, leave_frame, protected_count, publish,
-    rejoin_unwound, unwind_step,
+    Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
+    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, protected_count,
+    publish, rejoin_unwound, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -198,6 +198,8 @@ pub(super) struct Threads {
     self_close_depth: usize,
     // The thread whose frames finish_close is closing.
     resetting: Option<usize>,
+    // The next C close list run belongs to a frame that a reset discards.
+    pub(super) reset_list: bool,
     pub(super) yield_depth: Option<usize>,
     next: usize,
     states: DeferredMap<usize, State>,
@@ -1453,33 +1455,33 @@ impl Lua {
             if step.is_err() && self.unrecoverable() && self.debug_state.stack.len() == rows {
                 self.debug_state.publish_frame(rows - 1, frame);
             }
-            action = match step? {
-                Step::HookYield => return Ok(Stop::Yield(vec![])),
-                Step::Call(target, args, call_name) => {
-                    // Lua enters metamethods and generic iterators through
-                    // luaD_call. Ordinary CALL (including __call redirects)
-                    // continues in the interpreter without that native level.
-                    if call_name.is_some() {
-                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                            if let Some((f, pc)) = frame.last_instruction() {
-                                self.debug_state.byte_line(f, pc);
-                            }
-                            let mut site = self.error_location(0);
-                            if site.is_none()
-                                && frame
-                                    .last_instruction()
-                                    .is_some_and(|(f, _)| f.proto.source.is_none())
-                            {
-                                site = Some(b"?:?: ".to_vec());
-                            }
-                            return Err(self.operand_error(site, "C stack overflow".into(), None));
-                        }
-                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
+            action = match follow(
+                step,
+                &mut self.native_depth,
+                self.sync_dispatches,
+                &mut frame.native_dispatch,
+            ) {
+                Follow::Park => return Ok(Stop::Yield(vec![])),
+                Follow::Raise(error) => return Err(error),
+                Follow::Overflow => {
+                    if let Some((f, pc)) = frame.last_instruction() {
+                        self.debug_state.byte_line(f, pc);
                     }
+                    let mut site = self.error_location(0);
+                    if site.is_none()
+                        && frame
+                            .last_instruction()
+                            .is_some_and(|(f, _)| f.proto.source.is_none())
+                    {
+                        site = Some(b"?:?: ".to_vec());
+                    }
+                    return Err(self.operand_error(site, "C stack overflow".into(), None));
+                }
+                Follow::Enter(target, args, call_name) => {
                     name = call_name;
                     ByteExit::TailCall(target, args)
                 }
-                Step::End(mut exit) => {
+                Follow::Leave(mut exit) => {
                     let Some(Activation::Lua(frame)) = stack.pop() else {
                         return Err("missing coroutine frame".into());
                     };
@@ -1875,7 +1877,12 @@ impl Lua {
                         None => self.unwind(vec![value], outcome),
                     }
                 }
-                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Api(frame)) => {
+                    self.threads.reset_list = true;
+                    let closed = frame.close(self, outcome);
+                    self.threads.reset_list = false;
+                    closed
+                }
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };

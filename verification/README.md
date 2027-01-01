@@ -3351,11 +3351,28 @@ resumer's level as Lua does, the depth is the floor.
 The theorem is about the order of kernel calls written in the unit. Lua and
 substitution frame pushes and pops, the resume's stores, `finish_close`'s
 loop and the charge of a coroutine's close method are copies of straight-line
-runtime code. API close lists run in the order `vec::IntoIter::next_back`
-gives, a standard library property. A close method's own frames are more
+runtime code. A close method's own frames are more
 steps of the same sequence. A parked callee appended by `park_api` and frames
 rejoined from `unwound` are not steps. Also assumed are the absence of
 overflow and that `floor <= depth` when a run is entered.
+
+### Register steps and close lists
+
+`run_stack` asks [follow](../src/kernels/transitions.rs) what comes after a
+register step: suspend, raise, enter the callee, or let the frame leave. A
+metamethod or iterator call takes its level there, or reports that none is
+left and takes nothing. `follow_step` runs that function and then the moves
+of the arm it chose. The moves, and the dispatch on the frame below once a
+value returns, are still the unit's description of `run_stack`.
+
+[closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
+[close_each](../src/kernels/closing.rs) over its list. Each listed target is
+handed to `call` at most once, newest first. The call runs its close method,
+or in a reset past the level limit refuses it. The older ones either stay in
+their order with the thread, when a reset will close them, or are dropped by
+an exiting state, or none are left. The effects are the `Closing` trait in
+src/vm.rs. Their contracts are assumed: none changes which registrations
+the list names, and `retain` receives them in order.
 
 ### Progress
 

@@ -78,10 +78,28 @@ body after 63 levels (62 under the C host), where Lua permits 197 (198),
 and a close method that closes another coroutine from inside a reset
 after 28 levels, where Lua permits 196.
 
+The interpreter limit is 64 Rust levels. A nested resume takes one, a
+nested close two. On macOS arm64 a level takes 29.2 KiB of stack in a debug
+build and 5.5 KiB in release for a resume, and 35.5 and 8.4 KiB per closed
+coroutine. Reaching Lua's levels would take 5.6 MiB (resume) and 6.8 MiB
+(close) in debug, 1.1 and 1.6 MiB in release. The library runs on the
+embedder's thread, whose stack size it cannot learn (a Rust thread has
+2 MiB by default, and 64 debug levels already span 1.8 MiB), so the limit
+stays. Matching needs both nested calls to run from heap frames, which
+means splitting `resume_with_depth`, the reset loop and the library call
+around the run loop.
+
 A reset (`coroutine.close`, `lua_closethread`, a self-close or a failed
 wrapper) calls its close methods one native level above its caller, as
-`reset-close-depth.lua` and `c-host/boundaries.c` compare. The close
-lists that a parked C function owns are not checked against that limit.
+`reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
+close lists of C functions parked by a yield or `lua_callk`.
+
+When an error after a resume reaches a `pcall` inside the coroutine, the
+close methods run during that recovery are not checked against the level
+limit: resumed from 195 nested `pcall` in standalone Lua (196 under the C
+host), Lua reports `C stack overflow` without running them, and Lunox runs
+them. A close list of a parked C function also leaves one level more there
+than in Lua (195 against 194 from the top).
 
 A coroutine that fails without a recovery point keeps its frames, including
 those inside a synchronous library callback such as a `require` loader, a

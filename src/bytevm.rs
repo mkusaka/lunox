@@ -124,6 +124,9 @@ pub(crate) enum Destination {
     Discard,
 }
 
+// The name of a metamethod or iterator call.
+pub(crate) type CallName = Option<(&'static str, &'static str)>;
+
 pub(crate) enum Step {
     HookYield,
     Call(Value, Values, Option<(&'static str, &'static str)>),

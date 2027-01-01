@@ -5,6 +5,7 @@ use crate::compiler::Block;
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
+use crate::kernels::closing::close_each;
 use crate::kernels::finalization::close_arguments;
 use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -446,6 +447,128 @@ trait CloseTarget: Sized {
     fn current(self) -> Value;
     fn into_slot(self) -> Slot;
     fn detach(_targets: &mut [Self]) {}
+}
+
+/// The effects of one unwind. verification/closing.rs proves the order of
+/// their calls and assumes the contracts of this implementation.
+pub(crate) trait Closing<C> {
+    /// A reset of this thread will close the rest.
+    fn keeps_rest(&mut self) -> bool;
+    /// An exit request ends the unwind before the next target.
+    fn exits(&mut self) -> bool;
+    /// Run the message handler on the error the next target receives.
+    fn prepare(&mut self);
+    /// That handler left the rest to a reset.
+    fn leaves_rest(&mut self) -> bool;
+    fn failed(&self) -> bool;
+    /// Hand targets to the thread, above its older registrations.
+    fn retain(&mut self, rest: Vec<C>);
+    fn detach(&mut self, rest: &mut Vec<C>);
+    /// Run the close method of one target.
+    fn call(&mut self, target: C);
+}
+
+struct Unwinding<'a, T> {
+    vm: &'a mut Lua,
+    outcome: Result<T>,
+    shutdown: Option<ExitRequest>,
+    clean_exit: bool,
+    transformed: bool,
+    // Check each call against the level limit, as a reset does.
+    reset: bool,
+}
+
+impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
+    fn keeps_rest(&mut self) -> bool {
+        (self.outcome.is_err() && self.vm.unrecoverable()) || self.vm.leaves_closers()
+    }
+
+    fn exits(&mut self) -> bool {
+        // Closing the state unwinds the main thread as a normal return.
+        // Suspend the exit guard only while running the cleanup methods.
+        if let Some(request) = self.vm.exit_request {
+            if !request.close || self.vm.threads.current != 0 {
+                return true;
+            }
+            self.shutdown = self.vm.exit_request.take();
+            self.clean_exit = self.vm.pending_error.is_none();
+        }
+        false
+    }
+
+    fn prepare(&mut self) {
+        self.transformed = self.shutdown.is_none()
+            && self
+                .outcome
+                .as_ref()
+                .is_err_and(|message| self.vm.prepare_close_error(message));
+    }
+
+    fn leaves_rest(&mut self) -> bool {
+        self.vm.leaves_closers()
+    }
+
+    fn failed(&self) -> bool {
+        self.outcome.is_err()
+    }
+
+    fn retain(&mut self, rest: Vec<C>) {
+        let slots = rest.into_iter().map(C::into_slot);
+        self.vm.threads.retain_closers(slots.collect());
+    }
+
+    // xpcall can still edit the failing frame. After that handler
+    // returns, separate the remaining stack slots from upvalues
+    // before the first error closer can change any captures.
+    fn detach(&mut self, rest: &mut Vec<C>) {
+        let vm = &mut *self.vm;
+        vm.roots.detach_parked(vm.threads.current, vm.native_depth);
+        C::detach(rest.as_mut_slice());
+        C::root_all(&mut vm.roots, rest.as_slice());
+    }
+
+    fn call(&mut self, target: C) {
+        let vm = &mut *self.vm;
+        if self.reset
+            && let Some(error) = protected_native_error(vm.native_depth - 1, vm.sync_dispatches)
+        {
+            vm.pending_error = None;
+            self.outcome = Err(error.into());
+            return;
+        }
+        // A close method may itself run pcall. Keep the original error
+        // out of the VM's pending slot until this invocation finishes.
+        let pending = vm.pending_error.take();
+        let value = target.current();
+        let result = vm.call_closer(
+            value,
+            self.clean_exit,
+            self.outcome.as_ref().err().map(String::as_str),
+            pending.as_ref(),
+        );
+        match result {
+            Ok(_) => {
+                vm.pending_error = pending;
+                record_close_success(&mut vm.close_handler, self.transformed);
+            }
+            Err(msg) => {
+                if self.outcome.is_ok() && self.shutdown.is_none() {
+                    vm.failed_normal_close(&msg);
+                }
+                // The exit guard replaces the Rust error string at
+                // call boundaries. Preserve an implicit error object
+                // just as we preserve an explicit one from error().
+                if self.shutdown.is_some()
+                    && vm.exit_request.is_none()
+                    && vm.pending_error.is_none()
+                {
+                    vm.pending_error = Some(bytes(&msg));
+                }
+                self.clean_exit = false;
+                self.outcome = Err(msg);
+            }
+        }
+    }
 }
 
 impl CloseTarget for Value {
@@ -1645,6 +1768,10 @@ impl Lua {
         if let Ok(values) = &outcome {
             self.roots.values(values);
         }
+        // A reset that runs the list of a parked C function.
+        if std::mem::take(&mut self.threads.reset_list) {
+            return self.unwind_list(closers, outcome, true);
+        }
         self.unwind(closers, outcome)
     }
 
@@ -1745,89 +1872,31 @@ impl Lua {
         result
     }
 
-    fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, mut outcome: Result<T>) -> Result<T> {
+    fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, outcome: Result<T>) -> Result<T> {
+        self.unwind_list(closers, outcome, false)
+    }
+
+    #[inline]
+    fn unwind_list<T, C: CloseTarget>(
+        &mut self,
+        closers: Vec<C>,
+        outcome: Result<T>,
+        reset: bool,
+    ) -> Result<T> {
         let mark = self.roots.mark();
         C::root_all(&mut self.roots, &closers);
-        let mut shutdown = None;
-        let mut clean_exit = false;
-        let mut remaining = closers.into_iter();
-        let mut detached = false;
-        loop {
-            if (outcome.is_err() && self.unrecoverable()) || self.leaves_closers() {
-                // The thread owns these until a reset closes them, in order
-                // with the frames of the calls around this one.
-                let slots: Vec<_> = remaining.map(C::into_slot).collect();
-                if !slots.is_empty() {
-                    self.threads.retain_closers(slots);
-                }
-                break;
-            }
-            let Some(target) = remaining.next_back() else {
-                break;
-            };
-            // Closing the state unwinds the main thread as a normal return.
-            // Suspend the exit guard only while running the cleanup methods.
-            if let Some(request) = self.exit_request {
-                if !request.close || self.threads.current != 0 {
-                    break;
-                }
-                shutdown = self.exit_request.take();
-                clean_exit = self.pending_error.is_none();
-            }
-            let transformed = shutdown.is_none()
-                && outcome
-                    .as_ref()
-                    .is_err_and(|message| self.prepare_close_error(message));
-            if self.leaves_closers() {
-                // The message handler closed the coroutine before this
-                // target could run.
-                let slots = remaining.map(C::into_slot).chain([target.into_slot()]);
-                self.threads.retain_closers(slots.collect());
-                break;
-            }
-            // xpcall can still edit the failing frame. After that handler
-            // returns, separate the remaining stack slots from upvalues
-            // before the first error closer can change any captures.
-            if !detached && outcome.is_err() {
-                self.roots
-                    .detach_parked(self.threads.current, self.native_depth);
-                C::detach(remaining.as_mut_slice());
-                C::root_all(&mut self.roots, remaining.as_slice());
-                detached = true;
-            }
-            // A close method may itself run pcall. Keep the original error
-            // out of the VM's pending slot until this invocation finishes.
-            let pending = self.pending_error.take();
-            let value = target.current();
-            let result = self.call_closer(
-                value,
-                clean_exit,
-                outcome.as_ref().err().map(String::as_str),
-                pending.as_ref(),
-            );
-            match result {
-                Ok(_) => {
-                    self.pending_error = pending;
-                    record_close_success(&mut self.close_handler, transformed);
-                }
-                Err(msg) => {
-                    if outcome.is_ok() && shutdown.is_none() {
-                        self.failed_normal_close(&msg);
-                    }
-                    // The exit guard replaces the Rust error string at
-                    // call boundaries. Preserve an implicit error object
-                    // just as we preserve an explicit one from error().
-                    if shutdown.is_some()
-                        && self.exit_request.is_none()
-                        && self.pending_error.is_none()
-                    {
-                        self.pending_error = Some(bytes(&msg));
-                    }
-                    clean_exit = false;
-                    outcome = Err(msg);
-                }
-            }
-        }
+        let mut unwinding = Unwinding {
+            vm: self,
+            outcome,
+            shutdown: None,
+            clean_exit: false,
+            transformed: false,
+            reset,
+        };
+        close_each(&mut unwinding, closers);
+        let Unwinding {
+            outcome, shutdown, ..
+        } = unwinding;
         self.exit_request = self.exit_request.or(shutdown);
         self.roots.restore(mark);
         outcome

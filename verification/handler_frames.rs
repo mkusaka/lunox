@@ -1361,33 +1361,33 @@ verus! {
 // if step.is_err() && self.unrecoverable() && self.debug_state.stack.len() == rows {
 //     self.debug_state.publish_frame(rows - 1, frame);
 // }
-// action = match step? {
-//     Step::HookYield => return Ok(Stop::Yield(vec![])),
-//     Step::Call(target, args, call_name) => {
-//         // Lua enters metamethods and generic iterators through
-//         // luaD_call. Ordinary CALL (including __call redirects)
-//         // continues in the interpreter without that native level.
-//         if call_name.is_some() {
-//             if super::native_call_full(self.native_depth, self.sync_dispatches) {
-//                 if let Some((f, pc)) = frame.last_instruction() {
-//                     self.debug_state.byte_line(f, pc);
-//                 }
-//                 let mut site = self.error_location(0);
-//                 if site.is_none()
-//                     && frame
-//                         .last_instruction()
-//                         .is_some_and(|(f, _)| f.proto.source.is_none())
-//                 {
-//                     site = Some(b"?:?: ".to_vec());
-//                 }
-//                 return Err(self.operand_error(site, "C stack overflow".into(), None));
-//             }
-//             charge_call(&mut self.native_depth, &mut frame.native_dispatch);
+// action = match follow(
+//     step,
+//     &mut self.native_depth,
+//     self.sync_dispatches,
+//     &mut frame.native_dispatch,
+// ) {
+//     Follow::Park => return Ok(Stop::Yield(vec![])),
+//     Follow::Raise(error) => return Err(error),
+//     Follow::Overflow => {
+//         if let Some((f, pc)) = frame.last_instruction() {
+//             self.debug_state.byte_line(f, pc);
 //         }
+//         let mut site = self.error_location(0);
+//         if site.is_none()
+//             && frame
+//                 .last_instruction()
+//                 .is_some_and(|(f, _)| f.proto.source.is_none())
+//         {
+//             site = Some(b"?:?: ".to_vec());
+//         }
+//         return Err(self.operand_error(site, "C stack overflow".into(), None));
+//     }
+//     Follow::Enter(target, args, call_name) => {
 //         name = call_name;
 //         ByteExit::TailCall(target, args)
 //     }
-//     Step::End(mut exit) => {
+//     Follow::Leave(mut exit) => {
 //         let Some(Activation::Lua(frame)) = stack.pop() else {
 //             return Err("missing coroutine frame".into());
 //         };

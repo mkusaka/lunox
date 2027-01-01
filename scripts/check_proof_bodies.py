@@ -1646,10 +1646,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             }"""
         close_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         if (host.count(close_commands) != 1
-                or close_vm.count("let Some(target) = remaining.next_back() else {") != 1
                 or close_vm.count("let value = target.current();") != 1
                 or close_vm.count("fn current(self) -> Value {\n        self.borrow().clone()") != 1
-                or close_vm.count("C::detach(remaining.as_mut_slice());") != 1):
+                or close_vm.count("C::detach(rest.as_mut_slice());") != 1):
             raise ValueError("review C close order and current shared target")
         sync_call = """        let mut n = 0;
         let handler = s.pop()?;
@@ -4249,7 +4248,12 @@ impl Sweeping for Lua {
                         None => self.unwind(vec![value], outcome),
                     }
                 }
-                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Api(frame)) => {
+                    self.threads.reset_list = true;
+                    let closed = frame.close(self, outcome);
+                    self.threads.reset_list = false;
+                    closed
+                }
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };
@@ -4288,45 +4292,30 @@ impl Sweeping for Lua {
             Self::protected_error(object)
         });
         let args = close_arguments(value, object);"""
-        transfer = """            let result = self.call_closer(
-                value,
-                clean_exit,
-                outcome.as_ref().err().map(String::as_str),
-                pending.as_ref(),
-            );"""
-        shutdown = """                if !request.close || self.threads.current != 0 {
-                    break;
-                }
-                shutdown = self.exit_request.take();
-                clean_exit = self.pending_error.is_none();"""
-        fallback = """                    if shutdown.is_some()
-                        && self.exit_request.is_none()
-                        && self.pending_error.is_none()
-                    {
-                        self.pending_error = Some(bytes(&msg));
-                    }
-                    clean_exit = false;
-                    outcome = Err(msg);"""
-        reverse = """        let mut remaining = closers.into_iter();
-        let mut detached = false;
-        loop {
-            if (outcome.is_err() && self.unrecoverable()) || self.leaves_closers() {
-                // The thread owns these until a reset closes them, in order
-                // with the frames of the calls around this one.
-                let slots: Vec<_> = remaining.map(C::into_slot).collect();
-                if !slots.is_empty() {
-                    self.threads.retain_closers(slots);
-                }
-                break;
+        transfer = """        let result = vm.call_closer(
+            value,
+            self.clean_exit,
+            self.outcome.as_ref().err().map(String::as_str),
+            pending.as_ref(),
+        );"""
+        shutdown = """            if !request.close || self.vm.threads.current != 0 {
+                return true;
             }
-            let Some(target) = remaining.next_back() else {
-                break;
-            };"""
-        carry = """                Ok(_) => {
-                    self.pending_error = pending;
-                    record_close_success(&mut self.close_handler, transformed);
-                }"""
-        if (rust.count(reverse) != 1 or rust.count(carry) != 1
+            self.shutdown = self.vm.exit_request.take();
+            self.clean_exit = self.vm.pending_error.is_none();"""
+        fallback = """                if self.shutdown.is_some()
+                    && vm.exit_request.is_none()
+                    && vm.pending_error.is_none()
+                {
+                    vm.pending_error = Some(bytes(&msg));
+                }
+                self.clean_exit = false;
+                self.outcome = Err(msg);"""
+        carry = """            Ok(_) => {
+                vm.pending_error = pending;
+                record_close_success(&mut vm.close_handler, self.transformed);
+            }"""
+        if (rust.count(carry) != 1
                 or rust.count(ordinary) != 1 or rust.count(transfer) != 1
                 or rust.count(shutdown) != 1 or rust.count(fallback) != 1
                 or bytevm.count("super::close_arguments(value, None)") != 1):
@@ -4364,7 +4353,7 @@ impl Sweeping for Lua {
         for source, text in (
             (bytevm, "fn normal_close(&self) -> bool {\n        self.closing.is_some()"),
             (bytevm, "self.failed_normal_close(message);"),
-            (vm, "if outcome.is_ok() && shutdown.is_none() {\n                        self.failed_normal_close(&msg);"),
+            (vm, "if self.outcome.is_ok() && self.shutdown.is_none() {\n                    vm.failed_normal_close(&msg);"),
             (vm, "let transformed = self.transform_close_error(message, true);\n        record_close_success(&mut self.close_handler, transformed);"),
             (vm, """self.with_dispatch_depth(|vm| {
                     vm.native_depth += usize::from(normal);
@@ -4675,24 +4664,6 @@ impl ProtectedHandler {
                 traced,
                 synchronous_library,
             ) {"""
-        enter_dispatch = """                    if call_name.is_some() {
-                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                            if let Some((f, pc)) = frame.last_instruction() {
-                                self.debug_state.byte_line(f, pc);
-                            }
-                            let mut site = self.error_location(0);
-                            if site.is_none()
-                                && frame
-                                    .last_instruction()
-                                    .is_some_and(|(f, _)| f.proto.source.is_none())
-                            {
-                                site = Some(b"?:?: ".to_vec());
-                            }
-                            return Err(self.operand_error(site, "C stack overflow".into(), None));
-                        }
-                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
-                    }
-                    name = call_name;"""
         leave_dispatch = """                        repay_call(
                             &mut self.native_depth,
                             native_floor,
@@ -4808,9 +4779,9 @@ impl ProtectedHandler {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):
+                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 2):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
-        if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
+        if (any(rust.count(piece) != 1 for piece in (leave_dispatch,))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1

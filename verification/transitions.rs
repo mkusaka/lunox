@@ -21,6 +21,19 @@ use protection::*;
 mod accounting;
 use accounting::*;
 
+#[path = "../src/kernels/handler_frames.rs"]
+mod handlers;
+use handlers::native_call_full;
+
+verus! {
+const NATIVE_LIMIT: usize = 200;
+
+// Only native_call_full of that file matters here.
+spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
+    library == protected || !active
+}
+}
+
 #[path = "fragments/machine.rs"]
 mod machine;
 use machine::*;
@@ -93,6 +106,10 @@ enum Activation {
 }
 type Stack=Vec<Activation>;
 enum ByteExit { Return(Values), TailCall(Value,Values) }
+
+// A metamethod or iterator call carries its name.
+type CallName = Option<u8>;
+enum Step { HookYield, Call(Value,Values,CallName), End(ByteExit) }
 
 spec fn token(v:Value) -> nat {
     match v {Value::Nil => 0,Value::Token(n) => n as nat+1}
@@ -1913,58 +1930,73 @@ proof fn push_stale(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Lo
 // verification/dispatch.rs, whose step kernel says which one an opcode gives),
 // or its error. This is a model of the match in run_stack: it says which of
 // the moves above each outcome is, not that run_stack makes no other.
-#[derive(Clone,Copy)]
-enum Outcome { HookYield, Call(bool), Return, TailCall, Error }
-
+// run_stack's handling of one register step: the decision is the runtime
+// kernel follow, the moves of each arm are this unit's.
 fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, method: Option<Value>,
-    error: u64, outcome: Outcome, Ghost(g): Ghost<Log>, coroutine: bool) -> (out: Ghost<Log>)
+    error: u64, step: Result<Step,u64>, Ghost(g): Ghost<Log>, coroutine: bool) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
         // The running frame is on top and holds no level while it runs.
         old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
         old(stack)@.len() < usize::MAX - 1, floor < usize::MAX, *old(depth) < usize::MAX,
-        outcome is HookYield ==> coroutine,
+        step matches Ok(Step::HookYield) ==> coroutine,
     ensures
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
-        match outcome {
+        match step {
             // The callee enters. A metamethod or iterator call leaves its
-            // level on the caller.
-            Outcome::Call(metamethod) => {
+            // level on the caller, unless no level is left: then it raises.
+            Ok(Step::Call(_, _, name)) if !(name.is_some()
+                && *old(depth) as int + *old(sync) as int + 1 >= 200) => {
                 &&& final(stack)@.len() == old(stack)@.len() + 1 && final(stack)@.last() is Lua
-                &&& final(stack)@[old(stack)@.len() - 1]->Lua_0.native_dispatch == metamethod
-                &&& *final(depth) == *old(depth) + if metamethod { 1int } else { 0int }
+                &&& final(stack)@[old(stack)@.len() - 1]->Lua_0.native_dispatch == name.is_some()
+                &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
             },
             // The frame leaves, after every close variable left in it ran.
-            Outcome::Return => final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
-            Outcome::TailCall => final(stack)@.len() == old(stack)@.len() && final(stack)@.last() is Lua
+            Ok(Step::End(ByteExit::Return(_))) =>
+                final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+            Ok(Step::End(ByteExit::TailCall(..))) => final(stack)@.len() == old(stack)@.len()
+                && final(stack)@.last() is Lua
                 && final(stack)@.drop_last() == old(stack)@.drop_last()
                 && out@.left == g.left.insert(g.live.last()),
-            Outcome::HookYield => final(stack)@.len() == old(stack)@.len() && *final(depth) == floor,
-            // The error is raised; raise states where it stops.
-            Outcome::Error => match boundary(old(stack)@, old(stack)@.len()) {
+            Ok(Step::HookYield) => final(stack)@.len() == old(stack)@.len() && *final(depth) == floor,
+            // A failed step or a call without a level is raised; raise
+            // states where it stops.
+            _ => match boundary(old(stack)@, old(stack)@.len()) {
                 Some((index, base)) => !(final(stack)@.len() > 0 && final(stack)@.last() is Closing)
                     ==> final(stack)@.len() == index + if base is Some { 0int } else { 1int },
                 None => *final(depth) == floor,
             },
         },
 {
-    match outcome {
-        Outcome::HookYield => resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine)),
-        Outcome::Error => raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine,
-            Ghost(g)),
-        Outcome::Call(metamethod) => {
-            let mut h = Ghost(g);
-            if metamethod {
-                h = move_call(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
-            }
+    let ghost s = stack@;
+    let ghost before = *depth as int;
+    let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
+    let next = follow(step, depth, *sync, &mut frame.native_dispatch);
+    let charged = frame.native_dispatch;
+    stack.push(Activation::Lua(frame));
+    let mut h = Ghost(g);
+    proof { assert(stack@.drop_last() =~= s.drop_last()); }
+    if charged {
+        proof {
+            assert(g.fresh[s.len() - 1] <= room(s[s.len() - 1], s.len() - 1, coroutine));
+            level_good(before, *depth as int, floor as int, *sync as int, s, stack@, g, coroutine, 1);
+        }
+        h = Ghost(Log { fresh: g.fresh.update(s.len() - 1, 1), ..g });
+    } else {
+        proof { assert(stack@ =~= s); }
+    }
+    match next {
+        Follow::Park => resume_here(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine)),
+        Follow::Raise(_) | Follow::Overflow => raise(stack, depth, floor, sync, method, Value::Token(error),
+            String::new(), coroutine, h),
+        Follow::Enter(..) => {
             let ghost called = stack@;
             let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
             let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
             assert(stack@.drop_last() == called);
             h
         },
-        Outcome::Return | Outcome::TailCall => {
+        Follow::Leave(exit) => {
             let ghost s = stack@;
-            let mut h = Ghost(g);
             while match &stack[stack.len() - 1] { Activation::Lua(f) => f.closers.len() > 0, _ => false }
                 invariant good(*depth as int, floor as int, *sync as int, stack@, h@, coroutine),
                     stack@.len() == s.len(), stack@.len() > 0, stack@.drop_last() == s.drop_last(),
@@ -1975,7 +2007,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
                 h = move_close(stack, *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
             }
             let h = move_end(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
-            if matches!(outcome, Outcome::TailCall) {
+            if matches!(exit, ByteExit::TailCall(..)) {
                 let ghost below = stack@;
                 let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
                 let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
