@@ -1,6 +1,7 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
+use super::statement::source_layout::{LayoutBlock,layout_block,layout_map,source_at};
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv,OccupiedEntrySpecFns};
 use vstd::std_specs::iter::IteratorSpec;
@@ -19,6 +20,21 @@ pub(crate) struct SiteOrigin {
     pub depth: usize,
     pub scope: usize,
     pub level: usize,
+}
+
+pub(crate) struct LabelPosition {
+    pub body:Block,
+    pub layout:LayoutBlock,
+    pub path:Seq<int>,
+}
+
+pub(crate) open spec fn names_position(p:LabelPosition,name:Seq<char>,pc:int) -> bool {
+    &&& layout_block(p.body,p.layout)
+    &&& source_at(p.body,p.path).is_some()
+    &&& source_at(p.body,p.path).unwrap() is Label
+    &&& source_at(p.body,p.path).unwrap()->Label_0@==name
+    &&& layout_map(p.layout).dom().contains(p.path)
+    &&& layout_map(p.layout)[p.path]==pc
 }
 
 pub(crate) open spec fn last_statement(ss:Seq<Stmt>,i:int) -> bool {
@@ -54,6 +70,7 @@ pub(crate) open spec fn predeclared(m:Map<String,kernels::Label>,ss:Seq<Stmt>,i:
         m.dom().contains(name) && m[name].level==top+if j<limit {declared_slots(ss,j as nat) as int} else {0}
             && m[name].pc==0 && m[name].jumps@==Seq::<usize>::empty()
             && m[name].marked@.is_none() && m[name].origins@==Seq::<SiteOrigin>::empty()
+            && m[name].declaration@==name@
     })
     &&& forall |name:String| #[trigger] m.dom().contains(name) ==>
         exists |j:int| 0<=j<i && #[trigger] ss[j] is Label && ss[j]->Label_0==name
@@ -135,12 +152,13 @@ pub(crate) closed spec fn recorded_name(a:Map<String,kernels::Label>,b:Map<Strin
 pub(crate) closed spec fn recorded_origin(a:Map<String,kernels::Label>,b:Map<String,kernels::Label>,o:SiteOrigin) -> bool {
     forall |key:String| a.dom().contains(key) && key@==o.name ==>
         (#[trigger] b[key]).origins@==a[key].origins@.push(o) && b[key].marked@==a[key].marked@
+        && b[key].declaration@==a[key].declaration@
 }
 
 pub(crate) closed spec fn pending_scope(m:Map<String,kernels::Label>,owner:usize,end:int) -> bool {
     &&& forall |key:String| m.dom().contains(key) ==> {
         let l=#[trigger] m[key];
-        &&& l.origins@.len()==l.jumps.len()
+        &&& l.origins@.len()==l.jumps.len() && l.declaration@==key@
         &&& l.marked@.is_some() ==> l.marked@==Some(l.pc) && l.pc<=end
     }
     &&& forall |key:String,i:int| m.dom().contains(key) && 0<=i<m[key].jumps.len() ==> {
@@ -706,7 +724,7 @@ fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize
     }),
 {
     let mut last_label_pc=0;
-    label.mark(at,&mut last_label_pc);
+    label.mark_pc(&code[..at],&mut last_label_pc);
     assert(last_label_pc==at);
     label.patch(code,start)?;
     proof {

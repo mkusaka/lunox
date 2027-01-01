@@ -18,17 +18,38 @@ pub(crate) struct Label {
     pub(crate) marked: Ghost<Option<usize>>,
     #[cfg(verus_keep_ghost)]
     pub(crate) origins: Ghost<Seq<SiteOrigin>>,
+    #[cfg(verus_keep_ghost)]
+    pub(crate) declaration: Ghost<Seq<char>>,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Label {
+    #[inline]
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        ensures final(self).pc==pc, final(self).level==old(self).level,
+        requires names_position(position@,old(self).declaration@,code.len() as int),
+        ensures final(self).marked@==Some(code.len()),
+            final(self).pc as int==layout_map(position@.layout)[position@.path],
+            final(self).declaration@==old(self).declaration@, final(self).level==old(self).level,
             final(self).jumps@==old(self).jumps@, final(self).origins@==old(self).origins@,
-            final(self).marked@==Some(pc),
-            *final(last_label_pc)==if pc>*old(last_label_pc) {pc} else {*old(last_label_pc)},
+            *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
     ))]
-    pub(crate) fn mark(&mut self, pc: usize, last_label_pc: &mut usize) {
+    pub(crate) fn mark(
+        &mut self,
+        code: &[u32],
+        last_label_pc: &mut usize,
+        #[cfg(verus_keep_ghost)] position: Ghost<LabelPosition>,
+    ) {
+        self.mark_pc(code, last_label_pc);
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).pc==code.len(), final(self).level==old(self).level,
+            final(self).jumps@==old(self).jumps@, final(self).origins@==old(self).origins@,
+            final(self).marked@==Some(code.len()), final(self).declaration@==old(self).declaration@,
+            *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
+    ))]
+    pub(crate) fn mark_pc(&mut self, code: &[u32], last_label_pc: &mut usize) {
+        let pc = code.len();
         self.pc = pc;
         #[cfg(verus_keep_ghost)]
         {
@@ -43,7 +64,7 @@ impl Label {
         requires origin@.pc==pc,
         ensures final(self).pc==old(self).pc, final(self).level==old(self).level,
             final(self).jumps@==old(self).jumps@.push(pc), final(self).marked@==old(self).marked@,
-            final(self).origins@==old(self).origins@.push(origin@),
+            final(self).origins@==old(self).origins@.push(origin@), final(self).declaration@==old(self).declaration@,
     ))]
     pub(crate) fn record(&mut self, pc: usize, #[cfg(verus_keep_ghost)] origin: Ghost<SiteOrigin>) {
         self.jumps.push(pc);
@@ -119,6 +140,8 @@ pub(crate) fn collect_labels(
                     marked: verus_exec_expr!(Ghost(None)),
                     #[cfg(verus_keep_ghost)]
                     origins: verus_exec_expr!(Ghost(Seq::empty())),
+                    #[cfg(verus_keep_ghost)]
+                    declaration: verus_exec_expr!(Ghost(name@)),
                 };
                 if labels.insert(name.clone(), label).is_some() {
                     return failure("duplicate label");
@@ -233,7 +256,8 @@ pub(crate) fn record_named_goto(
                 assert(recorded_origin(before,after,origin@)) by {
                     assert forall |k:String| before.dom().contains(k) && k@==needle implies
                         (#[trigger] after[k]).origins@==before[k].origins@.push(origin@)
-                        && after[k].marked@==before[k].marked@ by {
+                        && after[k].marked@==before[k].marked@
+                        && after[k].declaration@==before[k].declaration@ by {
                         if k!=key { assert(!k.eq_spec(&key)); }
                     }
                 }

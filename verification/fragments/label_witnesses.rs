@@ -171,4 +171,66 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,t)));
     }
 }
+#[verifier::spinoff_prover]
+proof fn continue_once(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
+    requires st is While, eval(st->While_0,g,x,s)==Some((Value::Bool(true),s)),
+        eval(st->While_0,g,x,t)==Some((Value::Bool(false),t)),
+        block_run(st->While_1,g,x,s)==Some((Outcome::Normal,t)),
+        s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+    ensures step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)),
+{
+    let test=st->While_0;
+    let r=rounds_in(st->While_1,g,x,true);
+    assert(r(s)==block_run(st->While_1,g,x,s));
+    assert(meaning(test,g)(x,s)==Some((Value::Bool(true),s)));
+    assert(meaning(test,g)(x,t)==Some((Value::Bool(false),t)));
+    reveal_with_fuel(whirl,2);
+    assert(whirl(test,g,r,2,x,s)==Some((Outcome::Normal,t)));
+    let n=choose |n:nat| #[trigger] whirl(test,g,r,n,x,s).is_some();
+    assert(n>1);
+    assert(whirl(test,g,r,n,x,s)==Some((Outcome::Normal,t)));
+    quiet_leave(s,t);
+    assert(settle(test,g,r,x,s)==Some((Outcome::Normal,t)));
+}
+
+#[verifier::spinoff_prover]
+fn while_goto_continues(Ghost(x):Ghost<Ctx>) {
+    let flag="flag".to_string();
+    let body=vec![Stmt::Assign(vec![Expr::Var("flag".to_string())],vec![Expr::Bool(false)]),
+        Stmt::Goto("continue".to_string()),Stmt::Label("continue".to_string())];
+    let program=vec![Stmt::While(Expr::Var("flag".to_string()),body)];
+    proof {
+        reveal_strlit("flag");
+        reveal_strlit("continue");
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
+        let st=program@[0];
+        let b=st->While_1;
+        let test=st->While_0;
+        let target=b@[0]->Assign_0@[0];
+        assert(variable(target->Var_0@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
+        let t=assign_false(b@[0],g,x,s);
+        assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
+        assert(no_live_exit(s,t) && no_live_exit(t,t)) by { reveal(no_live_exit); }
+        read_flag(test,g,x,s,true);
+        read_flag(test,g,x,t,false);
+        assert(label_index(b@,"continue"@)==Some(2));
+        assert(label_frontier(b@,2,false)==0);
+        goto_lowering::no_declared_slots(b@);
+        leave_jump_view(1,t);
+        walk_end(b,g,1,false,g,x,t,0);
+        source_goto(b,g,1,false,1,g,x,t,1,"continue"@,2);
+        walk_next(b,g,1,false,0,g,x,s,2,g,t);
+        assert(label_walk(b,g,1,false,0,g,x,s,2)==Some((g,Outcome::Normal,t)));
+        completed_walk(b,g,x,s,false,2);
+        ordinary_exit(b,g,x,s,g,Outcome::Normal,t);
+        quiet_leave(s,t);
+        continue_once(st,g,x,s,t);
+        assert(program@ =~= seq![st]);
+        singleton_source(program,st,g,x,s);
+        ordinary_exit(program,g,x,s,g,Outcome::Normal,t);
+        assert(block_run(program,g,x,s)==Some((Outcome::Normal,t)));
+    }
+}
 } // verus!

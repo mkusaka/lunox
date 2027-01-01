@@ -451,7 +451,7 @@ impl Generator<'_> {
             .last_mut()
             .and_then(|m| m.get_mut(name))
             .ok_or("missing label")?;
-        label.mark(self.proto.code.len(), &mut self.last_label_pc);
+        label.mark(&self.proto.code, &mut self.last_label_pc);
         Ok(())
     }
 

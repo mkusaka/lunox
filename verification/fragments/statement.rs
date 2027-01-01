@@ -14,6 +14,10 @@ use generic::*;
 #[path = "label_witnesses.rs"]
 mod label_witnesses;
 
+#[path = "source_layout.rs"]
+pub(crate) mod source_layout;
+use source_layout::*;
+
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
 
