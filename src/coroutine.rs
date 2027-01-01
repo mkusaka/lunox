@@ -17,11 +17,11 @@ use crate::kernels::scoped::scoped;
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
     drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
     exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
     park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state,
+    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_thread_state,
     return_success, store_state,
 };
 
@@ -2334,20 +2334,8 @@ impl Lua {
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        let Some(state) = self.threads.states.get_mut(&id) else {
-            let message = resume_refusal(
-                id,
-                self.threads.current,
-                remote_main,
-                None,
-                counted,
-                self.native_depth,
-            )
-            .unwrap_or("cannot resume dead coroutine");
-            return Err(bytes(message));
-        };
-        let (mut stack, mut action) = resume_state(
-            state,
+        let (mut stack, mut action) = resume_thread_state(
+            &mut self.threads.states,
             args,
             id,
             self.threads.current,
@@ -2616,8 +2604,8 @@ impl Lua {
         if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        let state = self.threads.states.entry(id).or_insert(State::Dead);
-        let Some((mut stack, error)) = begin_close(state, shutdown) else {
+        let Some((mut stack, error)) = begin_thread_close(&mut self.threads.states, id, shutdown)
+        else {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)

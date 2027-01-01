@@ -45,16 +45,30 @@ use closing::{Closing, close_each};
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
-spec fn resume_error(id: usize, current: usize, remote: bool, state: Option<&State>,
+spec fn resume_error(id: usize, current: usize, remote: bool, state: Option<State>,
     counted: bool, native: usize) -> Option<&'static str>
 {
-    if (id == 0 && !remote) || (state matches Some(s) && *s is Active) {
+    if (id == 0 && !remote) || (state matches Some(s) && s is Active) {
         Some("cannot resume non-suspended coroutine")
-    } else if !remote && (id == current || !(state matches Some(s) && (*s is New || *s is Suspended))) {
+    } else if !remote && (id == current || !(state matches Some(s) && (s is New || s is Suspended))) {
         Some("cannot resume dead coroutine")
     } else if counted && native >= 200 {
         Some("C stack overflow")
     } else { None }
+}
+
+spec fn resume_outcome(id: usize, current: usize, remote: bool, state: Option<State>,
+    counted: bool, native: usize, args: Values, out: Result<(Stack, ByteExit), &'static str>) -> bool
+{
+    match resume_error(id, current, remote, state, counted, native) {
+        Some(error) => out == Err::<(Stack, ByteExit), &str>(error),
+        None => match state {
+            Some(State::New(value)) => out matches Ok((stack, ByteExit::TailCall(target, values)))
+                && stack@.len() == 0 && target == value && values == args,
+            Some(State::Suspended(stack)) => out == Ok::<(Stack, ByteExit), &str>((stack, ByteExit::Return(args))),
+            _ => out == Err::<(Stack, ByteExit), &str>("cannot resume dead coroutine"),
+        },
+    }
 }
 
 // Only native_call_full of that file matters here.
@@ -2818,20 +2832,10 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             },
             HeapMove::Resume(id, moves) => {
                 let saved_depth = enter_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor);
-                // vstd has no HashMap::get_mut contract. Materialize the
-                // slot here and put it back before observing the table.
                 let resumed = if *id != root {
-                    if let Some(mut state) = self.states.remove(id) {
-                        let out = resume_state(&mut state, Vec::new(), *id, self.current, false, true, self.native);
-                        store_state(&mut self.states, *id, state);
-                        assert(out is Ok ==> self.states@ =~= table.insert(*id, State::Active));
-                        assert(out is Ok ==> !(table[*id] is Active) && self.native < 200);
-                        assert(out is Err ==> self.states@ =~= table);
-                        out.ok()
-                    } else {
-                        assert(self.states@ =~= table);
-                        None
-                    }
+                    let out = resume_thread_state(&mut self.states, Vec::new(), *id, self.current, false, true, self.native);
+                    assert(out is Ok ==> table.contains_key(*id) && !(table[*id] is Active) && self.native < 200);
+                    out.ok()
                 } else { None };
                 if let Some((stack, action)) = resumed {
                     assert(self.states@ == table.insert(*id, State::Active));
@@ -2869,13 +2873,15 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
                 }
             },
             HeapMove::Reset(id) if children.len() == 0 || *id != self.current => {
-                // An ancestor remains Active; begin_close refuses it.
-                if let Some(mut state) = self.states.remove(id) {
-                    if begin_close(&mut state, false).is_some() { state = State::Dead; }
-                    proof { parked_update(s, table, root, base, base_yield, here, *id, state); }
-                    let ghost published = state;
-                    store_state(&mut self.states, *id, state);
-                    assert(self.states@ =~= table.insert(*id, published));
+                // An ancestor remains Active; the reset kernel refuses it.
+                if self.states.contains_key(id) {
+                    if begin_thread_close(&mut self.states, *id, false).is_some() {
+                        store_state(&mut self.states, *id, State::Dead);
+                        assert(self.states@ =~= table.insert(*id, State::Dead));
+                        proof { parked_update(s, table, root, base, base_yield, here, *id, State::Dead); }
+                    } else {
+                        assert(self.states@ =~= table);
+                    }
                 }
             },
             _ => {},

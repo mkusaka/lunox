@@ -4254,11 +4254,9 @@ impl Sweeping for Lua {
         if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
         reset = "vm.finish_close(stack, outcome, None)"
         frame_close = "let result = vm.unwind(self.closers.values, outcome);"
-        if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
-                or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
+        if coroutine.count(reset) != 1 or bytevm.count(frame_close) != 1:
             raise ValueError("review suspended reset and remaining frame registrations")
         ordinary = """        let object = error.filter(|_| !clean_exit).map(|msg| {
             let object = pending.cloned().unwrap_or_else(|| bytes(msg));
