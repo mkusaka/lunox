@@ -63,6 +63,9 @@ mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
 pub(crate) use continuation_kernel::*;
 
+#[path = "fragments/tail_delivery.rs"]
+mod tail_delivery;
+
 verus! {
 type Result<T> = core::result::Result<T, Error>;
 
