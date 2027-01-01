@@ -5236,14 +5236,30 @@ slices, allocation, stores, registration, the finalizer batch (offer, call,
 defer, drop) and mode switches. Over any run from a safe state, a sweep slice
 releases nothing that the program or a running batch can reach, and no
 registration is called twice. This is a model: `System` and each step
-predicate are stated in Verus, not executed. `collected_is_mark` derives the
-marks and the registration split of the mark step from what `collect`
-ensures. The rest of that step and the sweep, allocation, offer and call steps
-restate `sweep_list_*`, `age_marks`, `sweep_slice`, `take_slot`, `offer` and
-`run_batch` without a lemma that derives them. It assumes that no mark runs while the sweep list or
-a batch is nonempty (the `finalizers.busy` guards and the drain in
-`gc_step`, `collect_live` and `control_gc`), and that running code can root
-and link only what it can reach, what a batch hands it or what it allocated.
+predicate are stated in Verus, not executed. Lemmas derive the list effects of
+these steps from the `ensures` of the kernels the runtime calls:
+`collected_is_mark` from `collect`, `swept_is_sweep` from `sweep_slice`,
+`taken_is_allocation` from `take_slot`, `offered_is_offer` from `offer` and
+`batch_is_calls` from `run_batch`, which is one `Call` per finalizer begun
+and then a `Defer` or a `Drop`. What those kernels do not state (the heap, the
+arenas, the other lists, a slot of a grown arena) stays a premise, and the
+sweep list and ageing clauses of the mark step restate `sweep_list_*` and
+`age_marks`.
+
+The model assumes that no mark starts while the sweep list or a batch is
+nonempty. `mark_live`, `emergency_collection` and `collect_after_chunk`
+assert it in debug builds, which the Rust tests run, and
+`a_finalizer_batch_keeps_its_rest_while_a_finalizer_asks_for_collections`
+asks for collections from inside a batch. It is not a proof. The guest cannot
+reach `collect_after_chunk` from a finalizer: only `run`, `run_bytecode`,
+`require_as` and `run_command_script` call it, each needs `&mut Lua`, and a
+host function receives only its arguments.
+
+The remaining assumptions are claims about the whole VM: running code can
+root and link only what it can reach, what a running batch hands it or what it
+has allocated; it cannot take a pending batch off the deferred lane; every
+root, edge and registration names an allocated object; and no mark runs while
+a thread holds frames in `unwound`, whose part no test reaches.
 The reordering in `host_gc_step` is a step that keeps the same entries.
 
 ## Refused allocations
@@ -5316,8 +5332,17 @@ whole list unless every entry is marked, `restore_registrations` stores
 it, `drop_dead_values` removes exactly the unmarked values of one table
 and `next_row` yields each stored entry once. The theorem also requires
 `lawful()`, the order laws of `Object`, and that every root, edge and
-registration is allocated. Nothing discharges these for `src/gc.rs`. Its
-derived equality is outside the proof. `Trace::scan` is not verified as a
+registration is allocated. The Kani harness `object_order_is_lawful` checks
+the order laws on the derived impls for every variant and index; the link to
+Verus's `obeys_cmp_spec` is by reading. Nothing discharges the contracts for
+`src/gc.rs`. Tests exercise them:
+`every_root_lane_keeps_its_object_until_dropped`,
+`every_script_root_source_keeps_its_object_until_dropped` and the two thread
+slot tests for lanes and edges, `release_frees_only_its_victim_and_pushes_the_slot`,
+`registrations_and_weak_rows_change_only_as_their_contracts_say` and
+`bounded_table_migrations_preserve_each_prefix`, which also checks that
+`stored_entries` yields each stored entry once. The derived equality is
+outside the proof. `Trace::scan` is not verified as a
 whole: the metatable edge, the wrapper lookup, the choice of a function's cell
 lists and the walk inside each part of a thread stay assumed. The frame, continuation and
 substitution traces list every field, so a new one stops the build.
