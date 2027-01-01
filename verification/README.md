@@ -1144,6 +1144,12 @@ this runtime callability check.
 
 ### Register simulation closing matrix
 
+A full table does not close the entry. Four gaps remain: the calling rows
+deliver a successful reply but do not carry the error or yield of a callee
+back to the parked frame; RETURN with open results and a pending closer
+lacks the step that materializes the spill; SETUPVAL does not tie its
+status to the write; and CONCAT covers one pending reduction at a time.
+
 The rows are in [wire order](../src/opcode.rs). A blank is an open proof
 obligation; `—` means the column does not apply. The step column does not
 count decoder coverage or the isolated `execute`/`step_post` family of
@@ -3766,6 +3772,10 @@ normal leave, repayment and error recovery in the transition projection;
 `deliver_lua_return` composes the Lua route with `accept_return` in the
 register projection. API continuation and substitution effects are not
 proved by the routing theorem.
+
+The two driver functions below do not report what each supplied request did:
+`heap_sequence` would still verify if admission refused every resume. The
+results concern the entries that were admitted.
 
 `any_sequence` runs any sequence of frame entry and exit, metamethod call and
 return, protected call, `pairs`, substitution, registration, normal close,
