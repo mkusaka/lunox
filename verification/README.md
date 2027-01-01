@@ -1178,28 +1178,35 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   success for a valid iterator loop target. Removing allocation,
   ignoring iterator rejection, or dropping the TFORLOOP branch fails
   the opcode postcondition (206/1 each).
-- `call_then_resume` starts at an already selected `Operation::Call` and
-  uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
-  delivery fails its postcondition (202/1). It does not compose the
-  originating opcode with the call or raise. In the table, **R** names
-  `register_call_and_return`: it runs `register_step` (including `call`
-  for CALL/TAILCALL) then applies the runtime return route and consumer
-  to the exact parked frame, including `Results`. Skipping the consumer
-  and reporting success fails (206/1). `register_admitted_return` also
-  runs the shared `follow` decision and delivers only for `Follow::Enter`,
-  including the native-level check for a metamethod or iterator. The
-  VM supplies the admitted callee's returned values. Repayment and other
-  scheduling effects are outside this register theorem. **H** names
-  `helper_call_and_return` for a decoded arithmetic helper, and **K** names
-  `concat_call_and_return` for one pending reduction. Both use the same
-  return route and consumer. S and `math_post` establish the fetched
-  helper and its operands. `pending_concat_step` takes the installed
-  CONCAT window before reducing it, so a final reduction cannot leave
-  the original window pending. **T** is
-  `tail_call_and_return` with `follow_step`'s tail-transfer case: the
-  departing frame leaves, the replacement has the same prefix, and
-  the lower Lua caller accepts the result, not the departing frame
-  (`tail_recursion_reuses_the_frame_and_preserves_all_results`).
+- `compose_call` in [dispatch_calls.rs](fragments/dispatch_calls.rs)
+  joins the selected step to `follow`, then consumes the admitted reply.
+  `Overflow` carries the limit message and argument count;
+  `InvalidCharge` preserves the already-held charge. Neither executes
+  the callee, and both report the unused reply. `Return` uses `return_to`
+  and `accept_return` on the parked Lua frame, including the shared
+  result store for fixed and open lists. `Err(e)` enters the recovery
+  projection with the same `e`; acceptance failure enters with the
+  consumer's own error. If recovery reaches this frame's pop, the shared
+  `pop_frame` removes that exact frame and preserves the prefix; otherwise
+  recovery still has the frame. A supplied `Yield` exposes the unchanged
+  parked stack and yield values; a supplied later completion uses the
+  same receiver and routes. `example_call` checks an ordinary fixed CALL
+  that yields then either returns a value and nil padding or raises a
+  distinct object. Independently replacing the callee error with a raw
+  token, reporting success without accepting the vector, dropping the
+  completion after yield, and leaving the departing tail frame on the
+  stack each fail Verus (329 verified / 1 error each).
+- **R** is `register_call_outcome` for the fetched word; **H** is
+  `helper_call_outcome` taking the actual arithmetic pause that
+  `math_post` installs on the frame; **K** is `concat_call_outcome` taking
+  the installed pending window; **D** is `closer_call_outcome` taking
+  the pending close step; **T** is `tail_call_outcome` for a fetched
+  TAILCALL. For a leaving tail call the Lua receiver is the next frame
+  in the same modeled stack, or there is no receiver at the root. For a
+  retained tail call the original frame still accepts open results.
+  Admission charge is an outgoing decision. Callee execution, recovery
+  boundary selection, intervening handlers and closes, repayment and
+  concrete frame/stack mapping are not proved by this composition.
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1250,7 +1257,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   Substituting the separately supplied overflow token for `e` breaks the
   `follow_step` postcondition. This common proof applies to every raising
   row; it does not decide which primitive or metamethod produced the error.
-- **D** is `closer_call_and_return`. From the pending state installed by
+- From the pending state installed by
   `step_post` or `return_post`, `normal_close_step` uses `advance_close`,
   `close_call` and `commit_return`: one qualifying slot is popped, the
   registered value becomes the sole argument, and a successful reply

@@ -546,7 +546,7 @@ pub(crate) fn execute(
         out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(100))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover, verifier::rlimit(100))]
 #[inline(always)]
 pub(crate) fn set_list(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<()> {
     let a = ins.a();
@@ -561,6 +561,13 @@ pub(crate) fn set_list(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<
         a + 1 + ins.vb()
     };
     let values = r.range(a + 1, end)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let fetched_extra = if ins.flag { fetched(*old(r)) } else { *old(r) };
+        assert(*r == if ins.uvb == 0 { consumed(fetched_extra, 0) } else { fetched_extra });
+        assert(in_stack(*old(r), a + 1, end as int));
+        assert(values@ == stack(*old(r)).subrange(a + 1, end as int));
+    }
     if !values.is_empty() {
         let Some(size) = base.checked_add(values.len()) else {
             return Err(vm.table_overflow());
