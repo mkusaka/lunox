@@ -34,13 +34,15 @@ paste <(nm -p --defined-only "$archive" 2>/dev/null) \
     ' scripts/startup-functions.txt - >"$archive.sections"
 echo "Grouping $(($(wc -l <"$archive.sections") / 2)) startup functions"
 objcopy --globalize-symbol="$entry" "@$archive.sections" "$archive"
-# Aligning each load segment keeps .data on one page that a start writes.
+# A page-aligned .data stays on one page that a start writes. Keep this instead
+# of -z separate-loadable-segments, with which mold 2.30 leaves the end of the
+# GOT outside the pages RELRO protects.
 # Cargo hard links its own executable to this path.
 rm -f "$out/lunox"
 cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "-DLUNOX_ENTRY=\"$entry\"" \
     -fPIE -pie c-host/cli.c "$archive" -fuse-ld=mold -static-libgcc \
     -Wl,--as-needed,--gc-sections,--strip-debug,-O1 \
     -Wl,-z,relro,-z,now,-z,noexecstack,-z,pack-relative-relocs,-z,separate-code \
-    -Wl,-z,keep-text-section-prefix,-z,separate-loadable-segments \
+    -Wl,-z,keep-text-section-prefix,--section-align,.data=4096 \
     "$@" -lm -o "$out/lunox"
 rm "$archive" "$archive.sections"
