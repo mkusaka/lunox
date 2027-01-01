@@ -1664,8 +1664,10 @@ proof fn open_args_emitted(a: Gen, m: Gen, b: Gen, base: int)
         let w = code[c.3];
         let (vs, s) = meaning(x, store(b, x, c)).unwrap();
         let hi = base + vs.len();
-        assert(word(w, 80, base, m.scope.fixed, 0, false) && c.3 > 0);
-        assert(hi <= x.l.regs.len());
+        assert(word(w, 80, base, m.scope.fixed, 0, m.scope.flags == 2));
+        assert(x.l.hidden || b.scope.flags == 2);
+        assert(c.3 > 0 && hi <= x.l.regs.len());
+        prepared_args(b, x, c, w, vs);
         assert(open_step(x.l, c, code, None).is_some());
         let (d, end) = open_step(x.l, c, code, None).unwrap();
         assert(end == hi);
@@ -3334,7 +3336,7 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
     requires
         sane(b), b.code == m.code.push(b.code.last()), tag(b.code.last()) == 8, steps(m, b, act), b.exits == m.exits,
         serves(x, b), c.3 == m.code.len(), b.top <= x.l.regs.len() <= c.0.len(), m.top <= b.top,
-        c.3 <= code.len(), x.l.hidden ==> 0 < c.3 && tag(code[0]) == 83,
+        c.3 <= code.len(), x.l.hidden || b.scope.flags == 2 ==> 0 < c.3 && tag(code[0]) == 83,
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len(),
         forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j],
         super::super::capture::detached(&x.l, m.top),
@@ -3351,7 +3353,7 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
     let probe = code.take(at).push(w).push(self_jump());
     assert(probe[at] == w && probe[at + 1] == self_jump());
     assert(begins(at, b, x, probe, c)) by {
-        if x.l.hidden { assert(probe[0] == code[0]); }
+        if x.l.hidden || b.scope.flags == 2 { assert(probe[0] == code[0]); }
         assert forall |i: int| at <= i < b.code.len() implies #[trigger] probe[i] == b.code[i] by {
             assert(i == at);
         }
@@ -3395,7 +3397,7 @@ proof fn fused_nil(m: Gen, g: Gen, h: Gen, f: Gen, first: Steps, second: spec_fn
         served(x, g, f);
         served(x, h, f);
         let (scope, o, t) = first(x, store(m, x, c)).unwrap();
-        assert(at > 0 || !x.l.hidden) by { assert(code[at] == f.code[at]); }
+        assert(at > 0 || !x.l.hidden && f.scope.flags != 2) by { assert(code[at] == f.code[at]); }
         one_nil(m, g, first, x, code, c);
         let d: Snapshot = (nil_filled(c.0, v), c.1, c.2, at + 1);
         super::super::capture::detached_above(&x.l, m.top, g.top);

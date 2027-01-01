@@ -2548,10 +2548,13 @@ when there are no results or a nil hole. `multiple`, `list` and
 window reserves a suffix after the static stack for dynamic results. This
 allows nonempty replies without modeling physical spill allocation or
 hooks between the words. `fixed_arg`, `open_args_emitted` and
-`hidden_lookup` connect single and open positional VARARG and integer or
-string GETVARG keys in an already prepared hidden-argument frame. The
-`n` key needs the canonical token; expanding a mutable packed `...name`
-table is outside the model.
+`hidden_lookup` connect single and open VARARG and GETVARG in prepared
+vararg frames. Positional VARARG reads the extra argument vector;
+packed VARARG reads the current raw `n` field and numbered entries,
+including holes. GETVARG handles integer and integral-float keys, `n`,
+and returns nil for other represented keys. The model needs the
+canonical `n` token and does not check allocation, hooks or vararg
+frame preparation.
 
 `return_executes` reads fixed results, open results, or the answer to
 TAILCALL at the terminal word. `Returned` propagates through statement

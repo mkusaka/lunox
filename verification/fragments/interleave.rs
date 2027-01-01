@@ -70,7 +70,7 @@ spec fn valid(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, cod
         &&& (constructor::extended(w) ==> pc+1 < code.len() && crate::tag(code[pc+1]) == 84)
         &&& constructor::admitted(l,cells,log,id,w,constructor::high(w,code,pc))
     } else if variadic::supported(w) {
-        variadic::valid(l,cells,w,pc,code)
+        variadic::valid(l,cells,log,w,pc,code)
     } else if bind::supported(w) {
         bind::valid(l,cells,bind::decode_spec(w))
     } else {
@@ -94,7 +94,7 @@ spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int
         let (result,entries,next) = constructor::effect(cells,log,id,w,constructor::high(w,code,pc));
         (result,entries,next,if constructor::extended(w) {pc+2} else {pc+1})
     } else if variadic::supported(w) {
-        (variadic::writes(l,cells,w),log,id,pc+1)
+        (variadic::writes(l,cells,log,w),log,id,pc+1)
     } else if bind::supported(w) {
         let a = bind::decode_spec(w);
         (bind::writes(l,cells,log,a),bind::stores(l,cells,log,a),id,pc+1)
@@ -184,7 +184,7 @@ fn step(l:&Layout, r:&mut Frame, s:&mut State) -> (out:crate::Result<()>)
         constructor::apply(l,s,word,hi);
         mirror(&mut r.regs,&s.cells,n);
     } else if tag == 80 || tag == 81 || tag == 83 {
-        variadic::step(l,&mut s.cells,word,r.pc,&r.code);
+        variadic::step(l,&mut s.cells,&s.log,word,r.pc,&r.code);
         r.fetch()?;
         mirror(&mut r.regs,&s.cells,n);
     } else if (9 <= tag && tag <= 18) || tag == 20 {
