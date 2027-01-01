@@ -1,6 +1,13 @@
 //! Kernels proved by verification/fragments/branch.rs.
 #[cfg(verus_keep_ghost)]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::{
+    kernels::operands::branch_target,
+    opcode::{Instruction, NAMES, Opcode},
+};
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(Opcode::Jmp as u8 == 56 && NAMES.len() == 85);
 
 // The left operand of the fast comparisons must be a register.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -112,6 +119,63 @@ pub(crate) fn jump_word(from: usize, to: usize) -> Option<u32> {
         0..=33_554_431 => Some(56 | ((biased as u32) << 7)),
         _ => None,
     }
+}
+
+// Follow at most 100 jumps, as luaK_finish does. A cycle can run
+// out of steps, so the resulting target need not terminate a chain.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires pc < code.len(),
+    ensures out.is_ok() ==> threaded_word(code@, pc as int, out.unwrap()),
+))]
+pub(crate) fn thread_word(code: &[u32], pc: usize) -> core::result::Result<u32, &'static str> {
+    let mut target = pc;
+    let mut steps = 0u8;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            pc < code.len(), target < code.len(),
+            steps <= 100,
+            jump_walk(code@, pc as int, steps as nat) == Some(target as int),
+        ensures
+            pc < code.len(), target < code.len(),
+            steps <= 100,
+            jump_walk(code@, pc as int, steps as nat) == Some(target as int),
+            steps == 100 || tag(code@[target as int]) != 56,
+        decreases 100 - steps,
+    ))]
+    while steps < 100 {
+        let word = Instruction(code[target]);
+        let tag = word.0 & 127;
+        if tag >= 85 {
+            return Err("invalid opcode");
+        }
+        if tag != 56 {
+            break;
+        }
+        target = branch_target(target + 1, word.sj(), code.len()).ok_or("jump out of range")?;
+        steps += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(steps == 0 || tag(code@[pc as int]) == 56) by {
+            if steps > 0 {
+                jump_walk_starts_with_jump(code@, pc as int, steps as nat);
+            }
+        }
+    }
+    let replacement = if target == pc {
+        code[pc]
+    } else {
+        jump_word(pc, target).ok_or("jump out of range")?
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if target != pc {
+            assert(steps > 0);
+        }
+        assert(rewrites_at(code@, pc as int, replacement, steps as nat));
+        assert(threaded_word(code@, pc as int, replacement));
+    }
+    Ok(replacement)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

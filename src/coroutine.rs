@@ -1,10 +1,10 @@
 //! Cooperative suspension of register frames. No replay or host threads.
-use super::bytevm::{ByteExit, Frame, Step};
+use super::bytevm::{ByteExit, Frame};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    charge_call, charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
+    charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -12,9 +12,9 @@ pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
-    Failure, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, forget_pairs, leave_boundary, leave_frame, protected_count, publish,
-    rejoin_unwound, unwind_step,
+    Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
+    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, protected_count,
+    publish, rejoin_unwound, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -198,6 +198,8 @@ pub(super) struct Threads {
     self_close_depth: usize,
     // The thread whose frames finish_close is closing.
     resetting: Option<usize>,
+    // The next C close list run belongs to a frame that a reset discards.
+    pub(super) reset_list: bool,
     pub(super) yield_depth: Option<usize>,
     next: usize,
     states: DeferredMap<usize, State>,
@@ -899,6 +901,8 @@ impl Lua {
     ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut hook_caller_base = None;
         let mut name = None;
         let recovering = self.threads.overflow_handler == Some(self.threads.current);
         // The first heap activation already has a debug slot. Charge the
@@ -1176,6 +1180,10 @@ impl Lua {
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
                                 locals.tail_call = tail;
+                                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                                {
+                                    locals.hook_caller_base = hook_caller_base.take();
+                                }
                             }
                             self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
                         } else if tail && let Some(row) = self.debug_state.stack.last_mut() {
@@ -1184,6 +1192,10 @@ impl Lua {
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
                                 locals.tail_call = true;
+                                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                                {
+                                    locals.hook_caller_base = hook_caller_base.take();
+                                }
                             }
                         }
                         // The entry hook is finished. Transfer ownership
@@ -1197,6 +1209,10 @@ impl Lua {
                         let mut frame = Frame::new(f, args)?;
                         if let Value::Function(id) = target {
                             frame.owner = Some(id);
+                        }
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        {
+                            frame.inactive = self.enter_call_window(frame.owner);
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
@@ -1453,42 +1469,59 @@ impl Lua {
             if step.is_err() && self.unrecoverable() && self.debug_state.stack.len() == rows {
                 self.debug_state.publish_frame(rows - 1, frame);
             }
-            action = match step? {
-                Step::HookYield => return Ok(Stop::Yield(vec![])),
-                Step::Call(target, args, call_name) => {
-                    // Lua enters metamethods and generic iterators through
-                    // luaD_call. Ordinary CALL (including __call redirects)
-                    // continues in the interpreter without that native level.
-                    if call_name.is_some() {
-                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                            if let Some((f, pc)) = frame.last_instruction() {
-                                self.debug_state.byte_line(f, pc);
-                            }
-                            let mut site = self.error_location(0);
-                            if site.is_none()
-                                && frame
-                                    .last_instruction()
-                                    .is_some_and(|(f, _)| f.proto.source.is_none())
-                            {
-                                site = Some(b"?:?: ".to_vec());
-                            }
-                            return Err(self.operand_error(site, "C stack overflow".into(), None));
-                        }
-                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
+            action = match follow(
+                step,
+                &mut self.native_depth,
+                self.sync_dispatches,
+                &mut frame.native_dispatch,
+            ) {
+                Follow::Park => return Ok(Stop::Yield(vec![])),
+                Follow::Raise(error) => return Err(error),
+                Follow::Overflow => {
+                    if let Some((f, pc)) = frame.last_instruction() {
+                        self.debug_state.byte_line(f, pc);
                     }
+                    let mut site = self.error_location(0);
+                    if site.is_none()
+                        && frame
+                            .last_instruction()
+                            .is_some_and(|(f, _)| f.proto.source.is_none())
+                    {
+                        site = Some(b"?:?: ".to_vec());
+                    }
+                    return Err(self.operand_error(site, "C stack overflow".into(), None));
+                }
+                Follow::Enter(target, args, call_name) => {
                     name = call_name;
                     ByteExit::TailCall(target, args)
                 }
-                Step::End(mut exit) => {
+                Follow::Leave(mut exit) => {
                     let Some(Activation::Lua(frame)) = stack.pop() else {
                         return Err("missing coroutine frame".into());
                     };
                     tail = matches!(exit, ByteExit::TailCall(Value::Function(_), _));
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    {
+                        // A tail call keeps the frame's position relative
+                        // to its original caller.
+                        hook_caller_base = if tail && self.peer.is_some() {
+                            self.debug_state
+                                .locals
+                                .last()
+                                .and_then(|locals| locals.hook_caller_base)
+                        } else {
+                            None
+                        };
+                    }
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         if let ByteExit::Return(values) = &mut exit {
                             self.transfer_hook("return", values)?;
                         }
                         self.debug_state.pop();
+                    }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if matches!(exit, ByteExit::Return(_)) && self.shares_call_window() {
+                        frame.save_return_window(self);
                     }
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if matches!(exit, ByteExit::Return(_))
@@ -1565,6 +1598,14 @@ impl Lua {
             // Closing the running thread bypasses pcall recovery points.
             let closing = self.threads.closing_self();
             let Some((index, base)) = catching_boundary(stack, closing) else {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.unrecoverable() {
+                    for entry in &mut *stack {
+                        if let Activation::Lua(frame) = entry {
+                            frame.reveal_inactive();
+                        }
+                    }
+                }
                 return Err(message);
             };
             // xpcall inspects the failing frames before unwinding. A
@@ -1875,7 +1916,12 @@ impl Lua {
                         None => self.unwind(vec![value], outcome),
                     }
                 }
-                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Api(frame)) => {
+                    self.threads.reset_list = true;
+                    let closed = frame.close(self, outcome);
+                    self.threads.reset_list = false;
+                    closed
+                }
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };

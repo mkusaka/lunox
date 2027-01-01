@@ -545,6 +545,10 @@ verus! {
 // if let Value::Function(id) = target {
 //     frame.owner = Some(id);
 // }
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// {
+//     frame.inactive = self.enter_call_window(frame.owner);
+// }
 // stack.push(Activation::Lua(Box::new(frame)));
 // END heap_boundary_push_lua
 
@@ -563,6 +567,8 @@ verus! {
 // closing: None,
 // mark: None,
 // regs: Rc::new(regs),
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// inactive: None,
 // END heap_boundary_fresh_mark
 
 // BEGIN heap_boundary_step_refresh
@@ -625,6 +631,9 @@ verus! {
 //         closing: _,
 //         mark: _,
 //         regs: _,
+//         // Inactive slots are roots only after the failed frame exposes them.
+//         #[cfg(all(feature = "c-host", target_os = "linux"))]
+//             inactive: _,
 //         pc: _,
 //         top: _,
 //         // Scalars only.
@@ -1178,6 +1187,10 @@ verus! {
 //         if let Some(locals) = self.debug_state.locals.last_mut() {
 //             locals.redirects = redirects;
 //             locals.tail_call = tail;
+//             #[cfg(all(feature = "c-host", target_os = "linux"))]
+//             {
+//                 locals.hook_caller_base = hook_caller_base.take();
+//             }
 //         }
 //         self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
 //     } else if tail && let Some(row) = self.debug_state.stack.last_mut() {
@@ -1186,6 +1199,10 @@ verus! {
 //         if let Some(locals) = self.debug_state.locals.last_mut() {
 //             locals.redirects = redirects;
 //             locals.tail_call = true;
+//             #[cfg(all(feature = "c-host", target_os = "linux"))]
+//             {
+//                 locals.hook_caller_base = hook_caller_base.take();
+//             }
 //         }
 //     }
 // END heap_hook_lua_entry
@@ -1237,6 +1254,14 @@ verus! {
 
 // BEGIN heap_hook_protected_recovery
 // let Some((index, base)) = catching_boundary(stack, closing) else {
+//     #[cfg(all(feature = "c-host", target_os = "linux"))]
+//     if self.unrecoverable() {
+//         for entry in &mut *stack {
+//             if let Activation::Lua(frame) = entry {
+//                 frame.reveal_inactive();
+//             }
+//         }
+//     }
 //     return Err(message);
 // };
 // // xpcall inspects the failing frames before unwinding. A
@@ -1361,33 +1386,33 @@ verus! {
 // if step.is_err() && self.unrecoverable() && self.debug_state.stack.len() == rows {
 //     self.debug_state.publish_frame(rows - 1, frame);
 // }
-// action = match step? {
-//     Step::HookYield => return Ok(Stop::Yield(vec![])),
-//     Step::Call(target, args, call_name) => {
-//         // Lua enters metamethods and generic iterators through
-//         // luaD_call. Ordinary CALL (including __call redirects)
-//         // continues in the interpreter without that native level.
-//         if call_name.is_some() {
-//             if super::native_call_full(self.native_depth, self.sync_dispatches) {
-//                 if let Some((f, pc)) = frame.last_instruction() {
-//                     self.debug_state.byte_line(f, pc);
-//                 }
-//                 let mut site = self.error_location(0);
-//                 if site.is_none()
-//                     && frame
-//                         .last_instruction()
-//                         .is_some_and(|(f, _)| f.proto.source.is_none())
-//                 {
-//                     site = Some(b"?:?: ".to_vec());
-//                 }
-//                 return Err(self.operand_error(site, "C stack overflow".into(), None));
-//             }
-//             charge_call(&mut self.native_depth, &mut frame.native_dispatch);
+// action = match follow(
+//     step,
+//     &mut self.native_depth,
+//     self.sync_dispatches,
+//     &mut frame.native_dispatch,
+// ) {
+//     Follow::Park => return Ok(Stop::Yield(vec![])),
+//     Follow::Raise(error) => return Err(error),
+//     Follow::Overflow => {
+//         if let Some((f, pc)) = frame.last_instruction() {
+//             self.debug_state.byte_line(f, pc);
 //         }
+//         let mut site = self.error_location(0);
+//         if site.is_none()
+//             && frame
+//                 .last_instruction()
+//                 .is_some_and(|(f, _)| f.proto.source.is_none())
+//         {
+//             site = Some(b"?:?: ".to_vec());
+//         }
+//         return Err(self.operand_error(site, "C stack overflow".into(), None));
+//     }
+//     Follow::Enter(target, args, call_name) => {
 //         name = call_name;
 //         ByteExit::TailCall(target, args)
 //     }
-//     Step::End(mut exit) => {
+//     Follow::Leave(mut exit) => {
 //         let Some(Activation::Lua(frame)) = stack.pop() else {
 //             return Err("missing coroutine frame".into());
 //         };

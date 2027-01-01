@@ -48,6 +48,8 @@ struct FileReply {
 
 pub(super) struct Peer {
     #[cfg(target_os = "linux")]
+    pub(super) windows: super::host_windows::Windows,
+    #[cfg(target_os = "linux")]
     files: std::collections::HashMap<i64, usize>,
     #[cfg(target_os = "linux")]
     caller_userdata: std::collections::HashSet<i64>,
@@ -427,6 +429,8 @@ impl Lua {
             #[cfg(target_os = "linux")]
             api_concat_depth: None,
             stack_bytes: Default::default(),
+            #[cfg(target_os = "linux")]
+            windows: super::host_windows::Windows::default(),
             call_bases: Vec::new(),
             call_roots: Vec::new(),
             // The client reserves these two addresses before publishing
@@ -2160,6 +2164,17 @@ impl Lua {
         // lua_call adds no recovery point. A failure ends the coroutine
         // with the callee's frames in place.
         let open = op == "call" && self.unrecoverable();
+        #[cfg(target_os = "linux")]
+        let native_caller = self.debug_state.locals.len().checked_sub(1).filter(|&row| {
+            open && s.status != "HOOK" && self.native_target(&self.debug_state.stack[row])
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(row) = native_caller
+            && let Some(Function(owner)) = args.first()
+        {
+            self.prepare_call_window(*owner, index + 1, count(a)?, &[]);
+            self.debug_state.locals[row].direct_call = Some((*owner, index + 1));
+        }
         // The prefix is the caller's only visible part of this request.
         // Select the handler by its absolute slot, even if two slots
         // initially hold the same function.
@@ -2181,6 +2196,10 @@ impl Lua {
         } else {
             self.with_host_slot_view(s, call)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(caller) = native_caller.and_then(|row| self.debug_state.locals.get_mut(row)) {
+            caller.direct_call = None;
+        }
         let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
         let mut r = result?.into_iter();
         if r.next() == Some(Bool(true)) {

@@ -549,6 +549,12 @@ pub(crate) fn binary_threshold(data: &[u8]) -> usize {
     probe_binary(data, None)
 }
 
+pub(crate) fn binary_upvalue_count(data: &[u8]) -> Option<usize> {
+    data.strip_prefix(HEADER.as_slice())?
+        .first()
+        .map(|&count| usize::from(count))
+}
+
 // For a contiguous first reader result, keep the successfully decoded
 // prototype. Split readers still use the cheap threshold-only probe.
 pub(crate) fn probe_binary(data: &[u8], output: Option<&mut Option<Decoded>>) -> usize {

@@ -23,8 +23,8 @@ use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
 use crate::kernels::reachability::{
-    Lane, admit_cells, admit_function, age, age_marks, collect, propagate, queue_object, run_batch,
-    scan_table, seed, survives, sweep_list_dense, sweep_list_sparse, sweep_slice,
+    Lane, admit_cells, admit_function, age, age_marks, build_sweep_list, collect, propagate,
+    queue_object, run_batch, scan_table, seed, survives, sweep_slice,
 };
 use crate::kernels::refusal::offer;
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
@@ -121,6 +121,11 @@ impl Reserving for Lua {
 struct SetMarks(std::collections::btree_set::IntoIter<Object>);
 
 impl Marks for SetMarks {
+    #[inline]
+    fn from_set(marked: BTreeSet<Object>) -> Self {
+        Self(marked.into_iter())
+    }
+
     #[inline]
     fn next_mark(&mut self) -> Option<Object> {
         self.0.next()
@@ -2153,6 +2158,12 @@ impl Lua {
         let Some((marked, finalizing)) = collect(&mut heap) else {
             return;
         };
+        // Atomic traversal clears inactive stack cells before sweep can
+        // release their referents. Live register cells stay rooted.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(peer) = &mut heap.lua.peer {
+            peer.windows.clear();
+        }
         let weak_tables = heap.weak_tables;
         if let Some(obs) = &mut self.collector.observations {
             obs.finish(&marked, full, self.collector.mode == Mode::Generational)
@@ -2174,26 +2185,14 @@ impl Lua {
         self.collector.recent_slots.clear();
         self.threads
             .retain(|id| marked.contains(&Object::Thread(id)));
-        // A short-lived large graph leaves many free slots. Re-inserting
-        // them into the ordered mark set on every later cycle costs
-        // O(free * log(free)). Use one byte per slot for the complement.
-        let tables = self.tables.len();
-        let functions = self.functions;
-        let (free_tables, free_functions) = (&self.free_tables, &self.free_functions);
-        let work = &mut self.collector.work;
-        if free_tables.len() + free_functions.len() > 512 {
-            let mut marks = SetMarks(marked.into_iter());
-            sweep_list_dense(
-                tables,
-                functions,
-                free_tables,
-                free_functions,
-                &mut marks,
-                work,
-            );
-        } else {
-            sweep_list_sparse(tables, functions, free_tables, free_functions, marked, work);
-        }
+        build_sweep_list::<SetMarks>(
+            self.tables.len(),
+            self.functions,
+            &self.free_tables,
+            &self.free_functions,
+            marked,
+            &mut self.collector.work,
+        );
         #[cfg(feature = "c-host")]
         if self.collector.cycle.defer_callbacks {
             self.finalizers.deferred =

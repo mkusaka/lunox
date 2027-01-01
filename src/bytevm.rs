@@ -124,6 +124,9 @@ pub(crate) enum Destination {
     Discard,
 }
 
+// The name of a metamethod or iterator call.
+pub(crate) type CallName = Option<(&'static str, &'static str)>;
+
 pub(crate) enum Step {
     HookYield,
     Call(Value, Values, Option<(&'static str, &'static str)>),
@@ -178,6 +181,8 @@ pub(crate) struct Frame {
     closing: PendingClose,
     mark: Option<super::gc::Mark>,
     regs: Rc<Vec<Slot>>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) inactive: Option<super::host_windows::Window>,
     pub(crate) pc: usize,
     top: Option<usize>,
     // Values past maxstacksize cannot be operands of a regular instruction.
@@ -237,6 +242,22 @@ impl Detach for Frame {
 }
 
 impl Frame {
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn save_return_window(&self, vm: &mut Lua) {
+        if self.function.proto.flags & 3 == 0
+            && let Some(owner) = self.owner
+        {
+            vm.save_return_window(owner, &self.regs);
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn reveal_inactive(&mut self) {
+        if let Some(window) = self.inactive.take() {
+            window.reveal(&self.regs);
+        }
+    }
+
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn restore_caller(&self, owner: usize, caller: &super::locals::Locals) {
         let proto = &self.function.proto;
@@ -439,6 +460,8 @@ impl Frame {
             closing: None,
             mark: None,
             regs: Rc::new(regs),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            inactive: None,
             pc: 0,
             top: None,
             spill: Spill::default(),
@@ -502,6 +525,9 @@ impl Frame {
             closing: _,
             mark: _,
             regs: _,
+            // Inactive slots are roots only after the failed frame exposes them.
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+                inactive: _,
             pc: _,
             top: _,
             // Scalars only.
@@ -704,6 +730,10 @@ impl Frame {
     }
 
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(window) = &self.inactive {
+            window.overwrite(n, 1);
+        }
         self.reg(n)?.replace(v);
         Ok(())
     }
@@ -830,6 +860,10 @@ impl Frame {
     }
 
     pub(crate) fn store_owned(&mut self, start: usize, count: usize, vals: Values) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(window) = &self.inactive {
+            window.overwrite(start, count.checked_sub(1).unwrap_or(vals.len()));
+        }
         Ok(stack::store_owned(
             &mut self.regs,
             &mut self.spill,
@@ -847,6 +881,10 @@ impl Frame {
         count: usize,
         vals: &[Value],
     ) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(window) = &self.inactive {
+            window.overwrite(start, count.checked_sub(1).unwrap_or(vals.len()));
+        }
         Ok(stack::store_results(
             &mut self.regs,
             &mut self.spill,
@@ -959,6 +997,10 @@ impl Lua {
     ) -> Result<ByteExit> {
         let mut frame = Frame::new(f, args)?;
         frame.owner = owner;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        {
+            frame.inactive = self.enter_call_window(owner);
+        }
         let rows = self.debug_state.stack.len();
         let result = self.run_frame(&mut frame);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -969,7 +1011,13 @@ impl Lua {
         {
             frame.restore_caller(owner, caller);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if matches!(result, Ok(ByteExit::Return(_))) && self.shares_call_window() {
+            frame.save_return_window(self);
+        }
         if result.is_err() && self.unrecoverable() {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            frame.reveal_inactive();
             if self.debug_state.stack.len() == rows {
                 // A previous CALL may have published just the argument
                 // prefix. Show the live cells of the failing instruction.
@@ -1258,6 +1306,27 @@ impl Lua {
 
     // Publish the frame's registers and position for the debugger.
     pub(crate) fn expose(&mut self, r: &Frame, pc: usize, limit: usize) {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self
+            .debug_state
+            .locals
+            .last()
+            .is_some_and(|caller| caller.retired_window.is_some())
+            && self.shares_call_window()
+            && let Some(&word) = r.function.proto.code.get(pc)
+        {
+            let ins = Instruction(word);
+            if ins.opcode() == Ok(Opcode::Call)
+                && let Ok(Value::Function(owner)) = r.read(limit)
+            {
+                let base = limit + 1;
+                let nargs = ins
+                    .b()
+                    .checked_sub(1)
+                    .unwrap_or_else(|| r.top.unwrap_or(base).saturating_sub(base));
+                self.prepare_call_window(owner, base, nargs, &r.regs);
+            }
+        }
         if let Some(locals) = self.debug_state.locals.last_mut() {
             locals.registers(&r.function, pc, &r.regs, r.varargs.as_ref(), limit);
         }
@@ -2312,6 +2381,43 @@ print(coroutine.resume(co))
         };
         let vals = Lua::default().run_bytecode_with_args(&dump(&p, true)?, &[vec![1], vec![2]])?;
         assert_eq!(vals, [Value::Bool(true), Value::bytes(vec![2])]);
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_an_instruction_hook_uses_the_already_charged_step() -> Result<()> {
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![abc("LOADTRUE", 0, 0, 0)?, abc("RETURN0", 0, 0, 0)?],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let mut vm = Lua::new();
+        vm.debug_state.hook_enabled = true;
+        // Inject the result of a yielding hook so only register VM steps
+        // contribute to the budget in this test.
+        vm.debug_state.hook_yield = true;
+        vm.set_budget(Some(0));
+
+        assert_eq!(
+            vm.step_frame_inner(&mut frame).err().as_deref(),
+            Some("execution budget exceeded")
+        );
+        assert!(vm.debug_state.hook_yield);
+        assert_eq!(frame.pc, 0);
+
+        vm.set_budget(Some(1));
+        assert!(matches!(vm.step_frame_inner(&mut frame)?, Step::HookYield));
+        assert_eq!(vm.budget, Some(0));
+        assert_eq!(frame.pc, 0);
+
+        assert_eq!(
+            vm.step_frame_inner(&mut frame).err().as_deref(),
+            Some("execution budget exceeded")
+        );
+        assert_eq!(frame.pc, 1);
+        assert_eq!(frame.read(0)?, Value::Bool(true));
+        assert!(!frame.paused_hook());
         Ok(())
     }
 

@@ -1297,7 +1297,13 @@ operand. Both optimized paths write only the capture scratch slot.
 A pool index above 255 selects register lowering when no immediate
 applies. The shared expression kernel makes the selection and the checker
 follows the patched jumps.
-The later pass that shortens chains of jumps is outside this slice.
+The same branch proof unit checks the production jump-threading kernel
+for each instruction in the current code snapshot. On success, a changed
+word is a JMP to the endpoint of at most 100 original JMP transfers.
+The walk stops at the first non-JMP or at the step limit, including cycles.
+If the walk reaches its start, the original word is kept.
+This local theorem does not prove whole-pass composition or preservation
+of instruction counts, hook events, or execution budgets.
 Pool interning, equality of text content tokens and resolved upvalues
 are inputs to the refinement. Signed zero produced by unary minus
 and NaN-producing division keep ordinary expression evaluation.
@@ -3312,6 +3318,18 @@ synchronous protected call is installed and put back through `exchange`, and
 wrote to it. The remaining events (register, normal close, self-close and
 drop) are inputs of the machine without a refinement, and `any_sequence`
 below covers them on the frame stack only.
+The count-only instruction entry model in [hook_count.rs](hook_count.rs)
+composes the production budget debit and hook countdown. With the initial
+exit, host, and interrupt checks successful, a fresh entry at zero budget
+fails before the count changes. A permitted entry advances the countdown and
+uses the callback outcome when the count hook fires. Resuming an already
+charged instruction preserves both counters. A register VM test injects a
+hook yield and checks that an instruction can resume at zero budget and that
+the following instruction is charged. The model assumes an eligible
+instruction without a pending closer or concatenation. It abstracts the
+callback result and does not account for work in the callback, line events,
+the arithmetic helper, or the production call sequence as a whole.
+
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth
 below its floor. The runtime restores the entry value by assignment. The
@@ -3351,11 +3369,28 @@ resumer's level as Lua does, the depth is the floor.
 The theorem is about the order of kernel calls written in the unit. Lua and
 substitution frame pushes and pops, the resume's stores, `finish_close`'s
 loop and the charge of a coroutine's close method are copies of straight-line
-runtime code. API close lists run in the order `vec::IntoIter::next_back`
-gives, a standard library property. A close method's own frames are more
+runtime code. A close method's own frames are more
 steps of the same sequence. A parked callee appended by `park_api` and frames
 rejoined from `unwound` are not steps. Also assumed are the absence of
 overflow and that `floor <= depth` when a run is entered.
+
+### Register steps and close lists
+
+`run_stack` asks [follow](../src/kernels/transitions.rs) what comes after a
+register step: suspend, raise, enter the callee, or let the frame leave. A
+metamethod or iterator call takes its level there, or reports that none is
+left and takes nothing. `follow_step` runs that function and then the moves
+of the arm it chose. The moves, and the dispatch on the frame below once a
+value returns, are still the unit's description of `run_stack`.
+
+[closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
+[close_each](../src/kernels/closing.rs) over its list. Each listed target is
+handed to `call` at most once, newest first. The call runs its close method,
+or in a reset past the level limit refuses it. The older ones either stay in
+their order with the thread, when a reset will close them, or are dropped by
+an exiting state, or none are left. The effects are the `Closing` trait in
+src/vm.rs. Their contracts are assumed: none changes which registrations
+the list names, and `retain` receives them in order.
 
 ### Progress
 
@@ -5293,12 +5328,12 @@ weaker kernel contract fails the unit:
 | one `Call` per finalizer begun, then `Defer` or `Drop` | `run_step` | `run_batch` |
 
 `collect` gives `mark_step` the reached and separated registrations, the
-marks and the two empty lists. The sweep list that follows and ageing are
-still restated from `sweep_list_*` and `age_marks`, not derived. A skipped
-mark is a `Mutate` step that changes nothing. Two paths do not call
-`collect`: `T.gcstate("enteratomic")` propagates marks for observation and
-builds no sweep list, and the stable branch of `string_loop_checkpoint`
-traces nothing.
+marks and the two empty lists. `mark_and_build_sweep` feeds those marks
+to the same `build_sweep_list` kernel the VM calls. It derives the mark
+step's ordered sweep list, including when the first mark is extended by
+finalizer roots. A skipped mark is a `Mutate` step that changes nothing.
+`T.gcstate("enteratomic")` propagates marks for observation only, and
+`string_loop_checkpoint` bypasses tracing on its stable branch.
 
 A mark is only a step while the sweep list is empty and every finalizer of a
 running batch has started. `collect` tests both in release builds and
@@ -5311,8 +5346,8 @@ contracts say.
 
 What the kernels do not see stays a premise: the heap after a release, that a
 slot being allocated holds no edge and keys no weak row, the other lists, and
-that the lists of `System` are those of the VM. The sweep list and ageing
-clauses of the mark step restate `sweep_list_*` and `age_marks`.
+that the lists of `System` are those of the VM. The ageing clause of the mark
+step still restates `age_marks`.
 
 The remaining assumptions are claims about the whole VM: running code can
 root and link only what it can reach, what a running batch hands it or what it
@@ -5334,10 +5369,12 @@ through it. `offer` hands a finalizer batch back to run only when both
 reservations succeed and no batch is running; otherwise the batch is on the
 deferred list, which is a root lane, and no registration changed.
 
-Assumed: `approve` and `reserve` change no entry and `commit` makes the
-intended one without allocating (std containers within reserved capacity).
-The limit's emergency collection is an ordinary collection and can clear
-weak entries as Lua's does. Free lists and the sweep list are out of reach
+Assumed of our code: `approve` and `reserve` change no entry. The approval of
+a raw store under a memory limit can run an emergency collection, which
+clears dead entries of weak tables as Lua's does, the table being stored to
+included. For a weak table the theorem therefore speaks of the entries after
+that collection. Assumed of the standard library: `commit` does not allocate
+within the reserved capacity. Free lists and the sweep list are out of reach
 of a storage change. Marking allocates with the Rust allocator, which
 aborts, so it has no refusal to handle.
 
@@ -5412,11 +5449,12 @@ With the C host, scanning a thread can clear the registers of a failed
 frame, so `scan` does not keep the graph exactly. Marks made before the
 clearing remain, which only retains more.
 
-`Trace` builds the sweep list with `sweep_list_dense` when more than 512
-slots are free and with `sweep_list_sparse` otherwise. Both append to the
-work list exactly the slots that are neither marked nor free, in slot
-order. `victims_exact` shows that each appears once and `listed_apart` that
-no listed slot is also free.
+`build_sweep_list` uses `sweep_list_dense` when more than 512 slots are free
+and `sweep_list_sparse` otherwise. Its contract for either case is to append
+exactly the unmarked, non-free slots in slot order. `victims_exact` shows
+that each appears once and `listed_apart` that no listed slot is also free.
+The proof assumes that `SetMarks` enumerates the set supplied to it and
+that the concrete free lists and allocated slots are within their arenas.
 
 The runtime releases that list in slices through `sweep_slice`, which
 releases exactly a suffix of it, last entry first, and makes progress on a
@@ -5426,12 +5464,13 @@ positive budget. Allocations take free slots through `take_slot`.
 a free list is neither released by a slice nor left waiting.
 `grown_not_listed` shows that the next index of an arena is not on the list
 that a mark built. Growth itself is a std push outside the kernels.
-Assumed: the work list is empty when a mark starts, the free
-lists and the marks lie inside the arenas, `next_mark` yields each mark,
+`collect` refuses to start while the work list holds entries. Assumed: the
+free lists and the marks lie inside the arenas, `next_mark` yields each mark,
 `next_victim` pops the work list and `release` moves its object to the free
 list of its kind without touching the work list. The C host also moves a
-dead suffix to the end of the list before the first slice. That reordering
-and the drain before a mode switch are not proved.
+dead suffix to the end of the list before the first slice. `collector_safe`
+has steps for that reordering and for a mode switch. That `src/gc.rs` performs
+exactly those steps is by reading.
 
 Every write of the old set goes through `age`, from `tenure` and from a mode
 switch: it leaves the marks or nothing. `old_not_swept` shows that a list
@@ -5442,9 +5481,10 @@ mode switch drains the sweep and forces the next mark to be full, and
 nothing else writes the set. The age counters that choose between minor and
 major cycles are not proved.
 
-A refused allocation must leave the rows the mark reads unchanged. By
-reading `Table::prepare_with`, every approval and fallible reservation
-precedes the first move of an entry. This is not proved. The Kani harness
+A refused allocation must leave the rows the mark reads unchanged. Every
+growth of a table in use goes through `staged`, see
+[Refused allocations](#refused-allocations). The direct calls of
+`Table::reserve` are on tables just created. The Kani harness
 `refused_list_growth_keeps_every_row` checks this for the production
 `ensure_array_size` on a one-element array. Refused insert growth is covered
 by the storage tests only: Kani 0.69.0 fails to compile the `HashMap`
@@ -5456,10 +5496,9 @@ from the back of the batch, which is reverse registration order, once
 each. A handler's error does not reach the kernel, so it can neither repeat
 nor drop an entry. An interrupted batch puts the entries it did not start
 at the back of the deferred batches, where they run next, and only an exit
-request returns them unrun. A batch refused before it starts is stored whole
-by `finalize`, after `combine_finalizers`; that assignment is pinned, not
-proved. Assumed of `Finalizing`: a collection inside a handler only adds
+request returns them unrun. `offer` stores a batch refused before it starts
+whole on the deferred list, after `combine_finalizers`. Assumed of `Finalizing`: a collection inside a handler only adds
 batches in front of the deferred ones.
 
-The theorem does not cover maintenance of the generational age sets or
-allocation refusal during table growth.
+The theorem does not cover the age counters that choose between minor and
+major cycles.

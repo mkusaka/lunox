@@ -45,9 +45,10 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 typedef struct {
     Identity identity;
     size_t bytes;
-    lua_CFunction callback;
+    void *prototype;
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
+enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128 };
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -307,13 +308,17 @@ static Identity *identity(lua_State *L, int64_t id, int tag) {
     return *slot;
 }
 
+static void release_function(lua_State *L,FunctionAddress *fn) {
+    if (fn->prototype) client_resize(L,fn->prototype,PROTOTYPE_BYTES,0);
+    client_resize(L,fn,fn->bytes,0);
+}
+
 static void release_identity(lua_State *L, Identity **slot) {
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
     *slot=node->next;
     if (node->id<0) {
-        FunctionAddress *fn=(FunctionAddress *)node;
-        client_resize(L,fn,fn->bytes,0);
+        release_function(L,(FunctionAddress *)node);
         return;
     }
     ObjectAddress *address=(ObjectAddress *)node;
@@ -324,11 +329,10 @@ static void release_identity(lua_State *L, Identity **slot) {
     client_resize(L,address,sizeof(*address),0);
 }
 
-static void publish_function(lua_State *L,int64_t id,FunctionAddress *fn,size_t bytes,
-                             lua_CFunction callback) {
+static void publish_function(lua_State *L,int64_t id,FunctionAddress *fn) {
     Identity **slot=identity_slot(L,id);
     if (*slot) abort();
-    *fn=(FunctionAddress){{NULL,-id},bytes,callback};
+    fn->identity=(Identity){NULL,-id};
     *slot=&fn->identity;
 }
 
@@ -345,7 +349,9 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
         if (!bytes) return 0;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
-        publish_function(L,id,fn,bytes,NULL);
+        fn->bytes=bytes;
+        fn->prototype=NULL;
+        publish_function(L,id,fn);
         return 1;
     }
     Identity **slot=identity_slot(L,id);
@@ -1816,7 +1822,9 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     if (!closure) client_oom(L);
     int64_t id=push_reserved_closure(L,handle,n,closure,bytes);
     if (!id || id==INT64_MIN) abort();
-    publish_function(L,id<0 ? -id : id,closure,bytes,fn);
+    closure->bytes=bytes;
+    closure->prototype=NULL;
+    publish_function(L,id<0 ? -id : id,closure);
     if (id<0) R("allocationgc",0,0);
 }
 static lua_CFunction callback_address(lua_State *L,int64_t h) {
@@ -2306,6 +2314,7 @@ static FunctionAddress *parser_closure(lua_State *L,const char *source,size_t si
     FunctionAddress *fn=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
     if (!fn) client_oom(L);
     fn->bytes=bytes;
+    fn->prototype=NULL;
     return fn;
 }
 
@@ -2393,6 +2402,13 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
         if (!pending) pending=parser_closure(L,source,len,mode);
+        /* The text parser creates the main prototype after its closure
+         * and before the lexer asks for another block. */
+        if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
+            shared(L)->alloc!=luaL_alloc) {
+            pending->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+            if (!pending->prototype) client_oom(L);
+        }
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
@@ -2407,7 +2423,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                                       NULL,NULL,text ? &reader : NULL);
         if (result<0 && result!=INT64_MIN) {
             if (pending) {
-                publish_function(L,-result,pending,pending->bytes,NULL);
+                publish_function(L,-result,pending);
                 pending=NULL;
             } else {
                 identity(L,-result,LUA_TFUNCTION);
@@ -2422,7 +2438,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     }
     L->handler=previous;
     L->reading=reading;
-    if (pending) client_resize(L,pending,pending->bytes,0);
+    if (pending) release_function(L,pending);
     while (parts) {
         FixedInput *part=parts;
         parts=part->previous;

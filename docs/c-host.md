@@ -81,9 +81,11 @@ and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
 Two differences remain, and the script normalizes only those.
 
-* The parser holds its prototype, instruction and scanner storage in Rust.
-  `load(function() return nil end)` makes 12 more requests in Lua. The
-  `load-reader` and `api-reader` rows compare the distinct outcomes
+* The C text loader reserves the main prototype after its closure and
+  before requesting more input. The comparison refuses that allocation
+  and retries the load. Other prototype, instruction and scanner storage
+  still lives in Rust without equivalent client allocator requests.
+  The `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are two tables
@@ -188,9 +190,11 @@ and control flow through callbacks.
   reservations. With a
   custom allocator, guest `load` and `loadfile` report allocation failures
   for the anchor or resulting closure as nil and an error message.
-  A guest text reader also stops after its first block when the allocator
-  refuses the parser closure. The comparison retries the load on the same
-  state and executes the resulting closure.
+  A guest text reader stops after its first block when the allocator
+  refuses the parser closure. A guest binary reader stops after the block
+  that completes the header and upvalue count. The comparison splits the
+  binary header on both sides of that count, collects between reader
+  blocks, and executes the resulting closure after a retry.
   Short identifiers and debug names are interned on load. A live
   prototype keeps its short names available across a collection.
   Source and binary loads reserve ordinary string literals, including
@@ -299,21 +303,31 @@ and control flow through callbacks.
   caller sees that edit in the overlapping slot while a distinct copy
   of the old value in the next register remains unchanged.
   A C call hook needs `LUA_MINSTACK` spare slots above its visible Lua
-  registers. The comparison refuses that growth and checks that the call
-  returns `LUA_ERRMEM` before the hook runs. A retry enters the hook.
+  registers. A fixed-arity function reached through direct Lua calls
+  also needs the caller slots below its registers. Hidden varargs
+  relocate the function and fixed arguments above the original
+  arguments. Tail calls keep the position of the function they
+  replace in the caller. The comparison refuses growth before the
+  initial hook or between hooks for fixed, hidden-vararg, named-vararg
+  and tail calls. The call returns `LUA_ERRMEM`, and a retry enters the
+  hooks in order. In a 320-case comparison across arities and caller
+  prefixes, the status, hook events and visible tops matched. The
+  refused allocation size differed in 14 cases with many hidden
+  arguments. Lua requested 1040 bytes while preparing the frame.
+  Lunox requested 1056–1136 bytes while preparing the hook. A
+  720-byte limit makes both return `LUA_ERRMEM` before the hook.
   `c-host/loader_matrix.lua` runs the same client on both libraries for
   every combination of Lua, C and alternating loaders at depths 1, 2, 3
   and 16, five kinds of failure, protection at the inner loader, at the
   outer call, by a reset or not at all, and kept or replaced close slots.
   All 480 transcripts of frames, slots, close order, errors and released
-  guards match, including unnamed register slots of Lua frames, with one
-  exception. When the innermost function fails by a runtime error or in a
-  metamethod, outside a protected call, Lua still shows the registers of the
-  previous finished call in the slots it has not written. Lunox starts each
-  frame with nil registers. The fixture skips those slots in 96 cases:
-  slots 2 to 5 after the runtime error and slot 5 after the metamethod.
-  A stale register can also keep a replaced guard alive until the coroutine
-  is dropped, so the fixture clears it before collecting.
+  guards match, including the unnamed registers left by an earlier call.
+  The worker records overlapping registers from direct non-variadic Lua
+  calls in this path. It keeps the values outside the live register roots
+  and publishes the unwritten slots when a Lua frame fails. The comparison
+  clears stale references to edited guards before collecting. A separate
+  case collects between the returning call and the failed call and checks
+  that the inactive reference neither prevents finalization nor reappears.
   C package openers take default paths from the client's Lua headers.
   Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
   corresponding unversioned variables. A truthy registry `LUA_NOENV`

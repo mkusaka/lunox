@@ -51,6 +51,15 @@ static int lists(lua_State *L) {
     if(raise) { lua_pushliteral(L,"raised"); return lua_error(L); }
     return 0;
 }
+/* Park with a close list, by a yield or behind lua_callk. A reset of the
+ * thread runs the list one native level up, as it does for a Lua frame. */
+static int parkdone(lua_State *L,int status,lua_KContext ctx) { (void)L;(void)status;(void)ctx; return 0; }
+static int park(lua_State *L) {
+    int called=lua_isfunction(L,1), n=lua_gettop(L);
+    for(int i=called?2:1;i<=n;i++) lua_toclose(L,i);
+    if(called) { lua_pushvalue(L,1); lua_callk(L,0,0,0,parkdone); return 0; }
+    return lua_yieldk(L,0,0,parkdone);
+}
 static const char *chunk =
 "local function d() local n=0 local t=setmetatable({}, {__index=function(t,k) n=n+1 return t[k] end}) pcall(function() return t.x end) return n end\n"
 "local function short(e) return (tostring(e):gsub('\\n.*',''):gsub('^.-:%d+: ','')) end\n"
@@ -113,6 +122,13 @@ static const char *chunk =
 "-- nested resume through a boundary\n"
 "n=0 local function r2() n=n+1 local res={pk(function() local co=coroutine.create(r2) local ok,e=coroutine.resume(co) if not ok then error(e,0) end end)} if res[1]~=0 then error(res[2],0) end end\n"
 "local ok,e=pcall(r2) print('resume-pk-limit', n, short(e)) print(d())\n"
+"-- close lists owned by a parked C function, reset near the level limit\n"
+"local function nest(k, f) if k==0 then return f() end local res={pcall(nest,k-1,f)} if not res[1] then error(res[2],0) end return table.unpack(res,2) end\n"
+"local function owner(mode, tag) local co=coroutine.create(function() local o <close> = tbc(tag..' outer') local a, b = tbc(tag..' 1'), tbc(tag..' 2', function() print('in', d()) end) if mode=='yield' then park(a, b) else park(function() y(1) end, a, b) end end) coroutine.resume(co) return co end\n"
+"for _, mode in ipairs{'yield', 'call'} do for _, k in ipairs{0, 150, 193, 194, 195, 196, 197, 198} do\n"
+"  local co=owner(mode, mode..' '..k) local res={pcall(nest, k, function() return coroutine.close(co) end)} print('parked', mode, k, res[1], res[2], short(res[3]), coroutine.status(co))\n"
+"  co=owner(mode, mode..' shut '..k) res={pcall(nest, k, function() return shut(co) end)} print('parked-shut', mode, k, res[1], short(res[2]), coroutine.status(co))\n"
+"end end\n"
 ;
 int main(void) {
     setvbuf(stdout,NULL,_IONBF,0);
@@ -121,6 +137,7 @@ int main(void) {
     lua_register(L,"pk",pk); lua_register(L,"ck",ck); lua_register(L,"pc",pc); lua_register(L,"xk",xk);
     lua_register(L,"shut",shut);
     lua_register(L,"lists",lists);
+    lua_register(L,"park",park);
     if(luaL_dostring(L,chunk)) { printf("error %s\n",lua_tostring(L,-1)); return 1; }
     lua_close(L);
     return 0;

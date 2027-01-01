@@ -3,6 +3,7 @@
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
+use crate::kernels::branch::thread_word;
 use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{
@@ -398,23 +399,10 @@ impl Generator<'_> {
         }
     }
 
-    // Follow at most 100 jumps, as luaK_finish does. The bound also stops
-    // at a cycle such as an empty endless loop.
     fn thread_jumps(&mut self) -> Result<()> {
         let code = &mut self.proto.code;
         for pc in 0..code.len() {
-            let mut target = pc;
-            for _ in 0..100 {
-                let word = Instruction(code[target]);
-                if word.opcode()? != Op::Jmp {
-                    break;
-                }
-                target = crate::validate::branch_target(target + 1, word.sj(), code.len())
-                    .ok_or("jump out of range")?;
-            }
-            if target != pc {
-                code[pc] = jump(pc, target)?;
-            }
+            code[pc] = thread_word(code, pc)?;
         }
         Ok(())
     }

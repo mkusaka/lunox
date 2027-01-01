@@ -29,7 +29,6 @@ OPEN = {
         "Refine compiler lowering to Lua 5.5.1 semantics",
         "Compose register dispatch, metamethod calls, effects and errors",
         "Relate suspension, protected calls and native reentry to concrete frames",
-        "Prove heap reachability, allocation failure and finalization across transitions",
     ],
 }
 

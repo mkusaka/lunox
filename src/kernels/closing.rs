@@ -1,0 +1,102 @@
+//! The close list loop of one unwind, proved by verification/closing.rs.
+#[cfg(verus_keep_ghost)]
+use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::Closing;
+
+/// What became of the targets that did not run.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum Stopped {
+    /// Every target ran.
+    Done,
+    /// The thread keeps the rest for a reset.
+    Retained,
+    /// The state is exiting and drops the rest.
+    Exited,
+}
+
+// Run the close method of each listed target once, newest first.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        exists |k: int| 0 <= k <= list@.len() && #[trigger] closed(*old(effects), *final(effects), list@, k, out),
+))]
+pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Stopped {
+    let mut rest = list;
+    let mut detached = false;
+    let stopped;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(newest_first(ids(list@).skip(list@.len() as int)) =~= Seq::<int>::empty()); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant_except_break
+            rest@.len() <= list@.len(),
+            ids(rest@) == ids(list@).take(rest@.len() as int),
+            effects.ran() == old(effects).ran()
+                + newest_first(ids(list@).skip(rest@.len() as int)),
+            effects.kept() == old(effects).kept(),
+        ensures
+            stopped is Done ==> rest@.len() == 0 && effects.kept() == old(effects).kept(),
+            stopped is Retained ==> effects.kept()
+                == old(effects).kept() + ids(list@).take(rest@.len() as int),
+            stopped is Exited ==> effects.kept() == old(effects).kept(),
+            exists |k: int| 0 <= k <= list@.len() && #[trigger] closed(*old(effects), *effects, list@, k, stopped),
+        decreases rest@.len(),
+    ))]
+    loop {
+        if effects.keeps_rest() {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost k = rest@.len() as int; }
+            if !rest.is_empty() {
+                effects.retain(rest);
+            }
+            stopped = Stopped::Retained;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(effects.kept() =~= old(effects).kept() + ids(list@).take(k));
+                assert(closed(*old(effects), *effects, list@, k, stopped));
+            }
+            break;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost left = rest@; }
+        let Some(target) = rest.pop() else {
+            stopped = Stopped::Done;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(closed(*old(effects), *effects, list@, 0, stopped)); }
+            break;
+        };
+        if effects.exits() {
+            stopped = Stopped::Exited;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(closed(*old(effects), *effects, list@, left.len() as int, stopped)); }
+            break;
+        }
+        effects.prepare();
+        if effects.leaves_rest() {
+            // The message handler closed the coroutine before this
+            // target could run.
+            rest.push(target);
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(ids(rest@) =~= ids(left)); }
+            effects.retain(rest);
+            stopped = Stopped::Retained;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(closed(*old(effects), *effects, list@, left.len() as int, stopped)); }
+            break;
+        }
+        if !detached && effects.failed() {
+            effects.detach(&mut rest);
+            detached = true;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let n = rest@.len() as int;
+            assert(left.drop_last() =~= left.take(n));
+            assert(ids(left)[n] == ids(list@)[n]);
+            assert(ids(rest@) =~= ids(list@).take(n));
+            assert(newest_first(ids(list@).skip(n))
+                =~= newest_first(ids(list@).skip(n + 1)).push(id(target)));
+        }
+        effects.call(target);
+    }
+    stopped
+}
