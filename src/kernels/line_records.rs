@@ -79,7 +79,12 @@ impl Generator<'_> {
             }
         }
         #[cfg(verus_keep_ghost)]
-        proof! { statement::renamed_fields(old(self)@,self@,self.locals@); }
+        proof! {
+            statement::renamed_fields(old(self)@,self@,self.locals@);
+            assert(statement::local_names_kept(old(self).locals@,self.locals@,top)) by {
+                reveal(statement::local_names_kept);
+            }
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
