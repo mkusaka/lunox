@@ -746,7 +746,7 @@ def check(module, model, name):
                 or host.count(finish_return) != 1 or host.index(hold_return) >= host.index(finish_return)
                 or api.count("Self::finish_held(lua)?;") != 1
                 or host.count(bare) != 1 or api.count(resume) != 1
-                or rust.count(".unwind(self, Err(message))") != 1
+                or rust.count(".unwind(vm, Err(message))") != 1
                 or api.count("lua.host_release_frame()?;") != 2
                 or host.count("send(Reply::ReleaseFrame, self.threads.current as i64, &[])") != 1):
             raise ValueError("review resumed callback errors and implicit close ownership")
@@ -4296,7 +4296,7 @@ impl Sweeping for Lua {
     if name == "close_metamethod":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        if (coroutine.count('let method = self.metamethod(&value, "__close");') != 1
+        if (coroutine.count('let method = vm.metamethod(&value, "__close");') != 1
                 # linked_bootstrap also checks the entire method and excludes
                 # __close from the initial string metatable's event set.
                 or meta.count('let mt = self.raw_metatable(v)?;') != 1

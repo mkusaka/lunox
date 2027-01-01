@@ -21,8 +21,8 @@ use crate::kernels::transitions::{
     drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
     exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
     park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state, return_success,
-    store_state, unwind_step,
+    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state,
+    return_success, store_state,
 };
 
 pub(crate) enum Activation {
@@ -740,6 +740,76 @@ impl ChildLoop<Child, Result<ByteExit>, ResumeRequest, Result<Stop>> for ResumeD
     #[inline(always)]
     fn resume_parent(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
         self.vm.leave_child(child, stop)
+    }
+}
+
+pub(crate) trait RecoveryClosing<T> {
+    fn recovery_step(
+        &mut self,
+        stack: &mut Stack,
+        step: Unwound,
+        message: String,
+    ) -> std::result::Result<String, T>;
+}
+
+type RecoveryAction = Result<(ByteExit, Option<&'static str>)>;
+
+struct Recovering<'a> {
+    vm: &'a mut Lua,
+    coroutine: bool,
+}
+
+impl RecoveryClosing<RecoveryAction> for Recovering<'_> {
+    fn recovery_step(
+        &mut self,
+        stack: &mut Stack,
+        step: Unwound,
+        message: String,
+    ) -> std::result::Result<String, RecoveryAction> {
+        let vm = &mut *self.vm;
+        match step {
+            Unwound::Closer(value) => {
+                // A deleted method still attempts a call. Dispatch nil
+                // through __call or raise a fresh protected error.
+                let method = vm.metamethod(&value, "__close");
+                let error = vm.take_protected_error(&message);
+                vm.roots.value(&error);
+                Err(Ok(recover_closer(
+                    stack,
+                    &mut vm.native_depth,
+                    vm.sync_dispatches,
+                    self.coroutine,
+                    method,
+                    value,
+                    (error, message),
+                )))
+            }
+            Unwound::Frame(Activation::Api(frame)) => frame
+                .unwind(vm, Err(message))
+                .err()
+                .ok_or_else(|| Err("missing coroutine error".into())),
+            Unwound::Frame(Activation::Lua(frame)) => {
+                let outer = exchange(&mut vm.close_dispatch_floor, vm.sync_dispatches);
+                let result = frame.close::<()>(vm, Err(message));
+                vm.close_dispatch_floor = outer;
+                result
+                    .err()
+                    .ok_or_else(|| Err("missing coroutine error".into()))
+            }
+            Unwound::Frame(Activation::Substitution(frame)) => {
+                vm.roots.restore(frame.mark());
+                Ok(message)
+            }
+            Unwound::Frame(Activation::Pairs(PairsSlots(
+                _,
+                _,
+                Some(IteratorLookup { mark, .. }),
+            ))) => {
+                vm.roots.restore(mark);
+                Ok(message)
+            }
+            Unwound::Frame(_) => Ok(message),
+        }
     }
 }
 
@@ -2202,53 +2272,20 @@ impl Lua {
                 drop(self.debug_state.suspend_failed());
             }
             self.detach_failed_region(stack, index + 1);
-            while let Some(step) = unwind_step(stack, index + 1) {
-                match step {
-                    Unwound::Closer(value) => {
-                        // A deleted method still attempts a call. Dispatch
-                        // nil through __call or raise a fresh protected error.
-                        let method = self.metamethod(&value, "__close");
-                        let error = self.take_protected_error(&message);
-                        self.roots.value(&error);
-                        let (next, refusal) = recover_closer(
-                            stack,
-                            &mut self.native_depth,
-                            self.sync_dispatches,
-                            coroutine_resume,
-                            method,
-                            value,
-                            (error, message),
-                        );
-                        action = next;
-                        if let Some(error) = refusal {
-                            self.pending_error = None;
-                            refused = Some(error.into());
-                        }
-                        continue 'resume;
+            let mut recovery = Recovering {
+                vm: self,
+                coroutine: coroutine_resume,
+            };
+            match recover_frames(stack, &mut recovery, index + 1, message) {
+                Ok(next) => message = next,
+                Err(next) => {
+                    let (next, refusal) = next?;
+                    action = next;
+                    if let Some(error) = refusal {
+                        self.pending_error = None;
+                        refused = Some(error.into());
                     }
-                    Unwound::Frame(Activation::Api(frame)) => {
-                        message = frame
-                            .unwind(self, Err(message))
-                            .err()
-                            .ok_or("missing coroutine error")?;
-                    }
-                    Unwound::Frame(Activation::Lua(frame)) => {
-                        let outer = exchange(&mut self.close_dispatch_floor, self.sync_dispatches);
-                        let result = frame.close::<()>(self, Err(message));
-                        self.close_dispatch_floor = outer;
-                        message = result.err().ok_or("missing coroutine error")?;
-                    }
-                    Unwound::Frame(Activation::Substitution(frame)) => {
-                        self.roots.restore(frame.mark());
-                    }
-                    Unwound::Frame(Activation::Pairs(PairsSlots(
-                        _,
-                        _,
-                        Some(IteratorLookup { mark, .. }),
-                    ))) => {
-                        self.roots.restore(mark);
-                    }
-                    Unwound::Frame(_) => {}
+                    continue 'resume;
                 }
             }
             let error = self.take_protected_error(&message);

@@ -24,7 +24,7 @@ use crate::vm::coroutine::PairsSlots;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::coroutine::{ChildLoop, ProtectedHandler, ResetClosing};
+use crate::vm::coroutine::{ChildLoop, ProtectedHandler, RecoveryClosing, ResetClosing};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{NATIVE_LIMIT, Value};
 use std::collections::HashMap;
@@ -490,6 +490,42 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     #[cfg(verus_keep_ghost)]
     proof! { kept(old(stack)@,stack@); }
     Some(Unwound::Frame(stack.pop()?))
+}
+
+// Leave frames above the catching call. A picked close method suspends
+// this loop; an error while leaving a frame can abort it as well.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(effects).ready(old(stack)@, limit),
+    ensures final(effects).context() == old(effects).context(),
+        match out {
+            Ok(_) => final(effects).ready(final(stack)@, limit) && final(stack)@.len() <= limit,
+            Err(stop) => final(effects).stopped(final(stack)@, stop),
+        },
+))]
+pub(crate) fn recover_frames<T, E: RecoveryClosing<T>>(
+    stack: &mut Stack,
+    effects: &mut E,
+    limit: usize,
+    mut message: String,
+) -> Result<String, T> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant effects.ready(stack@, limit), effects.context() == old(effects).context(),
+        decreases stack.len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = stack@; }
+        let Some(step) = unwind_step(stack, limit) else {
+            return Ok(message);
+        };
+        message = effects.recovery_step(
+            stack,
+            step,
+            message,
+            #[cfg(verus_keep_ghost)]
+            verus_exec_expr!(Ghost((before, limit))),
+        )?;
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

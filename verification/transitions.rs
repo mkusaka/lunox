@@ -1420,10 +1420,142 @@ fn settle(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, 
     }
 }
 
+pub(crate) trait RecoveryClosing<T>: Sized {
+    type Context;
+    spec fn context(&self) -> Self::Context;
+    spec fn ready(&self, stack: Seq<Activation>, limit: usize) -> bool;
+    spec fn stopped(&self, stack: Seq<Activation>, stop: T) -> bool;
+
+    fn recovery_step(&mut self, stack: &mut Stack, step: Unwound, message: String,
+        point: Ghost<(Seq<Activation>, usize)>) -> (out: Result<String, T>)
+        requires old(self).ready(point@.0, point@.1), point@.0.len() > point@.1,
+            unwound(point@.0, old(stack)@, step),
+        ensures final(self).context() == old(self).context(), match out {
+            Ok(_) => final(self).ready(final(stack)@, point@.1) && final(stack)@.len() < point@.0.len(),
+            Err(stop) => final(self).stopped(final(stack)@, stop),
+        };
+}
+
+struct RecoverTrace {
+    method: Option<Value>,
+    error: Value,
+    depth: usize,
+    floor: usize,
+    pending: usize,
+    coroutine: bool,
+    history: Ghost<(Seq<Activation>, Log)>,
+    log: Ghost<Log>,
+}
+
+impl RecoveryClosing<()> for RecoverTrace {
+    type Context = (usize, usize, bool, Seq<Activation>, Log);
+    spec fn context(&self) -> Self::Context {
+        (self.floor, self.pending, self.coroutine, self.history@.0, self.history@.1)
+    }
+    spec fn ready(&self, stack: Seq<Activation>, limit: usize) -> bool {
+        let (whole, g) = self.history@;
+        let h = self.log@;
+        &&& 0 < limit <= stack.len() <= whole.len() < usize::MAX && self.floor < usize::MAX
+        &&& stack == whole.take(stack.len() as int) && whole[limit - 1] is Protected
+        &&& forall|j: int| limit <= j < whole.len() ==> !(#[trigger] whole[j] is Protected)
+        &&& forall|j: int| limit <= j < stack.len() ==> #[trigger] h.fresh[j] == 0
+        &&& h.fresh.take(limit as int) == g.fresh.take(limit as int)
+        &&& h.began.take(limit as int) == g.began.take(limit as int)
+        &&& h.run == g.run && (self.coroutine ==> self.depth == self.floor)
+        &&& good(self.depth as int, self.floor as int, self.pending as int, stack, h, self.coroutine)
+        &&& newest_first(g, h, pending(stack)) && drawn(g, h, pending(whole))
+        &&& pending(stack).len() <= pending(whole).len()
+        &&& pending(whole).take(pending(stack).len() as int) == pending(stack)
+    }
+    spec fn stopped(&self, stack: Seq<Activation>, stop: ()) -> bool {
+        let (whole, g) = self.history@;
+        let h = self.log@;
+        &&& good(self.depth as int, self.floor as int, self.pending as int, stack, h, self.coroutine)
+        &&& newest_first(g, h, pending(stack)) && drawn(g, h, pending(whole))
+        &&& stack.len() > 0 && stack.last() is Closing
+    }
+
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(60)]
+    fn recovery_step(&mut self, stack: &mut Stack, step: Unwound, message: String,
+        Ghost(point): Ghost<(Seq<Activation>, usize)>) -> Result<String, ()>
+    {
+        let ghost (before, limit) = point;
+        let ghost i = limit as int - 1;
+        let ghost (whole, g) = self.history@;
+        let ghost was = self.log@;
+        let ghost mut h = was;
+        let depth = self.depth;
+        let floor = self.floor;
+        let ghost sync = self.pending as int;
+        let coroutine = self.coroutine;
+        match step {
+            Unwound::Closer(value) => {
+                proof {
+                    take_good(depth as int, floor as int, sync, before, stack@, was, coroutine);
+                    h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
+                    assert(pending(before).last() == h.ran.last());
+                    assert(pending(before).contains(pending(before).last()));
+                    assert(pending(stack@) =~= pending(before).drop_last());
+                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
+                    extend_newest(g, was, h, pending(before), pending(stack@));
+                    drawn_more(g, was, h, pending(whole), pending(before));
+                }
+                let ghost s = stack@;
+                let (_action, _refusal) = recover_closer(stack, &mut self.depth, self.pending, coroutine,
+                    self.method, value, (self.error, message));
+                let ghost took: nat = if coroutine { 1 } else { 0 };
+                proof {
+                    let closing = stack@.last();
+                    assert(closing is Closing && stack@ == s.push(closing));
+                    push_good(depth as int, floor as int, sync, s, h, coroutine, closing, took);
+                    pending_push(s, closing);
+                    assert(pending(stack@) =~= pending(s));
+                    h = entered(h, took);
+                }
+                self.log = Ghost(h);
+                return Err(());
+            }
+            Unwound::Frame(Activation::Api(frame)) => {
+                proof {
+                    assert(before.len() - 1 > i);
+                    assert(was.fresh.last() == 0);
+                    pop_good(depth as int, floor as int, sync, before, was, coroutine);
+                    assert(pending(before) =~= pending(stack@) + tokens(frame.close@));
+                }
+                let Ghost(next) = run_list(frame.close, Ghost(pending(stack@)), Ghost(exited(was)));
+                proof {
+                    h = next;
+                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
+                    extend_newest(g, exited(was), h, pending(before), pending(stack@));
+                    drawn_more(g, exited(was), h, pending(whole), pending(before));
+                }
+            }
+            Unwound::Frame(left) => {
+                proof {
+                    assert(before.len() - 1 > i);
+                    assert(registered(before.last()).len() == 0);
+                    assert(was.fresh.last() == 0);
+                    pop_good(depth as int, floor as int, sync, before, was, coroutine);
+                    h = exited(was);
+                    assert(pending(stack@) =~= pending(before));
+                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
+                }
+            }
+        }
+        proof {
+            assert(stack@ =~= whole.take(stack@.len() as int));
+            assert(h.fresh.take(i + 1) =~= was.fresh.take(i + 1));
+            assert(h.began.take(i + 1) =~= was.began.take(i + 1));
+            prefix_of(pending(whole), pending(before), pending(stack@));
+        }
+        self.log = Ghost(h);
+        Ok(message)
+    }
+}
+
 // The frames above the catching call, one registration or frame a step, until
 // a close method has to run.
-#[verifier::spinoff_prover]
-#[verifier::rlimit(60)]
 fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, pending_depth: usize,
     index: usize, method: Option<Value>, error: Value, message: String, coroutine: bool,
     Ghost(g): Ghost<Log>) -> (out: (bool, Ghost<Log>))
@@ -1446,91 +1578,16 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, pending_dept
             &&& coroutine ==> *final(depth) == floor
         },
 {
-    let ghost i = index as int;
-    let ghost sync = pending_depth as int;
-    let ghost whole = stack@;
-    let ghost mut h = g;
-    assert(g.ran.take(g.ran.len() as int) =~= g.ran);
-    loop
-        invariant
-            index < stack@.len() <= whole.len(), index == i, whole.len() < usize::MAX, floor < usize::MAX,
-            sync == pending_depth as int, whole == old(stack)@, stack@ == whole.take(stack@.len() as int), whole[i] is Protected,
-            forall|j: int| i < j < whole.len() ==> !(#[trigger] whole[j] is Protected),
-            forall|j: int| i < j < stack@.len() ==> #[trigger] h.fresh[j] == 0,
-            h.fresh.take(i + 1) == g.fresh.take(i + 1), h.began.take(i + 1) == g.began.take(i + 1),
-            h.run == g.run, coroutine ==> *depth == floor,
-            good(*depth as int, floor as int, sync, stack@, h, coroutine),
-            newest_first(g, h, pending(stack@)), drawn(g, h, pending(whole)),
-            pending(stack@).len() <= pending(whole).len(),
-            pending(whole).take(pending(stack@).len() as int) == pending(stack@),
-        decreases stack@.len(), pending(stack@).len(),
-    {
-        let ghost before = stack@;
-        let ghost was = h;
-        let Some(step) = unwind_step(stack, index + 1) else {
-            proof { assert(stack@ =~= whole.take(i + 1)); }
-            return (false, Ghost(h));
-        };
-        match step {
-            Unwound::Closer(value) => {
-                proof {
-                    take_good(*depth as int, floor as int, sync, before, stack@, was, coroutine);
-                    h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
-                    assert(pending(before).last() == h.ran.last());
-                    assert(pending(before).contains(pending(before).last()));
-                    assert(pending(stack@) =~= pending(before).drop_last());
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                    extend_newest(g, was, h, pending(before), pending(stack@));
-                    drawn_more(g, was, h, pending(whole), pending(before));
-                }
-                let ghost s = stack@;
-                let (_action, _refusal) = recover_closer(stack, depth, pending_depth, coroutine, method, value,
-                    (error, message));
-                let ghost took: nat = if coroutine { 1 } else { 0 };
-                proof {
-                    let closing = stack@.last();
-                    assert(closing is Closing && stack@ == s.push(closing));
-                    push_good((*depth - took) as int, floor as int, sync, s, h, coroutine, closing, took);
-                    pending_push(s, closing);
-                    assert(pending(stack@) =~= pending(s));
-                    h = entered(h, took);
-                }
-                return (true, Ghost(h));
-            }
-            Unwound::Frame(Activation::Api(frame)) => {
-                proof {
-                    assert(before.len() - 1 > i);
-                    assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
-                    assert(pending(before) =~= pending(stack@) + tokens(frame.close@));
-                }
-                let Ghost(next) = run_list(frame.close, Ghost(pending(stack@)), Ghost(exited(was)));
-                proof {
-                    h = next;
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                    extend_newest(g, exited(was), h, pending(before), pending(stack@));
-                    drawn_more(g, exited(was), h, pending(whole), pending(before));
-                }
-            }
-            Unwound::Frame(left) => {
-                proof {
-                    assert(before.len() - 1 > i);
-                    assert(registered(before.last()).len() == 0);
-                    assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
-                    h = exited(was);
-                    assert(pending(stack@) =~= pending(before));
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                }
-            }
-        }
-        proof {
-            assert(stack@ =~= whole.take(stack@.len() as int));
-            assert(h.fresh.take(i + 1) =~= was.fresh.take(i + 1));
-            assert(h.began.take(i + 1) =~= was.began.take(i + 1));
-            prefix_of(pending(whole), pending(before), pending(stack@));
-        }
+    proof {
+        assert(g.ran.take(g.ran.len() as int) =~= g.ran);
+        assert(stack@.take(stack@.len() as int) =~= stack@);
+        assert(pending(stack@).take(pending(stack@).len() as int) =~= pending(stack@));
     }
+    let mut effects = RecoverTrace { method, error, depth: *depth, floor, pending: pending_depth,
+        coroutine, history: Ghost((stack@, g)), log: Ghost(g) };
+    let out = recover_frames(stack, &mut effects, index + 1, message);
+    *depth = effects.depth;
+    (out.is_err(), effects.log)
 }
 
 proof fn prefix_of(p: Seq<nat>, q: Seq<nat>, r: Seq<nat>)
