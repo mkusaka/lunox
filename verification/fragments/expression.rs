@@ -68,7 +68,10 @@ verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
 // A finished prototype: its layout and the names of its upvalues.
-pub(crate) struct Ctx { l: Layout, cap: Seq<String>, native_numbers: bool, child_at: Map<usize,usize> }
+pub(crate) struct Ctx {
+    l: Layout, cap: Seq<String>, native_numbers: bool,
+    child_at: Map<usize,usize>, table_widths: Map<usize,int>,
+}
 pub(crate) closed spec fn has_native_numbers(x:Ctx) -> bool { x.native_numbers }
 
 // Locals are visible by slot. Every other binding lives outside the frame.
@@ -280,10 +283,7 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Float(f) => Some((float_result(f.to_bits_spec()), s)),
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
         Expr::Function(..) => child_prototype::make_source_closure(x,s),
-        Expr::Table(fields) => match g.table_slot {
-            Some(dest) => table_lowering::eval_table(fields@,dest,Scope { table_slot:None,..g },x,s),
-            None => None,
-        },
+        Expr::Table(fields) => table_lowering::eval_table(fields@,constructor_width(x,s.id),g,x,s),
         Expr::Paren(inner) => eval(*inner, g, x, s),
         Expr::Vararg => match extra_values(g, x.l, s) { Some(vs) => Some((first_result(vs), s)), None => None },
         Expr::Index(table, key) if hidden(*table, g) => if hidden_args(g, x.l) {
@@ -414,7 +414,7 @@ pub(crate) closed spec fn calls_free(e: Expr, g: Scope, x: Ctx) -> bool
         Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner, g, x),
         Expr::Var(name) => slot(name@, g).is_some() || find(x.cap, name@).is_some(),
         Expr::Index(..) => false,
-        Expr::Table(_) => g.table_slot.is_none(),
+        Expr::Table(_) => false,
         Expr::Binary(op, left, right, _) => op@ != ".."@ && event(op@).is_none() && !known(op@)
             && calls_free(*left, g, x) && calls_free(*right, g, x),
         Expr::Chain(first, steps) => calls_free(*first, g, x)
@@ -493,8 +493,6 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
 // hidden vararg table other than an index, which has its own opcode.
 pub(crate) struct Scope {
     locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int, flags: u8,
-    // The constructor rule supplies its actual destination; fields start with their own context.
-    table_slot: Option<int>,
 }
 
 pub(crate) closed spec fn hidden_args(g: Scope, l: Layout) -> bool {
@@ -1710,7 +1708,6 @@ pub(crate) closed spec fn visible(outer: Set<String>, name: Seq<char>) -> bool {
 }
 
 pub(crate) closed spec fn sane(g: Gen) -> bool {
-    &&& g.scope.table_slot.is_none()
     &&& forall |i: int| 0 <= i < g.scope.locals.len() ==> #[trigger] g.scope.locals[i].1 < g.top
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
     &&& 0 <= g.top && g.stack <= 255
@@ -1736,23 +1733,35 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
     &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
 }
 
-// Installed prototypes and their parent cells must match at every
-// reached CLOSURE. Source identity allocation does not depend on a register.
-#[verifier::opaque]
-pub(crate) closed spec fn closure_schedule(x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
-    forall |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && x.l.regs.len()<=d.0.len()
-        && 0<=d.3<code.len() && tag(code[d.3])==79 ==>
-        valid(&x.l,d.0,d.1,d.2,d.3,code) && child_prototype::child_index(x,d.2)==bx_of(code[d.3])
+// These are source list-flush widths, not destinations. Lua can observe
+// the width when a record write overlaps a buffered list key.
+spec fn constructor_width(x:Ctx,id:usize) -> int {
+    if x.table_widths.dom().contains(id) && 0<x.table_widths[id]<=50 { x.table_widths[id] } else { 50 }
 }
 
-proof fn closure_schedule_reached(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
-    requires closure_schedule(x,code,c), reaches(x.l,code,c,d),
-    ensures closure_schedule(x,code,d),
+closed spec fn allocation_word(x:Ctx,code:Seq<u32>,d:Snapshot) -> bool {
+    let w=code[d.3];
+    if tag(w)==79 {
+        valid(&x.l,d.0,d.1,d.2,d.3,code) && child_prototype::child_index(x,d.2)==bx_of(w)
+    } else if tag(w)==19 {
+        crate::bindings::constructor::fresh(&x.l,d.0,d.1,d.2)
+            && constructor_width(x,d.2)==table_lowering::batch_width(a_of(w))
+    } else { true }
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn allocation_schedule(x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
+    forall |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && x.l.regs.len()<=d.0.len()
+        && 0<=d.3<code.len() ==> allocation_word(x,code,d)
+}
+
+proof fn allocation_schedule_reached(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
+    requires allocation_schedule(x,code,c), reaches(x.l,code,c,d),
+    ensures allocation_schedule(x,code,d),
 {
-    reveal(closure_schedule);
+    reveal(allocation_schedule);
     assert forall |e:Snapshot| #[trigger] reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len()
-        && 0<=e.3<code.len() && tag(code[e.3])==79 implies
-        valid(&x.l,e.0,e.1,e.2,e.3,code) && child_prototype::child_index(x,e.2)==bx_of(code[e.3]) by {
+        && 0<=e.3<code.len() implies allocation_word(x,code,e) by {
         join(x.l,code,c,d,e);
     }
 }
@@ -1770,7 +1779,7 @@ pub(crate) closed spec fn wired(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot) 
 }
 
 pub(crate) closed spec fn starts(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
-    wired(start,g,x,code,c) && closure_schedule(x,code,c)
+    wired(start,g,x,code,c) && allocation_schedule(x,code,c)
 }
 
 pub(crate) closed spec fn store(g: Gen, x: Ctx, c: Snapshot) -> Store {
@@ -1841,17 +1850,17 @@ proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
         lands(a, x, code, c, out, d, r, lo, false), a.top <= lo,
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
 {
-    closure_schedule_reached(x,code,c,d);
+    allocation_schedule_reached(x,code,c,d);
     assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
 proof fn run(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, x: Ctx, code: Seq<u32>, c: Snapshot)
     -> (d: Snapshot)
     requires yields(start, g, m, r, lo, direct), starts(start, g, x, code, c), m(x, store(g, x, c)).is_some(),
-    ensures lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct), closure_schedule(x,code,d),
+    ensures lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct), allocation_schedule(x,code,d),
 {
     let d=choose |d: Snapshot| #[trigger] lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct);
-    closure_schedule_reached(x,code,c,d);
+    allocation_schedule_reached(x,code,c,d);
     d
 }
 
@@ -2571,6 +2580,20 @@ proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
+// Ordinary evaluation has no result-window argument, even when the
+// parenthesized operand allocates a table or a function identity.
+proof fn parenthesized_allocations(table:Expr,child:Expr,g:Scope,x:Ctx,s:Store)
+    requires table is Paren, *table->Paren_0 is Table, (*table->Paren_0)->Table_0@==seq![(None,Expr::Int(1))],
+        child is Paren, *child->Paren_0 is Function, s.id<usize::MAX, s.log.len()<usize::MAX,
+    ensures eval(table,g,x,s)==Some((Value::Table(s.id),Store {
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),
+            id:(s.id+1) as usize,..s })),
+        eval(child,g,x,s)==child_prototype::make_source_closure(x,s), eval(child,g,x,s).is_some(),
+{
+    table_lowering::singleton_table_value((*table->Paren_0)->Table_0@,g,x,s,1);
+    reveal_with_fuel(eval,2);
+}
+
 // Locals
 
 proof fn slot_below(g: Gen, name: Seq<char>)
@@ -2619,7 +2642,7 @@ proof fn resumed(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot
         lands(a, x, code, c, out, d, r, lo, false), a.top <= lo || lo == 255,
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
 {
-    closure_schedule_reached(x,code,c,d);
+    allocation_schedule_reached(x,code,c,d);
     assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
@@ -2970,7 +2993,7 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
             assert(regs + d.0.skip(k) =~= d.0);
             let f: Snapshot = (d.0, d.1, d.2, n + 2);
             join(x.l, code, c, d, f);
-            closure_schedule_reached(x,code,c,f);
+            allocation_schedule_reached(x,code,c,f);
             assert(d.0.take(e.top) =~= c.0.take(e.top));
             assert(starts(t.code.len() as int, b, x, code, f));
             assert(store(b, x, f) == out.1);
@@ -4283,9 +4306,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
     let preserved = eval(e,g,x,s).is_some() ==> eval(e,g,x,s).unwrap().1.locals == s.locals
         && registrations(eval(e,g,x,s).unwrap().1) == registrations(s);
     match e {
-        Expr::Table(fields) => if let Some(dest)=g.table_slot {
-            table_lowering::table_keeps_locals(fields@,dest,Scope { table_slot:None,..g },x,s);
-        },
+        Expr::Table(fields) => table_lowering::table_keeps_locals(fields@,constructor_width(x,s.id),g,x,s),
         Expr::Paren(inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
         Expr::Unary(_, inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
         Expr::Var(_) => {
@@ -5233,7 +5254,7 @@ proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
         assert(code[c.3]==b.code.last());
         stay(x.l,code,c);
         assert(valid(&x.l,c.0,c.1,c.2,c.3,code)
-            && child_prototype::child_index(x,c.2)==bx_of(code[c.3])) by { reveal(starts); reveal(closure_schedule); }
+            && child_prototype::child_index(x,c.2)==bx_of(code[c.3])) by { reveal(starts); reveal(allocation_schedule); }
         once(x.l,code,c);
         let v=Value::Closure(c.2,bx_of(code[c.3]) as usize);
         let d:Snapshot=(c.0.update(dest,v),c.1,(c.2+1) as usize,c.3+1);
@@ -5243,21 +5264,6 @@ proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
         assert(lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,255,true));
     }
     settle(a,b,e,dest,255,true);
-}
-
-proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
-    requires
-        grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
-            Expr::Table(_) => a.scope.table_slot.is_none(),
-            _ => false,
-        },
-    ensures grows(a, b), emits(a, b, e, dest, dest, false),
-{
-    grown(a, begin, b);
-    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none() || g != a.scope by {
-
-    }
-    outside(a, b, e, dest);
 }
 
 proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool,
@@ -5401,7 +5407,7 @@ impl View for Generator<'_> {
             scope: Scope {
                 locals: self.locals@,
                 vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
-                fixed: self.proto.num_params as int, flags: self.proto.flags, table_slot: None,
+                fixed: self.proto.num_params as int, flags: self.proto.flags,
             },
             top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@,
         }

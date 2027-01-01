@@ -32,7 +32,7 @@ fn float_negation(Ghost(x): Ghost<Ctx>)
     let arg = Expr::Var("n".to_string());
     let ghost operand = arg;
     let bitwise = Expr::Unary("~", Box::new(arg));
-    let ghost g = Scope { locals:seq![(name, 0usize)], vararg:None, fixed:0, flags:0, table_slot:None };
+    let ghost g = Scope { locals:seq![(name, 0usize)], vararg:None, fixed:0, flags:0 };
     let ghost v = Value::FloatBits(0x3ff8_0000_0000_0000u64);
     let ghost s = Store { locals:seq![v], outside:Seq::empty(), log:Seq::empty(), id:0 };
     proof {
@@ -56,7 +56,7 @@ fn boolean_raw_key(Ghost(x): Ghost<Ctx>) {
     let ghost receiver = name_ref;
     let index = Expr::Index(Box::new(name_ref), Box::new(Expr::Bool(true)));
     let ghost g = Scope { locals: seq![(name, 0usize)], vararg: None, fixed: 0,
-        flags: 0, table_slot: None };
+        flags: 0 };
     let ghost at = Address { table: 1, key: Value::Bool(true) };
     let ghost s = Store { locals: seq![Value::Table(1)], outside: Seq::empty(),
         log: seq![Entry::Write { at, value: Value::Int(7) }], id: 2 };
@@ -89,7 +89,7 @@ fn integral_float_key(Ghost(x): Ghost<Ctx>) {
     let ghost b = right;
     let index = Expr::Index(Box::new(left), Box::new(right));
     let ghost g = Scope { locals: seq![(table_name, 0usize), (key_name, 1usize)],
-        vararg: None, fixed: 0, flags: 0, table_slot: None };
+        vararg: None, fixed: 0, flags: 0 };
     let ghost float = Value::FloatBits(0x40f0_0010_0000_0000u64); // 65537.0
     let ghost written = Address { table: 1, key: Value::Int(65537) };
     let ghost at = Address { table: 1, key: float };
@@ -136,9 +136,9 @@ fn hidden_vararg_float_key() {
     let ghost a = left;
     let ghost b = right;
     let index = Expr::Index(Box::new(left), Box::new(right));
-    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false, child_at: Map::empty() };
+    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false, child_at: Map::empty(), table_widths: Map::empty() };
     let ghost g = Scope { locals: seq![(vararg, 0usize), (name, 1usize)],
-        vararg: Some("args"@), fixed: 0, flags: 1, table_slot: None };
+        vararg: Some("args"@), fixed: 0, flags: 1 };
     let ghost key = Value::FloatBits(0x40f0_0010_0000_0000u64);
     let ghost s = Store { locals: seq![Value::Nil, key], outside: Seq::empty(), log: Seq::empty(), id: 0 };
     proof {
@@ -166,7 +166,7 @@ fn missing_nil_key(Ghost(x): Ghost<Ctx>)
     let ghost a = left;
     let index = Expr::Index(Box::new(left), Box::new(Expr::Nil));
     let ghost g = Scope { locals: seq![(name, 0usize)], vararg: None, fixed: 0,
-        flags: 0, table_slot: None };
+        flags: 0 };
     let ghost s = Store { locals:seq![Value::Table(1)], outside:Seq::empty(), log:Seq::empty(), id:2 };
     let ghost at = Address { table:1, key:Value::Nil };
     proof {
@@ -227,9 +227,9 @@ fn float_concat()
     let ghost a = left;
     let ghost b = right;
     let expr = Expr::Binary("..", Box::new(left), Box::new(right), None);
-    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false, child_at: Map::empty() };
+    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false, child_at: Map::empty(), table_widths: Map::empty() };
     let ghost g = Scope { locals: seq![(name, 0usize), (suffix, 1usize)], vararg: None, fixed: 0,
-        flags: 0, table_slot: None };
+        flags: 0 };
     let ghost v = Value::FloatBits(0x3ff8_0000_0000_0000u64);
     let ghost s = Store { locals: seq![v, Value::Text(0, 1)], outside: Seq::empty(), log: Seq::empty(), id: 0 };
     proof {

@@ -209,7 +209,7 @@ proof fn generic_body(a: Gen, p: Gen, q: Gen, w: Gen, x: Ctx, code: Seq<u32>, c:
     ensures halts(p, q, x, code, d, to),
 {
     let (aq, aw) = (aim(p, q, code), aim(a, w, code));
-    closure_schedule_reached(x,code,c,d);
+    allocation_schedule_reached(x,code,c,d);
     served(x, aq, aw);
     assert forall |k: int| p.code.len() <= k < q.code.len() implies #[trigger] code[k] == aq.code[k] by {
         assert(code[k] == aw.code[k]);

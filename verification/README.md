@@ -134,7 +134,15 @@ by a pending list field. A complete batch commits immediately, while
 a final open list can span more than one batch. The model assumes
 successful reserve and stores and the supplied live register count.
 The evaluated-call fixture compares delayed writes at 49, 50 and 51
-entries in a fresh main chunk.
+entries in a fresh main chunk. Ordinary `eval` allocates table identities
+without passing a result register to the constructor or its fields.
+`table_expression_at` connects that evaluation to the emitted words
+when the source flush width agrees with each reached NEWTABLE. This is
+an explicit layout correspondence, not a consequence of the allocation
+succeeds premise. `lowering-constructor-context.lua` shows why the width
+matters: the same list and record fields yield `1` with no parameters but
+`record` with 180. Deriving the width independently from source layout
+and covering replies that write captured locals are separate obligations.
 The source-linked
 `register_overflow` check uses a projected scope with at most 200 live
 slots and checks the 55-slot shortcut against exact occupancy.

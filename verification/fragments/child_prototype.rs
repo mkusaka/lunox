@@ -66,7 +66,7 @@ proof fn child_publication(before:Gen,parent:Gen,entry:Gen,finished:Gen,raw:Prot
 }
 
 proof fn child_seed_sane(g:Gen,params:Seq<String>)
-    requires g.scope.table_slot.is_none(), g.top==params.len(), g.scope.locals.len()==params.len(),
+    requires g.top==params.len(), g.scope.locals.len()==params.len(),
         forall |i:int| 0<=i<params.len() ==> (#[trigger] g.scope.locals[i]).1==i,
         g.captured.len()==0, g.stack<=255, g.constants.len()==0, g.hashed, g.index.is_none(),
     ensures sane(g),

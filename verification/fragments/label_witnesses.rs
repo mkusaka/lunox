@@ -4,7 +4,7 @@ use super::*;
 verus! {
 fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
     let body=vec![Stmt::Goto("done".to_string()),Stmt::Local(vec!["skipped".to_string()],vec![Expr::Int(1)]),Stmt::Label("done".to_string())];
-    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
     let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
     proof {
         reveal_strlit("done");
@@ -153,7 +153,7 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
     let rest=vec![(Expr::Var("flag".to_string()),back)];
     let body=vec![Stmt::Label("again".to_string()),Stmt::If(rest,Vec::new())];
     proof {
-        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
         let branches=body@[1]->If_0@;
         let test=branches[0].0;
@@ -226,7 +226,7 @@ fn while_goto_continues(Ghost(x):Ghost<Ctx>) {
     proof {
         reveal_strlit("flag");
         reveal_strlit("continue");
-        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
         let st=program@[0];
         let b=st->While_1;

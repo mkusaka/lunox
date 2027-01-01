@@ -570,7 +570,7 @@ proof fn continues(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
         reaches(x.l,code,c,d),
     ensures starts(pc,b,x,code,d),
 {
-    closure_schedule_reached(x,code,c,d);
+    allocation_schedule_reached(x,code,c,d);
     continues_wired(a,b,x,code,c,d,pc);
 }
 

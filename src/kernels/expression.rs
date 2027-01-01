@@ -1429,7 +1429,6 @@ fn expression_with_folding(
             g.constructor(fields, dest)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                no_value(start, begin, g@, *expr, dest as int);
                 table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
                 table_lowering::table_expression_at(start, begin, g@, *expr, dest as int);
             }

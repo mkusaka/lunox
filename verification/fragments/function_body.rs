@@ -58,7 +58,7 @@ pub(crate) closed spec fn main_seed(a:Gen) -> bool {
 
 pub(super) proof fn seeded_main(a:Gen)
     requires a.code.len()==0, a.top==0, a.scope.fixed==0, a.scope.flags==1, a.exits.len()==0,
-        a.scope.locals.len()==0, a.scope.table_slot.is_none(), a.captured.len()==1, a.captured[0]@=="_ENV"@,
+        a.scope.locals.len()==0, a.captured.len()==1, a.captured[0]@=="_ENV"@,
         a.hashed, a.index.is_none(), a.constants.len()==0, a.stack==2,
     ensures main_seed(a),
 {
@@ -132,24 +132,26 @@ pub(super) closed spec fn body_returns(b:Gen,x:Ctx,c:Snapshot,entry:int,out:Run)
 }
 
 proof fn published_schedule(x:Ctx,raw:Seq<u32>,special:Seq<u32>,finished:Seq<u32>,c:Snapshot)
-    requires closure_schedule(x,finished,c), raw.len()==special.len(),
+    requires allocation_schedule(x,finished,c), raw.len()==special.len(),
         raw==special || forall |i:int| 0<=i<raw.len() ==> rewritten(raw[i],#[trigger] special[i]),
         same_jump_exits(special,finished),
-    ensures closure_schedule(x,raw,c),
+    ensures allocation_schedule(x,raw,c),
 {
-    reveal(closure_schedule);
+    reveal(allocation_schedule);
     assert forall |d:Snapshot| #[trigger] reaches(x.l,raw,c,d) && x.l.regs.len()<=d.0.len()
-        && 0<=d.3<raw.len() && tag(raw[d.3])==79 implies
-            vm::valid(&x.l,d.0,d.1,d.2,d.3,raw) && super::child_prototype::child_index(x,d.2)==bx_of(raw[d.3]) by {
-        if raw!=special { rewritten_reaches(x.l,c,d,raw,special); }
-        assert(raw[d.3]==special[d.3]);
-        assert(!is_jump(special,d.3));
-        threaded_reaches(x.l,special,finished,c,d);
-        unchanged_non_jump(special,finished,d.3);
-        same_jump_lengths(special,finished);
-        assert(finished[d.3]==raw[d.3]);
-        assert(vm::valid(&x.l,d.0,d.1,d.2,d.3,finished));
-        reveal(vm::valid);
+        && 0<=d.3<raw.len() implies allocation_word(x,raw,d) by {
+        if tag(raw[d.3])==79 || tag(raw[d.3])==19 {
+            if raw!=special { rewritten_reaches(x.l,c,d,raw,special); }
+            assert(raw[d.3]==special[d.3]);
+            assert(!is_jump(special,d.3));
+            threaded_reaches(x.l,special,finished,c,d);
+            unchanged_non_jump(special,finished,d.3);
+            same_jump_lengths(special,finished);
+            assert(finished[d.3]==raw[d.3]);
+            assert(allocation_word(x,finished,d));
+            reveal(vm::valid);
+        }
+        reveal(allocation_word);
     }
 }
 
