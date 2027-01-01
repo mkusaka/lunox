@@ -3049,6 +3049,30 @@ proof fn patch_grows(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen)
     grown(a, t, second);
 }
 
+proof fn short_circuit_constructor(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Binary, e->Binary_0@=="or"@, *e->Binary_1 is Bool, *e->Binary_2 is Table,
+        (*e->Binary_2)->Table_0@==seq![(None,Expr::Int(1))], s.id<usize::MAX, s.log.len()<usize::MAX,
+    ensures eval(e,g,x,s)==(if (*e->Binary_1)->Bool_0 { Some((Value::Bool(true),s)) } else {
+        Some((Value::Table(s.id),Store {
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),
+            id:(s.id+1) as usize,..s
+        }))
+    }),
+{
+    let l=*e->Binary_1;
+    let r=*e->Binary_2;
+    let v=Value::Bool(l->Bool_0);
+    assert(eval(l,g,x,s)==Some((v,s)));
+    assert(eval(e,g,x,s)==combine("or"@,v,r,g,x,s));
+    if l->Bool_0 {
+        assert(live(v));
+    } else {
+        assert(!live(v));
+        table_lowering::singleton_table_value(r->Table_0@,g,x,s,1);
+    }
+    reveal(combine);
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(50)]
 proof fn negated_logical(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Expr, op: Seq<char>, l: Expr, r: Expr, dest: int)
