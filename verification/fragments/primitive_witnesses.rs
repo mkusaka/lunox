@@ -1,5 +1,6 @@
 //! Ordinary source examples for primitive lowering.
 use super::*;
+use super::super::super::strings;
 
 verus! {
 fn integer_folds(Ghost(g): Ghost<Scope>, Ghost(x): Ghost<Ctx>, Ghost(s): Ghost<Store>) {
@@ -47,6 +48,60 @@ fn boolean_raw_key(Ghost(x): Ghost<Ctx>) {
         assert(!needs_field(Request::Index, at, store_heap(s)));
         assert(read_ref(x, Ref::Field(at), s) == Some((Value::Int(7), s)));
         assert(eval(index, g, x, s) == Some((Value::Int(7), s)));
+    }
+}
+
+fn float_concat()
+    requires strings::formatted_float(Value::FloatBits(0x3ff8_0000_0000_0000u64))
+        == seq![49u8, 46u8, 53u8], // Native formatting of 1.5.
+{
+    let l = Layout { strings: vec![vec![120u8], vec![49u8, 46u8, 53u8, 120u8]],
+        descriptors: Vec::new(), bodies: Vec::new(), arity: Vec::new(), budget: Vec::new(),
+        hidden: false, fixed: 0, args: Vec::new(), n_token: 0, regs: vec![0usize, 1usize],
+        up: Vec::new(), constants: Vec::new() };
+    let name = "n".to_string();
+    let suffix = "s".to_string();
+    let left = Expr::Var("n".to_string());
+    let right = Expr::Var("s".to_string());
+    let ghost a = left;
+    let ghost b = right;
+    let expr = Expr::Binary("..", Box::new(left), Box::new(right), None);
+    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false };
+    let ghost g = Scope { locals: seq![(name, 0usize), (suffix, 1usize)], vararg: None, fixed: 0,
+        flags: 0, table_slot: None };
+    let ghost v = Value::FloatBits(0x3ff8_0000_0000_0000u64);
+    let ghost s = Store { locals: seq![v, Value::Text(0, 1)], outside: Seq::empty(), log: Seq::empty(), id: 0 };
+    proof {
+        words();
+        reveal_strlit("n");
+        reveal_strlit("s");
+        assert("n"@ != "s"@);
+        assert(lookup(g.locals, "n"@, 2) == Some(0usize)) by { reveal_with_fuel(lookup, 3); };
+        assert(variable("n"@, g.locals, x, s) == Some(Ref::Slot(0)));
+        assert(place_of(a, g, x, s) == Some((Ref::Slot(0), s)));
+        assert(eval(a, g, x, s) == Some((v, s)));
+        strings::token_bytes(&l, 0);
+        assert(strings::data(&l, Value::Text(0, 1)) == seq![120u8]);
+        let bytes = seq![49u8, 46u8, 53u8, 120u8];
+        strings::named_last(&l, bytes);
+        assert(strings::formatted_float(v)+strings::data(&l, Value::Text(0, 1)) =~= bytes);
+        strings::formatted_join(&l, v, Value::Text(0, 1));
+        assert(strings::joined(&l, v, Value::Text(0, 1)) == Some(Value::Text(1, 4)));
+        assert(variable("s"@, g.locals, x, s) == Some(Ref::Slot(1)));
+        assert(place_of(b, g, x, s) == Some((Ref::Slot(1), s)));
+        assert(eval(b, g, x, s) == Some((Value::Text(0, 1), s)));
+        let vs = seq![v, Value::Text(0, 1)];
+        strings::reject_nontext(&l, vs, 0);
+        assert(concat_needs_service(vs));
+        let h = store_heap(s);
+        assert(vs.skip(1) =~= seq![Value::Text(0, 1)]);
+        assert(concat_reduce(l, vs.skip(1), h) == Some((Value::Text(0, 1), h)));
+        assert(concat_pair_result(l, v, Value::Text(0, 1), h) == Some((Value::Text(1, 4), h)));
+        assert(concat_reduce(l, vs, h) == Some((Value::Text(1, 4), h)));
+        assert(concat_result(x, vs, s) == Some((Value::Text(1, 4), s)));
+        assert(binary_effect(x, ".."@, v, Value::Text(0, 1), s) == Some((Value::Text(1, 4), s)));
+        assert(combine(".."@, v, b, g, x, s) == Some((Value::Text(1, 4), s)));
+        assert(eval(expr, g, x, s) == Some((Value::Text(1, 4), s)));
     }
 }
 }

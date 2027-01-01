@@ -576,7 +576,6 @@ pub(crate) enum Request {
     NewIndex,
     Concat,
     // The number-spelling/interning interface, checked against joined bytes.
-    ConcatNumber,
     CheckCloser(usize),
     Close(usize, Seq<usize>, Option<Value>),
 }
@@ -974,16 +973,8 @@ pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) 
 }
 
 pub(crate) closed spec fn concat_pair_result(l: Layout, left: Value, right: Value, h: Heap) -> Option<(Value, Heap)> {
-    if left is Text && right is Text {
+    if (left is Text || folding::model_number(left)) && (right is Text || folding::model_number(right)) {
         match super::super::strings::joined(&l, left, right) { Some(v) => Some((v, h)), None => None }
-    } else if left is FloatImmediate || right is FloatImmediate || left is FloatBits || right is FloatBits { None }
-    else if (left is Text || left is Int) && (right is Text || right is Int) {
-        match ask(Request::ConcatNumber, seq![left, right], h) {
-            Some((vs, t)) => if t == h && super::super::strings::joined(&l, left, right) == Some(first_result(vs)) {
-                Some((first_result(vs), h))
-            } else { None },
-            None => None,
-        }
     } else if super::super::capture::detached(&l, 0) {
         match ask(Request::Concat, seq![left, right], h) {
             Some((vs, t)) => Some((first_result(vs), t)), None => None,
@@ -1055,26 +1046,6 @@ pub(crate) closed spec fn concat_answered(l: Layout, a: Snapshot, code: Seq<u32>
     let (v, h) = concat_answer(l, a, code).unwrap();
     let n = l.regs.len() as int;
     (a.0.take(n).update(a_of(code[a.3]), v) + h.outside, h.log, h.id, a.3 + 1)
-}
-
-proof fn unanswered_concat(l: Layout, vs: Seq<Value>, h: Heap)
-    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
-    ensures concat_needs_service(vs) ==> concat_reduce(l, vs, h).is_none(),
-    decreases vs.len(),
-{
-    if concat_needs_service(vs) && concat_reduce(l, vs, h).is_some() {
-        let rest = vs.skip(1);
-        unanswered_concat(l, rest, h);
-        let i = choose |i: int| 0 <= i < vs.len() && !(#[trigger] vs[i] is Text);
-        if i > 0 && rest.len() >= 2 {
-            assert(rest[i - 1] == vs[i]);
-            assert(concat_needs_service(rest));
-        } else {
-            let (r, t) = concat_reduce(l, rest, h).unwrap();
-            assert(i == 0 || r == vs[i]);
-            assert(concat_pair_result(l, vs[0], r, t).is_none());
-        }
-    }
 }
 
 proof fn concat_keeps_size(l: Layout, vs: Seq<Value>, h: Heap)
@@ -1418,39 +1389,6 @@ proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, repl
         assert(regs + a.0.skip(n) =~= a.0);
         scalar_step(l,code,a,regs,a.3+1);
         (a.0,a.1,a.2,a.3+1)
-    }
-}
-
-// The scalar projection has no open consumer, including the internal
-// VARARG/SETLIST edge which needs no world reply.
-closed spec fn scalar_world_trace(l:Layout,a:Snapshot,code:Seq<u32>,n:nat) -> Option<Snapshot>
-    decreases n,
-{
-    if n==0 { Some(a) }
-    else if !enabled_with_drain(l,a,code,false) { None }
-    else { scalar_world_trace(l,world_step(l,a,code),code,(n-1) as nat) }
-}
-
-// Exact agreement on the pre-existing scalar observation.
-proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
-    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
-        forall |a:Snapshot| (#[trigger] numeric_answer(l,a,code)).is_none(),
-        forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 54,
-    ensures scalar_world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
-    decreases n,
-{
-    assert(!asks(l, a, code));
-    assert(math_answer(l, a, code).is_none());
-    let w = code[a.3];
-    assert(0 <= a.3 < code.len() ==> tag(w) != 54);
-    unanswered_concat(l, a.0.subrange(a_of(w), a_of(w) + b_of(w)), heap(l, a));
-    assert(concat_answer(l, a, code).is_none());
-    assert(compare_answer(l, a, code).is_none());
-    assert(indexed_answer(l, a, code).is_none());
-    assert(iterator_answer(l, a, code).is_none());
-    assert(tbc_answer(l, a, w).is_none()) by { reveal(tbc_answer); }
-    if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
-        unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
 }
 
