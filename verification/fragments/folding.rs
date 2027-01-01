@@ -4,8 +4,25 @@ use super::float_literals::{may_fold_float,foldable_float};
 
 #[path = "../../src/kernels/folding.rs"]
 mod kernels;
+pub(super) use kernels::folded_number;
 
 verus! {
+// Numbers premise: abstract just the native calls in src/compiler.rs.
+#[verifier::external]
+fn fold_native_unary(_: &'static str, _: Constant) -> Option<Constant> { unimplemented!() }
+
+#[verifier::external]
+fn fold_native_binary(_: &'static str, _: Constant, _: Constant) -> Option<Constant> { unimplemented!() }
+
+assume_specification[fold_native_unary](op: &'static str, v: Constant) -> (out: Option<Constant>)
+    ensures v is Float && out.is_some() ==> Some(number_constant(out.unwrap()))
+        == numeric_unary_reply(op@, number_constant(v));
+
+assume_specification[fold_native_binary](op: &'static str, l: Constant, r: Constant) -> (out: Option<Constant>)
+    ensures (l is Int || l is Float) && (r is Int || r is Float) && out.is_some()
+        ==> Some(number_constant(out.unwrap()))
+            == numeric_binary_reply(event(op@).unwrap(), number_constant(l), number_constant(r));
+
 // The numbers premise fixes these two replies for the original typed
 // inputs. No identity such as commutativity of the opaque part is assumed.
 pub(crate) uninterp spec fn numeric_unary_reply(op:Seq<char>, v:Value) -> Option<Value>;

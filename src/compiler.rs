@@ -350,29 +350,28 @@ pub(crate) enum LocalKind {
     Text(Rc<Vec<u8>>),
 }
 
-impl Expr {
-    // Only the floating-point cases need the interpreter's native backend.
-    pub(crate) fn numeric_constant(&self) -> Option<Constant> {
-        fn value(k: Constant) -> Option<crate::Value> {
-            match k {
-                Constant::Int(n) => Some(crate::Value::Int(n)),
-                Constant::Float(n) => Some(crate::Value::Float(n)),
-                _ => None,
-            }
-        }
-        fn number(v: crate::Value) -> Option<Constant> {
-            match v {
-                crate::Value::Int(n) => Some(Constant::Int(n)),
-                crate::Value::Float(n) => Some(Constant::Float(n)),
-                _ => None,
-            }
-        }
-        crate::kernels::folding::fold_number(
-            self,
-            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
-            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
-        )
+fn numeric_value(k: Constant) -> Option<crate::Value> {
+    match k {
+        Constant::Int(n) => Some(crate::Value::Int(n)),
+        Constant::Float(n) => Some(crate::Value::Float(n)),
+        _ => None,
     }
+}
+
+fn numeric_literal(v: crate::Value) -> Option<Constant> {
+    match v {
+        crate::Value::Int(n) => Some(Constant::Int(n)),
+        crate::Value::Float(n) => Some(Constant::Float(n)),
+        _ => None,
+    }
+}
+
+pub(crate) fn fold_native_unary(op: &str, arg: Constant) -> Option<Constant> {
+    numeric_literal(crate::ops::unary(op, numeric_value(arg)?).ok()?)
+}
+
+pub(crate) fn fold_native_binary(op: &str, lhs: Constant, rhs: Constant) -> Option<Constant> {
+    numeric_literal(crate::ops::binary(op, numeric_value(lhs)?, numeric_value(rhs)?).ok()?)
 }
 
 pub(crate) enum Binding {

@@ -4689,28 +4689,7 @@ proof fn moved_result(a: Gen, b: Gen, c: Gen)
 }
 }
 
-// Interface of the parser and the emitter. Each body below only has to
-// satisfy its contract. The production functions are not checked here.
-verus! {
-// Contract of the production fold walk under the native numbers binding.
-fn folded_number(expr: &Expr) -> (out: Option<Constant>)
-    ensures out.is_some() ==> folds_to(*expr, out.unwrap()) && !(bare(*expr) is Var)
-        && folding::unfolded_number(*expr)==Some(folding::number_constant(out.unwrap())),
-    decreases expr,
-{
-    proof { folding::unfolded_atom(*expr); }
-    match expr {
-        Expr::Int(i) => Some(Constant::Int(*i)),
-        Expr::Float(f) => Some(Constant::Float(*f)),
-        Expr::Paren(inner) => {
-            let out = folded_number(inner);
-            assert forall |g: Scope, x: Ctx, s: Store| #[trigger] eval(*expr, g, x, s) == eval(**inner, g, x, s) by {};
-            out
-        }
-        _ => None,
-    }
-}
-}
+use folding::folded_number;
 
 verus! {
 pub(crate) closed spec fn emitted(a: Gen, b: Gen, op: u32, x: int, y: int, z: int, k: bool) -> bool {
@@ -4817,3 +4796,6 @@ mod exit_rewrite;
 
 #[path = "folding.rs"]
 mod folding;
+
+#[path = "primitive_witnesses.rs"]
+mod primitive_witnesses;

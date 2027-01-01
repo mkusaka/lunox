@@ -5,7 +5,30 @@ use super::float::foldable_float;
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::{chunk::Constant, compiler::Expr, kernels::expression::arithmetic};
+use crate::{
+    chunk::Constant,
+    compiler::{Expr, fold_native_binary, fold_native_unary},
+    kernels::expression::arithmetic,
+};
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Expr {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out.is_some() ==> folds_to(*self,out.unwrap()) && !(bare(*self) is Var)
+            && unfolded_number(*self)==Some(number_constant(out.unwrap())),
+    ))]
+    pub(crate) fn numeric_constant(&self) -> Option<Constant> {
+        fold_number(self, &fold_native_unary, &fold_native_binary)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var)
+        && unfolded_number(*expr)==Some(number_constant(out.unwrap())),
+))]
+pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
+    expr.numeric_constant()
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 6<=event<=17, event!=10 && event!=11, event==9 || event==12 ==> y!=0,

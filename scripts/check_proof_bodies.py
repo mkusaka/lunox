@@ -7414,31 +7414,13 @@ pub(crate) fn binary64(
         _ => return None,
     })
 }"""
-    fold_adapter = """pub(crate) fn numeric_constant(&self) -> Option<Constant> {
-        fn value(k: Constant) -> Option<crate::Value> {
-            match k {
-                Constant::Int(n) => Some(crate::Value::Int(n)),
-                Constant::Float(n) => Some(crate::Value::Float(n)),
-                _ => None,
-            }
-        }
-        fn number(v: crate::Value) -> Option<Constant> {
-            match v {
-                crate::Value::Int(n) => Some(Constant::Int(n)),
-                crate::Value::Float(n) => Some(Constant::Float(n)),
-                _ => None,
-            }
-        }
-        crate::kernels::folding::fold_number(
-            self,
-            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
-            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
-        )
-    }"""
     compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-    if (compiler.count(fold_adapter) != 1
-            or codegen.count("fn folded_number(expr: &Expr) -> Option<Constant> {\n    expr.numeric_constant()\n}") != 1):
-        raise ValueError("review the typed native numbers binding used by the shared fold walk")
+    for native in (
+        "numeric_literal(crate::ops::unary(op, numeric_value(arg)?).ok()?)",
+        "numeric_literal(crate::ops::binary(op, numeric_value(lhs)?, numeric_value(rhs)?).ok()?)",
+    ):
+        if compiler.count(native) != 1:
+            raise ValueError("review the primitive numbers binding used by the shared fold walk")
     arithmetic_numeric = """pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
         integer_operand(a) && integer_operand(b)
@@ -7829,14 +7811,8 @@ pub(crate) fn binary64(
     abc_constructor = """    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
         Self(abc_bits(op as u8, a, b, c, k))
     }"""
-    compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-    numeric_fold_gate = """        crate::kernels::folding::fold_number(
-            self,
-            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
-            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
-        )"""
-    if compiler.count(numeric_fold_gate) != 1 or opcode.count(abc_constructor) != 1:
-        raise ValueError("review numeric folding and instruction emission")
+    if opcode.count(abc_constructor) != 1:
+        raise ValueError("review instruction emission")
     comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
     if (dispatch.count(comparison_upvalue) != 1
             or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):

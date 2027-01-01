@@ -37,9 +37,7 @@ pub(crate) fn failure<T>(message: &str) -> Result<T> {
     Err(message.into())
 }
 
-pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
-    expr.numeric_constant()
-}
+pub(crate) use crate::kernels::folding::folded_number;
 
 #[cfg(kani)]
 #[kani::proof]
