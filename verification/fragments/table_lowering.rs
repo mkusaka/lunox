@@ -568,6 +568,24 @@ closed spec fn open_list_edge(l:Layout,c:Snapshot,code:Seq<u32>,top:Option<int>)
     }
 }
 
+proof fn threaded_open_list(l:Layout,c:Snapshot,a:Seq<u32>,b:Seq<u32>,top:Option<int>)
+    requires crate::branch::same_jump_exits(a,b),
+    ensures open_list_edge(l,c,a,top)==open_list_edge(l,c,b,top),
+{
+    use crate::branch::threading::{is_jump,unchanged_non_jump};
+    unchanged_non_jump(a,b,c.3);
+    assert(produce_list_tail(l,c,a,top)==produce_list_tail(l,c,b,top));
+    if let Some((d,t))=produce_list_tail(l,c,a,top) {
+        unchanged_non_jump(a,b,d.3);
+        unchanged_non_jump(a,b,d.3+1);
+        if 0<=d.3<a.len() && !is_jump(a,d.3) && tag(a[d.3])==78 && table::extended(a[d.3])
+            && d.3+1<a.len() && tag(a[d.3+1])==84 {
+            assert(a[d.3+1]==b[d.3+1]);
+        }
+        assert(consume_list_tail(l,d,a,t)==consume_list_tail(l,d,b,t));
+    }
+}
+
 // In particular this admits nonempty replies even when all 255 slots
 // of the fixed frame are present. The bounds are allocation bounds.
 proof fn open_call_publishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,top:Option<int>,dest:int,
