@@ -109,6 +109,34 @@ proof fn constructor_creates_empty(a:Gen,b:Gen,l:&Layout,cells:Seq<Value>,log:Se
     table::newtable_empty(l,cells,log,id,w,table::high(w,b.code,start),key);
 }
 
+spec fn initialized_table(a:Gen,b:Gen,l:Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,dest:int,key:Value) -> bool {
+    let start=a.code.len() as int;
+    vm::valid(&l,cells,log,id,start,b.code) ==> {
+        &&& vm::trace(&l,cells,log,id,start,b.code,1)
+            == Some((cells.update(dest,Value::Table(id)),log,(id+1) as usize,b.code.len() as int))
+        &&& raw(log,Address{table:id,key})==Value::Nil
+    }
+}
+
+// Executable proof harness uses the actual header emitter, and proves
+// its successful raw allocation in the mixed VM model for every key.
+fn lower_table_header(g:&mut Generator<'_>, dest:usize, count:usize, array:usize) -> (out:Result<()>)
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> (forall |l:Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,key:Value|
+        #[trigger] initialized_table(old(g)@,final(g)@,l,cells,log,id,dest as int,key)),
+{
+    g.table_instruction(true,dest,count,array)?;
+    proof {
+        assert forall |l:Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,key:Value|
+            #[trigger] initialized_table(old(g)@,g@,l,cells,log,id,dest as int,key) by {
+            if vm::valid(&l,cells,log,id,old(g)@.code.len() as int,g@.code) {
+                constructor_creates_empty(old(g)@,g@,&l,cells,log,id,dest as int,count as int,array as int,key);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Values in the consecutive slots are already evaluated. The primitive
 // ignores no value, including nil, and preserves every unrelated key.
 proof fn constructor_publishes_batch(a:Gen,b:Gen,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,

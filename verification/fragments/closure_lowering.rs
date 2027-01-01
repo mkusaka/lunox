@@ -5,6 +5,9 @@ use crate::bindings::{capture,interleave as vm};
 #[path = "../../src/kernels/closure_lowering.rs"]
 mod kernels;
 
+#[path = "main_lowering.rs"]
+mod main_lowering;
+
 verus! {
 
 pub(crate) closed spec fn binds_child_slot(a:Gen,b:Gen,name:Seq<char>) -> bool {

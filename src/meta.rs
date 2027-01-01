@@ -174,6 +174,8 @@ pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     }
 }
 
+pub(super) const INDEX_ERROR_PREFIX: &str = "attempt to index a ";
+
 fn index_error(v: &Value) -> String {
     let kind = match v {
         Value::Nil => "nil",
@@ -185,7 +187,7 @@ fn index_error(v: &Value) -> String {
         Value::Table(_) => "table",
         Value::Userdata(_) | Value::UpvalueId(_) => "userdata",
     };
-    format!("attempt to index a {kind} value")
+    format!("{INDEX_ERROR_PREFIX}{kind} value")
 }
 
 pub(super) const STRING_PRIMITIVE: usize = 3;

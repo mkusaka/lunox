@@ -11,6 +11,7 @@ use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
+use crate::kernels::debug_indices::name_index_operand;
 use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
     call, close_call, concat_step, dispatch_word, execute, retry_arithmetic, return_values,
@@ -1151,8 +1152,34 @@ impl Lua {
         self.operand_error(prefix, err, None)
     }
 
+    // An index type error is returned before running guest code. A
+    // handler on the initial receiver means the failing value was reached
+    // by redirection, not read from the instruction's register or upvalue.
+    fn index_error_names_operand(
+        &self,
+        r: &Frame,
+        err: &str,
+        original: impl FnOnce() -> Result<Value>,
+    ) -> bool {
+        let type_error = err.starts_with(super::meta::INDEX_ERROR_PREFIX);
+        let redirected = type_error && {
+            let op = Instruction(r.function.proto.code[r.pc - 1]).opcode();
+            let event = match op {
+                Ok(Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield) => {
+                    "__newindex"
+                }
+                _ => "__index",
+            };
+            original().is_ok_and(|value| self.metamethod(&value, event).is_some())
+        };
+        name_index_operand(type_error, redirected)
+    }
+
     #[cold]
     pub(crate) fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+        if !self.index_error_names_operand(r, &err, || r.read(reg)) {
+            return self.instruction_error(r, err);
+        }
         let prefix = self.instruction_prefix(r);
         let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
         self.operand_error(prefix, err, label)
@@ -1160,6 +1187,9 @@ impl Lua {
 
     #[cold]
     pub(crate) fn upvalue_error(&mut self, r: &Frame, index: usize, err: String) -> String {
+        if !self.index_error_names_operand(r, &err, || self.upvalue(r, index)) {
+            return self.instruction_error(r, err);
+        }
         let prefix = self.instruction_prefix(r);
         let name = super::symbols::upvalue(&r.function.proto, index);
         self.operand_error(prefix, err, Some((name, "upvalue")))
@@ -1592,6 +1622,13 @@ impl Lua {
                     // through debug.setlocal, including across a suspension.
                     let start = Instruction(p.code[r.pc - 1]).a();
                     commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
+                    // The return hook reports these values, not the locals
+                    // published for the last close method.
+                    if self.debug_state.hook_enabled
+                        && let Some(locals) = self.debug_state.locals.last_mut()
+                    {
+                        locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                    }
                     return Ok(Step::End(ByteExit::Return(values)));
                 }
                 CloseAction::Continue => {}

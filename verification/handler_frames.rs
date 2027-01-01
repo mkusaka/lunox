@@ -489,6 +489,9 @@ verus! {
 
 // BEGIN failed_call_register_label
 // pub(crate) fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+//     if !self.index_error_names_operand(r, &err, || r.read(reg)) {
+//         return self.instruction_error(r, err);
+//     }
 //     let prefix = self.instruction_prefix(r);
 //     let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
 //     self.operand_error(prefix, err, label)
@@ -549,7 +552,6 @@ verus! {
 // {
 //     frame.inactive = self.enter_call_window(frame.owner);
 // }
-// stack.push(Activation::Lua(Box::new(frame)));
 // END heap_boundary_push_lua
 
 // BEGIN heap_boundary_step_lua
@@ -777,7 +779,6 @@ verus! {
 //     }
 // };
 // let (state, result) = publish(stack, outcome);
-// self.threads.states.insert(id, state);
 // END resume_state_publication
 
 // BEGIN thread_object_from_value
@@ -1085,10 +1086,6 @@ verus! {
 //         self.transfer_hook("call", &mut args)?;
 //     }
 //     let target = self.dofile_chunk(args)?;
-//     stack.push(Activation::Forward);
-//     action = ByteExit::TailCall(target, vec![]);
-//     continue;
-// }
 // END heap_hook_dofile_entry
 
 // BEGIN heap_hook_pairs_entry
@@ -1217,24 +1214,6 @@ verus! {
 // END heap_hook_lua_entry
 
 // BEGIN heap_hook_native_return
-// ReturnTo::Leave => {
-//     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
-//     {
-//         Some(Activation::Pairs(row)) => {
-//             if let Some(IteratorLookup { mark, prefix }) = row.2 {
-//                 let index = row.0.last().unwrap().1.borrow().clone();
-//                 let frame = self.debug_state.locals.last_mut().unwrap();
-//                 Rc::make_mut(&mut frame.bindings).truncate(prefix);
-//                 values = self.iterator_result(index, super::at(&values, 0));
-//                 self.roots.restore(mark);
-//             } else {
-//                 values.resize(4, Value::Nil);
-//             }
-//             Some(row)
-//         }
-//         Some(Activation::Protected(_, base)) => {
-//             self.debug_state.drop_guard();
-//             values.insert(0, Value::Bool(true));
 //             if base.is_some() {
 //                 action = ByteExit::Return(values);
 //                 continue;
@@ -1409,9 +1388,9 @@ verus! {
 //     self.sync_dispatches,
 //     &mut frame.native_dispatch,
 // ) {
-//     Follow::Park => return Ok(Stop::Yield(vec![])),
-//     Follow::Raise(error) => return Err(error),
-//     Follow::InvalidCharge => return Err("native charge already held".into()),
+// END heap_marker_named_step
+
+// BEGIN heap_overflow_diagnostic
 //     Follow::Overflow(error) => {
 //         if error != "C stack overflow" {
 //             return Err(error.into());
@@ -1429,15 +1408,7 @@ verus! {
 //         }
 //         return Err(self.operand_error(site, error.into(), None));
 //     }
-//     Follow::Enter(target, args, call_name) => {
-//         name = call_name;
-//         ByteExit::TailCall(target, args)
-//     }
-//     Follow::Leave(mut exit) => {
-//         let Some(Activation::Lua(frame)) = stack.pop() else {
-//             return Err("missing coroutine frame".into());
-//         };
-// END heap_marker_named_step
+// END heap_overflow_diagnostic
 
 // BEGIN heap_marker_repay_recovery
 // if coroutine_resume {
