@@ -336,6 +336,14 @@ spec fn consumed(r: Frame, count: usize) -> Frame {
 }
 // The register window is the only difference.
 spec fn framed(r0: Frame, r1: Frame) -> bool { r1 == Frame { regs: r1.regs, ..r0 } }
+spec fn closure_made(v: Lua, r0: Frame, r1: Frame, n: int, out: Result<()>) -> bool {
+    match v.made {
+        Err(e) => out == Err::<(), Error>(e) && r1 == r0,
+        Ok(child) => written(r0, r1, n, child, n < r0.regs.len())
+            && out == if n < r0.regs.len() { v.unit } else { Err::<(), Error>(raw()) },
+    }
+}
+
 spec fn written(r0: Frame, r1: Frame, n: int, v: Value, ok: bool) -> bool {
     &&& ok == (0 <= n < r0.regs.len())
     &&& framed(r0, r1)
@@ -967,9 +975,16 @@ impl Lua {
     fn new_table(&mut self, ins: Instruction, extra: usize) -> (out: Result<Value>)
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Table(ins, extra)),
     { self.record(Ghost(Ev::Table(ins, extra))); self.made }
-    fn new_closure(&mut self, r: &Frame, index: usize) -> (out: Result<Value>)
-        ensures out == old(self).made, logged(*old(self), *final(self), Ev::Closure(index)),
-    { self.record(Ghost(Ev::Closure(index))); self.made }
+    // The child is written before its captures can fail to allocate.
+    fn new_closure(&mut self, r: &mut Frame, destination: usize, index: usize) -> (out: Result<()>)
+        ensures logged(*old(self), *final(self), Ev::Closure(index)),
+            closure_made(*old(self), *old(r), *final(r), destination as int, out),
+    {
+        self.record(Ghost(Ev::Closure(index)));
+        let child = self.made?;
+        r.write(destination, child)?;
+        self.unit
+    }
     fn hidden_argument(&mut self, r: &Frame, c: usize) -> (out: Result<Value>)
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Hidden(c)),
     { self.record(Ghost(Ev::Hidden(c))); self.made }
@@ -2955,7 +2970,8 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             Ok(_) => (out is Ok) == target(r0, -(ins.ubx as int))
                 && r1 == if out is Ok { moved(r0, r0.pc - ins.ubx) } else { r0 },
         },
-        Opcode::Closure => logged(v0, v1, Ev::Closure(ins.ubx)) && load(v0.made),
+        Opcode::Closure => logged(v0, v1, Ev::Closure(ins.ubx)) && done
+            && closure_made(v0, r0, r1, a, match out { Ok(_) => Ok(()), Err(e) => Err(e) }),
         Opcode::Getvarg => logged(v0, v1, Ev::Hidden(ins.rc)) && load(v0.made),
         Opcode::Errnnil => done && r1 == r0 && silent && match got(r0.regs@, a) {
             Err(_) => out is Err,
