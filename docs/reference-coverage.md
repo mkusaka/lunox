@@ -105,6 +105,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lzio.c` | 28/35 → 28/35 | 12/16 → 12/16 | C-only fixed buffer cursor | None |
 | `lapi.c` | 575/628 → 588/628 | 280/384 → 319/384 | C API, allocation and entry invariants | Registry default fixed; memory-error and GC-step signals reported |
 | `lauxlib.c` | 465/541 → 475/541 | 189/241 → 205/241 | C API, allocation/stack limits and file/output policies | Tail marker fixed for flagged frames; file and stack errors reported |
+| `lstate.c` | 218/222 → 218/222 | 38/50 → 40/50 | Allocation failure and C callback/close API | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -417,6 +418,15 @@ The remaining auxiliary-library counters:
   buffer lengths with ordinary regular files and no injected stdio failure.
 - 1077–1083, 1209–1212: unprotected C API panic and incompatible linked
   C types or versions. Neither is an ordinary script entry.
+
+`lstate-coverage.lua` compares stderr warnings from finalizer errors
+with a non-string error, a long string and warnings disabled. Remaining:
+
+- 74–76, 178, 254, 262–263, 346, 387–389: allocator refusal and cleanup
+  of a partially initialized thread or state.
+- 332: only a C caller can pass null `from` to `lua_closethread`.
+- 405: `warn('@off')` changes the installed callback to one that
+  suppresses output, not to null; a null callback requires the C API.
 
 ## Full baseline
 
