@@ -1197,9 +1197,20 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   contracts for fetched words below. `helper_follow` and `concat_follow`
   are the corresponding deferred cases. Replacing a fault with a raw
   token, suppressing Raise, skipping the native charge, and delivering
-  on a non-enter action each fail Verus (241/1). Deciding and passing the
-  error to protected recovery are distinct: the bridge from `Raise(e)`
-  to recovery's error object and any replacement errors is still open.
+  on a non-enter action each fail Verus (241/1). The common failure
+  theorem `follow_step` in [transitions.rs](transitions.rs) consumes that
+  `Raise(e)`: `raise` and `unwind_above` use `catching_boundary`,
+  `recover_frames` and `leave_boundary` to give the innermost protection
+  the original payload and remove its upper frames on completed unwind.
+  Without protection the payload escapes unchanged. The failed coroutine
+  keeps its frames until reset, and a suspending closer postpones the
+  unwind; `failed-thread-frames.lua` and
+  `close_can_suspend_during_return_and_protected_error` exercise both.
+  Handler replacements are not asserted to equal the original payload
+  (`protected_calls_preserve_error_objects_and_multiple_results`).
+  Substituting the separately supplied overflow token for `e` breaks the
+  `follow_step` postcondition. This common proof applies to every raising
+  row; it does not decide which primitive or metamethod produced the error.
 - `close_call` describes Discard and the request for one selected
   closer; `return_post` covers preparation, not closer resolution and
   return/error delivery.
