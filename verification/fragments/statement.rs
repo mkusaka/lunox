@@ -3437,6 +3437,7 @@ proof fn chosen_first(bs: Seq<(Expr, Block)>, fallback: Block, g: Scope, x: Ctx,
         first_true(bs, g, x, s).is_some() ==> 0 <= first_true(bs, g, x, s).unwrap().0 <= bs.len(),
     decreases bs.len(),
 {
+    selected_branch(bs, fallback, g, x, s);
     if bs.len() > 0 {
         if let Some((v, t)) = meaning(bs[0].0, g)(x, s) {
             if !live(v) {
@@ -4195,6 +4196,7 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
 }
 
 // The first branch whose test is true runs, else the fallback.
+#[verifier::opaque]
 pub(crate) closed spec fn chosen(bs: Seq<(Expr, Block)>, fallback: Block, g: Scope, x: Ctx, s: Store) -> Run
     decreases bs.len(),
 {
@@ -4205,6 +4207,17 @@ pub(crate) closed spec fn chosen(bs: Seq<(Expr, Block)>, fallback: Block, g: Sco
                 else { chosen(bs.skip(1), fallback, g, x, out.1) },
         }
     }
+}
+
+proof fn selected_branch(bs: Seq<(Expr, Block)>, fallback: Block, g: Scope, x: Ctx, s: Store)
+    ensures chosen(bs, fallback, g, x, s) == if bs.len() == 0 { block_meaning(fallback, g)(x, s) }
+        else { match meaning(bs[0].0, g)(x, s) {
+            None => None,
+            Some((v, t)) => if live(v) { block_meaning(bs[0].1, g)(x, t) }
+                else { chosen(bs.skip(1), fallback, g, x, t) },
+        } },
+{
+    reveal_with_fuel(chosen, 1);
 }
 
 pub(crate) closed spec fn choice(bs: Seq<(Expr, Block)>, fallback: Block, g: Scope) -> Blocks {
@@ -4228,6 +4241,7 @@ pub(crate) closed spec fn branched(a: Gen, b: Gen, bs: Seq<(Expr, Block)>, fallb
 pub(crate) closed spec fn pending_ends(a: Gen, b: Gen, ends: Seq<usize>, x: Ctx, code: Seq<u32>, c: Snapshot,
                 to: int, bt: int) -> bool {
     &&& serves(x, b) && b.code.len() <= to < code.len()
+    &&& (x.l.hidden || b.scope.flags == 2 ==> tag(code[0]) == 83)
     &&& forall |i: int| a.code.len() <= i < b.code.len() && !opened(ends, i) && !stopped(a, b, i) ==>
         #[trigger] code[i] == b.code[i]
     &&& forall |j: int| 0 <= j < ends.len() ==> jumps_to(code, #[trigger] ends[j] as int, to)
@@ -4393,6 +4407,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
             assert(starts(g0.code.len() as int, open(g1), x, code, d));
             assert(jumps(g1, code));
             assert(store(g1, x, d) == prior);
+            selected_branch(bs.skip(i), fallback, g0.scope, x, prior);
             let out = meaning(bs[i].0, g0.scope)(x, prior).unwrap();
             let e = choose |e: Snapshot| #[trigger] forked(g1, x, code, d, out.0, e, g0.top)
                 && reflects(g1, x, d, e, out.1);
@@ -4503,6 +4518,7 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
         } else if d.3 == g.code.len()
             && chosen(bs, fallback, a.scope, x, s)
                 == chosen(bs.skip(bs.len() as int), fallback, a.scope, x, store(a, x, d)) {
+            selected_branch(bs.skip(bs.len() as int), fallback, a.scope, x, store(a, x, d));
             let rest = aim(g, h, code);
             assert forall |k: int| g.code.len() <= k < rest.code.len() implies #[trigger] code[k] == rest.code[k] by {
                 stopped_split(a, g, h, k);
@@ -4996,6 +5012,7 @@ pub(crate) closed spec fn passed_on(u: Store, base: int, n: u64, step: i64) -> S
         .update(base + 2, Value::Int(u.locals[base + 2]->Int_0.wrapping_add(step))), ..u }
 }
 
+#[verifier::opaque]
 pub(crate) closed spec fn iterate(body: Block, h: Scope, x: Ctx, base: int, n: u64, step: i64, t: Store) -> Run
     decreases body, 1int, n,
 {
@@ -5009,6 +5026,7 @@ pub(crate) closed spec fn iterate(body: Block, h: Scope, x: Ctx, base: int, n: u
     }
 }
 
+#[verifier::opaque]
 pub(crate) closed spec fn bounds(first: Expr, last: Expr, step: Expr, g: Scope, x: Ctx, s: Store)
     -> Option<(Value, Value, Value, Store)> {
     match eval(first, g, x, s) {
@@ -5022,9 +5040,17 @@ pub(crate) closed spec fn bounds(first: Expr, last: Expr, step: Expr, g: Scope, 
     }
 }
 
-pub(crate) closed spec fn counted_run(name: String, first: Expr, last: Expr, step: Expr, body: Block, g: Scope,
-                                      x: Ctx, s: Store) -> Run
+type CountedBody = spec_fn(Scope, Ctx, int, u64, i64, Store) -> Run;
+
+closed spec fn counted_body(body: Block) -> CountedBody
     decreases body, 2int, 0nat,
+{
+    |g: Scope, x: Ctx, base: int, n: u64, step: i64, s: Store| iterate(body, g, x, base, n, step, s)
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn counted_run(name: String, first: Expr, last: Expr, step: Expr, round: CountedBody, g: Scope,
+                                      x: Ctx, s: Store) -> Run
 {
     let base = s.locals.len() as int;
     match bounds(first, last, step, g, x, s) {
@@ -5034,7 +5060,7 @@ pub(crate) closed spec fn counted_run(name: String, first: Expr, last: Expr, ste
                     None => Some((Outcome::Normal, v)),
                     Some(n) => {
                         let t = Store { locals: v.locals.push(Value::Int(n as i64)).push(k).push(i), ..v };
-                        match iterate(body, counting(g, name, base), x, base, n, k->Int_0, t) {
+                        match round(counting(g, name, base), x, base, n, k->Int_0, t) {
                             Some((o, u)) => Some((o, clip(u, base))),
                             None => None,
                         }
@@ -5045,6 +5071,28 @@ pub(crate) closed spec fn counted_run(name: String, first: Expr, last: Expr, ste
     }
 }
 
+proof fn counted_inputs(name: String, first: Expr, last: Expr, step: Expr, round: CountedBody, g: Scope, x: Ctx, s: Store)
+    -> (input: (Value, Value, Value, Store))
+    requires counted_run(name, first, last, step, round, g, x, s).is_some(),
+    ensures bounds(first, last, step, g, x, s) == Some(input), ({
+        let (i, l, k, v) = input;
+        let base = s.locals.len() as int;
+        let result = counted_run(name, first, last, step, round, g, x, s);
+        &&& i is Int && l is Int && k is Int && k->Int_0 != 0
+        &&& match countdown(i->Int_0, l->Int_0, k->Int_0) {
+            None => result == Some((Outcome::Normal, v)),
+            Some(n) => {
+                let t = Store { locals: v.locals.push(Value::Int(n as i64)).push(k).push(i), ..v };
+                let run = round(counting(g, name, base), x, base, n, k->Int_0, t);
+                run.is_some() && result == Some((run.unwrap().0, clip(run.unwrap().1, base)))
+            },
+        }
+    }),
+{
+    reveal(counted_run);
+    bounds(first, last, step, g, x, s).unwrap()
+}
+
 // The scope of the body: the variable is the third register.
 pub(crate) closed spec fn counting(g: Scope, name: String, base: int) -> Scope {
     Scope { locals: g.locals.push((name, (base + 2) as usize)), ..g }
@@ -5053,7 +5101,13 @@ pub(crate) closed spec fn counting(g: Scope, name: String, base: int) -> Scope {
 pub(crate) closed spec fn counted(name: String, first: Expr, last: Expr, step: Expr, body: Block, g: Scope) -> Blocks
     decreases body, 3int, 0nat,
 {
-    |x: Ctx, s: Store| counted_run(name, first, last, step, body, g, x, s)
+    |x: Ctx, s: Store| counted_run(name, first, last, step, counted_body(body), g, x, s)
+}
+
+proof fn counted_meaning(name: String, first: Expr, last: Expr, step: Expr, body: Block, g: Scope, x: Ctx, s: Store)
+    ensures counted(name, first, last, step, body, g)(x, s) == counted_run(name, first, last, step, counted_body(body), g, x, s),
+{
+    reveal_with_fuel(counted, 2);
 }
 
 // The parts of the finished loop: three values, FORPREP, the body, the
@@ -5097,6 +5151,7 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to),
     decreases n,
 {
+    reveal_with_fuel(iterate, 1);
     let v = outside(a, w);
     let pc = v3.code.len() as int;
     let back = w.code.len() - 1;
@@ -5218,6 +5273,7 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
             == Some((d.0[a.top], d.0[a.top + 1], d.0[a.top + 2], store(a, x, d))),
         d.0.take(a.top) == c.0.take(a.top),
 {
+    reveal(bounds);
     let v = outside(a, w);
     let av = aim(a, v, code);
     served(x, av, av);
@@ -5263,8 +5319,109 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     d3
 }
 
+proof fn counted_prep(l: Layout, code: Seq<u32>, d: Snapshot, base: int, back: int) -> (e: Snapshot)
+    requires 0 <= d.3 < code.len(), 0 <= base && base + 3 <= l.regs.len() <= d.0.len(),
+        tag(code[d.3]) == 74, a_of(code[d.3]) == base, d.3 + 1 + bx_of(code[d.3]) == back,
+        back + 1 < code.len(), d.0[base] is Int && d.0[base+1] is Int && d.0[base+2] is Int,
+        d.0[base+2]->Int_0 != 0,
+    ensures reaches(l, code, d, e), ({
+        let size = l.regs.len() as int;
+        let got = countdown(d.0[base]->Int_0, d.0[base+1]->Int_0, d.0[base+2]->Int_0);
+        &&& e.3 == if got is None { back + 1 } else { d.3 + 1 }
+        &&& e.0.len() == d.0.len() && e.1 == d.1 && e.2 == d.2
+        &&& e.0.skip(size) == d.0.skip(size)
+        &&& e.0.take(base) == d.0.take(base)
+        &&& got is Some ==> e.0.take(base + 3) == d.0.take(base)
+            .push(Value::Int(got.unwrap() as i64)).push(d.0[base+2]).push(d.0[base])
+    }),
+{
+    let n = l.regs.len() as int;
+    let regs = d.0.take(n);
+    let got = countdown(d.0[base]->Int_0, d.0[base+1]->Int_0, d.0[base+2]->Int_0);
+    assert(prepared(regs, base) == got);
+    let ready = prepare_regs(regs, base);
+    let at = if got is None { back + 1 } else { d.3 + 1 };
+    scalar_step(l, code, d, ready, at);
+    let e = (ready + d.0.skip(n), d.1, d.2, at);
+    assert(e.0.skip(n) =~= d.0.skip(n));
+    assert(e.0.take(base) =~= d.0.take(base));
+    if let Some(count) = got {
+        assert(e.0.take(base + 3) =~= d.0.take(base).push(Value::Int(count as i64)).push(d.0[base+2]).push(d.0[base]));
+    }
+    e
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
+proof fn counted_entry(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
+                      first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>, c: Snapshot, to: int)
+    requires
+        sane(a), counted_parts(a, v1, v2, v3, p, q, w, first, last, step, body),
+        p.scope == counting(a.scope, name, a.top), sane(w), widened(a, outside(a, w)),
+        forall |j: int| a.exits.len() <= j < w.exits.len() ==> v3.code.len() <= #[trigger] w.exits[j],
+        halts(a, outside(a, w), x, code, c, to), super::super::capture::detached(&x.l, a.top),
+        counted_run(name, first, last, step, counted_body(body), a.scope, x, store(a, x, c)).is_some(),
+    ensures ({
+        let (o, t) = counted_run(name, first, last, step, counted_body(body), a.scope, x, store(a, x, c)).unwrap();
+        ran(a, outside(a, w), x, code, c, to, o, t)
+    }),
+{
+    let v = outside(a, w);
+    let act = counted(name, first, last, step, body, a.scope);
+    let s = store(a, x, c);
+    counted_meaning(name, first, last, step, body, a.scope, x, s);
+    let input = counted_inputs(name, first, last, step, counted_body(body), a.scope, x, s);
+    let (o, out) = act(x, s).unwrap();
+    let av = aim(a, v, code);
+    served(x, av, av);
+    assert(serves(x, av));
+    let d = counted_values(a, v1, v2, v3, w, first, last, step, x, code, c, to);
+    let i = d.0[a.top];
+    let l = d.0[a.top + 1];
+    let k = d.0[a.top + 2];
+    let bounds_store = store(a, x, d);
+    assert(input == (i, l, k, bounds_store));
+    assert(s.locals.len() == a.top);
+    let pc = v3.code.len() as int;
+    let back = w.code.len() - 1;
+    assert(!stopped(a, v, pc)) by {
+        assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != pc by {
+            assert(q.exits[j] == v.exits[j]);
+            assert(p.code.len() <= q.exits[j]);
+        }
+    }
+    assert(code[pc] == av.code[pc]);
+    assert(p.top <= x.l.regs.len());
+    let got = countdown(i->Int_0, l->Int_0, k->Int_0);
+    let e = counted_prep(x.l, code, d, a.top, back);
+    join(x.l, code, c, d, e);
+    match got {
+        None => {
+            assert(o is Normal && out == bounds_store);
+            assert(store(v, x, e) == bounds_store);
+            assert(arrived(a, v, x, code, c, e, o, out, to));
+        },
+        Some(n) => {
+            let t = Store { locals: bounds_store.locals.push(Value::Int(n as i64)).push(k).push(i), ..bounds_store };
+            assert(store(p, x, e).locals =~= t.locals);
+            assert(store(p, x, e) == t);
+            assert(e.0[a.top] == t.locals[a.top] && t.locals[a.top] == Value::Int(n as i64));
+            assert(e.0[a.top+1] == t.locals[a.top+1] && t.locals[a.top+1] == k);
+            assert(e.0[a.top+2] == t.locals[a.top+2] && t.locals[a.top+2] == i);
+            assert(counted_body(body)(p.scope, x, a.top, n, k->Int_0, t)
+                == iterate(body, p.scope, x, a.top, n, k->Int_0, t)) by { reveal_with_fuel(counted_body, 2); }
+            let (ol, u) = iterate(body, p.scope, x, a.top, n, k->Int_0, t).unwrap();
+            assert(o == ol && out == clip(u, a.top));
+            assert(halts(a, v, x, code, (e.0, e.1, e.2, a.code.len() as int), to));
+            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, e, n, k->Int_0,
+                ol, u, to);
+            let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, ol, clip(u, a.top), to);
+            prepend_arrival(a, v, x, code, c, e, z, o, out, to);
+            assert(arrived(a, v, x, code, c, z, o, out, to));
+        },
+    }
+}
+
 proof fn counted_runs(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
                       first: Expr, last: Expr, step: Expr, body: Block)
     requires
@@ -5279,60 +5436,8 @@ proof fn counted_runs(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen,
         #[trigger] halts(a, v, x, code, c, to) && super::super::capture::detached(&x.l, a.top)
             && act(x, store(a, x, c)).is_some() implies
         ran(a, v, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
-        let s = store(a, x, c);
-        assert(act(x, s) == counted_run(name, first, last, step, body, a.scope, x, s));
-        let (o, out) = act(x, s).unwrap();
-        let av = aim(a, v, code);
-        served(x, av, av);
-        assert(serves(x, av));
-        let d = counted_values(a, v1, v2, v3, w, first, last, step, x, code, c, to);
-        let i = d.0[a.top];
-        let l = d.0[a.top + 1];
-        let k = d.0[a.top + 2];
-        let bounds_store = store(a, x, d);
-        assert(s.locals.len() == a.top);
-        let pc = v3.code.len() as int;
-        let back = w.code.len() - 1;
-        assert(!stopped(a, v, pc)) by {
-            assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != pc by {
-                assert(q.exits[j] == v.exits[j]);
-                assert(p.code.len() <= q.exits[j]);
-            }
-        }
-        assert(code[pc] == av.code[pc]);
-        let size = x.l.regs.len() as int;
-        assert(p.top <= size);
-        let regs = d.0.take(size);
-        assert(regs[a.top] == i && regs[a.top + 1] == l && regs[a.top + 2] == k);
-        let got = countdown(i->Int_0, l->Int_0, k->Int_0);
-        assert(prepared(regs, a.top) == got);
-        let ready = prepare_regs(regs, a.top);
-        let target: int = if got is None { back + 1 } else { pc + 1 };
-        scalar_step(x.l, code, d, ready, target);
-        let e: Snapshot = (ready + d.0.skip(size), d.1, d.2, target);
-        join(x.l, code, c, d, e);
-        assert(e.0.skip(size) =~= d.0.skip(size));
-        match got {
-            None => {
-                assert(ready + d.0.skip(size) =~= d.0);
-                assert(o is Normal && out == bounds_store);
-                assert(store(v, x, e) == bounds_store);
-                assert(arrived(a, v, x, code, c, e, o, out, to));
-            },
-            Some(n) => {
-                let t = Store { locals: bounds_store.locals.push(Value::Int(n as i64)).push(k).push(i), ..bounds_store };
-                assert(store(p, x, e).locals =~= t.locals);
-                assert(store(p, x, e) == t);
-                let (ol, u) = iterate(body, p.scope, x, a.top, n, k->Int_0, t).unwrap();
-                assert(o == ol && out == clip(u, a.top));
-                assert(halts(a, v, x, code, (e.0, e.1, e.2, a.code.len() as int), to));
-                counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, e, n, k->Int_0,
-                    ol, u, to);
-                let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, ol, clip(u, a.top), to);
-                prepend_arrival(a, v, x, code, c, e, z, o, out, to);
-                assert(arrived(a, v, x, code, c, z, o, out, to));
-            },
-        }
+        counted_meaning(name, first, last, step, body, a.scope, x, store(a, x, c));
+        counted_entry(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, c, to);
     }
 }
 
@@ -5350,7 +5455,9 @@ proof fn counted_left(a: Gen, w: Gen, f: Gen, b: Gen, name: String, first: Expr,
     let act = counted(name, first, last, step, body, a.scope);
     assert forall |x: Ctx, s: Store| (#[trigger] act(x, s)).is_some() implies
         act(x, s).unwrap().1.locals.len() <= s.locals.len() by {
-        assert(act(x, s) == counted_run(name, first, last, step, body, a.scope, x, s));
+        counted_meaning(name, first, last, step, body, a.scope, x, s);
+        counted_inputs(name, first, last, step, counted_body(body), a.scope, x, s);
+        reveal(bounds);
         let t = eval(first, a.scope, x, s).unwrap().1;
         let u = eval(last, a.scope, x, t).unwrap().1;
         eval_locals(first, a.scope, x, s);
