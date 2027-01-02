@@ -2970,6 +2970,13 @@ pub(super) proof fn walk_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:
     reveal(label_walk);
 }
 
+proof fn goto_step(st:Stmt,g:Scope,x:Ctx,s:Store)
+    requires st is Goto,
+    ensures step_in(st,g,x,s,true)==Some((g,Outcome::Goto(st->Goto_0@,s),s)),
+{
+    reveal_with_fuel(step_in,2);
+}
+
 pub(super) proof fn source_goto(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,name:Seq<char>,i:int)
     requires 0<=pc<b.len(), fuel>0, b@[pc] is Goto, b@[pc]->Goto_0@==name, label_index(b@,name)==Some(i),
     ensures ({
@@ -2982,7 +2989,7 @@ pub(super) proof fn source_goto(b:Block,entry:Scope,base:int,repeat:bool,pc:int,
         }
     }),
 {
-    assert(step_in(b@[pc],g,x,s,true)==Some((g,Outcome::Goto(name,s),s)));
+    goto_step(b@[pc],g,x,s);
     walk_jump(b,entry,base,repeat,pc,g,x,s,fuel,g,name,s,s,i);
 }
 
@@ -3237,13 +3244,22 @@ proof fn walk_next(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx
     reveal(label_walk);
 }
 
+proof fn walk_outer_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,
+    h:Scope,name:Seq<char>,live:Store,t:Store)
+    requires 0<=pc<b.len(), fuel>0, step_in(b@[pc],g,x,s,true)==Some((h,Outcome::Goto(name,live),t)),
+        label_index(b@,name).is_none(),
+    ensures label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==Some((h,Outcome::Goto(name,live),t)),
+{
+    reveal(label_walk);
+}
+
 proof fn walk_outer_goto(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,name:Seq<char>)
     requires 0<=pc<b.len(), fuel>0, b@[pc] is Goto, b@[pc]->Goto_0@==name,
         label_index(b@,name).is_none(),
     ensures label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==Some((g,Outcome::Goto(name,s),s)),
 {
-    assert(step_in(b@[pc],g,x,s,true)==Some((g,Outcome::Goto(name,s),s)));
-    reveal(label_walk);
+    goto_step(b@[pc],g,x,s);
+    walk_outer_jump(b,entry,base,repeat,pc,g,x,s,fuel,g,name,s,s);
 }
 
 proof fn singleton_run(st:Stmt,g:Scope,x:Ctx,s:Store)
