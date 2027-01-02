@@ -2,7 +2,7 @@
 // Verus reads kernels as edition 2021, which has no let chains.
 #![allow(clippy::collapsible_if)]
 #[cfg(verus_keep_ghost)]
-use super::statement::{call, called_value, concat, concat_expression};
+use super::statement::{call, called_value, concat, concat_expression, raised};
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
@@ -261,7 +261,8 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
             && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int))
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,*old(next) as int))
         && (*expr is Index || *expr is Vararg ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
-            && tail_reached(old(g)@,final(g)@,*expr,*old(next) as int,final(g)@.code.len()-1)),
+            && tail_reached(old(g)@,final(g)@,*expr,*old(next) as int,final(g)@.code.len()-1))
+        && raised::faults(old(g)@,final(g)@,*expr,out.unwrap() as int,*old(next) as int,false),
     decreases expr, 4int,
 ))]
 pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {
@@ -278,12 +279,16 @@ pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> R
                 slot_below(g@,name@);
                 assert(operand_slot(*expr,g@.scope)==Some(reg));
                 bare_local(g@, *expr, name@, reg as int, *next as int);
+                raised::no_retained_fault(g@,g@,*expr,reg as int,*next as int);
             }
             return Ok(reg);
         }
     }
     #[cfg(verus_keep_ghost)]
-    proof! { assert(operand_slot(*expr,g@.scope).is_none()); }
+    proof! {
+        assert(operand_slot(*expr,g@.scope).is_none());
+        if reads_local(*expr,g@.scope) { super::local_operand(*expr,g@.scope); }
+    }
     let reg = *next;
     expression(g, expr, reg)?;
     *next += 1;
@@ -1527,7 +1532,8 @@ pub(crate) fn global(
         && located_pool_key(final(g)@,*expr,out.unwrap())
         && locates(old(g)@.code.len() as int, final(g)@, target(*expr, old(g)@.scope), out.unwrap(),
             *old(next) as int)
-        && statement::assignment_places::target_locates(old(g)@,final(g)@,*expr,out.unwrap(),*old(next) as int),
+        && statement::assignment_places::target_locates(old(g)@,final(g)@,*expr,out.unwrap(),*old(next) as int)
+        && raised::target_faults(old(g)@,final(g)@,*expr,*old(next) as int),
     decreases expr, 0int,
 ))]
 pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<Place> {
@@ -1539,12 +1545,12 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
         Expr::Var(name) => {
             if let Some(reg) = g.local(name) {
                 #[cfg(verus_keep_ghost)]
-                proof! { local_place(start, *expr, reg as int, lo); slot_below(start, name@); }
+                proof! { local_place(start, *expr, reg as int, lo); slot_below(start, name@); raised::no_target_fault(start,g@,*expr,lo); }
                 return Ok(Place::Local(reg));
             }
             if let Some(id) = g.upvalue(name) {
                 #[cfg(verus_keep_ghost)]
-                proof! { upvalue_place(start, g@, *expr, id as int, lo); }
+                proof! { upvalue_place(start, g@, *expr, id as int, lo); raised::no_target_fault(start,g@,*expr,lo); }
                 return Ok(Place::Upvalue(id));
             }
             #[cfg(verus_keep_ghost)]
@@ -1555,6 +1561,7 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                 reveal(located_pool_key); reveal(global_place_layout); reveal(selected_field);
                 assert(pool_consumers::place_key(place).is_some() ==> pool_consumers::place_key(place)==Some(_key as int));
                 global_place(start, free, g@, *expr, place, _key, lo, *next as int);
+                raised::no_target_fault(start,g@,*expr,lo);
             }
             Ok(place)
         }
@@ -1582,14 +1589,21 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                 proof! {
                     reveal(selected_field);
                     assert(pool_consumers::place_key(place).is_some() ==> pool_consumers::place_key(place)==Some(k as int));
-                    string_place(start, begin, read, pool, g@, *expr, *key, from, k as int, place, lo, low);
+                    string_place(start,begin,read,pool,g@,*expr,*key,from,k as int,place,lo,low);
+                    grown(read,pool,g@);
+                    raised::constant_target_fault(start,begin,read,g@,*expr,*key,match from {TableSource::Register(r)=>r as int,_=>0},
+                        lo,match captured {Some(i)=>Some(i as int),None=>None});
                 }
                 return Ok(place);
             }
             if let Some(index) = immediate_key(key) {
                 let reg = operand(g, table, next)?;
                 #[cfg(verus_keep_ghost)]
-                proof! { integer_place(start, begin, g@, *expr, *key, reg as int, index as int, lo, *next as int); }
+                proof! {
+                    integer_place(start, begin, g@, *expr, *key, reg as int, index as int, lo, *next as int);
+                    same(g@);
+                    raised::constant_target_fault(start,begin,g@,g@,*expr,*key,reg as int,lo,None);
+                }
                 return Ok(Place::Integer(reg, index as usize));
             }
             let Some(id) = captured else {
@@ -1600,6 +1614,8 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     index_place(start, begin, read, g@, *expr, *key, reg as int, k as int, lo, low, *next as int);
+                    raised::equivalent_fault(read,g@,*key,**source,k as int,low);
+                    raised::paired_target_fault(start,begin,read,g@,*expr,reg as int,k as int,lo,low);
                 }
                 return Ok(Place::Index(reg, k));
             };
@@ -1627,6 +1643,8 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                     proof! {
                         captured_last(start, framed, read, read, g@, *expr, *key, id as int, reg as int, k as int, lo,
                             lo + 1, *next as int);
+                        raised::equivalent_fault(framed,read,*key,**source,k as int,lo+1);
+                        raised::captured_target_fault(start,framed,read,g@,*expr,id as int,k as int,lo,lo+1);
                     }
                     return Ok(Place::Index(reg, k));
                 }
@@ -1635,7 +1653,12 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                 proof_decl! { let ghost read = g@; }
                 let k = operand(g, key, next)?;
                 #[cfg(verus_keep_ghost)]
-                proof! { captured_first(start, framed, read, g@, *expr, *key, id as int, k as int, lo, *next as int); }
+                proof! {
+                    captured_first(start, framed, read, g@, *expr, *key, id as int, k as int, lo, *next as int);
+                    grown(framed,read,g@);
+                    captures_later(framed,g@,(**table)->Var_0@,id as int);
+                    raised::captured_pure_target(start,g@,*expr,id as int,lo);
+                }
                 return Ok(Place::Index(reg, k));
             }
             let from = g.position();
@@ -1675,6 +1698,13 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                     retarget::reaches_selected(begin,read,ready,edited,*key,first as int,second as int,
                         relocation_pc(*key,read.code.len() as int));
                     relocated_place(start,begin,read,ready,edited,g@,*expr,*key,id as int,lo);
+                    raised::equivalent_fault(begin,read,*key,**source,lo,lo);
+                    raised::retarget_fault(begin,read,ready,edited,g@,raised::fault_meaning(**source,begin.scope,2),lo,lo+1,
+                        relocation_pc(*key,read.code.len() as int));
+                    moved_result(begin,ready,edited,lo,lo+1);
+                    grown(begin,edited,g@);
+                    same(g@);
+                    raised::captured_target_fault(start,begin,g@,g@,*expr,id as int,lo,lo,lo);
                 }
                 return Ok(Place::Index(first, second));
             }
@@ -1683,6 +1713,9 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
             proof! {
                 captured_last(start, begin, read, ready, g@, *expr, *key, id as int, second as int, value as int, lo, lo,
                     low);
+                grown(read,ready,g@);
+                raised::equivalent_fault(begin,read,*key,**source,value as int,lo);
+                raised::captured_target_fault(start,begin,read,g@,*expr,id as int,value as int,lo,lo);
             }
             Ok(Place::Index(second, value))
         }
@@ -1706,6 +1739,7 @@ pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
 // call result instead occupies its register before GETUPVAL.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures *expr is Var ==> out, out && !(*expr is Var) ==> pure_key(*expr),
+        out ==> !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index),
 ))]
 fn deferred_key(expr: &Expr) -> bool {
     match expr {
@@ -1804,7 +1838,8 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
         old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
-        && (pool_consumers::literal_syntax(*expr) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,*expr)),
+        && (pool_consumers::literal_syntax(*expr) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,*expr))
+        && raised::faults(old(g)@,final(g)@,*expr,dest as int,if dest<old(g)@.top {255} else {dest as int},dest<old(g)@.top),
     decreases expr, 3int, 1int,
 ))]
 pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -1818,7 +1853,8 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
         && (pool_consumers::literal_syntax(*expr) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,*expr))
         && (!fold && relocation_shape(*expr) ==>
-            tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int))),
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int)))
+        && raised::faults(old(g)@,final(g)@,*expr,dest as int,if dest<old(g)@.top {255} else {dest as int},dest<old(g)@.top),
     decreases expr, 3int, 0int,
 ))]
 fn expression_with_folding(
@@ -1841,6 +1877,7 @@ fn expression_with_folding(
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
+                raised::no_folded_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
                 if start.top<=dest && (*expr matches Expr::Binary(_,_,_,Some(_))) {
                     binary_span_erasure(start,g@,*expr,dest as int);
                 }
@@ -1857,7 +1894,10 @@ fn expression_with_folding(
             };
             g.emit(op, dest, 0, 0)?;
             #[cfg(verus_keep_ghost)]
-            proof! { simple_load(start, begin, g@, *expr, dest as int); }
+            proof! {
+                simple_load(start, begin, g@, *expr, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
+            }
             Ok(())
         }
         Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => {
@@ -1874,13 +1914,17 @@ fn expression_with_folding(
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
             }
             Ok(())
         }
         Expr::Vararg => {
             g.varargs(dest, 2)?;
             #[cfg(verus_keep_ghost)]
-            proof! { fixed_arg(start, begin, g@, dest as int); }
+            proof! {
+                fixed_arg(start, begin, g@, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
+            }
             Ok(())
         }
         Expr::Paren(inner) => {
@@ -1889,6 +1933,7 @@ fn expression_with_folding(
             proof! {
                 parenthesized(start, begin, g@, *expr, dest as int);
                 table_lowering::parenthesized_table(start,begin,g@,*expr,dest as int);
+                raised::paren_fault(start,begin,g@,*expr,dest as int);
             }
             Ok(())
         }
@@ -1899,6 +1944,7 @@ fn expression_with_folding(
                 grown(start,begin,g@);
                 table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
                 table_lowering::table_expression_at(start, begin, g@, *expr, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
             }
             Ok(())
         }
@@ -1912,6 +1958,8 @@ fn expression_with_folding(
                 grown(start, begin, read);
                 assert(emits(start, read, **key, dest as int, dest as int, false));
                 hidden_lookup(start, read, g@, *expr, **table, **key, dest as int);
+                raised::rebase_fault(start,begin,read,raised::fault_meaning(**key,begin.scope,2),dest as int,dest as int,false);
+                raised::hidden_index_fault(start,read,g@,*expr,dest as int);
             }
             Ok(())
         }
@@ -1928,6 +1976,7 @@ fn expression_with_folding(
                     certify_read_key(located,g@,*expr,from);
                 }
                 loaded_place(start, begin, located, g@, *expr, from, dest as int);
+                raised::index_read_fault(start,begin,located,g@,*expr,from,dest as int);
             }
             Ok(())
         }
@@ -1937,6 +1986,7 @@ fn expression_with_folding(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     not_operand(start, begin, g@, *expr, dest as int);
+                    raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
                     assert(relocation_shape(*expr) ==> tail_reached(start,g@,*expr,dest as int,g@.code.len()-1));
                 }
                 return Ok(());
@@ -1958,7 +2008,10 @@ fn expression_with_folding(
             proof_decl! { let ghost first = g@; }
             g.emit(op, dest, source, 0)?;
             #[cfg(verus_keep_ghost)]
-            proof! { unary_operand(start, begin, first, g@, *expr, source as int, dest as int, next as int); }
+            proof! {
+                unary_operand(start, begin, first, g@, *expr, source as int, dest as int, next as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
+            }
             Ok(())
         }
         Expr::Chain(..) => {
@@ -1967,6 +2020,7 @@ fn expression_with_folding(
             proof! {
                 grown(start, begin, g@);
                 if chain_math(*expr) { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
             }
             Ok(())
         }
@@ -1976,6 +2030,7 @@ fn expression_with_folding(
             proof! {
                 grown(start, begin, g@);
                 if event(expr->Binary_0@).is_some() { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
                 if *expr matches Expr::Binary(_,_,_,Some(_)) { binary_span_erasure(start,g@,*expr,dest as int); }
             }
             Ok(())
@@ -1992,10 +2047,13 @@ fn expression_with_folding(
             proof! {
                 if expr is Call || expr is Method {
                     called_value(start, begin, g@, *expr, dest as int);
+                    raised::rebase_fault(start,begin,g@,raised::fault_meaning(*expr,begin.scope,2),dest as int,dest as int,false);
                 } else if expr is Concat {
                     concat_expression(start, begin, g@, *expr, dest as int);
+                    raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
                 } else {
                     closure_expression(start, begin, g@, *expr, dest as int);
+                    raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
                 }
             }
             Ok(())

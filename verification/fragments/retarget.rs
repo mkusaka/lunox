@@ -261,6 +261,15 @@ pub(crate) closed spec fn replied_prefix_to(l:Layout,code:Seq<u32>,s:Snapshot,at
     else { replied_prefix_to(l,code,world_step(l,s,code),at,(n-1) as nat) }
 }
 
+#[verifier::spinoff_prover]
+proof fn probe_stays(l:Layout,s:Snapshot,probe:Seq<u32>)
+    requires 0<=s.3<probe.len(), l.regs.len()<=s.0.len(), probe[s.3]==sentinel(), world_enabled(l,s,probe),
+    ensures world_step(l,s,probe)==s,
+{
+    assert(tag(sentinel())==56 && delta(sentinel()) == -1) by(bit_vector);
+    assert(s.0.take(l.regs.len() as int)+s.0.skip(l.regs.len() as int) =~= s.0);
+}
+
 proof fn beyond_probe(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat)
     requires at<s.3, world_trace(l,s,tail_probe(code,at),n).is_some(),
     ensures world_trace(l,s,tail_probe(code,at),n)==Some(s),
@@ -269,10 +278,7 @@ proof fn beyond_probe(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat)
     if n>0 {
         let probe=tail_probe(code,at);
         super::super::world_threading::trace_entry_size(l,probe,s,n);
-        assert(probe[s.3]==sentinel());
-        assert(tag(sentinel())==56 && delta(sentinel()) == -1) by(bit_vector);
-        assert(s.0.take(l.regs.len() as int)+s.0.skip(l.regs.len() as int) =~= s.0);
-        assert(world_step(l,s,probe)==s);
+        probe_stays(l,s,probe);
         beyond_probe(l,code,s,at,(n-1) as nat);
     }
 }
@@ -289,6 +295,94 @@ proof fn result_advances(l:Layout,s:Snapshot,code:Seq<u32>)
     reveal(indexed_answer);
     reveal(vm::transition);
     reveal(crate::next_pc);
+}
+
+// The raising word may be the edited result word; its prefix never executes it.
+pub(in crate::bindings::interleave::expression) proof fn probe_fault_trace(l:Layout,original:Seq<u32>,code:Seq<u32>,s:Snapshot,d:Snapshot,at:int,cut:int,n:nat)
+    requires same_except(original,code,at), at<=cut<code.len(),
+        cut!=at ==> cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]),
+        d.3<=at, world_trace(l,s,tail_probe(original,cut),n)==Some(d),
+    ensures world_trace(l,s,code,n)==Some(d),
+    decreases n,
+{
+    if n>0 {
+        let probe=tail_probe(original,cut);
+        super::super::world_threading::trace_entry_size(l,probe,s,n);
+        let next=world_step(l,s,probe);
+        if s.3>cut {
+            beyond_probe(l,original,s,cut,n);
+            assert(false);
+        } else if s.3==at {
+            result_advances(l,s,probe);
+            assert(next.3>cut);
+            beyond_probe(l,original,next,cut,(n-1) as nat);
+            assert(false);
+        } else if s.3>at {
+            assert(fallback_word(probe[s.3]));
+            assert(!world_enabled(l,s,probe)) by { reveal(world_enabled); reveal(vm::valid); }
+        } else {
+            probe_agrees(l,original,s,at,cut);
+            replied_preceding_step(original,code,at,l,s);
+            probe_fault_trace(l,original,code,next,d,at,cut,(n-1) as nat);
+        }
+    }
+}
+
+pub(in crate::bindings::interleave::expression) proof fn probe_fault_open(l:Layout,original:Seq<u32>,code:Seq<u32>,s:Snapshot,d:Snapshot,
+        hi:Option<OpenTop>,top:Option<OpenTop>,at:int,cut:int,n:nat)
+    requires same_except(original,code,at), at<=cut<code.len(), d.3<=at,
+        open_run(l,s,tail_probe(original,cut),hi,n)==Some((d,top)),
+    ensures s.3<=d.3, open_run(l,s,code,hi,n)==Some((d,top)),
+    decreases n,
+{
+    if n>0 {
+        let probe=tail_probe(original,cut);
+        let (next,nt)=open_step(l,s,probe,hi).unwrap();
+        assert(next.3==s.3+1);
+        probe_fault_open(l,original,code,next,d,Some(nt),top,at,cut,(n-1) as nat);
+        assert(0<=s.3<at);
+        assert(tag(code[0])==tag(probe[0]) && code[s.3]==probe[s.3]);
+        assert(open_step(l,s,code,hi)==Some((next,nt)));
+    }
+}
+
+pub(in crate::bindings::interleave::expression) proof fn fault_probe_entry(a:Gen,read:Gen,ready:Gen,edit:Gen,end:Gen,from:int,to:int,at:int,
+        x:Ctx,code:Seq<u32>,c:Snapshot) -> (original:Seq<u32>)
+    requires grows(a,read), grows(read,ready), read.code==ready.code, grows(edit,end),
+        a.code.len()<=at, result_suffix(read,from,at), retargeted(ready,edit,a.code.len() as int,from,to),
+        starts(a.code.len() as int,end,x,code,c),
+    ensures same_except(original,code,at), 0<=at<read.code.len()<=end.code.len()<code.len(),
+        original[at]==ready.code[at], code[at]==edit.code[at],
+        tail_probe(original,read.code.len()-1).len()==code.len(), tail_probe(original,read.code.len()-1)[at]==original[at],
+        forall |i:int| 0<=i<read.code.len() && i!=at ==> #[trigger] tail_probe(original,read.code.len()-1)[i]==code[i],
+        starts(a.code.len() as int,read,x,tail_probe(original,read.code.len()-1),c),
+        read.code.len()-1==at || (read.code.len()-1==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[at+1])),
+        tag(code[at])==tag(original[at]), b_of(code[at])==b_of(original[at]),
+        c_of(code[at])==c_of(original[at]), a_of(code[at])==to,
+        code[at]&32768u32==original[at]&32768u32,
+{
+    let start=a.code.len() as int;
+    let cut=read.code.len()-1;
+    assert(pending_at(ready,start,from,at));
+    selected_word(ready,edit,start,at,from,to);
+    earlier(start,edit,end,x,code,c);
+    let original=code.update(at,ready.code[at]);
+    assert(same_except(original,code,at));
+    assert(cut==at || (cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]))) by {
+        if cut!=at { assert(original[cut]==code[cut] && code[cut]==edit.code[cut] && edit.code[cut]==ready.code[cut]); }
+    }
+    allocation_probe_schedule(x,code,original,c,at,cut);
+    let probe=tail_probe(original,cut);
+    assert(wired(start,ready,x,probe,c)) by {
+        reveal(wired);
+        if x.l.hidden || read.scope.flags==2 { assert(probe[0]==code[0]); }
+        assert forall |i:int| start<=i<ready.code.len() implies #[trigger] probe[i]==ready.code[i] by {
+            if i!=at { assert(original[i]==code[i] && code[i]==edit.code[i] && ready.code[i]==edit.code[i]); }
+        }
+    }
+    earlier_wired(start,read,ready,x,probe,c);
+    assert forall |i:int| 0<=i<read.code.len() && i!=at implies #[trigger] probe[i]==code[i] by {};
+    original
 }
 
 // In the probe, only states before the result word can allocate. Replay

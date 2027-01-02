@@ -239,6 +239,7 @@ pub(crate) fn store_field(
     ensures out.is_ok() ==> if out.unwrap() {
         grows(old(g)@, final(g)@) && opens(*expr)
         && ((*expr is Call || *expr is Method) ==> calls_with(old(g)@,final(g)@,*expr,base as int,68,count as int,false))
+        && raised::call_faults(old(g)@,final(g)@,*expr,base as int,count as int)
         && if count == 0 { open_yields(old(g)@.code.len() as int, final(g)@,
             |x: Ctx, s: Store| eval_all(*expr, old(g)@.scope, x, s), base as int) }
         else { closed_values(old(g)@.code.len() as int, final(g)@,
@@ -273,6 +274,7 @@ pub(crate) fn multiple(
                 grown(start, framed, g@);
                 if count == 0 { open_args_emitted(start, framed, g@, base as int); }
                 else { fixed_varargs_emitted(start, framed, g@, base as int, count - 1int); }
+                raised::no_multiple_fault(start,g@,*expr,base as int,count as int);
             }
         }
         _ => return Ok(false),
@@ -376,14 +378,18 @@ pub(crate) fn adjust(
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int)
         && (pool_consumers::literal_return_exprs(exprs@) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,exprs@[0]))
-        && (out.unwrap()>1 ==> base+out.unwrap()-1<=final(g)@.stack),
+        && (out.unwrap()>1 ==> base+out.unwrap()-1<=final(g)@.stack)
+        && raised::list_faults(old(g)@,final(g)@,exprs@,base as int,true),
     decreases exprs@, 0int,
 ))]
 pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     #[cfg(verus_keep_ghost)]
-    proof! { same(start); no_values(start, g@, exprs@, base as int); }
+    proof! {
+        same(start); no_values(start, g@, exprs@, base as int);
+        raised::no_list_fault(start,g@,exprs@.take(0),base as int,false);
+    }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
@@ -392,6 +398,7 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
             i==1 && pool_consumers::literal_return_exprs(exprs@) ==> pool_consumers::literal_site(start.code.len() as int,g@,exprs@[0]),
             i == exprs.len() ==> !tail_open(exprs@),
             computed(start, g@, exprs@.take(i as int), base as int),
+            raised::list_faults(start,g@,exprs@.take(i as int),base as int,false),
         decreases exprs.len() - i,
     ))]
     while i < exprs.len() {
@@ -405,6 +412,8 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
                 assert(prefixed(start, before, g@, exprs@.drop_last(), base as int));
                 assert(exprs@.last() == exprs@[i as int]);
                 open_list(start, before, g@, exprs@, base as int);
+                raised::list_fault_next(start,before,g@,exprs@,i as int,base as int,0,true);
+                assert(exprs@.take(i as int+1) =~= exprs@);
             }
             return Ok(0);
         }
@@ -416,11 +425,15 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
             grown(before, begin, g@);
             grown(start, before, g@);
             next_value(start, before, begin, g@, exprs@, i as int, base as int);
+            raised::list_fault_next(start,begin,g@,exprs@,i as int,base as int,2,false);
         }
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
-    proof! { assert(exprs@.take(i as int) =~= exprs@); }
+    proof! {
+        assert(exprs@.take(i as int) =~= exprs@);
+        raised::close_list_fault(start,g@,exprs@,base as int);
+    }
     match exprs.len().checked_add(1) {
         Some(b) => Ok(b),
         None => failure("bytecode operand overflow"),
@@ -432,7 +445,8 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && base < final(g)@.stack
         && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int)
-        && (out.unwrap()>0 ==> base+out.unwrap()<=final(g)@.stack),
+        && (out.unwrap()>0 ==> base+out.unwrap()<=final(g)@.stack)
+        && raised::window_faults(old(g)@,final(g)@,*expr,base as int),
     decreases expr, 1int,
 ))]
 pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> Result<usize> {
@@ -448,6 +462,7 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
             proof! {
                 callee = g@;
                 equivalent_operand(start, callee, *target, **func, base as int);
+                raised::equivalent_fault(start,callee,*target,**func,base as int,base as int);
                 let es = seq![**func];
                 no_values(start, start, es, base as int);
                 next_value(start, start, start, callee, es, 0, base as int);
@@ -476,6 +491,8 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
                     method_key(named,g@,key@,base as int,receiver as int,k as int);
                     self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
                         true, named, named, named);
+                    raised::method_lookup_fault(start, found, named, g@, *expr, receiver as int, base as int, next as int,
+                        k as int, true, named, named, named);
                 }
             } else {
                 // Keep the receiver intact if evaluating it used the call base.
@@ -493,6 +510,8 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
                 proof! {
                     self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
                         false, sized, loaded, copied);
+                    raised::method_lookup_fault(start, found, named, g@, *expr, receiver as int, base as int, next as int,
+                        k as int, false, sized, loaded, copied);
                 }
             }
             (args, 2)
@@ -505,6 +524,7 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
     #[cfg(verus_keep_ghost)]
     proof! {
         grown(start, ready, g@);
+        raised::call_window_fault(start,ready,g@,*expr,base as int);
         if tail_open(args@) {
             open_operands(start, ready, g@, *expr, args@, base as int, offset as int);
         } else if expr is Method {
@@ -569,7 +589,8 @@ pub(crate) fn emit_call(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
         count>1 ==> base+count-1<=old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && base < final(g)@.stack
-        && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
+        && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false)
+        && raised::call_faults(old(g)@,final(g)@,*expr,base as int,count as int),
     decreases expr, 2int,
 ))]
 pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize) -> Result<()> {
@@ -583,6 +604,7 @@ pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize
     proof! {
         assert(operands(start, ready, *expr, base as int, b as int));
         grown(start, ready, g@);
+        raised::emitted_call_fault(start,ready,g@,*expr,base as int,b as int,count as int,false);
     }
     Ok(())
 }
@@ -661,7 +683,8 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
         && (pool_consumers::literal_return_exprs(exprs@) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,exprs@[0]))
         && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@))
         && (!old(g).inside_closing_scope && exprs@.len()==1 && (exprs@[0] is Call || exprs@[0] is Method)
-            ==> tail_block_result(old(g)@,final(g)@,exprs@[0])),
+            ==> tail_block_result(old(g)@,final(g)@,exprs@[0]))
+        && raised::list_faults(old(g)@,final(g)@,exprs@,old(g)@.top,true),
     decreases exprs@,2int,
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
@@ -679,6 +702,7 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
                     assert(bare(exprs@[0]) == Expr::Var(*name));
                     assert(appended_word(start, g@, 70, reg as int, 2, adj, true));
                     return_executes(start, g@, exprs@, old(g).inside_closing_scope);
+                    raised::local_return_no_fault(start,g@,exprs@);
                 }
                 return Ok(());
             }
@@ -705,6 +729,11 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
         #[cfg(verus_keep_ghost)]
         proof! {
             reframed(start, framed, ready, exprs@[0], exprs@, base as int, argc as int);
+            raised::emitted_call_fault(framed,ready,called,exprs@[0],base as int,argc as int,adjustment as int,true);
+            grown(framed,ready,called);
+            grown(start,framed,called);
+            raised::rebase_fault(start,framed,called,raised::fault_meaning(exprs@[0],framed.scope,0),base as int,base as int,false);
+            raised::tail_return_fault(start,called,g@,exprs@);
             assert(calls_with(start, called, exprs@[0], base as int, 69, adjustment as int, true));
             let adj = choose|adj: int| #[trigger] appended_word(called, g@, 70, base as int, 0, adj, true);
             assert(calls_with(start, called, exprs@[0], start.top, 69, adjustment as int, true));
@@ -724,6 +753,8 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
         #[cfg(verus_keep_ghost)]
         proof! {
             reframed(start, framed, ready, exprs@[0], exprs@, base as int, b as int);
+            raised::rebase_fault(start,framed,ready,|x:Ctx,s:Store| raised::raised_list(exprs@,framed.scope,x,s,true),base as int,base as int,false);
+            raised::list_fault_suffix(start,ready,g@,exprs@,base as int,true);
             let adj = choose|adj: int| #[trigger] appended_word(ready, g@, 70, base as int, b as int, adj, true);
             assert(valued_list(start, ready, exprs@, start.top, b as int) && grows(start, ready)
                 && appended_word(ready, g@, 70, start.top, b as int, adj, true));
@@ -1214,7 +1245,8 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
             && final(g)@.goto_sites == old(g)@.goto_sites)
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && (*stmt is CloseLocal ==> old(g)@.top<final(g)@.top)
-        && closure_extension(old(g)@,final(g)@),
+        && closure_extension(old(g)@,final(g)@)
+        && raised::statement_faults(old(g)@,final(g)@,*stmt),
     decreases stmt, 5int,
 ))]
 pub(crate) fn statement(
