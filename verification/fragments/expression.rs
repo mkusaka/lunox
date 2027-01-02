@@ -536,6 +536,17 @@ closed spec fn combine_operand(op:Seq<char>,left:Expr,v:Value,right:Expr,g:Scope
     else {None}
 }
 
+proof fn combine_operand_view(op:Seq<char>,left:Expr,a:Value,right:Expr,g:Scope,x:Ctx,s:Store)
+    ensures combine_operand(op,left,a,right,g,x,s)==if logical(op) || op==".."@ {
+        combine(op,a,right,g,x,s)
+    } else if let Some((b,t))=eval(right,g,x,s) {
+        source_binary_effect(x,op,operand_read(left,g,t,a),b,t,
+            source_arithmetic::subtraction_literal(op,folding::unfolded_number(right)))
+    } else {None},
+{
+    reveal(combine_operand);
+}
+
 pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
     decreases right, 2int,
 {
@@ -854,6 +865,14 @@ pub(crate) closed spec fn response(r:Request,operands:Seq<Value>,h:Heap) -> Repl
 
 pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
     match response(r,operands,h) {Reply::Raw=>None,Reply::Call(answer) | Reply::Coerce(answer)=>answer}
+}
+
+proof fn ask_reply_shape(r:Request,args:Seq<Value>,h:Heap,k:Heap)
+    requires ask(r,args,h).is_some(), ask(r,args,h).unwrap().1==k,
+    ensures reply_shape(h,k),
+{
+    reveal(ask);
+    reveal(response);
 }
 
 // These are adapters for the selected string-library handler and the

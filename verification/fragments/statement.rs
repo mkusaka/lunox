@@ -1652,6 +1652,7 @@ proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, a
         computed(ready, b, args, base + 2),
     ensures selected(a, b, obj, name, args, base),
 {
+    hide(response);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && method_values(obj, name, args, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
@@ -2129,6 +2130,7 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     ensures grows(a,b), returned_values(a,b,es,closing), closing ==> closing_returned(a,b,es),
         !closing && es.len()==1 && (es[0] is Call || es[0] is Method) ==> tail_block_result(a,b,es[0]),
 {
+    hide(response);
     let start = a.code.len() as int;
     if es.len() == 1 && bare(es[0]) is Var && slot(bare(es[0])->Var_0@, a.scope).is_some() {
         let var = bare(es[0]);
@@ -2193,6 +2195,7 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(call_args(x.l,d,code,top) == Some(args));
             let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
             assert(t==reply_store(u,h));
+            ask_reply_shape(Request::CallAll,args,store_heap(u),h);
             republish_reply(u,h);
             assert(return_at(x.l,d,code,top) == Some((vs,store_heap(t))));
             assert(tail_reply(x.l,code,c,d,args,vs,store_heap(t)));
@@ -2219,6 +2222,7 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(code[d.3]==end.code.last() && call_args(x.l,d,code,top)==Some(args));
             let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
             assert(t==reply_store(u,h));
+            ask_reply_shape(Request::CallAll,args,store_heap(u),h);
             republish_reply(u,h);
             assert(return_at(x.l,d,code,top)==Some((vs,h)));
             super::super::super::capture::refresh_prefix(d.0.take(x.l.regs.len() as int),h.open,a.top);

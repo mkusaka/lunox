@@ -125,32 +125,47 @@ proof fn binary_eval_view(e:Expr,g:Scope,x:Ctx,s:Store)
 { reveal(eval); }
 
 #[verifier::spinoff_prover]
+proof fn paired_binary_operands(v:Views,op:Seq<char>,left:Expr,right:Expr,g:Scope,q:Scope,s:Store,t:Store,h:Store,p:Store,a:Value)
+    requires aligned(v), reachable_replies(v), related_scopes(v,g,q), related_stores(v,s,t), related_stores(v,h,p),
+        eval(left,g,v.hidden,s)==Some((a,h)), eval(left,q,v.packed,t)==Some((a,p)), a!=Value::Table(v.private),
+        expr_law(v,right), !live_name(v,g) || confined_expr(v.name,right),
+    ensures results(v,combine_operand(op,left,a,right,g,v.hidden,h),
+        combine_operand(op,left,a,right,q,v.packed,p),|w:Value| w!=Value::Table(v.private)),
+{
+    hide(eval);
+    hide(combine);
+    hide(source_binary_effect);
+    hide(combine_operand);
+    combine_operand_view(op,left,a,right,g,v.hidden,h);
+    combine_operand_view(op,left,a,right,q,v.packed,p);
+    if logical(op) || op==".."@ { paired_combine(v,op,a,right,g,q,h,p); }
+    else {
+        evaluated(v,right,g,q,h,p);
+        if let Some((b,d))=eval(right,q,v.packed,p) {
+            let (_,c)=eval(right,g,v.hidden,h).unwrap();
+            evaluated_operand_pair(v,left,g,q,s,t,h,p,c,d,a);
+            paired_binary_effect(v,op,operand_read(left,q,d,a),b,c,d,
+                source_arithmetic::subtraction_literal(op,folding::unfolded_number(right)));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 proof fn paired_binary(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
     requires e is Binary, aligned(v), reachable_replies(v), related_scopes(v,g,q), related_stores(v,s,t),
         !live_name(v,g) || confined_expr(v.name,e), expr_law(v,*e->Binary_1), expr_law(v,*e->Binary_2),
     ensures results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)),
 {
     hide(eval);
+    hide(combine_operand);
     let left=*e->Binary_1;
-    let right=*e->Binary_2;
-    let op=e->Binary_0@;
     binary_eval_view(e,g,v.hidden,s);
     binary_eval_view(e,q,v.packed,t);
     evaluated(v,left,g,q,s,t);
     if let Some((a,p))=eval(left,q,v.packed,t) {
         let (_,h)=eval(left,g,v.hidden,s).unwrap();
-        if logical(op) || op==".."@ { paired_combine(v,op,a,right,g,q,h,p); }
-        else {
-            evaluated(v,right,g,q,h,p);
-            if let Some((b,d))=eval(right,q,v.packed,p) {
-                let (_,c)=eval(right,g,v.hidden,h).unwrap();
-                evaluated_operand_pair(v,left,g,q,s,t,h,p,c,d,a);
-                paired_binary_effect(v,op,operand_read(left,q,d,a),b,c,d,
-                    source_arithmetic::subtraction_literal(op,folding::unfolded_number(right)));
-            }
-        }
+        paired_binary_operands(v,e->Binary_0@,left,*e->Binary_2,g,q,s,t,h,p,a);
     }
-    reveal(combine_operand);
 }
 
 #[verifier::spinoff_prover]
