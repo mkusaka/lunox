@@ -1980,6 +1980,11 @@ closed spec fn tail_reply(l: Layout,code: Seq<u32>,c: Snapshot,d: Snapshot,args:
         && return_at(l,d,code,top) == Some((vs,h))
 }
 
+proof fn tail_reply_returns(l:Layout,code:Seq<u32>,c:Snapshot,d:Snapshot,args:Seq<Value>,vs:Seq<Value>,h:Heap)
+    requires tail_reply(l,code,c,d,args,vs,h),
+    ensures return_trace(l,code,c,d,vs,h),
+{ reveal(return_trace); }
+
 pub(crate) closed spec fn tail_returned(a: Gen,b: Gen,e: Expr) -> bool {
     forall |x: Ctx,code: Seq<u32>,c: Snapshot|
         #[trigger] starts(a.code.len() as int,b,x,code,c) && eval_all(e,a.scope,x,store(a,x,c)).is_some() ==>
@@ -2216,6 +2221,7 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 let args = window(expr,a.scope,x,s).unwrap().0;
                 exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
                     && start <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+                    && return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals
             }) by {
             let s = store(a,x,c);
             let (vs,t) = eval_all(expr,a.scope,x,s).unwrap();
@@ -2231,6 +2237,9 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(t==reply_store(u,h));
             republish_reply(u,h);
             assert(return_at(x.l,d,code,top) == Some((vs,store_heap(t))));
+            super::super::super::capture::refresh_prefix(d.0.take(x.l.regs.len() as int),h.open,a.top);
+            assert(d.0.take(x.l.regs.len() as int).take(a.top) =~= u.locals);
+            assert(return_bank(x.l,code,d,h).take(a.top)==t.locals);
             assert(tail_reply(x.l,code,c,d,args,vs,store_heap(t)));
         }
         assert(tail_returned(a,b,expr));
@@ -2246,21 +2255,14 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             assert(es.drop_last() =~= Seq::empty() && es.last() == expr);
-            let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
-            assert(eval_all(expr, a.scope, x, s) == Some((vs, t)));
-            let (args,u)=window(expr,a.scope,x,s).unwrap();
-            earlier(start,m,b,x,code,c);
-            let (first,d,top,n)=prepare_input(a,m,expr,a.top,argc,x,code,c);
-            reflected_heap(m,x,d,u);
-            assert(code[d.3]==end.code.last() && call_args(x.l,d,code,top)==Some(args));
-            let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
-            assert(t==reply_store(u,h));
-            republish_reply(u,h);
-            assert(return_at(x.l,d,code,top)==Some((vs,h)));
-            super::super::super::capture::refresh_prefix(d.0.take(x.l.regs.len() as int),h.open,a.top);
-            assert(d.0.take(x.l.regs.len() as int).take(a.top) =~= u.locals);
-            assert(return_bank(x.l,code,d,h).take(a.top)==t.locals);
-            assert(return_trace(x.l,code,c,d,vs,store_heap(t)));
+            let (vs,t)=argument_values(es,a.scope,x,s).unwrap();
+            assert(store(b,x,c)==store(a,x,c)) by { reveal(store); reveal(grows); reveal(later); }
+            assert(eval_all(expr,a.scope,x,store(a,x,c))==Some((vs,t)));
+            let args=window(expr,a.scope,x,s).unwrap().0;
+            let h=store_heap(t);
+            let d=choose |d:Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,h)
+                && start<=d.3<b.code.len() && a_of(code[d.3])==a.top && return_bank(x.l,code,d,h).take(a.top)==t.locals;
+            tail_reply_returns(x.l,code,c,d,args,vs,h);
         }
     } else {
         let (m, argc, adj) = choose |m: Gen, n: int, adj: int|
