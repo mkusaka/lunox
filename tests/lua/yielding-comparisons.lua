@@ -131,4 +131,70 @@ local function right_eq()
     assert(not ok and rawequal(caught, marker) and changed == "after")
 end
 right_eq()
+local function left_eq()
+    local method = {}
+    local left = setmetatable({}, method)
+    local right = setmetatable({}, {__eq = assert})
+    local calls = 0
+
+    local function compare(reply)
+        local witness = "before"
+        method.__eq = function(a, b)
+            assert(rawequal(a, left) and rawequal(b, right))
+            calls = calls + 1
+            witness = "after"
+            return table.unpack(reply, 1, reply.n)
+        end
+        if left == right then return true, witness end
+        return false, witness
+    end
+
+    for _, reply in ipairs{table.pack(), table.pack(false, true), table.pack(0, false)} do
+        local before = calls
+        local equal, witness = compare(reply)
+        assert(equal == not not reply[1] and witness == "after")
+        assert(calls == before + 1)
+    end
+    method.__eq = nil
+    assert(left == right and calls == 3)
+end
+left_eq()
+local function raw_miss()
+    local probes = 0
+    local meta = setmetatable({}, {
+        __index = function()
+            probes = probes + 1
+            return assert
+        end,
+    })
+    local left = setmetatable({}, meta)
+    local right = setmetatable({}, meta)
+    local function branch(a, b)
+        if a == b then return "equal" end
+        return "different"
+    end
+    assert(branch(left, right) == "different" and left ~= right)
+    assert(branch(left, left) == "equal" and not (left ~= left))
+    assert(probes == 0)
+end
+raw_miss()
+local function userdata_identity()
+    local file = io.stdout
+    assert(type(file) == "userdata")
+    local prior = debug.getmetatable(file)
+    local calls = 0
+    debug.setmetatable(file, {__eq = function()
+        calls = calls + 1
+        return false
+    end})
+
+    local function compare(left, right)
+        if left ~= right then return false end
+        return left == right
+    end
+    local equal = compare(file, file)
+    debug.setmetatable(file, prior)
+    assert(equal and calls == 0)
+end
+userdata_identity()
 print("yielding comparisons OK")

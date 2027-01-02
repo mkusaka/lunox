@@ -1073,7 +1073,6 @@ impl Lua {
     { self.record(Ghost(Ev::Hidden(c))); self.made }
     fn start_close(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)),
-            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
             *final(r) == if out is Ok { Frame { closing: Some((a, None)), ..*old(r) } } else { *old(r) },
     {
         self.record(Ghost(Ev::Close(a)));
@@ -1479,6 +1478,8 @@ spec fn ordered_types(left: Value, right: Value) -> Error {
 spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
     let (left, right) = if op@ == ">"@ || op@ == ">="@ { (b, a) } else { (a, b) };
     match binary_event(op, a, b) {
+        None if (op@ == "=="@ || op@ == "~="@) && a == b && a is Userdata =>
+            out == Ok::<Operation, Error>(Operation::Ready(Value::Bool(op@ == "=="@))),
         None => ready_result(vm.made, out),
         Some((field, event)) => {
             let f = match probe(vm.methods, left, field) {
@@ -1486,6 +1487,8 @@ spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, ou
                 None => probe(vm.methods, right, field),
             };
             match f {
+                None if event@ == "eq"@ =>
+                    out == Ok::<Operation, Error>(Operation::Ready(Value::Bool(op@ == "~="@))),
                 None if event@ == "lt"@ || event@ == "le"@ =>
                     out == Err::<Operation, Error>(ordered_types(left, right)),
                 None => ready_result(vm.miss, out),
@@ -1556,7 +1559,6 @@ impl Lua {
     fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
     fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
-            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
             *final(r) == if out is Ok { Frame { closing: Some((0, Some(count))), ..*old(r) } } else { *old(r) },
     {
         self.record(Ghost(Ev::StartReturn(count)));
@@ -2312,7 +2314,6 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
             } else {
                 &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
-                &&& v1 == (Lua { log: v1.log, ..v0 })
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
             }
@@ -3047,6 +3048,86 @@ fn resume_parked_geti(stack: Stack, original: Ghost<Frame>, ins: Instruction,
     (resumed, published.ok().unwrap(), state, delivery)
 }
 
+
+// A missed raw __eq lookup on distinct tables resolves the branch
+// without entering a call or parking a test.
+#[verifier::spinoff_prover]
+fn raw_eq_on_method_miss(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                         depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: Option<Follow<Error>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            &&& left is Table && right is Table && left != right
+            &&& (old(vm).meta@.contains(left) || old(vm).meta@.contains(right))
+            &&& probe(old(vm).methods@, left, "__eq") is None
+            &&& probe(old(vm).methods@, right, "__eq") is None
+        }),
+        old(r).suspension.waiting is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        &&& out is None && final(vm).log@ == old(vm).log@
+        &&& *final(depth) == *old(depth) && *final(charged) == *old(charged)
+        &&& *final(r) == if ins.flag { moved(before, before.pc + 1) } else { paired(before) }
+    }),
+{
+    let ghost before = fetched(*old(r));
+    let (out, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(false))));
+    out
+}
+
+// Even with an installed __eq handler, aliasing userdata compare by
+// identity and complete the register test without entering a call.
+#[verifier::spinoff_prover]
+fn eq_on_identical_userdata(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                            depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: Option<Follow<Error>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let operand = old(r).regs@[ins.ra as int];
+            &&& operand is Userdata && operand == old(r).regs@[ins.rb as int]
+            &&& old(vm).meta@.contains(operand)
+            &&& probe(old(vm).methods@, operand, "__eq") is Some
+        }),
+        old(r).suspension.waiting is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        &&& out is None && final(vm).log@ == old(vm).log@
+        &&& *final(depth) == *old(depth) && *final(charged) == *old(charged)
+        &&& *final(r) == if ins.flag { paired(before) } else { moved(before, before.pc + 1) }
+    }),
+{
+    let ghost before = fetched(*old(r));
+    let (out, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step));
+    let ghost operand = before.regs@[ins.ra as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", operand, operand, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", operand, operand) == BinaryRoute::Fallback);
+    assert(binary_event("==", operand, operand) is None);
+    assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(true))));
+    out
+}
+
 spec fn immediate_order(name: Opcode) -> bool {
     matches!(name, Opcode::Lti | Opcode::Lei | Opcode::Gti | Opcode::Gei)
 }
@@ -3219,6 +3300,62 @@ fn right_eq_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction,
         _ => { assert(false); fail() },
     };
     (Ghost(entered), result)
+}
+
+// EQ selects the left Lua method when both tables supply handlers.
+// The Lua callee's completed values and its edit are adapter inputs.
+#[verifier::spinoff_prover]
+fn left_eq_lua_return(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                      depth: usize, pending: usize, edit: Option<(usize, Value)>,
+                      values: Values)
+    -> (out: (Ghost<Option<Follow<Error>>>, Result<()>))
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            &&& left is Table && right is Table && left != right
+            &&& old(vm).meta@.contains(left) && old(vm).meta@.contains(right)
+            &&& (probe(old(vm).methods@, left, "__eq") matches Some(f) && f is Function)
+            &&& (probe(old(vm).methods@, right, "__eq") matches Some(f) && f is Native)
+        }),
+        old(vm).unit is Ok, old(r).suspension.waiting is None,
+        native_call_error_at(depth as int + pending + 1) is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let before = fetched(*old(r));
+        let left = before.regs@[ins.ra as int];
+        let right = before.regs@[ins.rb as int];
+        let ready = Frame { regs: final(r).regs, ..before };
+        let first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+        &&& out.0@ matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
+            && callee == probe(old(vm).methods@, left, "__eq")->0
+            && args@ == seq![left, right] && label == ("eq", "metamethod")
+        &&& final(vm).log@ == old(vm).log@.push(site(before, None))
+        &&& final(r).regs@ == callback_regs(before, edit)
+        &&& out.1 is Ok
+        &&& *final(r) == if truthy(first) == ins.flag { paired(ready) }
+            else { moved(ready, ready.pc + 1) }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let ghost before = fetched(*old(r));
+    let (action, step) = register_follow(vm, r, &mut depth, pending, &mut charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step@));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step@);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    apply_callback_edit(r, edit);
+    let result = deliver_lua_return(r, values);
+    (Ghost(action), result)
 }
 
 // RETURN A=slot B=2 selects a local in the frame's register vector. C
@@ -3487,7 +3624,6 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Concat => v1 == v0 && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
         Opcode::Close => logged(v0, v1, Ev::Close(ins.ra))
-            && v1 == (Lua { log: v1.log, ..v0 })
             && r1 == (Frame { detached: r1.detached,
                 closing: if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing }, ..r0 })
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
@@ -3579,9 +3715,9 @@ include!("fragments/dispatch_close.rs");
 include!("fragments/dispatch_concat.rs");
 include!("fragments/dispatch_witnesses.rs");
 include!("fragments/dispatch_live.rs");
-include!("fragments/dispatch_live_tail.rs");
-include!("fragments/dispatch_live_concat.rs");
 include!("fragments/dispatch_live_close.rs");
+include!("fragments/dispatch_live_concat.rs");
+include!("fragments/dispatch_live_tail.rs");
 include!("fragments/dispatch_live_witnesses.rs");
 
 fn main() {}

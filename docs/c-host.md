@@ -266,10 +266,22 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   are deeper in the stack. A separate case creates and pops a single
   named metatable after opening libraries. The plain registry lookup,
   table push, and field writes preserve the two deep slots across the
-  nested call. An index metamethod invalidates the saved suffix because
-  it can write above the caller's registers. Other
-  fresh library opens can leave deeper scratch values from table
-  growth and library initializers.
+  nested call. A successful readerless load of a contiguous text or
+  binary buffer uses an anchor and one temporary slot. The fixture loads
+  and pops a second closure above the two-slot caller prefix. The anchor
+  and temporary use physical slots three and four, and the nested call
+  still exposes slots seven and eight. The stripped binary dump case
+  adds a writer that only copies bytes. Its string anchor uses slot
+  four and leaves the two deep identities available after the dump
+  and pop. A successful direct call of a straight-line setup chunk with
+  no arguments can also preserve the deep slots. In the source and
+  binary fixture, the function occupies slot three, the vararg
+  prologue copies it into slot four, and the two registers fit in slots
+  five and six. The caller verifies the result before popping it.
+  An index metamethod invalidates
+  the saved suffix because it can write above the caller's registers.
+  Other fresh library opens can leave deeper scratch values from
+  table growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native
