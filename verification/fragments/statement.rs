@@ -5332,6 +5332,54 @@ proof fn scope_register_shape(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
     assert(prefix(a.captured,b.captured));
 }
 
+// Replaying the same bounded source run with unrelated CLOSUREs disabled
+// isolates the capture certificate of its emitted range.
+#[verifier::spinoff_prover]
+proof fn scope_probe(a:Gen,inner:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int) -> (probe:Seq<u32>)
+    requires entered(a,inner), halts(a,inner,x,code,c,to),
+    ensures halts(a,inner,x,probe,c,to), allocation_schedule(x,probe,c),
+        forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 ==>
+            a.code.len()<=pc<inner.code.len() && probe[pc]==inner.code[pc],
+{
+    let (lo,hi)=(a.code.len() as int,inner.code.len() as int);
+    let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
+    assert(starts(lo,aim(a,inner,code),x,code,c));
+    world_threading::masked_allocations(x,code,probe,c);
+    assert(halts(a,inner,x,probe,c,to)) by {
+        assert forall |i:int| lo<=i<hi implies #[trigger] probe[i]==aim(a,inner,probe).code[i] by {
+            assert(code[i]==aim(a,inner,code).code[i]);
+        }
+        if x.l.hidden || inner.scope.flags==2 { assert(probe[0]==code[0]); }
+        assert forall |j:int| a.exits.len()<=j<inner.exits.len() implies
+            jumps_to(probe,#[trigger] inner.exits[j] as int,to) by { assert(lo<=inner.exits[j]<hi); }
+    }
+    assert forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 implies
+        lo<=pc<hi && probe[pc]==inner.code[pc] by {
+        assert(tag(127u32)==127) by(bit_vector);
+        if stopped(a,inner,pc) {
+            let j=choose |j:int| a.exits.len()<=j<inner.exits.len() && #[trigger] inner.exits[j]==pc;
+            assert(jumps_to(code,pc,to));
+        }
+    }
+    probe
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_probe_owners(a:Gen,inner:Gen,x:Ctx,probe:Seq<u32>,c:Snapshot,e:Snapshot,to:int,owners:Seq<bool>)
+    requires halts(a,inner,x,probe,c,to), reaches(x.l,probe,c,e),
+        0<=a.code.len()<=inner.code.len(),
+        super::closure_lowering::marked_range(inner.code,a.code.len() as int,inner.code.len() as int,inner.children,owners),
+        forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 ==>
+            a.code.len()<=pc<inner.code.len() && probe[pc]==inner.code[pc],
+        super::super::super::capture::cells_owned(c.1,owners), owners.len()<=x.l.regs.len(),
+    ensures super::super::super::capture::cells_owned(e.1,owners),
+{
+    use super::super::super::capture;
+    let n=choose |n:nat| #[trigger] world_trace(x.l,c,probe,n)==Some(e);
+    capture::published(capture::open_slots(c.1),c.0);
+    super::closure_lowering::marked_probe(x,inner.code,probe,a.code.len() as int,inner.code.len() as int,c,e,n,inner.children,owners);
+}
+
 #[verifier::spinoff_prover]
 proof fn scope_exit_cells(a:Gen,inner:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,t:Store,d:Snapshot)
     requires entered(a,inner), halts(a,inner,x,code,c,to), reflects(inner,x,d,t),
@@ -5348,37 +5396,14 @@ proof fn scope_exit_cells(a:Gen,inner:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snaps
     body_keeps_registrations(body@,a.scope,x,s,g,t);
     reveal(no_live_exit);
     if a.top<inner.top {
-        let (lo,hi)=(a.code.len() as int,inner.code.len() as int);
         let outer=Seq::new(a.top as nat,|_:int| true);
         let owners=scope_owners(outer,inner.top,false);
-        let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
-        assert(starts(lo,aim(a,inner,code),x,code,c));
-        world_threading::masked_allocations(x,code,probe,c);
-        assert(halts(a,inner,x,probe,c,to)) by {
-            assert forall |i:int| lo<=i<hi implies #[trigger] probe[i]==aim(a,inner,probe).code[i] by {
-                assert(code[i]==aim(a,inner,code).code[i]);
-            }
-            if x.l.hidden || inner.scope.flags==2 { assert(probe[0]==code[0]); }
-            assert forall |j:int| a.exits.len()<=j<inner.exits.len() implies
-                jumps_to(probe,#[trigger] inner.exits[j] as int,to) by {
-                assert(lo<=inner.exits[j]<hi);
-            }
-        }
+        let probe=scope_probe(a,inner,x,code,c,to);
         assert(body@.take(body@.len() as int) =~= body@);
         assert(stepped(a,inner,x,probe,c,to,(g,Outcome::Normal,t)));
         let e=choose |e:Snapshot| #[trigger] arrived(a,inner,x,probe,c,e,Outcome::Normal,t,to);
-        let n=choose |n:nat| #[trigger] world_trace(x.l,c,probe,n)==Some(e);
-        assert forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 implies
-            lo<=pc<hi && probe[pc]==inner.code[pc] by {
-            assert(tag(127u32)==127) by(bit_vector);
-            if stopped(a,inner,pc) {
-                let j=choose |j:int| a.exits.len()<=j<inner.exits.len() && #[trigger] inner.exits[j]==pc;
-                assert(jumps_to(code,pc,to));
-            }
-        }
         capture::owners_at_entry(c.1,owners,a.top);
-        capture::published(capture::open_slots(c.1),c.0);
-        super::closure_lowering::marked_probe(x,inner.code,probe,lo,hi,c,e,n,inner.children,owners);
+        scope_probe_owners(a,inner,x,probe,c,e,to,owners);
         assert(scope_cells(t.log,outer,inner.top,false)) by { reveal(scope_cells); }
         scope_unmarked_cells(t.log,outer,inner.top);
     }
@@ -5545,6 +5570,21 @@ proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: in
     trace_without_tbc(x.l,words,c,d,n,a.top);
 }
 
+#[verifier::spinoff_prover]
+proof fn marked_body_exit(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,act:Blocks,o:Outcome,t:Store,owners:Seq<bool>)
+    requires entered(a,b), halts(a,b,x,code,c,to), runs(a,b,act), act(x,store(a,x,c))==Some((o,t)),
+        o is Normal || o is Broke,
+        super::closure_lowering::marked_range(b.code,a.code.len() as int,b.code.len() as int,b.children,owners),
+        super::super::super::capture::cells_owned(c.1,owners), owners.len()<=x.l.regs.len(),
+    ensures super::super::super::capture::cells_owned(t.log,owners),
+{
+    let probe=scope_probe(a,b,x,code,c,to);
+    let d=choose |d:Snapshot| #[trigger] arrived(a,b,x,probe,c,d,o,t,to);
+    scope_probe_owners(a,b,x,probe,c,d,to,owners);
+    if o is Normal { ended_at(b,x,probe,c,d,t); }
+    assert(t.log==d.1);
+}
+
 pub(crate) closed spec fn no_tbc_words(a: Gen,b: Gen,start: int) -> bool {
     forall |i: int| start <= i < b.code.len() && !stopped(a,b,i) ==> tag(#[trigger] b.code[i]) != 55 && tag(b.code[i]) != 75
 }
@@ -5557,14 +5597,24 @@ pub(crate) closed spec fn no_tbc_exit(a: Gen,b: Gen,start: int,act: Blocks) -> b
         ==> !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top)
 }
 
+pub(crate) closed spec fn while_cells(a:Gen,b:Gen,act:Blocks) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int|
+        #[trigger] halts(a,b,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some()
+        && act(x,store(a,x,c)).unwrap().0 is Broke ==>
+        super::super::super::capture::open_below(act(x,store(a,x,c)).unwrap().1.log,a.top)
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
 proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: nat, x: Ctx, code: Seq<u32>,
-                    c: Snapshot, o: Outcome, out: Store, to: int)
+                    c: Snapshot, o: Outcome, out: Store, to: int, unmarked:bool)
     requires
         sane(a), loop_parts(a, t, h, f, test, body), halts(a, f, x, code, c, to),
         iterated(test, body, a.scope, n, x, store(a, x, c)) == Some((o, out)),
+        unmarked ==> super::closure_lowering::marked_range(h.code,t.code.len() as int,h.code.len() as int,
+            h.children,Seq::new(a.top as nat,|_:int| true)),
     ensures exists |d: Snapshot| #[trigger] arrived(a, f, x, code, c, d, o, out, to),
+        unmarked && o is Broke ==> super::super::super::capture::open_below(out.log,a.top),
         !close_pending(c.1,a.top) && (o is Normal || (no_tbc_words(a,f,t.code.len() as int) && o is Broke))
             ==> !close_pending(out.log,a.top),
     decreases n,
@@ -5639,6 +5689,13 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             }
             body_without_tbc(t,h,x,code,d,to,block_meaning(body,a.scope),r.0,r.1);
         }
+        if unmarked && r.0 is Broke {
+            use super::super::super::capture;
+            let owners=Seq::new(a.top as nat,|_:int| true);
+            capture::owners_at_entry(d.1,owners,a.top);
+            marked_body_exit(t,h,x,code,d,to,block_meaning(body,a.scope),r.0,r.1,owners);
+            capture::owned_below(r.1.log,owners);
+        }
         let e = choose |e: Snapshot| #[trigger] arrived(t, h, x, code, d, e, r.0, r.1, to);
         prepend_arrival(t, h, x, code, c, d, e, r.0, r.1, to);
         if !(r.0 is Normal) {
@@ -5654,7 +5711,7 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             allocation_schedule_reached(x,code,c,again);
             assert(halts(a, f, x, code, again, to));
             assert(store(a, x, again) == next);
-            iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to);
+            iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to,unmarked);
             let z = choose |z: Snapshot| #[trigger] arrived(a, f, x, code, again, z, o, out, to);
             prepend_arrival(a, f, x, code, c, again, z, o, out, to);
             assert(arrived(a, f, x, code, c, z, o, out, to));
@@ -5662,7 +5719,8 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
     }
 }
 
-proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Block)
+#[verifier::spinoff_prover]
+proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Block, unmarked:bool)
     requires
         sane(a), grows(a, t),
         (t == a && truth(test) == Some(true))
@@ -5671,8 +5729,11 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
         g3 == (Gen { code: h.code.push(g3.code.last()), ..h }), tag(g3.code.last()) == 56,
         h.code.len() + 1 + delta(g3.code.last()) == a.code.len(),
         if t == a { f == g3 } else { patched(g3, f, t.code.len() - 1) },
+        unmarked ==> super::closure_lowering::marked_range(h.code,t.code.len() as int,h.code.len() as int,
+            h.children,Seq::new(a.top as nat,|_:int| true)),
     ensures widened(a, f), forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n))
-        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n)),
+        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n))
+        && (unmarked ==> while_cells(a,f,looped(test,body,a.scope,n))),
 {
     truth_value(test);
     let start = a.code.len() as int;
@@ -5711,22 +5772,19 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
     }
     assert(loop_parts(a, t, h, f, test, body));
     assert forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n))
-        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n)) by {
-        let act = looped(test, body, a.scope, n);
-        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
-            #[trigger] halts(a, f, x, code, c, to)
-                && act(x, store(a, x, c)).is_some() implies
-            ran(a, f, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
-            let (o, out) = act(x, store(a, x, c)).unwrap();
-            iterations(a, t, h, f, test, body, n, x, code, c, o, out, to);
-        }
-        assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
-            #[trigger] halts(a,f,x,code,c,to) && !close_pending(c.1,a.top)
-            && (#[trigger] act(x,store(a,x,c))).is_some()
-            && (act(x,store(a,x,c)).unwrap().0 is Normal || (no_tbc_words(a,f,t.code.len() as int) && act(x,store(a,x,c)).unwrap().0 is Broke))
-            implies !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top) by {
-            let (o,out) = act(x,store(a,x,c)).unwrap();
-            iterations(a,t,h,f,test,body,n,x,code,c,o,out,to);
+        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n))
+        && (unmarked ==> while_cells(a,f,looped(test,body,a.scope,n))) by {
+        let act=looped(test,body,a.scope,n);
+        assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int|
+            #[trigger] halts(a,f,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some() implies ({
+                let (o,out)=act(x,store(a,x,c)).unwrap();
+                &&& ran(a,f,x,code,c,to,o,out)
+                &&& (!close_pending(c.1,a.top) && (o is Normal || o is Broke && no_tbc_words(a,f,t.code.len() as int))
+                    ==> !close_pending(out.log,a.top))
+                &&& (unmarked && o is Broke ==> super::super::super::capture::open_below(out.log,a.top))
+            }) by {
+            let (o,out)=act(x,store(a,x,c)).unwrap();
+            iterations(a,t,h,f,test,body,n,x,code,c,o,out,to,unmarked);
         }
     }
 }
@@ -6087,18 +6145,76 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
     }
 }
 
-// The while exit owns both paths to the epilogue: failed test and break.
+// G10: a scope ends with zero or one CLOSE. The empty epilogue needs
+// neither registered closers nor open cells above the cut.
+pub(crate) open spec fn scope_ending(a:Gen,end:int,b:Gen) -> bool {
+    b.code.len()==end || (b.code.len()==end+1 && word(b.code[end],54,a.top,0,0,false) && !stopped(a,b,end))
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int) -> (e:Snapshot)
+    requires halts(a,b,x,code,c,to), scope_ending(a,at,b), a.code.len()<=d.3==at,
+        0<=a.top<=t.locals.len()<=x.l.regs.len()<=d.0.len(),
+        d.0.take(t.locals.len() as int)==t.locals, heap(x.l,d)==store_heap(t),
+        leave_store(a.top as usize,t).is_some(), b.code.len()==at ==> !close_pending(t.log,a.top)
+            && super::super::super::capture::open_below(t.log,a.top),
+    ensures ({let (o,u)=leave_store(a.top as usize,t).unwrap();
+        &&& reaches(x.l,code,d,e) && e.0.len()==d.0.len() && reflects(a,x,e,u)
+        &&& o is Normal || o is Raised
+        &&& e.3==if o is Normal {b.code.len() as int} else {-1int}
+        &&& o is Raised ==> e.1.len()>0 && e.1.last()==Entry::CloseError(o->Raised_0)
+    }),
+{
+    stay(x.l,code,d);
+    if b.code.len()==at {
+        leave_store_quiet_cut(t,a.top);
+        assert(t.locals.take(a.top) =~= d.0.take(a.top));
+        d
+    } else {
+        assert(0<=at<code.len() && code[at]==b.code[at]) by {
+            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+        }
+        lexical_close(a,x,code,d,d,t)
+    }
+}
+
+// Both a failed test and a break go through the same scope epilogue.
+#[verifier::spinoff_prover]
+proof fn while_escape(a:Gen,w:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,o:Outcome,t:Store,to:int)
+    requires halts(a,b,x,code,c,to), widened(a,w), b.top==a.top,
+        arrived(a,w,x,code,c,d,o,t,w.code.len() as int), o is Normal || o is Broke,
+        scope_ending(a,w.code.len() as int,b),
+        b.code.len()==w.code.len() ==> !close_pending(t.log,a.top) && super::super::super::capture::open_below(t.log,a.top),
+        while_leave(store(a,x,c),Some((o,t))).is_some(),
+    ensures ({let out=while_leave(store(a,x,c),Some((o,t))).unwrap(); ran(a,b,x,code,c,to,out.0,out.1)}),
+{
+    let live=if o is Broke {o->Broke_0} else {t.locals};
+    let input=Store {locals:live,..t};
+    if o is Broke { reached_live_heap(a,x,code,c,d,t,live); }
+    else { reflected_heap(w,x,d,t); }
+    let e=scope_fallthrough(a,b,w.code.len() as int,x,code,c,d,input,to);
+    let (out,u)=while_leave(store(a,x,c),Some((o,t))).unwrap();
+    join(x.l,code,c,d,e);
+    if out is Normal {
+        assert(ended(b,x,code,c,e,u));
+    } else {
+        assert(clip(u,a.top).locals =~= u.locals);
+    }
+    witness(a,b,x,code,c,e,out,u,to);
+}
+
 #[verifier::spinoff_prover]
 proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body: Block)
     requires
         sane(a), widened(a,w), forall |n: nat| runs(a,w,#[trigger] looped(test,body,a.scope,n))
             && no_tbc_exit(a,w,start,looped(test,body,a.scope,n)),
-        sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
+        closure_extension(a,b), sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
         forall |k: int| 0 <= k < w.code.len() && !stopped(a,w,k) ==> #[trigger] f.code[k] == w.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int),
         b == f || emitted(f,b,54,a.top,0,0,false),
-        b == f && a.exits.len() < w.exits.len() ==> no_tbc_words(a,w,start),
+        b == f && a.exits.len() < w.exits.len() ==> no_tbc_words(a,w,start)
+            && forall |n:nat| while_cells(a,w,#[trigger] looped(test,body,a.scope,n)),
     ensures grows(a,b), forall |n: nat| runs(a,b,#[trigger] left_loop(test,body,a.scope,n)),
 {
     assert(grows(a,b)) by {
@@ -6135,23 +6251,12 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body
             if o is Returned || o is Raised || o is Goto {
                 assert(arrived(a,b,x,code,c,d,o,t,to));
             } else {
-                let live = if o is Broke { o->Broke_0 } else { t.locals };
-                let input = Store{ locals:live, ..t };
-                assert(leave_store(a.top as usize,input) == after(x,s));
-                if o is Broke { reached_live_heap(a,x,code,c,d,t,live); }
-                else { reflected_heap(w,x,d,t); }
-                if b == f {
+                if b==f {
                     assert(no_tbc_exit(a,w,start,act));
-                    assert(!close_pending(t.log,a.top));
-                    let reply = drain_scope(a.top as usize,live,store_heap(input),None).unwrap();
-                    assert(reply == (None,store_heap(input))) by { reveal(drain_scope); }
-                    let post = after(x,s).unwrap().1;
-                    assert(post.locals =~= d.0.take(a.top));
-                    assert(arrived(a,b,x,code,c,d,Outcome::Normal,post,to));
-                } else {
-                    assert(code[end] == b.code[end]);
-                    scope_word(a,f,b,x,code,c,d,input,to);
+                    if o is Broke { assert(while_cells(a,w,act)); }
                 }
+                assert(scope_ending(a,end,b));
+                while_escape(a,w,b,x,code,c,d,o,t,to);
             }
         }
     }

@@ -1794,6 +1794,7 @@ pub(crate) fn while_loop(
             if g@!=patched { closure_extensions_join(start,patched,g@); }
             assert(words.exits.take(outer as int) =~= start.exits);
             if g@ == patched {
+                assert(!children_capture(words.children,first_child as int,words.children.len() as int,None));
                 assert(no_tbc_words(start,words,body_start as int)) by {
                     reveal(no_tbc_words);
                     assert forall |i: int| body_start <= i < words.code.len() && !stopped(start,words,i)
@@ -1878,7 +1879,9 @@ impl Generator<'_> {
         && out.unwrap().1 <= final(g)@.code.len() && pending_recorded(final(layout)@,final(stack)@)
         && closure_extension(old(g)@,final(g)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n))
-            && no_tbc_exit(old(g)@,final(g)@,out.unwrap().1 as int,looped(*test,*body,old(g)@.scope,n)),
+            && no_tbc_exit(old(g)@,final(g)@,out.unwrap().1 as int,looped(*test,*body,old(g)@.scope,n))
+            && (!children_capture(final(g)@.children,out.unwrap().0 as int,final(g)@.children.len() as int,None)
+                ==> while_cells(old(g)@,final(g)@,looped(*test,*body,old(g)@.scope,n))),
     decreases Stmt::While(*test,*body),3int,
 ))]
 pub(crate) fn while_words(
@@ -1936,7 +1939,14 @@ pub(crate) fn while_words(
         appended_plain_closures(ran,closed,closed.code.last());
         closure_extensions_join(start,ran,closed);
         if let Some(pc)=skip { patched_closures(start,closed,g@,pc as int); }
-        loop_runs(start, tested, ran, closed, g@, *test, *body);
+        let unmarked=!children_capture(ran.children,first_child as int,ran.children.len() as int,None);
+        if unmarked {
+            extension_range(tested,ran);
+            let owners=Seq::new(start.top as nat,|_:int| true);
+            assert(scope_owners(owners,ran.top,false)==owners);
+            unmarked_scope_words(tested,ran,first_child as int,ran.children,owners);
+        }
+        loop_runs(start,tested,ran,closed,g@,*test,*body,unmarked);
         label_stack_extends(stack@,ran.code.len() as int,g@.code.len() as int);
     }
     Ok((first_child, body_start))
