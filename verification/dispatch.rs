@@ -182,7 +182,7 @@ impl Instruction {
 #[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
     Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper,
-    IndexType(Value), IndexLimit, FieldKey, MissingClose, AssignmentLimit }
+    IndexType(Value), IndexLimit, FieldKey, MissingClose, AssignmentLimit, OrderedTypes(Value, Value) }
 
 #[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -1065,6 +1065,9 @@ impl Lua {
     fn binary_primitive(&self, op: &str, a: Value, b: Value) -> (out: Result<Value>)
         ensures out == self.made,
     { self.made }
+    fn ordered_comparison_error(&self, left: &Value, right: &Value) -> (out: Error)
+        ensures out == ordered_types(*left, *right),
+    { Error { blame: Blame::OrderedTypes(*left, *right), cause: 0, pc: 0 } }
     fn binary_fallback_miss(&self, op: &str, a: Value, b: Value) -> (out: Result<Value>)
         ensures out == self.miss,
     { self.miss }
@@ -1350,6 +1353,10 @@ spec fn prepared_binary(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Re
     }
 }
 
+spec fn ordered_types(left: Value, right: Value) -> Error {
+    blamed(Blame::OrderedTypes(left, right), raw(), 0)
+}
+
 spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
     let (left, right) = if op@ == ">"@ || op@ == ">="@ { (b, a) } else { (a, b) };
     match binary_event(op, a, b) {
@@ -1360,6 +1367,8 @@ spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, ou
                 None => probe(vm.methods, right, field),
             };
             match f {
+                None if event@ == "lt"@ || event@ == "le"@ =>
+                    out == Err::<Operation, Error>(ordered_types(left, right)),
                 None => ready_result(vm.miss, out),
                 Some(f) => match vm.unit {
                     Err(e) => out == Err::<Operation, Error>(blamed(Blame::Metamethod(event), e, e.pc)),
@@ -1852,7 +1861,7 @@ spec fn compare_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: 
         let a = r0.regs@[ins.ra as int];
         let b = rhs->Ok_0;
         exists |ans: Result<Operation>| #[trigger] prepared_binary(binary_answers(v0), op, a, b, ans)
-            && selected(v0.log@.push(Ev::Binary(op, a, b)), ans, v1, r0, r1,
+            && selected(v0.log@, ans, v1, r0, r1,
                         Destination::Test(ins.flag), None, None, out)
     } else {
         upfront(r0, r1, v1, out)
@@ -2659,6 +2668,105 @@ fn geti_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: usize
                     assert(reply == Err::<Values,Error>(error));
                     Err(error)
                 },
+                _ => { assert(false); fail() },
+            }
+        },
+        _ => { assert(false); fail() },
+    }
+}
+
+spec fn immediate_order(name: Opcode) -> bool {
+    matches!(name, Opcode::Lti | Opcode::Lei | Opcode::Gti | Opcode::Gei)
+}
+
+spec fn order_args(r: Frame, name: Opcode, ins: Instruction) -> (Value, Value) {
+    let register = r.regs@[ins.ra as int];
+    let immediate = compare_rhs(r, name, ins)->Ok_0;
+    if matches!(name, Opcode::Gti | Opcode::Gei) { (immediate, register) }
+    else { (register, immediate) }
+}
+
+spec fn order_field(name: Opcode) -> (&'static str, &'static str) {
+    if matches!(name, Opcode::Lti | Opcode::Gti) { ("__lt", "lt") }
+    else { ("__le", "le") }
+}
+
+spec fn order_method(vm: Lua, r: Frame, name: Opcode, ins: Instruction) -> Option<Value> {
+    let (left, right) = order_args(r, name, ins);
+    let field = order_field(name).0;
+    match probe(vm.methods@, left, field) {
+        Some(method) => Some(method),
+        None => probe(vm.methods@, right, field),
+    }
+}
+
+// Connect a fetched ordered comparison to callable admission, the heap
+// boundary and the paired branch. The callback provides the reply token.
+fn immediate_order_reply(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction,
+                         depth: usize, pending: usize, reply: Result<Values>)
+    -> (out: Result<()>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (name, ins),
+        immediate_order(name), ins.ra < old(r).regs.len(),
+        old(r).suspension.waiting is None,
+        binary_route_spec(binary_answers(*old(vm)), compare_name(name),
+            old(r).regs@[ins.ra as int], compare_rhs(*old(r), name, ins)->Ok_0) == BinaryRoute::Fallback,
+        order_method(*old(vm), *old(r), name, ins) is Some
+            ==> order_method(*old(vm), *old(r), name, ins)->0 is Native,
+        native_call_error_at(depth as int + pending + 1) is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        let event = order_field(name).1;
+        if order_method(*old(vm), before, name, ins) is None {
+            let (left, right) = order_args(before, name, ins);
+            out == Err::<(), Error>(ordered_types(left, right))
+                && *final(r) == before && final(vm).log@ == old(vm).log@
+        } else { match old(vm).unit {
+            Err(error) => out == Err::<(), Error>(blamed(Blame::Metamethod(event), error, error.pc))
+                && *final(r) == before && final(vm).log@ == old(vm).log@,
+            Ok(()) => final(vm).log@ == old(vm).log@.push(site(before, None))
+                && match reply {
+                    Err(error) => out == Err::<(), Error>(error)
+                        && *final(r) == (Frame {
+                            suspension: Suspension { waiting: Some(Destination::Test(ins.flag)), ..before.suspension },
+                            ..before
+                        }),
+                    Ok(items) => {
+                        let first = if items@.len() == 0 { Value::Nil } else { items@[0] };
+                        out is Ok && *final(r) == if truthy(first) == ins.flag { paired(before) }
+                            else { moved(before, before.pc + 1) }
+                    },
+                },
+        } }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let ghost before = fetched(*old(r));
+    let (action, step) = register_follow(vm, r, &mut depth, pending, &mut charged);
+    assert(compare_post(*old(vm), *vm, before, *r, name, ins, step@));
+    let ghost op = compare_name(name);
+    let ghost lhs = before.regs@[ins.ra as int];
+    let ghost rhs = compare_rhs(before, name, ins)->Ok_0;
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), op, lhs, rhs, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step@);
+    let ghost (left, right) = order_args(before, name, ins);
+    let ghost method = order_method(*old(vm), before, name, ins)->0;
+    let ghost event = order_field(name).1;
+    assert(binary_event(op, lhs, rhs) == Some(order_field(name)));
+    match action {
+        Some(Follow::Raise(error)) => {
+            assert(order_method(*old(vm), before, name, ins) is None || old(vm).unit is Err);
+            Err(error)
+        },
+        Some(Follow::Enter(ByteExit::TailCall(f, args), label)) => {
+            assert(old(vm).unit is Ok);
+            assert(f == method && args@ == seq![left, right] && label == Some((event, "metamethod")));
+            match native_reply(reply) {
+                Ok(ByteExit::Return(values)) => deliver_lua_return(r, values),
+                Err(error) => Err(error),
                 _ => { assert(false); fail() },
             }
         },

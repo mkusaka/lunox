@@ -1562,7 +1562,28 @@ The case checks both EQ condition bits, register operand reversal for LT
 and LE, and integer LTI and reversed float GEI. It checks that dispatch
 uses the first returned value, that the method runs once per comparison,
 and that the protected handler receives the identical error object only
-on failure. The compatibility corpus runs source and generated chunks.
+on failure. It also distinguishes integer and float immediates, checks
+left-before-right method selection on both operand orders, and checks
+rejected and absent handlers. The compatibility corpus runs source and
+generated chunks.
+
+`immediate_order_reply` starts with a fetched LTI, LEI, GTI or GEI and
+runs the comparison's shared binary routing and fallback kernels, the
+heap admission step, and native reply delivery. When both probes miss,
+the step sends the already-ordered operands to the diagnostic adapter
+and raises its error without parking a test. This preserves number-first
+diagnostics for GTI and GEI. For a selected direct native handler,
+admission rejection raises its
+decorated token before a caller site is published. An admitted call
+publishes the comparison site and parks the branch test. A completed
+reply consumes the saved test and either takes the paired JMP or skips
+it according to the first result's truth value, with an empty result
+treated as nil. A failed reply preserves the error token and leaves the
+test parked for unwinding. The theorem assumes valid paired branch and
+skip targets and room for the heap admission charge. Metatable probes,
+admission and reply contents are VM inputs. The theorem stops before
+protected unwinding and does not establish native callback selection or
+execution in the concrete scheduler.
 `scripts/bytecode.py` additionally runs Lua-produced debug and stripped
 chunks on Lunox and Lunox-produced debug chunks on Lua. The Lunox
 source run rejects a mutation that clears the condition bit of every

@@ -2,6 +2,8 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
+use crate::kernels::binary_fallback::{BinaryRoute, binary_fallback, binary_route};
+#[cfg(not(verus_keep_ghost))]
 use crate::kernels::detach::detach_from;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::finalization::close_arguments;
@@ -219,8 +221,37 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
         _ if ins.c() != 0 => whole_float(ins.sb()),
         _ => Value::Int(ins.sb()),
     };
-    let operation = vm.prepare_binary(op, r.read(ins.a())?, rhs)?;
-    finish(vm, r, operation, Destination::Test(ins.k()), None)
+    let lhs = r.read(ins.a())?;
+    let operation = match binary_route(vm, op, &lhs, &rhs) {
+        BinaryRoute::Primitive | BinaryRoute::Join => match vm.binary_primitive(op, lhs, rhs) {
+            Ok(value) => Ok(Operation::Ready(value)),
+            Err(error) => Err(error),
+        },
+        BinaryRoute::Fallback => binary_fallback(vm, op, lhs, rhs),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost before = *r;
+        let ghost vm_before = *vm;
+        let ghost answer = operation;
+    }
+    let dest = Destination::Test(ins.k());
+    let out = match operation {
+        Ok(operation) => finish(vm, r, operation, dest, None),
+        Err(error) => Err(error),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(prepared_binary(binary_answers(vm_before), op, lhs, rhs, answer));
+        assert(selected(vm_before.log@, answer, *vm, before, *r, dest, None, None, out));
+        assert(compare_name(name) == op);
+        assert(compare_rhs(before, name, ins) == Ok::<Value, Error>(rhs));
+        assert(ins.ra < before.regs.len() && before.regs@[ins.ra as int] == lhs);
+        assert(exists |ans: Result<Operation>| #[trigger] prepared_binary(binary_answers(vm_before), op, lhs, rhs, ans)
+            && selected(vm_before.log@, ans, *vm, before, *r, dest, None, None, out));
+        assert(compare_post(vm_before, *vm, before, *r, name, ins, out));
+    }
+    out
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

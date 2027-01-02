@@ -7549,23 +7549,6 @@ pub(crate) fn binary64(
             or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
             or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
         raise ValueError("review integer binary register selection, helper consumption and result")
-    conditional_dispatch = """fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
-    let op = match name {
-        Opcode::Lt | Opcode::Lti => "<",
-        Opcode::Le | Opcode::Lei => "<=",
-        Opcode::Gti => ">",
-        Opcode::Gei => ">=",
-        _ => "==",
-    };
-    let rhs = match name {
-        Opcode::Eqk => r.constant(ins.b())?,
-        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(ins.b())?,
-        _ if ins.c() != 0 => whole_float(ins.sb()),
-        _ => Value::Int(ins.sb()),
-    };
-    let operation = vm.prepare_binary(op, r.read(ins.a())?, rhs)?;
-    finish(vm, r, operation, Destination::Test(ins.k()), None)
-}"""
     conditional_destination = """        Destination::Test(expected) if truth(&value) != expected => r.jump(1),
         Destination::Test(_) => r.next_jump(),"""
     conditional_frame = """    pub(crate) fn next_jump(&mut self) -> Result<()> {
@@ -7618,8 +7601,7 @@ pub(crate) fn binary64(
                 r.next_jump()?;
             }
         }"""
-    if (source.count(conditional_dispatch) != 1
-            or source.count(conditional_test) != 1
+    if (source.count(conditional_test) != 1
             or source.count(conditional_destination) != 1
             or source.count(conditional_frame) != 1
             or validate.count(conditional_validation) != 1
