@@ -1204,6 +1204,23 @@ proof fn answer_iterator(l: Layout, d: Snapshot, code: Seq<u32>, e: Snapshot)
     assert(world_trace(l, d, code, 1) == Some(e));
 }
 
+// TFORPREP registers A+2 using the value still in A+3, then swaps them.
+#[verifier::opaque]
+pub(crate) closed spec fn iterator_prep(l: Layout, d: Snapshot, w: u32) -> Option<Snapshot> {
+    let base = a_of(w);
+    let target = d.3 + 1 + bx_of(w);
+    let n = l.regs.len() as int;
+    if base + 3 < n <= d.0.len() && live(d.0[base+3]) {
+        match register_closer((base+2) as usize, d.0[base+3], heap(l, d)) {
+            Some(log) => {
+                let regs = d.0.take(n).update(base+2, d.0[base+3]).update(base+3, d.0[base+2]);
+                Some((regs + d.0.skip(n), log, d.2, target))
+            },
+            None => None,
+        }
+    } else { None }
+}
+
 pub(crate) closed spec fn admit_closer(slot: usize, regs: Seq<Value>, h: Heap) -> Option<(Option<Value>, Heap)> {
     if slot >= regs.len() || close_pending(h.log, slot as int) { None } else {
         match register_closer(slot, regs[slot as int], h) {
@@ -1240,6 +1257,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
         let (error,h) = tbc_answer(l,a,w).unwrap();
         (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
     }
+    else if tag(w) == 75 { iterator_prep(l, a, w).unwrap() }
     else if tag(code[a.3]) == 76 { iterator_answer(l, a, code).unwrap() }
     else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
@@ -1252,7 +1270,9 @@ pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool
 }
 
 pub(super) open spec fn enabled_with_drain(l:Layout,a:Snapshot,code:Seq<u32>,open_consumer:bool) -> bool {
-    if tag(code[a.3]) == 54 {
+    let w = code[a.3];
+    let target = a.3 + 1 + bx_of(w);
+    if tag(w) == 54 {
         0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
             && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
     } else {
@@ -1260,6 +1280,8 @@ pub(super) open spec fn enabled_with_drain(l:Layout,a:Snapshot,code:Seq<u32>,ope
         || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
         || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || open_consumer
+        || (tag(w) == 75 && 0 <= a.3 < code.len() && l.regs.len() <= a.0.len()
+            && 0 <= target < code.len() && tag(code[target]) == 76 && iterator_prep(l,a,w).is_some())
         || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
             && tbc_answer(l,a,code[a.3]).is_some())
     }
@@ -1321,6 +1343,28 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     }
     assert(world_trace(l, b, code, 0) == Some(b));
     assert(world_trace(l, a, code, 1) == Some(b));
+}
+
+proof fn prepared_iterator(l: Layout, code: Seq<u32>, d: Snapshot, base: int, target: int, log: Seq<Entry>) -> (e: Snapshot)
+    requires 0 <= d.3 < code.len(), tag(code[d.3]) == 75, a_of(code[d.3]) == base,
+        target == d.3 + 1 + bx_of(code[d.3]), 0 <= target < code.len(), tag(code[target]) == 76,
+        0 <= base && base + 3 < l.regs.len() <= d.0.len(), live(d.0[base+3]),
+        register_closer((base+2) as usize, d.0[base+3], heap(l,d)) == Some(log),
+    ensures reaches(l,code,d,e), e.0.len() == d.0.len(), e.3 == target,
+        heap(l,e) == (Heap { log, ..heap(l,d) }), e.0.take(base+2) == d.0.take(base+2),
+        e.0[base+2] == d.0[base+3], e.0[base+3] == d.0[base+2],
+{
+    reveal(iterator_prep);
+    let w = code[d.3];
+    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+    assert(!valid(&l,d.0,d.1,d.2,d.3,code) && !asks(l,d,code));
+    let e = iterator_prep(l,d,w).unwrap();
+    let n = l.regs.len() as int;
+    assert(e.0.skip(n) =~= d.0.skip(n));
+    assert(e.0.take(base+2) =~= d.0.take(base+2));
+    assert(world_trace(l,e,code,0) == Some(e));
+    assert(world_trace(l,d,code,1) == Some(e));
+    e
 }
 
 // Use the same close answer on the source's local bank and the target's

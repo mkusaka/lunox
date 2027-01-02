@@ -2618,6 +2618,40 @@ fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame, value
     (action, returned, step)
 }
 
+// The scheduler has identified the lower Lua frame and there are no
+// intervening effects on either frame or the departing result vector.
+#[verifier::spinoff_prover]
+fn short_return_to_caller(vm: &mut Lua, callee: &mut Frame, caller: &mut Frame,
+    depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: (Result<Result<()>>, Ghost<Result<Option<Step>>>))
+    requires inv(*old(callee)), old(callee).pc < old(callee).code.len(),
+        ({ let op = old(callee).code@[old(callee).pc as int].0;
+           op == Opcode::Return0 || op == Opcode::Return1 }),
+    ensures
+        *final(callee) == fetched(*old(callee)), final(vm).log@ == old(vm).log@,
+        *final(depth) == *old(depth), *final(charged) == *old(charged),
+        ({
+            let (op, ins) = old(callee).code@[old(callee).pc as int];
+            if op == Opcode::Return1 && ins.ra >= old(callee).regs.len() {
+                out.0 is Err && out.1@ == Err::<Option<Step>, Error>(out.0->Err_0)
+                    && *final(caller) == *old(caller)
+            } else {
+                let values = if op == Opcode::Return0 { Seq::<Value>::empty() }
+                    else { seq![old(callee).regs@[ins.ra as int]] };
+                returns(out.1@, values) && out.0 is Ok
+                    && delivered(*old(caller), *final(caller), values, out.0->Ok_0)
+            }
+        }),
+{
+    let (action, step) = register_follow(vm, callee, depth, pending, charged);
+    let delivered = match action {
+        Some(Follow::Leave(ByteExit::Return(values))) => Ok(deliver_lua_return(caller, values)),
+        Some(Follow::Raise(error)) => Err(error),
+        _ => { assert(false); fail() },
+    };
+    (delivered, step)
+}
+
 spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handler: Option<Value>,
                      start: usize, out: Result<Option<Step>>) -> bool {
     let p = r0.closing;

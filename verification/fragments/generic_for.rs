@@ -1,4 +1,4 @@
-//! Generic for in the answered-call model, with an inactive closing slot.
+//! Generic for in the answered-call model.
 use super::*;
 
 verus! {
@@ -47,6 +47,33 @@ pub(super) closed spec fn enter_iterator(names: Seq<String>, vals: Seq<Expr>, g:
     }
 }
 
+closed spec fn live_initial_reply(names: Seq<String>, vals: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+    -> Option<(Seq<Value>, Store, Seq<Entry>, Seq<Value>, Heap)> {
+    let args = given(vals, 4, g, x, s);
+    let (vs, t) = args.unwrap();
+    let it = padded(vs, 4);
+    let base = s.locals.len() as usize;
+    let h = store_heap(t);
+    let admission = register_closer((base + 2) as usize, it[3], h);
+    let log = admission.unwrap();
+    let answer = iterator_request(x.l, Heap { log, ..h }, it[0], it[1], it[2], names.len() as int);
+    let (reply, next) = answer.unwrap();
+    if args.is_some() && names.len() > 0 && live(it[3]) && !close_pending(t.log, base as int)
+        && admission.is_some() && answer.is_some() && padded(reply, names.len() as int)[0] == Value::Nil {
+        Some((it, t, log, reply, next))
+    } else { None }
+}
+
+// The first nil skips the body. The registered value remains in the
+// hidden local bank until the loop's final CLOSE drains it.
+closed spec fn live_initial_exit(names: Seq<String>, vals: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Run {
+    match live_initial_reply(names, vals, g, x, s) {
+        Some((it, t, _, _, h)) => leave_store(s.locals.len() as usize,
+            Store { locals: t.locals + seq![it[0], it[1], it[3]], outside: h.outside, log: h.log, id: h.id }),
+        None => None,
+    }
+}
+
 pub(super) type IteratorBody = spec_fn(Scope, Ctx) -> spec_fn(Store) -> Run;
 
 pub(super) closed spec fn iterator_body(body: Block) -> IteratorBody
@@ -75,10 +102,11 @@ closed spec fn generic_fuel(names: Seq<String>, vals: Seq<Expr>, round: Iterator
 }
 
 pub(super) closed spec fn generic_done(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Run {
-    match generic_fuel(names, vals, round, g, x, s) {
+    let close = live_initial_exit(names, vals, g, x, s);
+    if close.is_some() { close } else { match generic_fuel(names, vals, round, g, x, s) {
         Some(n) => legacy_loop_exit(s,generic_at(names,vals,round,g,n,x,s)),
         None => None,
-    }
+    } }
 }
 
 pub(crate) closed spec fn generic_meaning(names: Seq<String>, vals: Seq<Expr>, body: Block, g: Scope) -> Blocks {
@@ -87,6 +115,7 @@ pub(crate) closed spec fn generic_meaning(names: Seq<String>, vals: Seq<Expr>, b
 
 proof fn picked_iteration(names: Seq<String>, vals: Seq<Expr>, body: Block, g: Scope, x: Ctx, s: Store) -> (n: nat)
     requires generic_meaning(names, vals, body, g)(x, s).is_some(),
+        live_initial_exit(names, vals, g, x, s).is_none(),
     ensures left(generic_for(names, vals, body, g, n))(x, s) == generic_meaning(names, vals, body, g)(x, s),
 {
     let n = generic_fuel(names, vals, iterator_body(body), g, x, s).unwrap();
@@ -364,6 +393,44 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     }
 }
 
+proof fn generic_header(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block,
+                        x: Ctx, code: Seq<u32>, c: Snapshot, to: int, it: Seq<Value>, t: Store) -> (d: Snapshot)
+    requires generic_parts(a, m, p, q, w, names, vals, body), halts(a, w, x, code, c, to),
+        given(vals, 4, a.scope, x, store(a,x,c)).is_some(),
+        it == padded(given(vals, 4, a.scope, x, store(a,x,c)).unwrap().0, 4),
+        t == given(vals, 4, a.scope, x, store(a,x,c)).unwrap().1,
+    ensures reaches(x.l,code,c,d), d.0.len() == c.0.len(), d.3 == m.code.len(),
+        d.0.take(a.top) == t.locals, heap(x.l,d) == store_heap(t),
+        forall |i: int| 0 <= i < 4 ==> d.0[a.top+i] == #[trigger] it[i],
+        a.top + 4 <= x.l.regs.len() <= d.0.len(),
+        code[d.3] == w.code[d.3], code[w.code.len()-2] == w.code[w.code.len()-2],
+{
+    let base = a.top;
+    let header = m.code.len() as int;
+    let call = w.code.len() - 2int;
+    let aw = aim(a, w, code);
+    served(x, m, aw);
+    assert forall |k: int| a.code.len() <= k <= header implies #[trigger] code[k] == w.code[k] by {
+        assert(!stopped(a, w, k)) by {
+            assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] > k by {};
+        }
+        assert(code[k] == aw.code[k]);
+    }
+    assert(starts(a.code.len() as int, m, x, code, c)) by {
+        assert forall |k: int| a.code.len() <= k < header implies #[trigger] code[k] == m.code[k] by {
+            assert(code[k] == w.code[k]);
+        }
+    }
+    let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, it, base, header) && reflects(m, x, c, d, t);
+    assert(code[header] == w.code[header]);
+    assert(!stopped(a, w, call)) by {
+        assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < call by {};
+    }
+    assert(code[call] == w.code[call]) by { assert(code[call] == aw.code[call]); }
+    assert(d.0.take(base) =~= t.locals);
+    d
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(70)]
 proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block, n: nat)
@@ -375,28 +442,9 @@ proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         ran(a, w, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
         let s = store(a, x, c);
         let base = a.top;
-        let header = m.code.len() as int;
         let call = w.code.len() - 2int;
-        let aw = aim(a, w, code);
-        served(x, m, aw);
-        assert forall |k: int| a.code.len() <= k <= header implies #[trigger] code[k] == w.code[k] by {
-            assert(!stopped(a, w, k)) by {
-                assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] > k by {};
-            }
-            assert(code[k] == aw.code[k]);
-        }
-        assert(starts(a.code.len() as int, m, x, code, c)) by {
-            assert forall |k: int| a.code.len() <= k < header implies #[trigger] code[k] == m.code[k] by {
-                assert(code[k] == w.code[k]);
-            }
-        }
         let (it, t) = enter_iterator(names, vals, a.scope, x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, it, base, header) && reflects(m, x, c, d, t);
-        assert(code[header] == w.code[header]);
-        assert(!stopped(a, w, call)) by {
-            assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < call by {};
-        }
-        assert(code[call] == w.code[call]) by { assert(code[call] == aw.code[call]); }
+        let d = generic_header(a,m,p,q,w,names,vals,body,x,code,c,to,it,t);
         let hi = x.l.regs.len() as int;
         let regs = d.0.take(hi).update(base+3, it[2]).update(base+2, it[3]);
         let e: Snapshot = (regs + d.0.skip(hi), d.1, d.2, call);
@@ -411,6 +459,55 @@ proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         let z = choose |z: Snapshot| #[trigger] arrived(a, w, x, code, e, z, o, u, to);
         prepend_arrival(a, w, x, code, c, e, z, o, u, to);
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn generic_live_initial(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Gen, b: Gen,
+                              names: Seq<String>, vals: Seq<Expr>, body: Block,
+                              x: Ctx, code: Seq<u32>, c: Snapshot, to: int)
+    requires generic_parts(a, m, p, q, w, names, vals, body), halts(a,b,x,code,c,to),
+        sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
+        forall |k: int| 0 <= k < w.code.len() && !stopped(a, w, k) ==> #[trigger] f.code[k] == w.code[k],
+        forall |j: int| a.exits.len() <= j < w.exits.len() ==> jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
+        emitted(f, b, 54, a.top, 0, 0, false), live_initial_exit(names,vals,a.scope,x,store(a,x,c)).is_some(),
+    ensures ({
+        let (o,t) = live_initial_exit(names,vals,a.scope,x,store(a,x,c)).unwrap();
+        ran(a,b,x,code,c,to,o,t)
+    }),
+{
+    plain(a,b,x,code,c,to);
+    let end = w.code.len() as int;
+    let aw = aim(a,w,code);
+    served(x,aw,b);
+    assert forall |k: int| a.code.len() <= k < end implies #[trigger] code[k] == aw.code[k] by {
+        assert(code[k] == b.code[k]);
+        assert(b.code[k] == f.code[k]);
+    }
+    assert forall |j: int| a.exits.len() <= j < w.exits.len() implies
+        jumps_to(code, #[trigger] w.exits[j] as int, end) by {
+            let k = w.exits[j] as int;
+            assert(a.code.len() <= p.code.len() <= k < q.code.len() <= end);
+            assert(code[k] == f.code[k]);
+        }
+    assert(halts(a,w,x,code,c,end));
+
+    let s = store(a,x,c);
+    let base = a.top;
+    let count = names.len() as int;
+    let (it,t,log,reply,h) = live_initial_reply(names,vals,a.scope,x,s).unwrap();
+    let d = generic_header(a,m,p,q,w,names,vals,body,x,code,c,end,it,t);
+    assert(s.locals.len() == base);
+    let call = end - 2;
+    let e = prepared_iterator(x.l,code,d,base,call,log);
+    let next = iterator_fetch(a,p,q,w,names,body,x,code,c,e,end,reply,h);
+    join(x.l,code,c,d,e);
+    join(x.l,code,c,e,next);
+    let before = Store { locals: t.locals + seq![it[0],it[1],it[3]], outside: h.outside, log: h.log, id: h.id };
+    assert(next.0.take(base+3) =~= before.locals);
+    let inner = Gen { top: base+3, ..w };
+    assert(ended(inner,x,code,c,next,before));
+    assert(word(code[end],54,base,0,0,false));
+    scope_word(a,inner,b,x,code,c,next,before,to);
 }
 
 pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Gen, b: Gen,
@@ -437,9 +534,13 @@ pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Ge
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, b, x, code, c, to) && act(x, store(a, x, c)).is_some() implies
         ran(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
         let s = store(a, x, c);
-        let n = picked_iteration(names, vals, body, a.scope, x, s);
-        let finite = left(generic_for(names, vals, body, a.scope, n));
-        assert(runs(a, b, finite));
+        if live_initial_exit(names,vals,a.scope,x,s).is_some() {
+            generic_live_initial(a,m,p,q,w,f,b,names,vals,body,x,code,c,to);
+        } else {
+            let n = picked_iteration(names, vals, body, a.scope, x, s);
+            let finite = left(generic_for(names, vals, body, a.scope, n));
+            assert(runs(a, b, finite));
+        }
     }
     assert(sane(b) && b.scope == a.scope && b.top == a.top);
     assert(grows(a, b)) by {

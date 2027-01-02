@@ -1216,6 +1216,14 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   departing frame leaves, the replacement has the same prefix, and
   the lower Lua caller accepts the result, not the departing frame
   (`tail_recursion_reuses_the_frame_and_preserves_all_results`).
+- `short_return_to_caller` fetches RETURN0 or RETURN1 and uses `follow`
+  to pass its exact result vector through `return_to` and `accept_return`
+  to the lower Lua frame. RETURN0 delivers the empty vector, which gives
+  scalar destinations nil. RETURN1 delivers the selected register or
+  raises the original error and leaves the caller untouched. The theorem
+  assumes the scheduler chooses the receiver and preserves both frame
+  views and the result vector between departure and delivery. Result
+  stores follow the dispatch frame model's contract.
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1279,7 +1287,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   Discard, skipping a slot exactly at the threshold, or delivering a
   tail result to the departing frame fails Verus (260/1 each).
 
-| Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
+| Tag | Register step | Result → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
 | 0 MOVE | `register_step` | — | — | — |
 | 1 LOADI | `register_step` | — | — | — |
@@ -1352,8 +1360,8 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
 | 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
 | 70 RETURN | `register_step`, `normal_close_step` | D | `return_post` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
-| 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
-| 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
+| 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
+| 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | numeric loop advance |
 | 74 FORPREP | `register_step` | — | `forprep_post` + E | numeric loop preparation, acceleration, blame |
 | 75 TFORPREP | `register_step` | — | `step_post` + E | ScopeSlot, iterator close registration |
@@ -2856,9 +2864,13 @@ logical exit results. Ineligible prototypes are unchanged.
 TFORCALL requests the loop-variable count with state and control, and
 TFORLOOP stops only on nil. Break skips the next iterator call, and
 Returned skips both that call and the fallthrough CLOSE. The theorem
-uses modeled initializers, terminating answered iterator runs and an
-inactive (nil or false) closing slot. The reference test also checks a
-live closer, which is outside this proof.
+uses modeled initializers and terminating answered iterator runs with
+a nil or false closing value. For an admitted live closing value, the
+first nil iterator result reaches the terminal CLOSE without executing
+the body. `generic_live_initial` passes the iterator's reply heap to
+that CLOSE and preserves its normal continuation or raised error in
+the answered model. Admission failures and live closing values after
+the body runs remain outside this theorem.
 
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from
@@ -2986,13 +2998,11 @@ is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two
 registers that no name refers to, and its meaning is defined only when the
 body leaves them alone and leaves an integer in the loop variable, because
-`other_step` is arbitrary. `generic_loop` is a kernel only so far: its
-contract restores the scope, the top and the pending breaks.
+`other_step` is arbitrary.
 
-The recursion over statements in statement.rs terminates, by the structure
-of the statement tree. That leaves out the recursions behind
-`other_statement`: through closures, and through the body of a generic for,
-whose kernel has no measure.
+The recursion over statements in statement.rs terminates by the structure
+of the statement tree. The recursions through closures behind
+`other_statement` remain outside that termination argument.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in
