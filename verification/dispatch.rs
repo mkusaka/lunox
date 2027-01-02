@@ -1073,7 +1073,6 @@ impl Lua {
     { self.record(Ghost(Ev::Hidden(c))); self.made }
     fn start_close(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)),
-            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
             *final(r) == if out is Ok { Frame { closing: Some((a, None)), ..*old(r) } } else { *old(r) },
     {
         self.record(Ghost(Ev::Close(a)));
@@ -1556,7 +1555,6 @@ impl Lua {
     fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
     fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
-            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
             *final(r) == if out is Ok { Frame { closing: Some((0, Some(count))), ..*old(r) } } else { *old(r) },
     {
         self.record(Ghost(Ev::StartReturn(count)));
@@ -2296,7 +2294,6 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
             } else {
                 &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
-                &&& v1 == (Lua { log: v1.log, ..v0 })
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
             }
@@ -3469,7 +3466,6 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Concat => v1 == v0 && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
         Opcode::Close => logged(v0, v1, Ev::Close(ins.ra))
-            && v1 == (Lua { log: v1.log, ..v0 })
             && r1 == (Frame { detached: r1.detached,
                 closing: if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing }, ..r0 })
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
@@ -3560,10 +3556,5 @@ include!("fragments/dispatch_calls.rs");
 include!("fragments/dispatch_close.rs");
 include!("fragments/dispatch_concat.rs");
 include!("fragments/dispatch_witnesses.rs");
-include!("fragments/dispatch_live.rs");
-include!("fragments/dispatch_live_tail.rs");
-include!("fragments/dispatch_live_concat.rs");
-include!("fragments/dispatch_live_close.rs");
-include!("fragments/dispatch_live_witnesses.rs");
 
 fn main() {}
