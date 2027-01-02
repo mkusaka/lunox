@@ -1295,17 +1295,18 @@ spec fn field_lookup(s: IndexAnswers, r: Frame, base: Value, n: usize, out: Resu
     }
 }
 
-// A raw miss followed by a table-valued __index and a raw hit.
-proof fn redirected_index_hit(s: IndexAnswers, root: Value, table: usize, key: Value,
-                              value: Value, out: Result<Operation>)
+// One redirect to an operand that completes the lookup.
+proof fn redirected_index_answer(s: IndexAnswers, root: Value, target: Value, key: Value,
+                                 out: Result<Operation>)
     requires index_value(s, root, key) is None,
-        probe(s.methods, root, "__index") == Some(Value::Table(table)),
-        index_raw(s, table, key) == Some(value),
+        probe(s.methods, root, "__index") == Some(target),
+        !(target is Function || target is Native),
+        direct_index(s, target, key),
         lookup_answer(s, root, key, out),
-    ensures out == Ok::<Operation, Error>(Operation::Ready(value)),
+    ensures index_terminal(s, target, key, 1, out),
 {
     reveal_with_fuel(reached, 3);
-    assert(index_reached(s, root, key, 1) == Some(Value::Table(table)));
+    assert(index_reached(s, root, key, 1) == Some(target));
     assert(index_reached(s, root, key, 2) is None);
     let hops = choose |hops: nat| 0 <= hops <= 2000 &&
         match #[trigger] index_reached(s, root, key, hops) {
@@ -2550,8 +2551,46 @@ fn redirected_geti_hit(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &mu
         assert(lookup_selected(answers, *vm, before, *r, log, lookup, dest, blame, step));
         let answer = choose |answer: Result<Operation>| #[trigger] index_request(answers, before, lookup, answer)
             && selected(log.push(lookup), answer, *vm, before, *r, dest, None, Some(blame), step);
-        redirected_index_hit(answers, base, table@, key, value@, answer);
+        redirected_index_answer(answers, base, Value::Table(table@), key, answer);
         assert(step == Ok::<Option<Step>, Error>(None));
+    }
+    action
+}
+
+// Compose GETI with one redirect to a non-table operand without __index.
+fn redirected_geti_error(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &mut usize,
+                         pending: usize, charged: &mut bool, target: Ghost<Value>)
+    -> (out: Option<Follow<Error>>)
+    requires
+        inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Geti, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        index_value(index_answers(*old(vm)), geti_base(*old(r), ins), geti_key(ins)) is None,
+        probe(index_answers(*old(vm)).methods, geti_base(*old(r), ins), "__index") == Some(target@),
+        !(target@ is Table || target@ is Function || target@ is Native),
+        probe(index_answers(*old(vm)).methods, target@, "__index") is None,
+    ensures
+        out == Some(Follow::Raise(blamed(Blame::Register(ins.rb), raw(), (old(r).pc + 1) as usize))),
+        *final(r) == fetched(*old(r)),
+        final(vm).log@ == old(vm).log@.push(Ev::Lookup(geti_base(*old(r), ins), geti_key(ins))),
+        *final(depth) == *old(depth),
+        *final(charged) == *old(charged),
+{
+    let (action, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    proof {
+        let before = fetched(*old(r));
+        let base = geti_base(*old(r), ins);
+        let key = geti_key(ins);
+        let lookup = Ev::Lookup(base, key);
+        let answers = index_answers(*old(vm));
+        let log = old(vm).log@;
+        let dest = Destination::Register(ins.ra);
+        let blame = Blame::Register(ins.rb);
+        assert(read_post(*old(vm), *vm, before, *r, Opcode::Geti, ins, step));
+        assert(lookup_selected(answers, *vm, before, *r, log, lookup, dest, blame, step));
+        let answer = choose |answer: Result<Operation>| #[trigger] index_request(answers, before, lookup, answer)
+            && selected(log.push(lookup), answer, *vm, before, *r, dest, None, Some(blame), step);
+        redirected_index_answer(answers, base, target@, key, answer);
     }
     action
 }
