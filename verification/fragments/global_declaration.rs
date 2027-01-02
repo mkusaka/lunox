@@ -383,6 +383,32 @@ closed spec fn global_fault(x:Ctx,w:u32) -> Value {
     error_message(x,name)
 }
 
+closed spec fn published_fault_name(p:Proto,x:Ctx,pc:int) -> Seq<u8> {
+    match pool_consumers::pool_value(p,x.l,pc,pool_consumers::PoolUse::DiagnosticName) {
+        Some(v) if v is Text => strings::data(&x.l,v),
+        _ => vstd::utf8::encode_utf8("?"@),
+    }
+}
+
+proof fn published_errnnil_name_refines(a:Gen,site:Gen,b:Gen,p:Proto,x:Ctx,dest:int,key:int,name:Seq<char>)
+    requires emits_global_check(a,site,dest,key), grows(site,b), pool_consumers::pool_image(p,b),
+        serves(x,b), sane(b), literal_frame(x,b), 0<=key<b.constants.len(),
+        constant_key(b.constants[key])==Key::Bytes(vstd::utf8::encode_utf8(name)),
+    ensures
+        published_fault_name(p,x,a.code.len() as int)
+            == vstd::utf8::encode_utf8(if key<131071 {name} else {"?"@}),
+        global_fault(x,site.code.last())==error_message(x,published_fault_name(p,x,a.code.len() as int)),
+{
+    reveal(constant_key);
+    assert(b.constants[key] is Bytes);
+    pool_consumers::published_diagnostic_name(a,site,b,p,x,dest,key,name);
+    if key<131071 {
+        pool_key(x,b,vstd::utf8::encode_utf8(name),key);
+        reveal(text);
+    }
+    reveal(global_fault);
+}
+
 closed spec fn ran_check(b:Gen,x:Ctx,code:Seq<u32>,start:Snapshot,p:Place,temp:int,value:int,d:CheckedResult) -> bool {
     exists |addressed:Snapshot,check:Place,test:Snapshot|
         #![trigger global_load(b,x,code,addressed,check,temp), reaches(x.l,code,start,addressed),test.0[temp]] {
@@ -453,7 +479,11 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         if read.0 is Nil {
             res.error.is_none() && res.state.3==end.code.len()
             && store(b,x,res.state)==put(x,receiver(env,t,read.1),t.key,c.0[value],read.1).unwrap()
-        } else { res.error==Some(already_defined(x,t)) && store(b,x,res.state)==read.1 },
+        } else {
+            &&& res.error==Some(already_defined(x,t)) && store(b,x,res.state)==read.1
+            &&& forall |proto:Proto| #[trigger] pool_consumers::pool_image(proto,b) ==>
+                res.error==Some(error_message(x,published_fault_name(proto,x,res.state.3)))
+        },
 {
     reveal(checked_store_words);
     let r=choose |r:CheckedWords| #[trigger] check_range(a,end,t.name,p,key,temp,value,r);
@@ -526,6 +556,12 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         reveal(already_defined);
         let error=global_fault(x,code[test.3]);
         assert(error==already_defined(x,t));
+        grown(r.checked,end,b);
+        assert(test.3==r.loaded.code.len());
+        assert forall |proto:Proto| #[trigger] pool_consumers::pool_image(proto,b) implies
+            error==error_message(x,published_fault_name(proto,x,test.3)) by {
+            published_errnnil_name_refines(r.loaded,r.checked,b,proto,x,temp,key,t.name);
+        }
         CheckedResult { state:test,error:Some(error) }
     };
     reveal(ran_check);

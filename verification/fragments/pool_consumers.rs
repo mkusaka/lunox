@@ -76,15 +76,18 @@ proof fn diagnostic_index(a:Gen,b:Gen,dest:int,key:int)
         == if key<131071 {Some(key)} else {None},
 { reveal(pushed); }
 
-proof fn published_diagnostic_name(a:Gen,b:Gen,p:Proto,x:Ctx,dest:int,key:int,name:Seq<char>)
-    requires declarations::emits_global_check(a,b,dest,key), pool_image(p,b), serves(x,b),
+pub(super) proof fn published_diagnostic_name(a:Gen,site:Gen,b:Gen,p:Proto,x:Ctx,dest:int,key:int,name:Seq<char>)
+    requires declarations::emits_global_check(a,site,dest,key), grows(site,b), pool_image(p,b), serves(x,b),
         0<=key<b.constants.len(), b.constants[key] is Bytes,
         constant_key(b.constants[key])==Key::Bytes(vstd::utf8::encode_utf8(name)),
     ensures pool_value(p,x.l,a.code.len() as int,PoolUse::DiagnosticName)
         == if key<131071 {Some(text(x.l,vstd::utf8::encode_utf8(name)))} else {None},
         key<131071 ==> x.l.constants@[key]==text(x.l,vstd::utf8::encode_utf8(name)),
 {
-    diagnostic_index(a,b,dest,key);
+    diagnostic_index(a,site,dest,key);
+    reveal(grows); reveal(later);
+    let pc=a.code.len() as int;
+    assert(0<=pc<site.code.len() && p.code@[pc]==site.code[pc]);
     if key<131071 {
         all_pool_reads(p,b,x);
         reveal(constant_value);
