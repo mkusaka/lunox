@@ -1287,14 +1287,18 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   caller from the exact completed pop. Guest execution, alias-consistent
   adapter replies and selection of the recovery boundary are inputs.
 - `departing_tail_receiver` runs fetched TAILCALL through `follow` and
-  the shared pop before admitting the live reply. It uses the actual
-  next activation: a Lua destination, the root, a protected frame, or a
-  named non-Lua `return_to` route. Protected success prepends true;
-  protected failure records false, the original error, and the supplied
-  handler result if there is a handler. The proof hands off exact vectors
-  at continuation boundaries and does not run their external callbacks,
-  hooks, or the protected handler. Its witness exercises all four
-  receiver classes, including an API frame and the `xpcall` error case.
+  the shared pop before admitting the live reply. Normal results use the
+  actual next activation and `return_to`. On a downstream refusal, guest
+  error, or destination-acceptance error, recovery receives the original
+  fault and the live stack before unwinding. It uses the supplied
+  innermost boundary, not the immediate activation. The shared
+  `protected_recovery_enabled` decision bypasses every catcher during
+  self-close. Without a catcher, the fault goes out unchanged; completed
+  recovery gives `[false, final_error]`, and pending recovery exposes the
+  supplied next action and refusal status without claiming a return.
+  Search, handler execution and unwinding stay external. The witnesses
+  cover `tail-self.lua`'s immediate `xpcall` bypass, a deeper pending
+  catcher, downstream refusal and destination-acceptance failure.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil
@@ -1522,7 +1526,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
-| 69 TAILCALL | `register_step`, `departing_tail_receiver` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, caller retention, blame |
+| 69 TAILCALL | `register_step`, `departing_tail_receiver` | R, T; actual receiver and fault handoff | `transfer_post` + E (preflight), `protected_recovery_enabled` | Cells, admission/refusal, caller retention, recovery search and outcome, blame |
 | 70 RETURN | `register_step`, `normal_close_step`, `live_open_return`, `spilled_closer_return` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
 | 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
 | 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |

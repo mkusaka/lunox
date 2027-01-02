@@ -908,10 +908,11 @@ pub(crate) fn catching_boundary(
     stack: &[Activation],
     closing_self: bool,
 ) -> Option<(usize, Option<usize>)> {
-    if closing_self {
-        return None;
+    if super::return_route::protected_recovery_enabled(closing_self) {
+        protected_boundary(stack)
+    } else {
+        None
     }
-    protected_boundary(stack)
 }
 
 // A resume and a coroutine's catch leave no iterator charge that a later

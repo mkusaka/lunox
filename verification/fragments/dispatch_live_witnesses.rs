@@ -127,7 +127,9 @@ fn witness_live_t(mut vm: Lua, mode: u8) {
     if mode > 2 { edit.regs = vec![Value::Int(88)]; }
     let reply = GuestScript { stops: vec![Exchange { yielded: vec![Value::Bytes(9)], resume: Vec::new(), state: edit }], end };
     let ghost offered = reply;
-    let (end, Ghost(t)) = departing_tail_receiver(&mut s, GuestOffer { budget: live_budget(), reply }, handled);
+    let found = if mode == 0 || mode == 1 { Some((0usize, TailRecoveryStep::Complete(handled))) } else { None };
+    let (end, Ghost(t)) = departing_tail_receiver(&mut s, GuestOffer { budget: live_budget(), reply },
+        TailRecovery { closing_self: false, found });
     proof {
         reveal(result_contents);
         assert(t.receiver.frames =~= if mode == 4 { Seq::empty() } else { seq![receiver] });
@@ -136,8 +138,9 @@ fn witness_live_t(mut vm: Lua, mode: u8) {
             assert(end matches TailEnd::ProtectedReturn(values) && values@ =~= seq![Value::Bool(true), Value::Int(7), Value::Int(42)]);
             assert(s.frames.len() == 0);
         } else if mode == 1 {
-            assert(end == TailEnd::ProtectedError(Value::Bool(false), error, Some((handler, handled))));
-            assert(s.frames.len() == 0);
+            assert(end matches TailEnd::ProtectedError(original, 0, values)
+                && original == error && values@ =~= seq![Value::Bool(false), handled]);
+            assert(view(s) == t.completion && s.frames@ =~= seq![receiver]);
         } else if mode == 2 {
             assert(end matches TailEnd::Boundary(ReturnTo::Api, 98, values) && values@ =~= seq![Value::Int(7), Value::Int(42)]);
             assert(s.frames.len() == 0);
@@ -166,6 +169,67 @@ fn witness_live_t(mut vm: Lua, mode: u8) {
         }
     }
 }
+
+// tail-self.lua: the immediate xpcall receiver is bypassed during self-close.
+// Also exercise the same candidate when enabled, and a pending deeper catch.
+#[verifier::spinoff_prover]
+fn witness_tail_fault_boundary(mut vm: Lua, mode: u8, refused: bool) {
+    let callee = Value::Function(7);
+    let protected = Receiver::Protected(1, Some(Value::Function(8)));
+    let pairs = Receiver::Other(2, OtherReceiver::Pairs);
+    let error = Error { blame: Blame::Raw, cause: 37, pc: 1 };
+    let handled = Value::Bytes(30);
+    vm.keeps_caller = false;
+    let top = Receiver::Lua(example_frame(vec![Value::Nil, callee], vec![example_word(Opcode::Tailcall, 1, 1, 0)]));
+    let frames = if mode == 2 { vec![protected, pairs, top] } else if mode == 3 { vec![top] } else { vec![protected, top] };
+    let mut s = Live { frames, vm, slots: no_live_slots() };
+    let mut budget = live_budget();
+    if refused { budget.refusal = Some((DispatchRefusal::Overflow("stack overflow", 0), error)); }
+    let reply = guest_terminal(GuestEnd::Error(error, no_live_edits()));
+    let ghost offered = reply;
+    let next = ByteExit::TailCall(Value::Function(19), vec![Value::Table(3)]);
+    let ghost pending = next;
+    let found = if mode == 2 { Some((0usize, TailRecoveryStep::Pending(next, None))) }
+        else if mode == 3 { None } else { Some((0usize, TailRecoveryStep::Complete(handled))) };
+    let (out, Ghost(t)) = departing_tail_receiver(&mut s, GuestOffer { budget, reply },
+        TailRecovery { closing_self: mode == 0, found });
+    assert(t.run.end == LiveEnd::Fault(error, None) && view(s) == t.completion);
+    assert(t.run.action matches Some(Follow::Leave(ByteExit::TailCall(f, _))) && f == callee);
+    if refused { assert(t.run.unused == Some(offered)); }
+    else { assert(t.run.unused is None); }
+    if mode == 0 {
+        assert(out == TailEnd::FaultOut(error) && s.frames@ =~= seq![protected]);
+    } else if mode == 2 {
+        assert(out == TailEnd::RecoveryPending(error, 0, pending, None));
+        assert(s.frames@ =~= seq![protected, pairs]);
+    } else if mode == 3 {
+        assert(out == TailEnd::FaultOut(error) && s.frames.len() == 0);
+    } else {
+        assert(out matches TailEnd::ProtectedError(original, 0, values)
+            && original == error && values@ =~= seq![Value::Bool(false), handled]);
+    }
+}
+
+#[verifier::spinoff_prover]
+fn witness_tail_acceptance_fault(mut vm: Lua) {
+    vm.keeps_caller = false;
+    let frame = example_frame(vec![Value::Nil, Value::Function(7)], vec![example_word(Opcode::Tailcall, 1, 1, 0)]);
+    // A malformed continuation with no saved destination rejects delivery.
+    let lower = example_frame(vec![Value::Int(9)], Vec::new());
+    let mut s = Live { frames: vec![Receiver::Protected(1, None), Receiver::Lua(lower), Receiver::Lua(frame)],
+        vm, slots: no_live_slots() };
+    let reply = guest_terminal(GuestEnd::Return(vec![Value::Int(7)], no_live_edits()));
+    let final_error = Value::Bytes(31);
+    let (out, Ghost(t)) = departing_tail_receiver(&mut s, GuestOffer { budget: live_budget(), reply },
+        TailRecovery { closing_self: false, found: Some((0, TailRecoveryStep::Complete(final_error))) });
+    assert(t.run.end == LiveEnd::Fault(raw(), None) && t.run.unused is None);
+    assert(view(s) == t.completion);
+    assert(active(t.completion).regs@ =~= seq![Value::Int(9)]);
+    assert(active(t.completion).suspension.waiting is None);
+    assert(out matches TailEnd::ProtectedError(original, 0, values)
+        && original == raw() && values@ =~= seq![Value::Bool(false), final_error]);
+}
+
 // witness.lua's first __concat replaces the method for the same operands.
 // Use the nonzero A/three-register shape of audit_concat_nonzero_a.
 #[verifier::spinoff_prover]
