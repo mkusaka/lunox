@@ -244,7 +244,12 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   checks these identities before allocation and after emergency retry.
   The fixture covers default and wrapped allocators during library open
   and verifies that explicit collection before the call clears all eight
-  slots. Other fresh library opens can leave deeper scratch values from
+  slots. A fixed Lua frame can also carry the two deepest values into
+  a C callback that calls a second Lua function. The nested fixture parks
+  a two-slot caller prefix so the hooked function exposes the string table
+  and metatable at physical slots seven and eight. It compares their
+  identities, explicit precollection, overwriting both cells, and
+  allocation retry for source and binary input. Other fresh library opens can leave deeper scratch values from
   table growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the

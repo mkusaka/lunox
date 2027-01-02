@@ -2684,22 +2684,28 @@ fn redirected_geti_error(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &
     action
 }
 
+spec fn redirected_geti_native_ready(v: Lua, r: Frame, ins: Instruction,
+                                    target: Value, method: Value) -> bool {
+    let answers = index_answers(v);
+    let base = geti_base(r, ins);
+    let key = geti_key(ins);
+    &&& inv(r) && r.pc < r.code.len() && r.code@[r.pc as int] == (Opcode::Geti, ins)
+    &&& ins.ra < r.regs.len() && ins.rb < r.regs.len() && r.suspension.waiting is None
+    &&& index_value(answers, base, key) is None
+    &&& probe(answers.methods, base, "__index") == Some(target)
+    &&& !(target is Function || target is Native)
+    &&& index_value(answers, target, key) is None
+    &&& probe(answers.methods, target, "__index") == Some(method)
+    &&& method is Native
+}
+
 // At a redirected native __index call, the terminal operand is the receiver.
 fn redirected_geti_native_entry(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &mut usize,
                                 pending: usize, charged: &mut bool, target: Ghost<Value>,
                                 method: Ghost<Value>) -> (out: Option<Follow<Error>>)
     requires
-        inv(*old(r)), old(r).pc < old(r).code.len(),
-        old(r).code@[old(r).pc as int] == (Opcode::Geti, ins),
-        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
-        old(r).suspension.waiting is None, !*old(charged),
-        native_call_error_at(*old(depth) as int + pending + 1) is None,
-        index_value(index_answers(*old(vm)), geti_base(*old(r), ins), geti_key(ins)) is None,
-        probe(index_answers(*old(vm)).methods, geti_base(*old(r), ins), "__index") == Some(target@),
-        !(target@ is Function || target@ is Native),
-        index_value(index_answers(*old(vm)), target@, geti_key(ins)) is None,
-        probe(index_answers(*old(vm)).methods, target@, "__index") == Some(method@),
-        method@ is Native,
+        redirected_geti_native_ready(*old(vm), *old(r), ins, target@, method@),
+        !*old(charged), native_call_error_at(*old(depth) as int + pending + 1) is None,
     ensures
         out matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
             && callee == method@ && args@ == seq![target@, geti_key(ins)] && label == ("index", "metamethod"),
@@ -2850,8 +2856,58 @@ fn apply_callback_edit(r: &mut Frame, edit: Option<(usize, Value)>)
     }
 }
 
-// A live caller edit happens after admission but before the shared
-// completion route consumes the destination or pops the failed frame.
+spec fn native_register_replied(parked: Frame, prefix: Seq<Frame>, after: Seq<Frame>,
+    dest: usize, edit: Option<(usize, Value)>, reply: Result<Values>, out: CompletedCall) -> bool {
+    let edited = callback_regs(parked, edit);
+    match reply {
+        Ok(values) => {
+            let ready = Frame { suspension: Suspension { waiting: None, ..parked.suspension }, ..parked };
+            let first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+            &&& out is Accepted && after.len() > 0 && after.drop_last() == prefix
+            &&& framed(ready, after.last()) && after.last().regs@ == edited.update(dest as int, first)
+        },
+        Err(error) => out matches CompletedCall::Recovery(e, Some(f))
+            && e == error && framed(parked, f) && f.regs@ == edited && after == prefix,
+    }
+}
+
+// Apply the live caller edit after admission, then use the shared completion route.
+#[verifier::spinoff_prover]
+fn finish_native_register_reply(frames: &mut Vec<Frame>, dest: usize,
+    edit: Option<(usize, Value)>, reply: Result<Values>) -> (out: CompletedCall)
+    requires old(frames).len() > 0,
+        old(frames)@.last().suspension.waiting == Some(Destination::Register(dest)),
+        dest < old(frames)@.last().regs.len(),
+        edit is Some ==> (edit->0).0 < old(frames)@.last().regs.len(),
+    ensures native_register_replied(old(frames)@.last(), old(frames)@.drop_last(), final(frames)@,
+        dest, edit, reply, out),
+{
+    apply_callback_edit(frames.last_mut().unwrap(), edit);
+    assert(frames@.drop_last() =~= old(frames)@.drop_last());
+    let ghost edited = frames@;
+    let ghost offered = reply;
+    let done = match native_reply(reply) {
+        Ok(ByteExit::Return(values)) => Completion::Return(values),
+        Err(error) => Completion::Err(error),
+        _ => { assert(false); unreachable!() },
+    };
+    let out = complete_call(frames, done);
+    proof {
+        if let Ok(values) = offered {
+            let v = values@;
+            let r = edited.last();
+            let ready = Frame { suspension: Suspension { waiting: None, ..r.suspension }, ..r };
+            let first = if v.len() == 0 { Value::Nil } else { v[0] };
+            assert(dest < ready.regs.len());
+            assert forall |used: Seq<Frame>, e: Error| !(replaced(edited, used)
+                && #[trigger] delivered(r, used.last(), v, Err(e))) by {
+                assert(!written(ready, used.last(), dest as int, first, false));
+            }
+        }
+    }
+    out
+}
+
 #[verifier::spinoff_prover]
 fn geti_native_reply(vm: &mut Lua, frames: &mut Vec<Frame>, ins: Instruction, depth: usize,
                      pending: usize, edit: Option<(usize, Value)>, reply: Result<Values>)
@@ -2874,18 +2930,10 @@ fn geti_native_reply(vm: &mut Lua, frames: &mut Vec<Frame>, ins: Instruction, de
             Some(Err(error)) => final(vm).log@ == log && out == Err(error)
                 && replaced(old(frames)@, after) && after.last() == before,
             None => {
-                let parked = index_call_frame(origin, ins);
-                let edited = callback_regs(parked, edit);
                 &&& final(vm).log@ == log.push(Ev::Expose(origin.pc, origin.max_stack))
-                &&& match reply {
-                    Ok(values) => out == Ok(Some(CompletedCall::Accepted))
-                        && replaced(old(frames)@, after) && framed(before, after.last())
-                        && after.last().regs@ == edited.update(a,
-                            if values@.len() == 0 { Value::Nil } else { values@[0] }),
-                    Err(error) => out matches Ok(Some(CompletedCall::Recovery(e, Some(f))))
-                        && e == error && framed(parked, f) && f.regs@ == edited
-                        && after == old(frames)@.drop_last(),
-                }
+                &&& out matches Ok(Some(done))
+                    && native_register_replied(index_call_frame(origin, ins), old(frames)@.drop_last(),
+                        after, ins.ra, edit, reply, done)
             },
         }
     }),
@@ -2904,33 +2952,38 @@ fn geti_native_reply(vm: &mut Lua, frames: &mut Vec<Frame>, ins: Instruction, de
             Err(error)
         },
         Some(Follow::Enter(..)) => {
-            apply_callback_edit(r, edit);
             assert(frames@.drop_last() =~= old(frames)@.drop_last());
-            let ghost edited = frames@;
-            let ghost offered = reply;
-            let done = match native_reply(reply) {
-                Ok(ByteExit::Return(values)) => Completion::Return(values),
-                Err(error) => Completion::Err(error),
-                _ => { assert(false); unreachable!() },
-            };
-            let out = complete_call(frames, done);
-            proof {
-                if let Ok(values) = offered {
-                    let v = values@;
-                    let r = edited.last();
-                    let ready = Frame { suspension: Suspension { waiting: None, ..r.suspension }, ..r };
-                    let first = if v.len() == 0 { Value::Nil } else { v[0] };
-                    assert(ins.ra < ready.regs.len());
-                    assert forall |used: Seq<Frame>, e: Error| !(replaced(edited, used)
-                        && #[trigger] delivered(r, used.last(), v, Err(e))) by {
-                        assert(!written(ready, used.last(), ins.ra as int, first, false));
-                    }
-                }
-            }
-            Ok(Some(out))
+            Ok(Some(finish_native_register_reply(frames, ins.ra, edit, reply)))
         },
         _ => { assert(false); unreachable!() },
     }
+}
+
+// Compose one redirected lookup through native entry and the same reply route.
+#[verifier::spinoff_prover]
+fn redirected_geti_native_reply(vm: &mut Lua, frames: &mut Vec<Frame>, ins: Instruction, depth: usize,
+    pending: usize, target: Ghost<Value>, method: Ghost<Value>, edit: Option<(usize, Value)>,
+    reply: Result<Values>) -> (out: (Option<Follow<Error>>, CompletedCall))
+    requires old(frames).len() > 0,
+        redirected_geti_native_ready(*old(vm), old(frames)@.last(), ins, target@, method@),
+        native_call_error_at(depth as int + pending + 1) is None,
+        edit is Some ==> (edit->0).0 < old(frames)@.last().regs.len(),
+    ensures ({
+        let origin = old(frames)@.last();
+        &&& out.0 matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
+            && callee == method@ && args@ == seq![target@, geti_key(ins)] && label == ("index", "metamethod")
+        &&& final(vm).log@ == old(vm).log@.push(Ev::Lookup(geti_base(origin, ins), geti_key(ins)))
+                                          .push(Ev::Expose(origin.pc, origin.max_stack))
+        &&& native_register_replied(index_call_frame(origin, ins), old(frames)@.drop_last(), final(frames)@,
+                ins.ra, edit, reply, out.1)
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let action = redirected_geti_native_entry(vm, frames.last_mut().unwrap(), ins,
+        &mut depth, pending, &mut charged, target, method);
+    assert(frames@.drop_last() =~= old(frames)@.drop_last());
+    (action, finish_native_register_reply(frames, ins.ra, edit, reply))
 }
 
 spec fn immediate_order(name: Opcode) -> bool {

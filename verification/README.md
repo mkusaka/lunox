@@ -1166,13 +1166,15 @@ replies and callback edits are adapter inputs; native entry assumes a
 clear charge and available depth. This does not prove protected unwinding.
 
 After one redirection, `redirected_geti_hit` checks a terminal table raw
-hit, `redirected_geti_error` checks a terminal non-table without a handler
-(with the original B operand blamed), and `redirected_geti_native_entry`
-checks that an admitted native handler receives the terminal receiver and
-the original key. The last theorem stops at entry.
+hit, and `redirected_geti_error` checks a terminal non-table without a
+handler (with the original B operand blamed). `redirected_geti_native_entry`
+checks that the handler receives the terminal receiver and original key;
+`redirected_geti_native_reply` uses that entry and the same edited-register
+completion route as direct GETI. The executable
 [geti-metamethod-reply.lua](../tests/lua/geti-metamethod-reply.lua) checks
-raw paths, native and Lua handlers, live edits and an error with a table
-payload.
+raw paths, native and Lua handlers, live edits and error identity. It
+distinguishes the redirected receiver by returning its metatable or
+raising the receiver as the error payload.
 
 ### Register simulation closing matrix
 
@@ -1420,7 +1422,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 10 SETUPVAL | `register_setupval` (`register_step`) | — | `setupval_post` + E | Cells remaps B to the writable cell or supplies the resolution error |
 | 11 GETTABUP | `register_step` | R | `read_post` + E | Cells, upvalue read, constant key, raw probes, blame |
 | 12 GETTABLE | `register_step` | R | `read_post` + E | key normalization, raw probes, blame |
-| 13 GETI | `register_step` | R, `geti_native_reply`, `redirected_geti_native_entry` | `read_post` + E, `direct_geti_follow`, `redirected_geti_hit`, `redirected_geti_error` | raw probes, callback edits, redirection, blame |
+| 13 GETI | `register_step` | R, `geti_native_reply`, `redirected_geti_native_reply` | `read_post` + E, `direct_geti_follow`, `redirected_geti_hit`, `redirected_geti_error` | raw probes, callback edits, redirection, blame |
 | 14 GETFIELD | `register_step` | R | `read_post` + E | constant key, raw probes, blame |
 | 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
 | 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
