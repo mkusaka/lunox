@@ -62,6 +62,20 @@ spec fn tail_delivered(from: LiveView, after: LiveView, end: LiveEnd, recovery: 
     }
 }
 
+// A completed Lua return first removes its frame, then delivers to the
+// lower receiver. The next Lua continuation (if any) remains external.
+spec fn tail_exits(from: LiveView, after: LiveView, end: LiveEnd, recovery: TailRecovery, out: TailEnd) -> bool {
+    match end {
+        LiveEnd::DirectTail(values) => {
+            let lower = LiveView { frames: from.frames.drop_last(), ..from };
+            exists |used: LiveView, routed: LiveEnd|
+                #[trigger] live_return(lower, used, Recovery::Retain, values, routed)
+                && tail_delivered(used, after, routed, recovery, out)
+        },
+        _ => tail_delivered(from, after, end, recovery, out),
+    }
+}
+
 struct TailTrace { receiver: LiveView, completion: LiveView, run: LiveRun }
 
 fn live_other_kind(kind: OtherReceiver) -> (out: FrameKind)
@@ -177,12 +191,18 @@ proof fn spine_after_yields(initial: LiveView, id: CallId, script: GuestScript, 
     ensures same_catcher_spine(initial.frames, preceding(initial, None, h, n).0.frames),
     decreases n,
 {
+    reveal(resumed_view);
+    reveal(exchanges);
     if n > 0 {
         spine_after_yields(initial, id, script, h, n - 1);
         let edge = h[n - 1];
         assert(edge.before == preceding(initial, None, h, n - 1).0);
-        assert(edge.held == preceding(initial, None, h, n).0);
+        assert(edge.taken == preceding(initial, None, h, n).0);
         observed_catcher_spine(edge.before, edge.held, script.stops@[script.stops.len() - n].state);
+        if edge.taken != edge.held {
+            replace_lua_spine(edge.held.frames, edge.taken.frames);
+        }
+        assert(same_catcher_spine(initial.frames, edge.taken.frames));
     }
 }
 
@@ -238,23 +258,63 @@ proof fn keep_tail_recovery(before: Seq<Receiver>, after: Seq<Receiver>, recover
 }
 
 #[verifier::spinoff_prover]
+fn route_tail_exit(s: &mut Live, end: LiveEnd, recovery: TailRecovery) -> (out: TailEnd)
+    requires end matches LiveEnd::DirectTail(values) ==> lua_top(view(*old(s)))
+            && values.len() < usize::MAX && tail_recovery_ready(old(s).frames@.drop_last(), recovery),
+        end matches LiveEnd::Forward(values) ==> !lua_top(view(*old(s))) && values.len() < usize::MAX,
+        end is Fault ==> end->Fault_1 is None && tail_recovery_ready(old(s).frames@, recovery),
+    ensures tail_exits(view(*old(s)), view(*final(s)), end, recovery, out),
+{
+    let ghost from = view(*s);
+    match end {
+        LiveEnd::DirectTail(values) => {
+            pop_frame(&mut s.frames);
+            let ghost lower = view(*s);
+            let ghost reply = values;
+            let routed = route_live_return(s, Recovery::Retain, values);
+            let ghost used = view(*s);
+            proof {
+                if routed is Fault {
+                    assert(lua_top(lower));
+                    let (updated, e) = choose |v: LiveView, e: Error|
+                        #[trigger] live_fault(v, used, Recovery::Retain, e, routed)
+                        && v.frames =~= lower.frames.drop_last().push(Receiver::Lua(active(v)))
+                        && delivered(active(lower), active(v), reply@, Err(e))
+                        && v.vm == lower.vm && v.slots == lower.slots;
+                    replace_lua_spine(lower.frames, updated.frames);
+                    keep_tail_recovery(lower.frames, used.frames, recovery);
+                }
+            }
+            let out = route_tail_receiver(s, routed, recovery);
+            assert(tail_exits(from, view(*s), end, recovery, out));
+            out
+        },
+        other => route_tail_receiver(s, other, recovery),
+    }
+}
+
+spec fn live_tail_site(before: LiveView) -> bool {
+    let r = active(before);
+    let i = r.code@[r.pc as int].1;
+    &&& lua_top(before) && inv(r) && r.pc < r.code.len()
+    &&& r.code@[r.pc as int].0 == Opcode::Tailcall
+    &&& i.ra < r.regs.len() && (i.rb == 0 ==> r.top is Some)
+    &&& in_stack(r, i.ra + 1, if i.rb == 0 { r.top->0 as int } else { i.ra + i.rb })
+    &&& (r.regs@[i.ra as int] is Function || r.regs@[i.ra as int] is Native || before.vm.unit is Ok)
+    &&& r.no_closers
+}
+
+// The native offer here is uninterrupted: a protected coroutine unwind
+// that restarts a native continuation is not a synchronous reply.
+#[verifier::spinoff_prover]
 fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecovery)
     -> (out: (TailEnd, Ghost<TailTrace>))
-    requires ({
-        let before = view(*old(s));
-        let r = active(before);
-        &&& lua_top(before) && inv(r) && r.pc < r.code.len()
-        // A native target also departs unless the next word returns its slot.
-        &&& r.code@[r.pc as int].0 == Opcode::Tailcall
-        &&& before.vm.keeps_caller ==> r.tail_return == Ok::<bool, Error>(false)
-        &&& ({ let i = r.code@[r.pc as int].1; i.ra < r.regs.len()
-            && (i.rb == 0 ==> r.top is Some)
-            && in_stack(r, i.ra + 1, if i.rb == 0 { r.top->0 as int } else { i.ra + i.rb })
-            && (r.regs@[i.ra as int] is Function || r.regs@[i.ra as int] is Native || before.vm.unit is Ok)
-            && r.no_closers })
-    }),
+    requires live_tail_site(view(*old(s))),
+        old(s).vm.keeps_caller ==> active(view(*old(s))).tail_return == Ok::<bool, Error>(false)
+            && offer.reply.stops.len() == 0,
         offer.reply.end matches GuestEnd::Return(values, _) ==> values.len() < usize::MAX,
         tail_recovery_ready(old(s).frames@.drop_last(), recovery),
+        old(s).vm.keeps_caller ==> tail_recovery_ready(old(s).frames@, recovery),
     ensures ({
         let before = view(*old(s));
         let t = out.1@;
@@ -263,21 +323,37 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
         let lower = t.receiver;
         let adjusted = GuestOffer { budget: CallBudget { recovery: Recovery::Retain, ..b }, ..offer };
         &&& source_step(before, a.selected, CallSource::Word, a.step)
-        &&& t.run.action matches Some(Follow::Leave(ByteExit::TailCall(f, args)))
         &&& routed(a.step, t.run.action, b.depth, a.depth, b.pending, b.charged, a.charged)
-        &&& lower.frames == before.frames.drop_last() && lower.vm == a.selected.vm && lower.slots == a.selected.slots
-        &&& entered(lower, t.completion, call_id(f, args, None, a), adjusted, t.run)
+        &&& if before.vm.keeps_caller {
+            &&& t.run.action matches Some(Follow::Enter(ByteExit::TailCall(f, args), None))
+            &&& lower == a.selected && active(lower).pc == active(before).pc + 1
+            &&& active(lower).suspension.waiting == Some(Destination::NativeTail(active(before).code@[active(before).pc as int].1.ra))
+            &&& entered(lower, t.completion, call_id(f, args, None, a), adjusted, t.run)
+            &&& (b.refusal is None && offer.reply.end is Return ==> t.run.end == LiveEnd::DirectTail(offer.reply.end->Return_0))
+        } else {
+            &&& t.run.action matches Some(Follow::Leave(ByteExit::TailCall(f, args)))
+            &&& lower.frames == before.frames.drop_last() && lower.vm == a.selected.vm && lower.slots == a.selected.slots
+            &&& entered(lower, t.completion, call_id(f, args, None, a), adjusted, t.run)
+        }
         &&& t.run.end is Fault ==> t.run.end->Fault_1 is None
-        &&& tail_delivered(t.completion, view(*final(s)), t.run.end, recovery, out.0)
+        &&& if before.vm.keeps_caller { tail_exits(t.completion, view(*final(s)), t.run.end, recovery, out.0) }
+            else { tail_delivered(t.completion, view(*final(s)), t.run.end, recovery, out.0) }
     }),
 {
+    let ghost start = view(*s);
     let step = selected_live_step(s, CallSource::Word);
     let ghost saved = step;
     let (mut depth, mut charged) = (offer.budget.depth, offer.budget.charged);
     let action = follow_result(step, &mut depth, offer.budget.pending, &mut charged);
     let ghost a = LiveAdmission { selected: view(*s), step: saved, depth, charged };
-    let Some(Follow::Leave(ByteExit::TailCall(target, args))) = &action else { unreachable!() };
-    pop_frame(&mut s.frames);
+    let (target, args) = match &action {
+        Some(Follow::Leave(ByteExit::TailCall(target, args))) => {
+            pop_frame(&mut s.frames);
+            (target, args)
+        },
+        Some(Follow::Enter(ByteExit::TailCall(target, args), None)) => (target, args),
+        _ => { assert(false); unreachable!() },
+    };
     let ghost receiver = view(*s);
     // Do not pop a failed receiver before the external boundary search.
     let mut offered = offer;
@@ -287,6 +363,20 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
     let d = dispatch_live_offer(s, id, offered);
     let ghost completion = view(*s);
     proof {
+        if start.vm.keeps_caller {
+            replace_lua_spine(start.frames, receiver.frames);
+            keep_tail_recovery(start.frames, receiver.frames, recovery);
+            if input.budget.refusal is None && input.reply.end is Return {
+                let script = input.reply;
+                let trace = d.guest@->0;
+                assert(trace.before_end == receiver);
+                let seen = choose |v: LiveView| observed(trace.before_end, v, script.end->Return_1)
+                    && #[trigger] live_return(v, completion, Recovery::Retain, script.end->Return_0, d.end);
+                assert(lua_top(seen) && active(seen).suspension.waiting == active(receiver).suspension.waiting);
+                assert(d.end == LiveEnd::DirectTail(script.end->Return_0));
+                assert(completion.frames.drop_last() =~= start.frames.drop_last());
+            }
+        }
         if d.end is Fault {
             tail_fault_keeps_spine(receiver, completion, id@, input, d);
             keep_tail_recovery(receiver.frames, completion.frames, recovery);
@@ -294,8 +384,111 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
     }
     let ghost run = LiveRun { action, end: d.end, unused: d.unused, downstream: d.downstream,
         trace: Ghost(LiveTrace { admission: a, guest: d.guest@ }) };
-    let out = route_tail_receiver(s, d.end, recovery);
+    let out = if matches!(action, Some(Follow::Enter(..))) {
+        route_tail_exit(s, d.end, recovery)
+    } else {
+        route_tail_receiver(s, d.end, recovery)
+    };
     (out, Ghost(TailTrace { receiver, completion, run }))
+}
+
+struct InterruptedTail { run: LiveRun, receipt: LiveView, placed: LiveView, returned: Values, exit: LiveView }
+
+#[verifier::spinoff_prover]
+fn interrupted_native_tail(s: &mut Live, offer: GuestOffer, recovery: TailRecovery)
+    -> (out: (TailEnd, Ghost<InterruptedTail>))
+    requires live_tail_site(view(*old(s))), old(s).vm.keeps_caller,
+        ({ let r = active(view(*old(s)));
+           r.tail_return == Ok::<bool, Error>(false) && r.pc + 1 < r.code.len() && {
+               let j = r.code@[r.pc + 1];
+               j.0 == Opcode::Return && j.1.rb == 0 && j.1.ra < r.code@[r.pc as int].1.ra
+           } }),
+        offer.budget.refusal is None, offer.reply.stops.len() > 0,
+        offer.reply.end matches GuestEnd::Return(values, _)
+            && stack(active(view(*old(s)))).len() + values.len() < usize::MAX,
+        tail_recovery_ready(old(s).frames@.drop_last(), recovery),
+    ensures ({
+        let start = view(*old(s));
+        let r = active(start);
+        let a = r.code@[r.pc as int].1.ra;
+        let j = r.code@[r.pc + 1].1.ra;
+        let t = out.1@;
+        let reply = offer.reply.end->Return_0@;
+        &&& live_call(start, t.placed, CallSource::Word, offer, t.run)
+        &&& t.run.end is Accepted
+        &&& active(t.run.trace@.admission.selected).suspension.waiting == Some(Destination::NativeTail(a))
+        &&& observed(t.run.trace@.guest->0.before_end, t.receipt, offer.reply.end->Return_1)
+        &&& active(t.receipt).suspension.waiting == Some(Destination::Results(a, 0))
+        &&& active(t.placed).suspension.waiting is None
+        &&& active(t.placed).pc == r.pc + 1 && active(t.placed).top == Some((a + reply.len()) as usize)
+        &&& stack(active(t.placed)).subrange(a as int, a + reply.len()) == reply
+        &&& t.returned@ == stack(active(t.receipt)).subrange(j as int, a as int) + reply
+        &&& t.exit.frames =~= start.frames.drop_last().push(Receiver::Lua(active(t.exit)))
+        &&& active(t.exit).pc == r.pc + 2
+        &&& tail_exits(t.exit, view(*final(s)), LiveEnd::DirectTail(t.returned), recovery, out.0)
+    }),
+{
+    let ghost start = view(*s);
+    let ghost r = active(start);
+    let ghost a = r.code@[r.pc as int].1.ra;
+    let ghost j = r.code@[r.pc + 1].1.ra;
+    let ghost supplied = offer;
+    let run = selected_call_resume(s, CallSource::Word, offer);
+    let ghost placed = view(*s);
+    let ghost selected = run.trace@.admission.selected;
+    let ghost script = supplied.reply;
+    let ghost trace = run.trace@.guest->0;
+    let ghost reply = script.end->Return_0;
+    proof {
+        let admission = run.trace@.admission;
+        assert(run.action matches Some(Follow::Enter(ByteExit::TailCall(f, args), None)));
+        let id = match &run.action {
+            Some(Follow::Enter(ByteExit::TailCall(f, args), None)) => call_id(*f, *args, None, admission),
+            _ => arbitrary(),
+        };
+        assert(guest_run(selected, placed, id, None, script, supplied.budget.recovery, (run.end, Ghost(trace))));
+        reveal(resumed_view);
+        frame_before_exchange(selected, id, None, script.stops@, trace.yields, trace.yields.len() as int);
+        spine_after_yields(selected, id, script, trace.yields, trace.yields.len() as int);
+    }
+    let ghost receipt = choose |v: LiveView| observed(trace.before_end, v, script.end->Return_1)
+        && #[trigger] live_return(v, placed, supplied.budget.recovery, reply, run.end);
+    proof {
+        reveal(resumed_view);
+        assert(same_live_frame(resumed_view(selected), receipt));
+        let frame = active(receipt);
+        assert(frame.suspension.waiting == Some(Destination::Results(a, 0)));
+        assert(stack(frame).len() <= stack(r).len());
+        let ready = active(placed);
+        if run.end is Fault {
+            let (used, e) = choose |v: LiveView, e: Error|
+                #[trigger] live_fault(v, placed, supplied.budget.recovery, e, run.end)
+                && v.frames =~= receipt.frames.drop_last().push(Receiver::Lua(active(v)))
+                && delivered(frame, active(v), reply@, Err(e)) && v.vm == receipt.vm && v.slots == receipt.slots;
+            assert(false);
+        }
+        assert(run.end is Accepted);
+        reveal(result_contents);
+        assert(ready.no_closers && ready.pc == r.pc + 1 && inv(ready));
+        let end = a + reply.len();
+        assert(in_stack(ready, j as int, end));
+        let bank = stack(ready);
+        assert(bank.take(a as int) == stack(frame).take(a as int));
+        assert forall |i: int| j <= i < a implies #[trigger] bank[i] == stack(frame)[i] by {
+            assert(bank.take(a as int)[i] == bank[i]);
+            assert(stack(frame).take(a as int)[i] == stack(frame)[i]);
+        }
+        assert(bank.subrange(j as int, a as int) =~= stack(frame).subrange(j as int, a as int));
+        assert(bank.subrange(j as int, end) =~= bank.subrange(j as int, a as int) + reply@);
+        observed_catcher_spine(trace.before_end, receipt, script.end->Return_1);
+        assert(placed.frames.drop_last() =~= start.frames.drop_last());
+    }
+    let step = selected_live_step(s, CallSource::Word);
+    let Ok(Some(Step::End(ByteExit::Return(returned)))) = step else { unreachable!() };
+    let ghost exit = view(*s);
+    let ghost values = returned;
+    let out = route_tail_exit(s, LiveEnd::DirectTail(returned), recovery);
+    (out, Ghost(InterruptedTail { run, receipt, placed, returned: values, exit }))
 }
 
 }

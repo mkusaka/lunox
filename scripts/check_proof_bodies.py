@@ -4614,9 +4614,9 @@ impl Sweeping for Lua {
                                         values = self.iterator_result(index, super::at(&values, 0));
                                     }
                                     self.roots.restore(callback.mark);"""
-        heap_pairs_recover = """        if coroutine_resume {
-            rebase_pairs(stack, &mut self.native_depth, native_floor);
-        } else {
+        heap_pairs_rebase = """        if coroutine_resume {
+            rebase_pairs(stack, &mut self.native_depth, native_floor);"""
+        heap_pairs_repay = """        } else {
             repay_region(
                 stack,
                 index + 1,
@@ -4677,7 +4677,8 @@ impl Sweeping for Lua {
         if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<LibraryCallback>);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
-                or coroutine.count(heap_pairs_recover) != 1
+                or coroutine.count(heap_pairs_rebase) != 1
+                or coroutine.count(heap_pairs_repay) != 1
                 or coroutine.count(heap_pairs_park) != 1):
             raise ValueError("review heap pairs charge, return, recovery and parking")
         if (vm.count(library_heap_route) != 1
@@ -6174,7 +6175,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         }
         self.resume_wrapped_from(id, args, Some(cells))"""
         active = """        self.roots.value(&Value::Thread(id));
-        self.activate_stack(&mut stack);
+        self.activate_frames::<true>(&mut stack);
         let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));"""
         if (host.count("self.capture_native(function, WRAP_ENTRY, Thread(thread))") != 1
                 or host.count("self.call_host_wrapper(&slots, args, Some(caller))") != 1

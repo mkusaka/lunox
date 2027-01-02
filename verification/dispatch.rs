@@ -198,7 +198,7 @@ fn fail<T>() -> (out: Result<T>) ensures out == Err::<T,Error>(raw()) {
 }
 
 #[derive(Clone,Copy)]
-enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize) }
+enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize), NativeTail(usize) }
 enum Operation { Ready(Value), Call(Value, Vec<Value>, &'static str) }
 type Values = Vec<Value>;
 type Slot = Value;
@@ -1736,6 +1736,8 @@ spec fn completed(r0: Frame, r1: Frame, dest: Destination, v: Value, ok: bool) -
         Destination::Discard => ok && r1 == r0,
         Destination::Results(start, count) => exists |vals: Seq<Value>|
             #[trigger] store_allowed(r0, r1, start, count, vals, ok) && vals =~= seq![v],
+        Destination::NativeTail(start) => exists |vals: Seq<Value>|
+            #[trigger] store_allowed(r0, r1, start, 0, vals, ok) && vals =~= seq![v],
     }
 }
 
@@ -1751,6 +1753,7 @@ spec fn delivered(r0: Frame, r1: Frame, results: Seq<Value>, out: Result<()>) ->
     &&& r1.suspension == ready.suspension
     &&& match r0.suspension.waiting {
         None => out == Err(raw()) && r1 == r0,
+        Some(Destination::NativeTail(_)) => out is Ok && r1 == ready,
         Some(Destination::Results(start, count)) =>
             store_allowed(ready, r1, start, count, results, out is Ok),
         Some(dest) => completed(ready, r1, dest,
@@ -1759,11 +1762,21 @@ spec fn delivered(r0: Frame, r1: Frame, results: Seq<Value>, out: Result<()>) ->
     &&& (out is Ok ==> kept(r0, r1))
 }
 
+spec fn call_delivered(r0: Frame, r1: Frame, results: Values, out: Result<Option<Values>>) -> bool {
+    &&& delivered(r0, r1, results@, if out is Ok { Ok(()) } else { Err(out->Err_0) })
+    &&& (out is Ok ==> out->Ok_0 == if r0.suspension.waiting matches Some(Destination::NativeTail(_)) {
+        Some(results)
+    } else { None })
+}
+
 // No use of error_argument in this unit. Its contract is checked by the
 // continuation fragment that models the host's direct error slot.
 spec fn direct_error(waiting: Option<Destination>, callee: usize, operands: usize, len: usize) -> bool {
     &&& waiting is Some
-    &&& waiting->0 matches Destination::Results(a, _) && a == callee
+    &&& match waiting->0 {
+        Destination::Results(a, _) | Destination::NativeTail(a) => a == callee,
+        _ => false,
+    }
     &&& operands != 1
     &&& callee+1 < len
 }
@@ -2259,16 +2272,19 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
             &&& r1.regs@ == regs
             &&& r1.spill@ == cut(r0.spill@, end - w)
             &&& r1.pc == r0.pc && r1.top == rt.top && r1.concat == r0.concat
+            &&& r1.no_closers == r0.no_closers
             &&& if name == Opcode::Tailcall && !r0.no_closers {
                     out is Err && r1.suspension == r0.suspension
                 } else if name == Opcode::Tailcall && v0.keeps_caller && r0.tail_return is Err {
                     out is Err && r1.suspension == r0.suspension
-                } else if name == Opcode::Tailcall && !(v0.keeps_caller && r0.tail_return->Ok_0) {
+                } else if name == Opcode::Tailcall && !v0.keeps_caller {
                     &&& r1.suspension == r0.suspension
                     &&& out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
                 } else {
-                    &&& r1.suspension == (Suspension { waiting: Some(Destination::Results(a,
-                            if name == Opcode::Tailcall { 0 } else { c })), ..r0.suspension })
+                    &&& r1.suspension == (Suspension { waiting: Some(if name == Opcode::Call {
+                        Destination::Results(a, c)
+                    } else if r0.tail_return->Ok_0 { Destination::Results(a, 0) }
+                    else { Destination::NativeTail(a) }), ..r0.suspension })
                     &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
                 }
         }
@@ -3232,9 +3248,11 @@ fn tail_window(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Op
         let callee = old(r).regs@[base as int];
         let end = if ins.rb == 0 { old(r).top->0 as int } else { base + ins.rb };
         let args = stack(*old(r)).subrange(base + 1, end);
-        if old(vm).keeps_caller && old(r).tail_return->Ok_0 {
+        if old(vm).keeps_caller {
             &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
-            &&& final(r).suspension.waiting == Some(Destination::Results(base, 0))
+            &&& final(r).suspension.waiting == Some(if old(r).tail_return->Ok_0 {
+                Destination::Results(base, 0)
+            } else { Destination::NativeTail(base) })
             &&& final(r).pc == old(r).pc
         } else {
             out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
@@ -3390,7 +3408,7 @@ fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
 // before the call and the result destination belongs to that window.
 fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Values, event: &'static str,
                     dest: Destination, values: Values) -> (ok: bool)
-    requires old(r).suspension.waiting is None, !(dest is Results),
+    requires old(r).suspension.waiting is None, !(dest is Results), !(dest is NativeTail),
     ensures completed(*old(r), *final(r), dest,
         if values.len() == 0 { Value::Nil } else { values@[0] }, ok),
 {

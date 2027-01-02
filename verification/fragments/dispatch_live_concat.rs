@@ -53,25 +53,34 @@ spec fn same_live_frame(before: LiveView, after: LiveView) -> bool {
 proof fn frame_before_exchange(initial: LiveView, id: CallId, input: Option<Seq<Value>>,
     offers: Seq<Exchange>, h: Seq<CallEdge>, n: int)
     requires lua_top(initial), exchanges(initial, id, input, offers, h), 0 <= n <= h.len(),
-    ensures same_live_frame(initial, preceding(initial, input, h, n).0),
+    ensures same_live_frame(if n == 0 { initial } else { resumed_view(initial) }, preceding(initial, input, h, n).0),
         preceding(initial, input, h, n).0.slots.registers@ == initial.slots.registers@,
         preceding(initial, input, h, n).0.slots.values.len() == initial.slots.values.len(),
     decreases n,
 {
+    reveal(resumed_view);
+    reveal(exchanges);
     if n > 0 {
         frame_before_exchange(initial, id, input, offers, h, n - 1);
         let edge = h[n - 1];
         assert(observed(edge.before, edge.held, offers[offers.len() - n].state));
+        if n == 1 {
+            assert(same_live_frame(resumed_view(initial), resumed_view(edge.held)));
+        } else {
+            assert(resumed_view(edge.held) == edge.held);
+        }
     }
 }
 
 #[verifier::spinoff_prover]
 proof fn live_acceptance(initial: LiveView, after: LiveView, id: CallId, script: GuestScript,
     recovery: Recovery, run: GuestRun)
-    requires lua_top(initial), guest_run(initial, after, id, None, script, recovery, run), run.0 is Accepted,
+    requires lua_top(initial), !(active(initial).suspension.waiting matches Some(Destination::NativeTail(_))),
+        guest_run(initial, after, id, None, script, recovery, run), run.0 is Accepted,
     ensures lua_top(after), exists |live: LiveView, values: Values|
         same_live_frame(initial, live) && #[trigger] delivered(active(live), active(after), values@, Ok(())),
 {
+    reveal(resumed_view);
     let t = run.1@;
     frame_before_exchange(initial, id, None, script.stops@, t.yields, t.yields.len() as int);
     assert(script.end is Return);

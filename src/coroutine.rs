@@ -1104,9 +1104,20 @@ impl Lua {
     }
 
     fn activate_stack(&mut self, stack: &mut Stack) {
+        self.activate_frames::<false>(stack);
+    }
+
+    fn activate_frames<const RESUMING: bool>(&mut self, stack: &mut Stack) {
         for activation in stack {
             match activation {
-                Activation::Lua(frame) => frame.activate(self),
+                Activation::Lua(frame) => {
+                    if RESUMING {
+                        crate::kernels::continuation::resume_native_tail(
+                            &mut frame.suspension.waiting,
+                        );
+                    }
+                    frame.activate(self);
+                }
                 Activation::Api(frame) => frame.activate(&mut self.roots),
                 Activation::Substitution(frame) => frame.activate(&mut self.roots),
                 Activation::Closing(handler, _) => self.roots.value(handler),
@@ -1198,7 +1209,7 @@ impl Lua {
                         _ => error,
                     })?;
             }
-            match action {
+            let tail_results = match action {
                 ByteExit::TailCall(Value::Native("dofile"), mut args) => {
                     if self.trace_heap_entry(stack, traced) {
                         self.debug_state.push(Value::Native("dofile"));
@@ -1780,6 +1791,7 @@ impl Lua {
                         action = native_reply(result)?;
                         continue;
                     }
+                    None
                 }
                 ByteExit::Return(mut values) => match return_to(kind(stack.last())) {
                     ReturnTo::Accept => {
@@ -1792,7 +1804,7 @@ impl Lua {
                             &mut frame.native_dispatch,
                         );
                         self.collector.charge_result(&values);
-                        frame.accept(values)?;
+                        crate::kernels::continuation::accept_call(frame, values)?
                     }
                     ReturnTo::Substitute => {
                         let Some(Activation::Substitution(frame)) = stack.last_mut() else {
@@ -1935,14 +1947,17 @@ impl Lua {
                     }
                     ReturnTo::Done => return Ok(Stop::Return(values)),
                 },
-            }
+            };
             redirects = 0;
             tail = false;
             let Some(Activation::Lua(frame)) = stack.last_mut() else {
                 return Err("missing coroutine frame".into());
             };
             let rows = self.debug_state.stack.len();
-            let step = self.step_frame(frame);
+            let step = match tail_results {
+                Some(values) => Ok(super::bytevm::Step::End(ByteExit::Return(values))),
+                None => self.step_frame(frame),
+            };
             if step.is_err() && self.unrecoverable() && self.debug_state.stack.len() == rows {
                 self.debug_state.publish_frame(rows - 1, frame);
             }
@@ -2383,6 +2398,14 @@ impl Lua {
         // from the resumer's saved level, even without an earlier yield.
         if coroutine_resume {
             rebase_pairs(stack, &mut self.native_depth, native_floor);
+            // The throw also unwound the pending native calls below the
+            // catcher. They finish through their continuations, not their
+            // original synchronous TAILCALL instruction.
+            for entry in &mut stack[..index] {
+                if let Activation::Lua(frame) = entry {
+                    crate::kernels::continuation::resume_native_tail(&mut frame.suspension.waiting);
+                }
+            }
         } else {
             repay_region(
                 stack,
@@ -2477,7 +2500,7 @@ impl Lua {
         let caller = self.threads.enter(id, call_depth, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
-        self.activate_stack(&mut stack);
+        self.activate_frames::<true>(&mut stack);
         let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));
         // Hook yields have no native activation to return from. Resume the
         // interrupted instruction without consuming any values as results.

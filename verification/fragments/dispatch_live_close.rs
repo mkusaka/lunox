@@ -47,6 +47,7 @@ proof fn guest_scope_indices(initial: LiveView, after: LiveView, id: CallId, scr
         after.slots.values.len() == initial.slots.values.len(),
 {
     let t = run.1@;
+    reveal(resumed_view);
     frame_before_exchange(initial, id, None, script.stops@, t.yields, t.yields.len() as int);
     match script.end {
         GuestEnd::Park(..) => {},

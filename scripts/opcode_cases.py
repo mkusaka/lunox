@@ -1,6 +1,7 @@
-"""Exercise Lua 5.5 extended constants, vararg tables and arithmetic helpers."""
+"""Compare Lua 5.5 opcode encodings and edited native tail trailers."""
 
 import argparse
+from itertools import product
 from pathlib import Path
 import re
 import subprocess
@@ -224,6 +225,96 @@ def check_index_pool(cwd, tools, compilers):
     print(f"PASS {2 * len(expressions)} indexed equality pool cases and register limits")
 
 
+def check_tail_trailers(cwd, tools, compilers):
+    matrix = list(product(range(1, 6), range(1, 8), ('return', 'yield', 'error'), range(1, 4)))
+    rows = ',\n'.join(f'{{{trailer},{target},"{mode}",{receiver}}}'
+                       for trailer, target, mode, receiver in matrix)
+    source = ('local matrix = {\n' + rows + '\n}\n').encode() + b"""
+local pack, unpack = table.pack, table.unpack
+local function word(op, a, b, c) return string.pack('<I4', op | a << 7 | b << 16 | (c or 0) << 24) end
+local function patch(fn, old, new)
+    local data = string.dump(fn, true)
+    local pc = assert(data:find(old, 1, true), 'missing tail patch site')
+    assert(not data:find(old, pc + 1, true), 'ambiguous tail patch site')
+    return assert(load(data:sub(1, pc - 1) .. new .. data:sub(pc + #old), '@tail-matrix', 'b'))
+end
+local function ret(f, a, b) local prefix = 5; return f(a, b) end
+local function call(use, f, a, b) local v = use(f(a, b)); return v end
+local function list(f, a, b) return {5, f(a, b)} end
+local function vararg(f, a, ...) local prefix = 5; return f(a, ...) end
+local function consume(...) return pack(...) end
+local entries = {
+    patch(ret, word(70, 4, 0), word(70, 4, 0)),
+    patch(ret, word(70, 4, 0), word(70, 3, 0)),
+    patch(call, word(68, 5, 3), word(69, 5, 3)),
+    patch(list, word(68, 5, 3), word(69, 5, 3)),
+    patch(vararg, word(70, 4, 0, 3), word(70, 3, 0, 3)),
+}
+local function callback(mode)
+    return function()
+        if mode == 'error' then error('matrix error', 0) end
+        if mode == 'yield' then return coroutine.yield('stop') end
+        return 7, nil, 9
+    end
+end
+local function target(kind, mode)
+    local body = callback(mode)
+    if kind == 1 then
+        if mode == 'return' then return pack(table.unpack, pack(7, nil, 9), 1) end
+        if mode == 'yield' then return pack(coroutine.yield, 'stop') end
+        return pack(error, 'matrix error', 0)
+    elseif kind == 2 then
+        if mode == 'return' then return pack(setmetatable({v = 7}, {__call = rawget}), 'v') end
+        if mode == 'yield' then return pack(setmetatable({}, {__call = coroutine.yield}), 'stop') end
+        return pack(setmetatable({}, {__call = table.unpack}), 'invalid index')
+    elseif kind == 3 then return pack(body)
+    elseif kind == 4 then return pack(setmetatable({}, {__call = body}))
+    elseif kind == 5 then return pack(pcall, body)
+    elseif kind == 6 then return pack(xpcall, body, function(e) return 'caught:' .. e end)
+    else return pack(coroutine.wrap(body)) end
+end
+local function show(v)
+    if type(v) == 'table' then
+        local parts = {}
+        for i = 1, v.n or 7 do parts[i] = show(v[i]) end
+        return '{' .. table.concat(parts, ',') .. '}'
+    end
+    -- The driver has a different source label when compiled via load().
+    if type(v) == 'string' then return (v:gsub('^.-:%d+: ', '')) end
+    return tostring(v)
+end
+for _, row in ipairs(matrix) do
+    local trailer, kind, mode, receiver = unpack(row)
+    local entry, args = entries[trailer], target(kind, mode)
+    if trailer == 3 then table.insert(args, 1, consume); args.n = args.n + 1 end
+    local function protected(...) return pcall(entry, ...) end
+    local function lua(...) local r = pack(entry(...)); return 'lua', unpack(r, 1, r.n) end
+    local co = coroutine.create(({entry, protected, lua})[receiver])
+    local function resume(...)
+        local result = pack(coroutine.resume(co, ...))
+        local parts = {coroutine.status(co), tostring(result.n)}
+        for i = 1, result.n do parts[#parts+1] = show(result[i]) end
+        return table.concat(parts, '|')
+    end
+    local outcome = resume(unpack(args, 1, args.n))
+    if coroutine.status(co) == 'suspended' then outcome = outcome .. '/' .. resume(7, nil, 9) end
+    assert(coroutine.status(co) == 'dead')
+    print(trailer, kind, mode, receiver, outcome)
+end
+"""
+    expected = checked(cwd, tools.lua, source).splitlines()
+    if len(expected) != len(matrix):
+        raise ValueError('unexpected native tail matrix result count')
+    for compiler, exe, *flags in compilers:
+        chunk = checked(cwd, exe, source, *flags)
+        for vm in (tools.lua, tools.lunox):
+            actual = checked(cwd, vm, chunk).splitlines()
+            for want, got in zip(expected, actual, strict=True):
+                if want != got:
+                    raise ValueError(f'{compiler} chunk / {vm.name}: {got!r}, expected {want!r}')
+    print(f'PASS {len(matrix)} edited native tail cases with both compilers and both runtimes')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
@@ -265,6 +356,7 @@ def main():
             check_left_literals(cwd, tools, compilers)
             check_index_immediates(cwd, tools, compilers)
             check_index_pool(cwd, tools, compilers)
+            check_tail_trailers(cwd, tools, compilers)
         except (OSError, subprocess.TimeoutExpired, ValueError) as err:
             raise SystemExit(f"binary opcode comparison failed ({err})") from None
 

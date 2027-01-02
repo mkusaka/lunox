@@ -36,6 +36,7 @@ fn witness_live_f(vm: Lua, raises: bool) {
     let out = selected_call_resume(&mut s, CallSource::Word, GuestOffer { budget: live_budget(), reply: script });
     proof {
         reveal(result_contents);
+        reveal(exchanges);
         assert(out.action matches Some(Follow::Enter(ByteExit::TailCall(f0, args), None)) && f0 == f && args.len() == 0);
         assert(out.unused is None && out.trace@.guest is Some);
         let t = out.trace@.guest->0;
@@ -45,6 +46,9 @@ fn witness_live_f(vm: Lua, raises: bool) {
         assert(x.input is None && x.yielded =~= seq![Value::Int(17)]);
         assert(y.input matches Some(v) && v =~= seq![Value::Int(42)]);
         assert(y.yielded =~= seq![Value::Int(44)]);
+        reveal(resumed_view);
+        assert(active(x.held).suspension.waiting == Some(Destination::Results(1, 3)));
+        assert(x.taken == x.held && y.before == x.taken);
         assert(active(y.held).suspension.waiting == Some(Destination::Results(1, 3)));
         assert(active(y.held).regs@[0] == Value::Int(88));
         assert(t.before_end == y.held && (t.last_input matches Some(v) && v.len() == 0));
@@ -92,9 +96,14 @@ fn witness_live_f_resume(vm: Lua, refused: bool, raises: bool) {
     let (out, Ghost(t)) = resume_live_call(&mut s, p, vec![Value::Int(42)], script, Recovery::Pop);
     proof {
         reveal(result_contents);
+        reveal(exchanges);
         assert(t.yields.len() == 1 && t.yields[0].id == parked.id@);
         assert(t.yields[0].input matches Some(args) && args =~= seq![Value::Int(42)]);
         assert(t.yields[0].yielded =~= seq![Value::Int(44)]);
+        reveal(resumed_view);
+        let edge = t.yields[0];
+        assert(active(parked.held@).suspension.waiting == Some(Destination::Results(1, 2)));
+        assert(edge.before == parked.held@ && edge.taken == edge.held && t.before_end == edge.held);
         if raises {
             assert(out matches LiveEnd::Fault(error, Some(Receiver::Lua(frame))) && error == e
                 && frame.regs@[0] == Value::Int(88) && frame.suspension.waiting == Some(Destination::Results(1,2)));
@@ -107,12 +116,11 @@ fn witness_live_f_resume(vm: Lua, refused: bool, raises: bool) {
 // The pcall and xpcall receivers from witness.lua:185–190, plus the
 // non-protected lower frame from audit_tail_destination and an API row.
 #[verifier::spinoff_prover]
-fn witness_live_t(mut vm: Lua, mode: u8, native: bool) {
-    // native-tail-departure.lua: RETURN starts below the called slot.
-    let f = if native { Value::Native(7) } else { Value::Function(6) };
+fn witness_live_t(mut vm: Lua, mode: u8) {
+    let f = Value::Function(6);
     let handler = Value::Function(8);
     let handled = Value::Bytes(30);
-    vm.keeps_caller = native;
+    vm.keeps_caller = false;
     let word = example_word(Opcode::Tailcall, 1, 1, 0);
     let mut callee = example_frame(vec![Value::Nil, f], vec![word, example_word(Opcode::Return, 0, 0, 0)]);
     callee.tail_return = Ok(false);
@@ -133,7 +141,7 @@ fn witness_live_t(mut vm: Lua, mode: u8, native: bool) {
     let (end, Ghost(t)) = departing_tail_receiver(&mut s, GuestOffer { budget: live_budget(), reply },
         TailRecovery { closing_self: false, found });
     proof {
-        reveal(result_contents);
+        reveal(result_contents); reveal(exchanges); reveal(resumed_view);
         assert(t.receiver.frames =~= if mode == 4 { Seq::empty() } else { seq![receiver] });
         assert(t.run.action matches Some(Follow::Leave(ByteExit::TailCall(target, args))) && target == f && args.len() == 0);
         if mode == 0 {
@@ -168,6 +176,70 @@ fn witness_live_t(mut vm: Lua, mode: u8, native: bool) {
             assert(bank == (active(pre).regs@ + active(pre).spill@).take(2));
             assert(bank[0] == active(pre).regs@[0] && bank[0] == stack(active(view(s)))[0]);
             assert(active(view(s)).regs@[0] == Value::Int(88));
+        }
+    }
+}
+
+proof fn edited_tail_result(from: LiveView, after: LiveView, values: Values,
+    recovery: TailRecovery, out: TailEnd, protected: bool)
+    requires tail_exits(from, after, LiveEnd::DirectTail(values), recovery, out),
+        from.frames.len() == if protected { 2int } else { 1int },
+        protected ==> from.frames[0] is Protected,
+    ensures after.frames.len() == 0,
+        if protected { out matches TailEnd::ProtectedReturn(v) && v@ =~= seq![Value::Bool(true)] + values@ }
+        else { out == TailEnd::Done(values) },
+{
+    let lower = LiveView { frames: from.frames.drop_last(), ..from };
+    assert(!lua_top(lower));
+    let (used, routed) = choose |used: LiveView, routed: LiveEnd|
+        #[trigger] live_return(lower, used, Recovery::Retain, values, routed)
+        && tail_delivered(used, after, routed, recovery, out);
+}
+
+// native-tail-resume.lua: the same edited chunk has two exits. Only
+// the interrupted call reads RETURN's J and exposes the prefix.
+#[verifier::spinoff_prover]
+fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool) {
+    vm.keeps_caller = true;
+    let mut frame = example_frame(vec![Value::Int(5), Value::Native(7)],
+        vec![example_word(Opcode::Tailcall, 1, 1, 0), example_word(Opcode::Return, 0, 0, 0)]);
+    frame.tail_return = Ok(false);
+    let top = Receiver::Lua(frame);
+    let receiver = Receiver::Protected(1, None);
+    let frames = if protected { vec![receiver, top] } else { vec![top] };
+    let mut s = Live { frames, vm, slots: no_live_slots() };
+    let values = vec![Value::Int(7), Value::Nil, Value::Int(9)];
+    let ghost reply = values;
+    let end = GuestEnd::Return(values, no_live_edits());
+    let recovery = TailRecovery { closing_self: false, found: if protected {
+        Some((0, TailRecoveryStep::Complete(Value::Nil)))
+    } else { None } };
+    if interrupted {
+        let script = GuestScript { stops: vec![Exchange { yielded: vec![Value::Int(5)],
+            resume: vec![Value::Int(7), Value::Nil, Value::Int(9)], state: no_live_edits() }], end };
+        let (out, Ghost(t)) = interrupted_native_tail(&mut s, GuestOffer { budget: live_budget(), reply: script }, recovery);
+        proof {
+            reveal(resumed_view);
+            reveal(exchanges);
+            let trace = t.run.trace@;
+            let exchange = trace.guest->0.yields[0];
+            assert(exchange.before == trace.admission.selected);
+            assert(active(exchange.before).regs@[0] == Value::Int(5));
+            assert(active(exchange.held).regs@[0] == Value::Int(5));
+            assert(active(t.receipt).regs@[0] == Value::Int(5));
+            assert(stack(active(t.receipt)).subrange(0, 1) =~= seq![Value::Int(5)]);
+            assert(t.returned@ =~= seq![Value::Int(5), Value::Int(7), Value::Nil, Value::Int(9)]);
+            edited_tail_result(t.exit, view(s), t.returned, recovery, out, protected);
+        }
+    } else {
+        let offer = GuestOffer { budget: live_budget(), reply: guest_terminal(end) };
+        let (out, Ghost(t)) = departing_tail_receiver(&mut s, offer, recovery);
+        proof {
+            assert(t.run.end == LiveEnd::DirectTail(reply));
+            assert(t.completion.frames =~= if protected {
+                seq![receiver, Receiver::Lua(active(t.completion))]
+            } else { seq![Receiver::Lua(active(t.completion))] });
+            edited_tail_result(t.completion, view(s), reply, recovery, out, protected);
         }
     }
 }
@@ -262,6 +334,7 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
     proof {
         reveal_strlit(".."); reveal_strlit("__concat"); reveal_with_fuel(probe, 3); reveal(prepared_binary);
         reveal(concat_visit);
+        reveal(exchanges); reveal(resumed_view);
         assert(h.len() > 0);
         let edge = h[0];
         assert(active(edge.before).concat == Some((3, 6)) && active(edge.before).regs@[4] == t && active(edge.before).regs@[5] == t);
@@ -342,6 +415,7 @@ fn witness_live_return(mut vm: Lua) {
         reveal_with_fuel(probe, 3);
         reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
         reveal_with_fuel(closer_edits, 2);
+        reveal(exchanges); reveal(resumed_view);
         let h = trace.visits;
         assert(h.len() == 1);
         let v = h[0];
@@ -404,6 +478,8 @@ fn witness_live_return_in_bank(mut vm: Lua, open: bool) {
     proof {
         reveal_with_fuel(probe, 3);
         reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
+        reveal(resumed_view);
+        reveal(exchanges);
         assert(active(trace.installed).closing == Some((0, Some(2))));
         let h = trace.visits;
         assert(h.len() == 1 && h[0].run.end is Accepted);
