@@ -2,7 +2,7 @@
 use super::*;
 use super::closure_lowering::{binds_child_slot, emits_vararg_prep, vararg_prep_grows};
 use super::super::variadic;
-use super::reply_frame::{framed_ask,framed_replies,inaccessible,private_log,private_lookup,private_write,public_heap};
+use super::reply_frame::{fresh_entry_heap,framed_ask,framed_replies,inaccessible,private_log,private_lookup,private_write,public_heap};
 use super::vararg_scan::{child_vararg_choice,confined_block};
 use super::function_parameters::{padded_arg,kernels::{install_fixed_iter,install_fixed_prefix}};
 use vstd::std_specs::iter::IteratorSpec;
@@ -35,7 +35,7 @@ closed spec fn positional_fields(log:Seq<Entry>,id:usize,values:Seq<Value>) -> S
 closed spec fn packed_fields(l:&Layout,log:Seq<Entry>,id:usize,values:Seq<Value>) -> Seq<Entry> {
     positional_fields(log,id,values).push(Entry::Write {
         at:Address {table:id,key:Value::Text(l.n_token,1)}, value:Value::Int(values.len() as i64),
-    })
+    }).push(Entry::Metatable {table:id,meta:None})
 }
 
 proof fn pack_is_private(l:&Layout,h:Heap,id:usize,operands:Seq<Value>,values:Seq<Value>)
@@ -46,9 +46,11 @@ proof fn pack_is_private(l:&Layout,h:Heap,id:usize,operands:Seq<Value>,values:Se
     reveal(packed_fields);
     positional_is_private(h,id,operands,values);
     let positions=Heap {log:positional_fields(h.log,id,values),..h};
-    private_write(id,operands,positions,Entry::Write {
+    let count=Entry::Write {
         at:Address {table:id,key:Value::Text(l.n_token,1)},value:Value::Int(values.len() as i64),
-    });
+    };
+    private_write(id,operands,positions,count);
+    private_write(id,operands,Heap {log:positions.log.push(count),..positions},Entry::Metatable {table:id,meta:None});
 }
 
 proof fn positional_is_private(h:Heap,id:usize,operands:Seq<Value>,values:Seq<Value>)
@@ -94,6 +96,7 @@ fn pack_into_fields(l:&Layout,mut log:Vec<Entry>,id:usize,args:Vec<Value>) -> (o
     }
     assert(values.take(count as int) =~= values);
     log.push(Entry::Write {at:Address {table:id,key:Value::Text(l.n_token,1)},value:Value::Int(count as i64)});
+    log.push(Entry::Metatable {table:id,meta:None});
     log
 }
 
@@ -127,8 +130,25 @@ proof fn indexed_pack_lookup(l:&Layout,log:Seq<Entry>,id:usize,key:Value)
     let n=Value::Text(l.n_token,1);
     let entry=Entry::Write {at:Address {table:id,key:n},value:Value::Int(l.args.len() as i64)};
     let before=positional_fields(log,id,l.args@);
-    crate::bindings::last_write(before,entry,Address {table:id,key});
+    let at=Address {table:id,key};
+    crate::bindings::last_write(before,entry,at);
+    crate::bindings::last_write(before.push(entry),Entry::Metatable {table:id,meta:None},at);
     positional_lookup(log,id,l.args@,key);
+}
+
+proof fn private_packed_value(l:&Layout,initial:Seq<Entry>,log:Seq<Entry>,id:usize,key:Value)
+    requires l.args.len()<=i64::MAX, raw(initial,Address {table:id,key})==Value::Nil,
+        private_log(id,log)==private_log(id,packed_fields(l,initial,id,l.args@)),
+    ensures raw(log,Address {table:id,key})==variadic::indexed(l,key), bind::no_metatable(log,id),
+{
+    let at=Address {table:id,key};
+    let packed=packed_fields(l,initial,id,l.args@);
+    indexed_pack_lookup(l,initial,id,key);
+    private_lookup(log,at);
+    private_lookup(packed,at);
+    bind::no_metatable_after(packed.drop_last(),Entry::Metatable {table:id,meta:None},id);
+    assert(packed.drop_last().push(packed.last()) =~= packed);
+    reveal(packed_fields);
 }
 
 // A key evaluation may mutate public tables. Only the private projection
@@ -138,24 +158,171 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
         private_log(id,h.log)==private_log(id,packed_fields(l,initial,id,l.args@)),
         forall |key:Value| #[trigger] raw(initial,Address {table:id,key})==Value::Nil,
         ask(req,operands,h).is_some(),
-        framed_replies(id,operands,h,ask(req,operands,h),ask(req,operands,public_heap(id,h))),
+        framed_replies(id,operands,h,response(req,operands,h),response(req,operands,public_heap(id,h))),
     ensures ({
         let (vs,next)=ask(req,operands,h).unwrap();
         let key=first_result(vs);
         &&& ask(req,operands,public_heap(id,h))==Some((vs,public_heap(id,next)))
         &&& private_log(id,next.log)==private_log(id,packed_fields(l,initial,id,l.args@))
         &&& raw(next.log,Address {table:id,key})==variadic::indexed(l,key)
+        &&& bind::no_metatable(next.log,id)
         &&& variadic::indexed(l,key)!=Value::Table(id)
         &&& inaccessible(id,vs,next)
     }),
 {
     let key=first_result(ask(req,operands,h).unwrap().0);
-    indexed_pack_lookup(l,initial,id,key);
-    let at=Address {table:id,key};
-    private_lookup(h.log,at);
-    private_lookup(packed_fields(l,initial,id,l.args@),at);
-    framed_ask(id,req,operands,h,at);
+    private_packed_value(l,initial,h.log,id,key);
+    framed_ask(id,req,operands,h,Address {table:id,key});
     variadic::indexed_value_meaning(l,key);
+}
+
+// The packed side executes ordinary indexing, including a miss. Its
+// raw behavior follows from the fresh pack's preserved metadata, not
+// from assuming that the abstract handler lookup happens to return false.
+#[verifier::spinoff_prover]
+proof fn fresh_packed_index(e:Expr,g:Scope,x:Ctx,initial:Snapshot,s:Store,t:Store,id:usize,k:Value)
+    requires e is Index, (*e->Index_0) is Var, g.vararg.is_none(),
+        0<=g.fixed<s.locals.len()<=usize::MAX, slot((*e->Index_0)->Var_0@,g)==Some(g.fixed as usize),
+        s.locals[g.fixed]==Value::Table(id), eval(*e->Index_1,g,x,s)==Some((k,t)),
+        bind::constructor::fresh(&x.l,initial.0,initial.1,id), x.l.args.len()<=i64::MAX,
+        private_log(id,t.log)==private_log(id,packed_fields(&x.l,initial.1,id,x.l.args@)),
+    ensures eval(e,g,x,s)==Some((variadic::indexed(&x.l,k),t)),
+{
+    let recv=*e->Index_0;
+    let key=*e->Index_1;
+    let at=Address {table:id,key:k};
+    bind::constructor::fresh_fields(&x.l,initial.0,initial.1,id);
+    private_packed_value(&x.l,initial.1,t.log,id,k);
+    assert(recv is Var);
+    assert(lookup(g.locals,recv->Var_0@,g.locals.len())==Some(g.fixed as usize)) by { reveal(slot); }
+    assert(binding(recv->Var_0@,g.locals,x,s)==Some(Ref::Slot(g.fixed))) by { reveal(binding); }
+    assert(variable(recv->Var_0@,g.locals,x,s)==Some(Ref::Slot(g.fixed))) by { reveal(variable); }
+    assert(place_of(recv,g,x,s)==Some((Ref::Slot(g.fixed),s)));
+    assert(eval(recv,g,x,s)==Some((Value::Table(id),s)));
+    assert(!hidden(recv,g) && !pending(recv,key,g,x) && stable_receiver(recv,g,x,s,t));
+    assert(place_of(e,g,x,s)==Some((Ref::Field(at),t))) by { reveal(place_of); }
+    assert(!needs_field(Request::Index,at,store_heap(t)));
+    assert(read_ref(x,Ref::Field(at),t)==Some((variadic::indexed(&x.l,k),t)));
+}
+
+fn packed_missing_key(Ghost(x):Ghost<Ctx>,Ghost(initial):Ghost<Snapshot>)
+    requires bind::constructor::fresh(&x.l,initial.0,initial.1,initial.2), x.l.args.len()<=i64::MAX,
+{
+    let name="args".to_string();
+    let recv=Expr::Var("args".to_string());
+    let e=Expr::Index(Box::new(recv),Box::new(Expr::Int(0)));
+    proof {
+        reveal_strlit("args");
+        let g=Scope {locals:seq![(name,0usize)],vararg:None,fixed:0,flags:2};
+        let s=Store {locals:seq![Value::Table(initial.2)],outside:Seq::empty(),
+            log:packed_fields(&x.l,initial.1,initial.2,x.l.args@),id:(initial.2+1) as usize};
+        assert(slot("args"@,g)==Some(0usize));
+        assert(eval(Expr::Int(0),g,x,s)==Some((Value::Int(0),s)));
+        fresh_packed_index(e,g,x,initial,s,s,initial.2,Value::Int(0));
+        variadic::indexed_value_meaning(&x.l,Value::Int(0));
+        assert(eval(e,g,x,s)==Some((Value::Nil,s)));
+    }
+}
+
+closed spec fn paired_index_frames(name:Seq<char>,hg:Scope,hx:Ctx,pg:Scope,px:Ctx,ps:Store,initial:Snapshot,id:usize) -> bool {
+    &&& hg.vararg==Some(name) && hidden_args(hg,hx.l) && 0<=hg.fixed<=usize::MAX
+    &&& slot(name,hg)==Some(hg.fixed as usize)
+    &&& pg.vararg.is_none() && 0<=pg.fixed<ps.locals.len()<=usize::MAX
+    &&& slot(name,pg)==Some(pg.fixed as usize) && ps.locals[pg.fixed]==Value::Table(id)
+    &&& bind::constructor::fresh(&px.l,initial.0,initial.1,id)
+    &&& hx.l.args@==px.l.args@ && hx.l.n_token==px.l.n_token
+    &&& private_log(id,ps.log)==private_log(id,packed_fields(&px.l,initial.1,id,px.l.args@))
+}
+
+closed spec fn paired_keys(es:Seq<Expr>,keys:Seq<Value>,name:Seq<char>,
+    hg:Scope,hx:Ctx,hs:Seq<Store>,pg:Scope,px:Ctx,ps:Seq<Store>,initial:Snapshot,id:usize) -> bool
+{
+    &&& es.len()==keys.len() && hs.len()==es.len()+1 && ps.len()==es.len()+1
+    &&& forall |i:int| 0<=i<ps.len() ==> paired_index_frames(name,hg,hx,pg,px,#[trigger] ps[i],initial,id)
+    &&& forall |i:int| 0<=i<es.len() ==> ({
+        let e=#[trigger] es[i];
+        &&& e is Index && (*e->Index_0) is Var && (*e->Index_0)->Var_0@==name
+        &&& eval(*e->Index_1,hg,hx,hs[i])==Some((keys[i],hs[i+1]))
+        &&& eval(*e->Index_1,pg,px,ps[i])==Some((keys[i],ps[i+1]))
+    })
+}
+
+// Compose paired key evaluations in source order, carrying the store
+// returned by each key to the next read rather than reusing the entry store.
+#[verifier::spinoff_prover]
+proof fn paired_index_list(es:Seq<Expr>,keys:Seq<Value>,name:Seq<char>,
+    hg:Scope,hx:Ctx,hs:Seq<Store>,pg:Scope,px:Ctx,ps:Seq<Store>,initial:Snapshot,id:usize)
+    requires paired_keys(es,keys,name,hg,hx,hs,pg,px,ps,initial,id),
+    ensures ({
+        let values=Seq::new(keys.len(),|i:int| variadic::indexed(&hx.l,keys[i]));
+        &&& evals(es,hg,hx,hs[0])==Some((values,hs.last()))
+        &&& evals(es,pg,px,ps[0])==Some((values,ps.last()))
+    }),
+    decreases es.len(),
+{
+    let values=Seq::new(keys.len(),|i:int| variadic::indexed(&hx.l,keys[i]));
+    reveal(evals);
+    reveal(paired_index_frames);
+    reveal(paired_keys);
+    if es.len()>0 {
+        let prior=es.drop_last();
+        let prior_keys=keys.drop_last();
+        let (hprev,pprev)=(hs.drop_last(),ps.drop_last());
+        assert forall |i:int| 0<=i<pprev.len() implies
+            paired_index_frames(name,hg,hx,pg,px,#[trigger] pprev[i],initial,id) by { assert(pprev[i]==ps[i]); }
+        assert forall |i:int| 0<=i<prior.len() implies ({
+            let e=#[trigger] prior[i];
+            &&& e is Index && (*e->Index_0) is Var && (*e->Index_0)->Var_0@==name
+            &&& eval(*e->Index_1,hg,hx,hprev[i])==Some((prior_keys[i],hprev[i+1]))
+            &&& eval(*e->Index_1,pg,px,pprev[i])==Some((prior_keys[i],pprev[i+1]))
+        }) by { assert(prior[i]==es[i] && prior_keys[i]==keys[i]); }
+        paired_index_list(prior,prior_keys,name,hg,hx,hprev,pg,px,pprev,initial,id);
+        let n=es.len()-1;
+        let e=es[n];
+        let k=keys[n];
+        assert(es.last()==e);
+        hid_arg_name(*e->Index_0,hg,name);
+        assert(hprev.last()==hs[n] && pprev.last()==ps[n]);
+        assert(eval(e,hg,hx,hs[n])==Some((variadic::indexed(&hx.l,k),hs[n+1])));
+        fresh_packed_index(e,pg,px,initial,ps[n],ps[n+1],id,k);
+        variadic::indexed_value_meaning(&hx.l,k);
+        variadic::indexed_value_meaning(&px.l,k);
+        assert(variadic::indexed(&hx.l,k)==variadic::indexed(&px.l,k));
+        let prev=Seq::new(prior_keys.len(),|i:int| variadic::indexed(&hx.l,prior_keys[i]));
+        assert(prev.push(variadic::indexed(&hx.l,k)) =~= values);
+    } else {
+        assert(values =~= Seq::<Value>::empty());
+    }
+}
+
+proof fn hid_arg_name(recv:Expr,g:Scope,name:Seq<char>)
+    requires recv is Var, recv->Var_0@==name, g.vararg==Some(name), slot(name,g)==Some(g.fixed as usize),
+    ensures hidden(recv,g),
+{
+    reveal(hidden);
+    reveal(hidden_name);
+    reveal(slot);
+}
+
+#[verifier::spinoff_prover]
+proof fn paired_index_return(body:Block,es:Vec<Expr>,keys:Seq<Value>,name:Seq<char>,
+    hg:Scope,hx:Ctx,hs:Seq<Store>,pg:Scope,px:Ctx,ps:Seq<Store>,initial:Snapshot,id:usize)
+    requires body@==seq![Stmt::Return(es)], paired_keys(es@,keys,name,hg,hx,hs,pg,px,ps,initial,id),
+        !close_pending(hs[0].log,hs[0].locals.len() as int), !close_pending(ps[0].log,ps[0].locals.len() as int),
+        hs[0].locals.len()==hs.last().locals.len(), ps[0].locals.len()==ps.last().locals.len(),
+    ensures ({
+        let values=Seq::new(keys.len(),|i:int| variadic::indexed(&hx.l,keys[i]));
+        &&& super::statement::block_run(body,hg,hx,hs[0])==Some((super::statement::Outcome::Returned(values,hs.last().locals),hs.last()))
+        &&& super::statement::block_run(body,pg,px,ps[0])==Some((super::statement::Outcome::Returned(values,ps.last().locals),ps.last()))
+    }),
+{
+    paired_index_list(es@,keys,name,hg,hx,hs,pg,px,ps,initial,id);
+    reveal(paired_keys);
+    reveal(argument_values);
+    if es.len()>0 { assert(es@.last() is Index); }
+    let values=Seq::new(keys.len(),|i:int| variadic::indexed(&hx.l,keys[i]));
+    super::statement::return_with_values(body,es,hg,hx,hs[0],values,hs.last());
+    super::statement::return_with_values(body,es,pg,px,ps[0],values,ps.last());
 }
 
 proof fn initial_packed_args(l:&Layout,log:Seq<Entry>,id:usize)
@@ -209,6 +376,29 @@ closed spec fn after_packing(l:&Layout,c:Snapshot,id:usize) -> Snapshot {
     (c.0.update(l.fixed as int,Value::Table(id)),packed_fields(l,c.1,id,l.args@),(id+1) as usize,c.3)
 }
 
+proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
+    requires bind::constructor::fresh(l,initial.0,initial.1,id),
+        l.fixed<l.regs.len()<=initial.0.len(), l.args.len()<=i64::MAX,
+    ensures ({
+        let h=heap(*l,after_packing(l,initial,id));
+        &&& inaccessible(id,Seq::empty(),h) && bind::no_metatable(h.log,id)
+        &&& public_heap(id,h)==public_heap(id,Heap {id:(id+1) as usize,..heap(*l,initial)})
+    }),
+{
+    let h=Heap {id:(id+1) as usize,..heap(*l,initial)};
+    fresh_entry_heap(l,initial,id,(id+1) as usize);
+    pack_is_private(l,h,id,Seq::empty(),l.args@);
+    reveal(after_packing);
+    reveal(heap);
+    let packed=packed_fields(l,initial.1,id,l.args@);
+    bind::no_metatable_after(packed.drop_last(),Entry::Metatable {table:id,meta:None},id);
+    assert(packed.drop_last().push(packed.last()) =~= packed);
+    reveal(packed_fields);
+    let d=after_packing(l,initial,id);
+    assert(d.0.skip(l.regs.len() as int) =~= initial.0.skip(l.regs.len() as int));
+    assert(heap(*l,d)==(Heap {log:packed,..h}));
+}
+
 // The two representations feed the same ordinary block semantics. The
 // packed representation keeps the installed table in the normal local
 // slot; subsequent reads of ... consult the updated fields, not l.args.
@@ -221,11 +411,12 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
         x.l.args@==extras(args,fixed.top,true),
         if x.l.hidden {a.scope.flags==1 && c==initial && x.l.args.len()<=i64::MAX} else {
             a.scope.flags==2 && id==initial.2 && id<usize::MAX && c==after_packing(&x.l,initial,id) && x.l.args.len()<=1073741823
-            && forall |key:Value| #[trigger] raw(initial.1,Address {table:id,key})==Value::Nil
+            && bind::constructor::fresh(&x.l,initial.0,initial.1,id)
         },
         !close_pending(store(a,x,c).log,a.top), super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures a.scope.vararg.is_some() ==> confined_block(name,body,None),
         extra_values(a.scope,x.l,store(a,x,c))==Some(extras(args,fixed.top,true)),
+        !x.l.hidden ==> inaccessible(id,Seq::empty(),heap(x.l,c)) && bind::no_metatable(c.1,id),
         super::function_body::body_returns(b,x,c,a.top,super::statement::block_run(body,a.scope,x,store(a,x,c))),
 {
     reveal(child_prologue);
@@ -234,6 +425,8 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
     assert(a.code.last()==a.code[0]);
     if !x.l.hidden {
         reveal(after_packing);
+        packed_entry_is_private(&x.l,initial,id);
+        bind::constructor::fresh_fields(&x.l,initial.0,initial.1,id);
         initial_packed_args(&x.l,initial.1,id);
         assert(store(a,x,c).locals[x.l.fixed as int]==Value::Table(id));
     }

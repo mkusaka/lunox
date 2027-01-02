@@ -4217,6 +4217,23 @@ proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     }
 }
 
+pub(super) proof fn return_with_values(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,values:Seq<Value>,t:Store)
+    requires body@==seq![Stmt::Return(es)], argument_values(es@,g,x,s)==Some((values,t)),
+        s.locals.len()==t.locals.len(), !close_pending(s.log,s.locals.len() as int),
+    ensures linear_block_run(body,g,x,s)==Some((Outcome::Returned(values,t.locals),t)),
+        block_run(body,g,x,s)==Some((Outcome::Returned(values,t.locals),t)),
+{
+    let stmt=Stmt::Return(es);
+    assert(stmt_step(stmt,g,x,s)==Some((g,Outcome::Returned(values,t.locals),t)));
+    singleton_run(stmt,g,x,s);
+    reveal(linear_block_run);
+    reveal(run_block);
+    reveal(clip);
+    assert(t.locals.take(s.locals.len() as int) =~= t.locals);
+    assert(linear_block_run(body,g,x,s).is_some());
+    linear_agrees(body,g,x,s);
+}
+
 #[verifier::spinoff_prover]
 pub(super) proof fn return_allocations(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     requires body@==seq![Stmt::Return(es)], es@.len()==2,
@@ -4241,15 +4258,7 @@ pub(super) proof fn return_allocations(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:S
         reveal(argument_values);
         reveal_with_fuel(evals,3);
     }
-    let st=Stmt::Return(es);
-    assert(stmt_step(st,g,x,s)==Some((g,Outcome::Returned(vs,s.locals),t)));
-    singleton_run(st,g,x,s);
-    reveal(linear_block_run);
-    reveal(run_block);
-    reveal(clip);
-    assert(t.locals.take(s.locals.len() as int) =~= s.locals);
-    assert(linear_block_run(body,g,x,s).is_some());
-    linear_agrees(body,g,x,s);
+    return_with_values(body,es,g,x,s,vs,t);
 }
 
 proof fn assigned_step(a: Gen, b: Gen, st: Stmt, targets: Vec<Expr>, values: Vec<Expr>)

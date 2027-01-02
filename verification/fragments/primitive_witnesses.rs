@@ -156,10 +156,10 @@ fn hidden_vararg_float_key() {
 }
 
 fn missing_nil_key(Ghost(x): Ghost<Ctx>)
-    requires !field_handler(Request::Index, Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
-        !field_handler(Request::NewIndex, Address { table:1, key:Value::Nil },
-            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+    requires table_world(Request::Index,Address { table:1, key:Value::Nil },
+        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }) is Raw,
+        table_world(Request::NewIndex,Address { table:1, key:Value::Nil },
+            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }) is Raw,
 {
     let name = "t".to_string();
     let left = Expr::Var("t".to_string());
@@ -184,10 +184,8 @@ fn missing_nil_key(Ghost(x): Ghost<Ctx>)
 }
 
 fn unanswered_table_index()
-    requires field_handler(Request::Index, Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
-        ask(Request::Index, seq![Value::Table(1), Value::Nil],
-            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }).is_none(),
+    requires table_world(Request::Index,Address { table:1, key:Value::Nil },
+        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 })==TableAction::Handler(|_:Option<Value>| None),
 {
     let l = Layout { strings: Vec::new(), descriptors: Vec::new(), bodies: Vec::new(),
         arity: Vec::new(), budget: Vec::new(), hidden: false, fixed: 0, args: Vec::new(),
