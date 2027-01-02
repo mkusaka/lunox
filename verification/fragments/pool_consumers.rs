@@ -6,7 +6,7 @@ use super::function_body::{body_returns, body_supported, compiled_block_returns,
 use super::statement::{begins, block_run};
 
 verus! {
-pub(crate) enum PoolUse { Load, Key, Stored, Compare, Arithmetic, Helper }
+pub(crate) enum PoolUse { Load, Key, Stored, Compare, Arithmetic, Helper, DiagnosticName }
 
 // Key and stored value are distinct: SETTABUP and SETFIELD can read two slots.
 pub(crate) open spec fn pool_index(code:Seq<u32>,pc:int,use_:PoolUse) -> Option<int> {
@@ -22,6 +22,7 @@ pub(crate) open spec fn pool_index(code:Seq<u32>,pc:int,use_:PoolUse) -> Option<
         PoolUse::Compare => if t==60 { Some(b_of(w)) } else { None },
         PoolUse::Arithmetic => if 22<=t<=31 { Some(c_of(w)) } else { None },
         PoolUse::Helper => if t==48 { Some(b_of(w)) } else { None },
+        PoolUse::DiagnosticName => if t==82 && bx_of(w)>0 { Some(bx_of(w)-1) } else { None },
     } }
 }
 
@@ -66,6 +67,37 @@ pub(super) proof fn load_index(a:Gen,b:Gen,code:Seq<u32>,dest:int,k:int)
         b.code.len()==a.code.len()+2 ==> code[a.code.len() as int+1]==b.code[a.code.len() as int+1],
     ensures pool_index(code,a.code.len() as int,PoolUse::Load)==Some(k),
 {}
+
+// ERRNNIL keeps the declaration name when key+1 fits in Bx. Zero
+// deliberately carries no constant operand.
+proof fn diagnostic_index(a:Gen,b:Gen,dest:int,key:int)
+    requires declarations::emits_global_check(a,b,dest,key), key>=0,
+    ensures pool_index(b.code,a.code.len() as int,PoolUse::DiagnosticName)
+        == if key<131071 {Some(key)} else {None},
+{ reveal(pushed); }
+
+proof fn published_diagnostic_name(a:Gen,b:Gen,p:Proto,x:Ctx,dest:int,key:int,name:Seq<char>)
+    requires declarations::emits_global_check(a,b,dest,key), pool_image(p,b), serves(x,b),
+        0<=key<b.constants.len(), b.constants[key] is Bytes,
+        constant_key(b.constants[key])==Key::Bytes(vstd::utf8::encode_utf8(name)),
+    ensures pool_value(p,x.l,a.code.len() as int,PoolUse::DiagnosticName)
+        == if key<131071 {Some(text(x.l,vstd::utf8::encode_utf8(name)))} else {None},
+        key<131071 ==> x.l.constants@[key]==text(x.l,vstd::utf8::encode_utf8(name)),
+{
+    diagnostic_index(a,b,dest,key);
+    if key<131071 {
+        all_pool_reads(p,b,x);
+        reveal(constant_value);
+        reveal(constant_key);
+    }
+}
+
+proof fn diagnostic_slot_example()
+    ensures pool_index(seq![32850u32],0,PoolUse::DiagnosticName)==Some(0),
+        pool_index(seq![82u32],0,PoolUse::DiagnosticName)==None,
+{
+    assert(tag(32850u32)==82 && bx_of(32850u32)==1 && tag(82u32)==82 && bx_of(82u32)==0) by(compute_only);
+}
 
 // Every source-selected slot is interpreted identically in the runtime
 // pool. Both the source operand and the instruction field are needed.

@@ -3282,15 +3282,17 @@ compared to an unbound prototype. The trace model omits debug observers.
 [Constant-pool consumers](fragments/pool_consumers.rs) relate the emitted
 slot, the published key, and its runtime value. The roles are LOADK and
 LOADKX, field and method keys, constant stores, EQK, arithmetic K operands,
-and the MMBINK helper. A store can read two different slots. Publication
+MMBINK, and the optional diagnostic name in ERRNNIL. A store can read
+two different slots. Publication
 retains the pool image in the main and child certificates.
 `published_pool_composes` composes a source-certified operand with the
 ordinary function return theorem, and `all_pool_reads` covers successful
 reads of all roles without a source-term hypothesis. `loadk_example` and
 `tests/lua/lowering-pool.lua` provide witnesses. The certificate concerns
 executed operand reads; it does not establish frame bounds or debug
-observer equivalence. The optional diagnostic name of ERRNNIL is outside
-this ordinary-evaluation certificate.
+observer equivalence. `published_diagnostic_name` also connects the
+ERRNNIL operand to the declaration name when one fits in Bx. Zero
+omits the name. This does not establish how a raised error unwinds.
 
 [Frame coverage](fragments/lowered_frame.rs) bounds the fixed register
 operands of every emitted word, including unexecuted branches, and the
