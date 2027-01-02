@@ -137,7 +137,7 @@ pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result
 // SET* can embed an 8-bit constant index. The key has already been
 // evaluated, so no key temporary is overwritten when C needs a register.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= next,
+    requires sane(old(g)@), old(g)@.top <= next, field_of(op,table,key).is_some(),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && forall |p: Place|
         #[trigger] field_of(op, table, key) == Some(p) && settled(p, next as int)
             ==> field_stored(old(g)@, final(g)@, p, *value, next as int),
@@ -153,6 +153,8 @@ pub(crate) fn store_field(
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(op.number()!=79) by { reveal(field_of); } }
     let literal = match value {
         Expr::Bytes(s) => Some(Constant::Bytes(s.clone())),
         Expr::Bool(b) => Some(Constant::Bool(*b)),
@@ -422,12 +424,14 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost found = g@; }
             g.register(base + 1)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost named_frame=g@; }
             let name: &str = key;
             let k = g.name_constant(name);
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost named = g@; }
             #[cfg(verus_keep_ghost)]
-            proof! { grown(start, start, found); }
+            proof! { grown(found,named_frame,named); assert(extended(found,named)); }
             if can_emit_self(k, name.len()) {
                 g.emit(Op::SelfOp, base, receiver, k)?;
                 #[cfg(verus_keep_ghost)]
@@ -862,7 +866,7 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &Vec<Expr>, values: &Vec<Ex
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            i <= targets.len(), start == old(g)@, sane(start), start.top <= next <= 255,
+            i <= targets.len(), places.len()==i, start == old(g)@, sane(start), start.top <= next <= 255,
             whole==Stmt::Assign(*targets,*values), grows(start, g@),
             apart(places@,start.top),
             forall |j:int| 0<=j<places@.len() ==> settled(#[trigger] places@[j],next as int),
@@ -939,12 +943,11 @@ fn assign_places(
             _ => None,
         };
         if let Some((op, t, key)) = table {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(field_of(op,t,key)==Some(places@[0])); }
             store_field(g, op, t, key, &values[0], next)?;
             #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(field_of(op, t, key) == Some(places@[0]));
-                one_field(start, g@, places@, values@, next as int);
-            }
+            proof! { one_field(start, g@, places@, values@, next as int); }
             return Ok(());
         }
     }

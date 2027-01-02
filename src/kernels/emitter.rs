@@ -256,8 +256,14 @@ impl Generator<'_> {
     pub(crate) fn emit_boolean(&mut self, dest: usize) -> Result<()> {
         let words = boolean_words(byte(dest)?);
         self.push(words[0]);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost jump=self@; }
         self.push(words[1]);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost skipped=self@; }
         self.push(words[2]);
+        #[cfg(verus_keep_ghost)]
+        proof! { grown(old(self)@,jump,skipped); grown(old(self)@,skipped,self@); }
         Ok(())
     }
 
@@ -615,7 +621,11 @@ impl Generator<'_> {
         };
         self.push(load.0);
         if let Some(extra) = extra {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost loaded=self@; }
             self.push(extra.0);
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(old(self)@,loaded,self@); }
         }
         Ok(())
     }

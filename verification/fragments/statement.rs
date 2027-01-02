@@ -1485,15 +1485,22 @@ proof fn split_words(g:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,base:int,r:int,s:Store
 proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<char>, r: int, base: int,
                      next: int, k: int, direct: bool, sized: Gen, loaded: Gen, copied: Gen)
     requires
-        sane(a), a.top <= base, grows(a, m1), placed(a, m1, obj, r, base, next), extended(m1, m3), later(0, m3, ready),
+        sane(a), a.top <= base, grows(a, m1), placed(a, m1, obj, r, base, next), extended(m1, m3),
         0 <= k < m3.constants.len(), m3.constants[k] is Bytes,
         m3.constants[k]->Bytes_0@ == vstd::utf8::encode_utf8(name),
         0 <= base, base + 1 < m3.stack,
         direct ==> emitted(m3, ready, 20, base, r, k, false),
         !direct ==> extended(m3, sized) && base + 2 < sized.stack && index_load(sized, loaded, base + 2, k)
             && emitted(loaded, copied, 0, base + 1, r, 0, false) && emitted(copied, ready, 12, base, r, base + 2, false),
-    ensures looked_up(a, ready, obj, name, base),
+    ensures grows(a,ready), looked_up(a, ready, obj, name, base),
 {
+    if !direct {
+        grown(loaded,copied,ready);
+        grown(sized,loaded,ready);
+        grown(m3,sized,ready);
+    }
+    grown(m1,m3,ready);
+    grown(a,m1,ready);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, ready, x, code, c)
         && method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
@@ -1501,7 +1508,6 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
             ready.code.len() as int)
             && reflects(ready,x,d, method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).unwrap().1) by {
         let so = store(ready, x, c);
-        grown(m1, m3, ready);
         earlier(a.code.len() as int, m1, ready, x, code, c);
         let (t, u) = eval(obj, a.scope, x, so).unwrap();
         let key = text(x.l, vstd::utf8::encode_utf8(name));
@@ -1520,12 +1526,11 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
             assert(code[d.3] == ready.code[d.3]);
             self_word(m1,x,code,d,base,r,k,u,out)
         } else {
-            grown(sized, loaded, ready);
-            grown(loaded, copied, ready);
             served(x, loaded, ready);
             assert forall |i: int| sized.code.len() <= i < loaded.code.len() implies #[trigger] code[i] == loaded.code[i] by {
                 assert(ready.code[i] == copied.code[i] && copied.code[i] == loaded.code[i]);
             }
+            allocation_schedule_reached(x,code,c,d);
             assert(starts(sized.code.len() as int, loaded, x, code, d));
             load_step(sized, loaded, x, code, d, base + 2, k);
             let f: Snapshot = (d.0.update(base + 2, key), d.1, d.2, loaded.code.len() as int);
