@@ -182,6 +182,10 @@ spec fn cell(cells:Seq<Value>, n:int, w:u32, reply:Seq<Value>, i:int) -> Value {
     else { cells[i] }
 }
 
+pub(super) proof fn fixed_count(l:&Layout,cells:Seq<Value>,w:u32)
+    ensures valid(l,cells,w) ==> c_of(w)>0,
+{}
+
 // A callee that is none of the bodies of the fixed-call model.
 pub(super) open spec fn external(l:&Layout, f:Value) -> bool {
     match f {

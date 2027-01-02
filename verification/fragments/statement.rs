@@ -1854,7 +1854,7 @@ pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
 // reply crosses the caller's boundary rather than falling through to RETURN.
 closed spec fn tail_reply(l: Layout,code: Seq<u32>,c: Snapshot,d: Snapshot,args: Seq<Value>,vs: Seq<Value>,h: Heap) -> bool {
     &&& 0 <= d.3 < code.len() && tag(code[d.3]) == 69
-    &&& d.0.len() == c.0.len() && d.0.take(a_of(code[d.3])) == c.0.take(a_of(code[d.3]))
+    &&& d.0.len() == c.0.len()
     &&& exists |first: Snapshot,top: Option<OpenTop>,n: nat| #![trigger open_run(l,first,code,None,n), return_at(l,d,code,top)]
         reaches(l,code,c,first) && open_run(l,first,code,None,n) == Some((d,top))
         && call_args(l,d,code,top) == Some(args)
@@ -1954,12 +1954,18 @@ proof fn tail_block(a: Gen,b: Gen,e: Expr)
     }
 }
 
+// A tail reply has returned without another instruction in the original frame.
+closed spec fn return_bank(l:Layout,code:Seq<u32>,d:Snapshot,h:Heap) -> Seq<Value> {
+    if tag(code[d.3])==69 { reply_regs(l,d,h) } else { d.0 }
+}
+
 // The return site and its selected window, not a fallthrough PC.
 pub(crate) closed spec fn returned_values(a: Gen, b: Gen, es: Seq<Expr>,closing:bool) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) ==>
         match argument_values(es, a.scope, x, store(b, x, c)) {
             Some((vs, t)) => exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
-                && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len() && d.0.take(a.top) == t.locals
+                && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
+                && return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals
                 && (closing ==> return_k(code[d.3])),
             None => true,
         }
@@ -1969,7 +1975,7 @@ pub(crate) closed spec fn returned_values(a: Gen, b: Gen, es: Seq<Expr>,closing:
 // Lexical scopes passed it through without running an unreachable CLOSE.
 closed spec fn finish_block_return(run: Run) -> Option<(Option<Value>,Option<Seq<Value>>,Heap)> {
     match run {
-        Some((Outcome::Returned(vs,regs),t)) => match drain_scope(0,regs,store_heap(t),None) {
+        Some((Outcome::Returned(vs,regs),t)) => match drain_scope(0,regs,store_heap(Store {locals:regs,..t}),None) {
             Some((error,h)) => Some((error,if error.is_none() { Some(vs) } else { None },h)),
             None => None,
         },
@@ -1984,7 +1990,7 @@ proof fn complete_block_exit(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: 
     ensures return_completion(x.l,code,c,d,finish_block_return(Some((o,t))).unwrap()),
 {
     let (vs,regs) = (o->Returned_0,o->Returned_1);
-    let h = store_heap(t);
+    let h = store_heap(Store {locals:regs,..t});
     let reply = drain_scope(0,regs,h,None).unwrap();
     let (first,top,n) = choose |p: Snapshot,top: Option<OpenTop>,n: nat|
         #![trigger open_run(x.l,p,code,None,n), return_at(x.l,d,code,top)]
@@ -2024,7 +2030,7 @@ proof fn closing_executes(a: Gen,b: Gen,es: Seq<Expr>)
         let h = store_heap(t);
         let d = choose |d: Snapshot| #[trigger] return_trace(x.l,code,c,d,vs,h)
             && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
-            && d.0.take(a.top) == t.locals && return_k(code[d.3]);
+            && return_bank(x.l,code,d,h).take(a.top)==t.locals && return_k(code[d.3]);
         let o = run.unwrap().0;
         assert(clip(t,a.top).locals =~= t.locals);
         assert(arrived(a,b,x,code,c,d,o,t,0));
@@ -2095,7 +2101,8 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             let (first,d,top,n) = prepare_input(a,m,expr,a.top,argc,x,code,c);
             assert(code[d.3] == b.code[d.3] && b.code[d.3] == end.code.last());
             assert(d.0[a.top] == args[0]);
-            assert(d.0.take(a.top) =~= c.0.take(a.top));
+            assert(d.0.take(a.top)==u.locals);
+            reflected_heap(m,x,d,u);
             assert(call_args(x.l,d,code,top) == Some(args));
             assert(return_at(x.l,d,code,top) == Some((vs,store_heap(t))));
             assert(tail_reply(x.l,code,c,d,args,vs,store_heap(t)));
@@ -2108,16 +2115,25 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
                 store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
                 && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
-                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals
+                && return_bank(x.l,code,d,store_heap(argument_values(es,a.scope,x,store(b,x,c)).unwrap().1)).take(a.top)
+                    ==argument_values(es,a.scope,x,store(b,x,c)).unwrap().1.locals
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             assert(es.drop_last() =~= Seq::empty() && es.last() == expr);
             let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
             assert(eval_all(expr, a.scope, x, s) == Some((vs, t)));
-            let args = window(expr,a.scope,x,s).unwrap().0;
-            let d = choose |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
-                && start <= d.3 < b.code.len() && a_of(code[d.3]) == a.top;
-            args_locals(es,a.scope,x,s);
+            let (args,u)=window(expr,a.scope,x,s).unwrap();
+            earlier(start,m,b,x,code,c);
+            let (first,d,top,n)=prepare_input(a,m,expr,a.top,argc,x,code,c);
+            reflected_heap(m,x,d,u);
+            assert(code[d.3]==end.code.last() && call_args(x.l,d,code,top)==Some(args));
+            let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
+            assert(t==reply_store(u,h));
+            republish_reply(u,h);
+            assert(return_at(x.l,d,code,top)==Some((vs,h)));
+            super::super::super::capture::refresh_prefix(d.0.take(x.l.regs.len() as int),h.open,a.top);
+            assert(d.0.take(x.l.regs.len() as int).take(a.top) =~= u.locals);
+            assert(return_bank(x.l,code,d,h).take(a.top)==t.locals);
             assert(return_trace(x.l,code,c,d,vs,store_heap(t)));
         }
     } else {
@@ -2150,7 +2166,8 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             };
             assert(code[d.3] == b.code[d.3] && b.code[d.3] == b.code.last());
             assert(d.0.skip(x.l.regs.len() as int) =~= t.outside);
-            assert(d.0.take(a.top) =~= c.0.take(a.top));
+            assert(d.0.take(a.top)==t.locals);
+            reflected_heap(m,x,d,t);
             assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
             assert(open_run(x.l, first, code, None, n) == Some((d, top)));
             assert(return_trace(x.l, code, c, d, vs, store_heap(t)));
@@ -2218,7 +2235,8 @@ proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx
                     base, b.code.len() - 1)
             &&& reflects(b,x,d, evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().1)
             &&& quiet_list(seq![*expr->Call_0] + expr->Call_1@, a.scope, x) ==> heap(x.l, d) == heap(x.l, c)
-            &&& super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
+            &&& asks(x.l,d,code) ==> reaches(x.l,code,c,answered(x.l,d,code))
+            &&& !asks(x.l,d,code) && super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
                     (super::super::calls::writes(&x.l, d.0, code[d.3]), d.1, d.2, b.code.len() as int))
         },
 {
@@ -2234,10 +2252,16 @@ proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx
     assert(reflects(b,x,d, t));
     if quiet_list(es, a.scope, x) {
         evals_pure(es, a.scope, x, s);
+        reflected_heap(m,x,c,s);
+        reflected_heap(m,x,d,t);
         assert(heap(x.l, d) == heap(x.l, c));
     }
     assert(code[d.3] == b.code[d.3]);
-    if super::super::calls::valid(&x.l, d.0, code[d.3]) {
+    if asks(x.l,d,code) {
+        let f=answered(x.l,d,code);
+        assert(world_trace(x.l,d,code,1)==Some(f)) by { reveal_with_fuel(world_trace,2); }
+        join(x.l,code,c,d,f);
+    } else if super::super::calls::valid(&x.l, d.0, code[d.3]) {
         let w = code[d.3];
         assert(tag(w) == 68);
         assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
@@ -3307,10 +3331,14 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Broke(regs) => a.exits.len() < b.exits.len() && d.3 == to
             && reached_with_locals(a,x,code,c,d,t,regs),
         Outcome::LoopDone(_) => false,
-        Outcome::Returned(vs,regs) => return_trace(x.l,code,c,d,vs,store_heap(Store {locals:regs,..t}))
-            && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
-            && d.0.take(a.top) == clip(t,a.top).locals
-            && a.top <= regs.len() <= x.l.regs.len() && d.0.take(regs.len() as int) == regs,
+        Outcome::Returned(vs,regs) => {
+            let h=store_heap(Store {locals:regs,..t});
+            let bank=return_bank(x.l,code,d,h);
+            &&& return_trace(x.l,code,c,d,vs,h)
+            &&& a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
+            &&& bank.take(a.top)==clip(t,a.top).locals
+            &&& a.top<=regs.len()<=x.l.regs.len() && bank.take(regs.len() as int)==regs
+        },
         Outcome::Raised(err) => reaches(x.l, code, c, d) && d.3 == -1
             && d.1.len() > 0 && d.1.last() == Entry::CloseError(err)
             && d.0.len() == c.0.len() && store(a, x, d) == clip(t, a.top),
@@ -3372,7 +3400,7 @@ pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Se
         &&& arrived(a,b,x,code,c,d,o,t,b.code.len() as int)
         &&& !(o is Broke) && !(o is Goto)
         &&& o is Normal ==> ended(b,x,code,c,d,t)
-        &&& o is Returned ==> return_trace(x.l,code,c,d,o->Returned_0,store_heap(t))
+        &&& o is Returned ==> return_trace(x.l,code,c,d,o->Returned_0,store_heap(Store {locals:o->Returned_1,..t}))
             && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
         &&& o is Raised ==> reaches(x.l,code,c,d) && d.3 == -1
             && d.1.len()>0 && d.1.last()==Entry::CloseError(o->Raised_0) && store(a,x,d)==clip(t,a.top)
@@ -3683,6 +3711,7 @@ proof fn constructor_local_returned(body:Block,names:Vec<String>,es:Vec<Expr>,re
     linear_agrees(body,g,x,s);
 }
 
+#[verifier::spinoff_prover]
 proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     requires sane(a), st == Stmt::Return(es), grows(a, b), returned_values(a,b,es@,closing),
     ensures entered(a, b), steps(a, b, one(st, a.scope)),
@@ -3696,7 +3725,8 @@ proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
         let s = store(a, x, c);
         let (vs, t) = argument_values(es@, a.scope, x, s).unwrap();
         let d = choose |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
-            && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len() && d.0.take(a.top) == t.locals;
+            && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
+            && return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals;
         let o = Outcome::Returned(vs,t.locals);
         assert(t.locals.len() == a.top);
         assert(clip(t, a.top).locals =~= t.locals);
@@ -5491,10 +5521,8 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         assert(starts(start, open(t), x, code, c));
         assert(jumps(t, code));
         assert(store(t, x, c) == s);
-        let d = choose |d: Snapshot| #[trigger] forked(t, x, code, c, got.0, d, a.top)
-            && reflects(t,x,d, got.1);
-        assert(d.0.take(a.top) =~= c.0.take(a.top));
-        d
+        choose |d: Snapshot| #[trigger] forked(t, x, code, c, got.0, d, a.top)
+            && reflects(t,x,d, got.1)
     };
     assert(store(a, x, d) == got.1);
     if silent {
@@ -5845,7 +5873,6 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
                 && reflects(g1,x,e, out.1);
             join(x.l, code, c, d, e);
             allocation_schedule_reached(x,code,c,e);
-            assert(e.0.take(a.top) =~= d.0.take(a.top));
             assert(store(a, x, e) == out.1);
             if !live(out.0) {
                 assert(chosen(bs, fallback, a.scope, x, s) == chosen(bs.skip(i + 1), fallback, a.scope, x, out.1));
@@ -6367,7 +6394,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
     assert(regs + d2.0.skip(k) =~= d2.0);
     let e: Snapshot = (d2.0, d2.1, d2.2, pc);
     join(x.l, code, c, d2, e);
-    assert(e.0.take(a.top) =~= d.0.take(a.top));
+    assert(e.0.take(h.top).take(a.top) =~= e.0.take(a.top));
     assert(next.locals =~= e.0.take(a.top));
     assert(store(a, x, e) == next);
     assert(store(v, x, e) == next);
@@ -6837,7 +6864,7 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
     &&& widened(p, q) && runs(p, q, block_meaning(body, p.scope))
     &&& w.top == p.top && w.scope == p.scope && w.exits == q.exits && w.outer == q.outer
     &&& prefix(q.constants, w.constants) && prefix(q.captured, w.captured) && q.stack <= w.stack
-    &&& prefix(v3.constants, w.constants) && prefix(v3.captured, w.captured) && v3.stack <= w.stack
+    &&& prefix(v3.constants, w.constants) && prefix(v3.captured, w.captured) && prefix(v3.children,w.children) && v3.stack <= w.stack
         && v3.outer == w.outer
     &&& q.code.len() <= back <= q.code.len() + 1
     &&& forall |k: int| 0 <= k < q.code.len() && k != pc ==> #[trigger] w.code[k] == q.code[k]
@@ -6965,7 +6992,8 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     }
 }
 
-// The three values in their registers.
+// The three values in their registers, after any replies in the expressions.
+#[verifier::spinoff_prover]
 proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, last: Expr, step: Expr,
                         x: Ctx, code: Seq<u32>, c: Snapshot, to: int) -> (d: Snapshot)
     requires
@@ -6975,13 +7003,14 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
         halts(a, outside(a, w), x, code, c, to), v3.code.len() <= w.code.len(), w.exits.len() >= a.exits.len(),
         forall |k: int| 0 <= k < v3.code.len() ==> #[trigger] w.code[k] == v3.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==> v3.code.len() <= #[trigger] w.exits[j],
-        prefix(v3.constants, w.constants), prefix(v3.captured, w.captured), v3.stack <= w.stack, v3.outer == w.outer,
+        prefix(v3.constants, w.constants), prefix(v3.captured, w.captured), prefix(v3.children,w.children),
+        v3.stack <= w.stack, v3.outer == w.outer,
         bounds(first, last, step, a.scope, x, store(a, x, c)).is_some(),
     ensures
         reaches(x.l, code, c, d), d.3 == v3.code.len(), d.0.len() == c.0.len(),
         bounds(first, last, step, a.scope, x, store(a, x, c))
             == Some((d.0[a.top], d.0[a.top + 1], d.0[a.top + 2], store(a, x, d))),
-        d.0.take(a.top) == c.0.take(a.top),
+        super::super::super::capture::open_below(d.1,a.top),
 {
     reveal(bounds);
     let v = outside(a, w);
@@ -7000,12 +7029,7 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     }
     grown(a, v1, v2);
     grown(a, v2, v3);
-    assert(serves(x, v3)) by {
-        assert forall |i: int| 0 <= i < v3.constants.len() implies
-            x.l.constants@[i] == constant_value(#[trigger] v3.constants[i], x.l) by {
-            assert(av.constants[i] == v3.constants[i]);
-        }
-    }
+    served(x,v3,av);
     assert(starts(a.code.len() as int, v3, x, code, c));
     earlier(a.code.len() as int, v2, v3, x, code, c);
     earlier(a.code.len() as int, v1, v2, x, code, c);
@@ -7024,7 +7048,6 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     assert(d3.0[a.top] == d2.0[a.top]);
     assert(d3.0[a.top] == d1.0[a.top]);
     assert(d3.0[a.top + 1] == d2.0[a.top + 1]);
-    assert(d3.0.take(a.top) =~= c.0.take(a.top));
     assert(store(a, x, d3) == eval(step, a.scope, x, u).unwrap().1);
     d3
 }

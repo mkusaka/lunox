@@ -2332,6 +2332,12 @@ pub(crate) fn generic_loop(
     g.inside_closing_scope = previous;
     if g.captures_since(first_child) {
         g.emit(Op::Close, base + 3, 0, 0)?;
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            extension_range(prepared,ran);
+            unmarked_scope_words(prepared,ran,first_child as int,ran.children,Seq::new((base+3) as nat,|_:int| true));
+        }
     }
     let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, prep, g.position(), true) {

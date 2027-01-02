@@ -213,6 +213,7 @@ proof fn terminal_return(a:Gen,b:Gen,raw:Gen,adj:int,x:Ctx,c:Snapshot,d:Snapshot
     assert(raw.code[d.3]==raw.code.last());
     reveal(return_at);
     assert(d.0.subrange(b.top,b.top) =~= Seq::<Value>::empty());
+    reflected_heap(b,x,d,t);
     assert(return_at(x.l,d,raw.code,None)==Some((Seq::<Value>::empty(),store_heap(t))));
     assert(open_run(x.l,d,raw.code,None,0)==Some((d,None)));
     reveal(return_trace);
@@ -255,8 +256,8 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
     raw_body_start(a,mid,raw,b,x,c,adj,special);
     let d=function_statement_exit(a,mid,body,x,raw.code,c);
     let (_,o,t)=stmt_run(body@,a.scope,x,s).unwrap();
-    if let Outcome::Returned(values,_)=o {
-        publish_return(x,raw.code,special,b.code,c,d,values,store_heap(t));
+    if let Outcome::Returned(values,regs)=o {
+        publish_return(x,raw.code,special,b.code,c,d,values,store_heap(Store {locals:regs,..t}));
         reveal(body_returns);
     } else if let Outcome::Raised(error)=o {
         if raw.code!=special { rewritten_reaches(x.l,c,d,raw.code,special); }

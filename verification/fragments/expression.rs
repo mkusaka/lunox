@@ -342,7 +342,7 @@ pub(crate) closed spec fn operand_slot(e:Expr,g:Scope) -> Option<usize> {
 proof fn call_operand_is_value(e:Expr,g:Scope)
     requires e is Call || e is Method,
     ensures operand_slot(e,g).is_none(),
-{}
+{ reveal(operand_slot); reveal(operand_syntax); }
 
 closed spec fn operand_index(e:Expr,g:Scope) -> int {
     match operand_slot(e,g) {Some(i)=>i as int,None=>-1}
@@ -1395,7 +1395,7 @@ proof fn concat_request_order(x: Ctx, s: Store, left: usize, mid: usize, right: 
             store_heap(s)) == Some((seq![Value::Table(interim)],h)),
         ask(Request::Concat, seq![Value::Table(left), Value::Table(interim)], h) == Some((seq![v], k)),
     ensures concat_result(x, seq![Value::Table(left), Value::Table(mid), Value::Table(right)], s)
-        == Some((v, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })),
+        == Some((v, reply_store(s,k))),
 {
     let vs = seq![Value::Table(left), Value::Table(mid), Value::Table(right)];
     assert(vs.skip(1) =~= seq![Value::Table(mid), Value::Table(right)]);
@@ -1583,9 +1583,8 @@ proof fn answer_iterator(l: Layout, d: Snapshot, code: Seq<u32>, e: Snapshot)
     ensures reaches(l, code, d, e),
 {
     let w = code[d.3];
-    super::super::calls::unmodelled(&l, d.0, w);
-    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
-    assert(!valid(&l, d.0, d.1, d.2, d.3, code) && !asks(l, d, code));
+    assert(tag(w)==76);
+    assert(world_step(l,d,code)==e);
     assert(world_trace(l, e, code, 0) == Some(e));
     assert(world_trace(l, d, code, 1) == Some(e));
 }
@@ -1621,6 +1620,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
     else if let Some(out) = indexed_answer(l, a, code) { out }
     else if numeric_answer(l,a,code).is_some() { math_answered(l,a,code) }
     else if asks(l,a,code) { answered(l,a,code) }
+    else if let Some(out)=iterator_answer(l,a,code) { out }
     else if valid(&l,a.0,a.1,a.2,a.3,code) {
         let b = transition(&l,a.0,a.1,a.2,a.3,code);
         if tag(w)==79 { (b.0,super::super::capture::opened(&l,b.1,w),b.2,b.3) } else { b }
@@ -1630,7 +1630,6 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
         let (error,h) = tbc_answer(l,a,w).unwrap();
         (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
     }
-    else if tag(code[a.3]) == 76 { iterator_answer(l, a, code).unwrap() }
     else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else if 57 <= tag(code[a.3]) <= 65 { compare_answer(l, a, code).unwrap() }
@@ -1739,7 +1738,7 @@ proof fn trace_without_tbc(l: Layout, code: Seq<u32>, a: Snapshot, d: Snapshot, 
             assert(bind::close_slots(b.1) == bind::close_slots(a.1));
         } else if numeric_answer(l,a,code).is_some() {
             assert(b.1 == a.1);
-        } else if asks(l,a,code) {
+        } else if asks(l,a,code) || iterator_answer(l,a,code).is_some() {
             assert(bind::close_slots(b.1)==bind::close_slots(a.1));
         } else if valid(&l,a.0,a.1,a.2,a.3,code) {
             transition_keeps_registrations(&l,a.0,a.1,a.2,a.3,code);
@@ -1747,9 +1746,6 @@ proof fn trace_without_tbc(l: Layout, code: Seq<u32>, a: Snapshot, d: Snapshot, 
                 let t=transition(&l,a.0,a.1,a.2,a.3,code);
                 super::super::capture::opened_keeps_closers(&l,t.1,w);
             }
-        } else if tag(w) == 76 {
-            assert(iterator_answer(l,a,code).is_some());
-            assert(bind::close_slots(b.1) == bind::close_slots(a.1));
         } else if tag(w) == 68 || tag(w) == 80 {
             drain_calls_keeps_registrations(l,a,code,None,(code.len()-a.3) as nat,b);
         } else {
@@ -1788,7 +1784,8 @@ proof fn world_owners_step(l:Layout,a:Snapshot,code:Seq<u32>,owners:Seq<bool>)
     if tag(w)==54 {
         assert(regs.take(regs.len() as int) =~= regs);
         drain_prefix(a_of(w) as usize,regs,regs,h,None,drain_scope(a_of(w) as usize,regs,h,None).unwrap());
-    } else if indexed_answer(l,a,code).is_some() || numeric_answer(l,a,code).is_some() || asks(l,a,code) {
+    } else if indexed_answer(l,a,code).is_some() || numeric_answer(l,a,code).is_some() || asks(l,a,code)
+        || iterator_answer(l,a,code).is_some() {
         assert(capture::open_slots(b.1)==capture::open_slots(a.1));
     } else if valid(&l,a.0,a.1,a.2,a.3,code) {
         transition_keeps_registrations(&l,a.0,a.1,a.2,a.3,code);
@@ -1812,8 +1809,6 @@ proof fn world_owners_step(l:Layout,a:Snapshot,code:Seq<u32>,owners:Seq<bool>)
         capture::published(capture::open_slots(a.1),a.0);
         assert(regs.take(regs.len() as int) =~= regs);
         admission_prefix(slot,regs,regs,h,reply);
-    } else if tag(w)==76 {
-        assert(iterator_answer(l,a,code).is_some());
     } else if tag(w)==68 || tag(w)==80 {
         drain_calls_keeps_registrations(l,a,code,None,(code.len()-a.3) as nat,b);
     } else {
@@ -1879,7 +1874,7 @@ proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     requires valid(&l, a.0, a.1, a.2, a.3, code), !needs_index_reply(l,a,code[a.3]),
         indexed_answer(l,a,code).is_none(), numeric_answer(l,a,code).is_none(),
-        !asks(l,a,code), tag(code[a.3])!=79,
+        !asks(l,a,code), iterator_answer(l,a,code).is_none(), tag(code[a.3])!=79,
         tag(code[a.3])==54 ==> !close_pending(a.1,a_of(code[a.3]))
             && super::super::capture::open_below(a.1,a_of(code[a.3])),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
@@ -2080,6 +2075,7 @@ pub(super) proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: n
     assert(open_step(l, first, code, None).is_some());
     let w = code[first.3];
     assert(c_of(w) == 0 && (tag(w) == 80 || tag(w) == 68 && b_of(w) > 0));
+    super::super::calls::fixed_count(&l,first.0,w);
     assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
     assert(!valid(&l, first.0, first.1, first.2, first.3, code));
     open_run_position(l, first, code, None, n);
@@ -3067,6 +3063,7 @@ proof fn hidden_lookup(a: Gen, m: Gen, b: Gen, e: Expr, table: Expr, key: Expr, 
         assert(valid(&x.l, d.0, d.1, d.2, d.3, code));
         super::variadic::indexed_value(&x.l, d.0, d.1, w);
         once(x.l, code, d);
+        reflected_heap(m,x,d,out.1);
         primitive_completed(x, code, d, v, out.1, dest, b.code.len() as int);
         let f = land_action(m, b, x, code, c, d, out, (v, out.1), dest, dest, dest);
         let result = eval(e, a.scope, x, store(b, x, c)).unwrap();
@@ -3580,7 +3577,8 @@ proof fn not_operand(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
 
 proof fn not_fresh_value(e:Expr,g:Scope,x:Ctx,s:Store)
     requires e is Unary, e->Unary_0@=="not"@, s.id<usize::MAX, s.log.len()<usize::MAX,
-        *e->Unary_1 is Function || *e->Unary_1 is Table && (*e->Unary_1)->Table_0@==seq![(None,Expr::Int(1))],
+        if *e->Unary_1 is Function { child_prototype::make_source_closure(x,s).is_some() }
+        else { *e->Unary_1 is Table && (*e->Unary_1)->Table_0@==seq![(None,Expr::Int(1))] },
     ensures eval(e,g,x,s).is_some(), eval(e,g,x,s).unwrap().0==Value::Bool(false),
         eval(e,g,x,s).unwrap().1.id==s.id+1,
 {
@@ -4315,11 +4313,12 @@ proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id:
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
         ask(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
             store_heap(s)) == Some((seq![v],h)),
-    ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+    ensures eval(e, g, x, s) == Some((v, reply_store(s,h))),
 {
     assert(place_of(table, g, x, s) == Some((Ref::Slot(0), s)));
     assert(eval(table, g, x, s) == Some((Value::Table(id), s)));
-    assert(eval(e, g, x, s) == combine("-"@, Value::Table(id), Expr::Int(17), g, x, s));
+    local_operand(table,g);
+    assert(eval(e,g,x,s)==combine_operand("-"@,table,Value::Table(id),Expr::Int(17),g,x,s));
 }
 
 pub(super) closed spec fn plain_binary(op:Seq<char>,rhs:Expr) -> bool {
@@ -4356,7 +4355,11 @@ proof fn local_operand(e:Expr,g:Scope)
     ensures operand_slot(e,g)==slot(bare(e)->Var_0@,g),
     decreases e,
 {
-    if let Expr::Paren(inner)=e { local_operand(*inner,g); }
+    operand_bare(e);
+    reveal(operand_slot);
+    assert(operand_syntax(bare(e)).name==Some(bare(e)->Var_0@)) by {
+        reveal(operand_syntax); reveal(operand_leaf_syntax);
+    }
 }
 
 proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
@@ -5069,6 +5072,7 @@ proof fn comparison_projection(g:Gen,x:Ctx,d:Snapshot,op:Seq<char>,a:Value,b:Val
     let (left,right)=if op==">"@ || op==">="@ {(b,a)} else {(a,b)};
     let req=Request::Compare(event);
     let args=seq![left,right];
+    assert(comparison_effect(x,op,a,b,s)==Some(out)) by { words(); reveal(binary_effect); }
     let scalar=comparison::compare(x.l,event,left,right).is_some();
     let h=if scalar {store_heap(s)} else {value_reply(x.l,req,args,store_heap(s)).unwrap().1};
     if scalar {
