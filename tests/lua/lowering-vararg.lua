@@ -97,6 +97,11 @@ for _, prefix in ipairs{'', 'if false then return args end; '} do
   closer.fail = true
   local ok, err = pcall(scope, closer, 7)
   assert(not ok and err == 'vararg close' and closer.closed == 2)
+  local rejected = assert(load('return function(t, ...args) ' .. prefix ..
+    'local guard <close> = t; local invalid <close> = args[1] end'))()
+  closer.fail = false
+  local admitted, admission_error = pcall(rejected, closer, 42)
+  assert(not admitted and admission_error:find('non%-closable value') and closer.closed == 3)
 end
 
 -- The first body instruction allocates, and callers can allocate again

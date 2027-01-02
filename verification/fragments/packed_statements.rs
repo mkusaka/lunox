@@ -148,7 +148,7 @@ pub(super) proof fn given_pair(v:Views,es:Seq<Expr>,n:int,g:Scope,q:Scope,s:Stor
     } else { eval_list(v,es,g,q,s,t); }
 }
 
-proof fn append_public_locals(v:Views,s:Store,t:Store,values:Seq<Value>)
+pub(super) proof fn append_public_locals(v:Views,s:Store,t:Store,values:Seq<Value>)
     requires related_stores(v,s,t), !values.contains(Value::Table(v.private)),
     ensures related_stores(v,Store{locals:s.locals+values,..s},Store{locals:t.locals+values,..t}),
 {

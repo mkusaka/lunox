@@ -111,6 +111,36 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_called(e:Ex
     reveal(store_heap);
 }
 
+pub(in crate::bindings::interleave::expression) proof fn close_init_view(names:Seq<String>,es:Seq<Expr>,i:usize,g:Scope,x:Ctx,s:Store)
+    ensures close_init(names,es,g,i)(x,s)==match given(es,names.len() as int,g,x,s) {
+        Some((vs,t)) if i<names.len()=>{
+            let u=Store{locals:t.locals+padded(vs,names.len() as int),..t};
+            let slot=s.locals.len()+i;
+            if slot<u.locals.len() { match admit_closer(slot as usize,u.locals,store_heap(u)) {
+                Some((error,h))=>Some((bound(g,names,s.locals.len() as int),
+                    if let Some(e)=error {Outcome::Raised(e)} else {Outcome::Normal},reply_store(u,h))),
+                None=>None,
+            }} else {None}
+        },
+        _=>None,
+    },
+{
+    hide(given);
+    hide(admit_closer);
+    reveal(close_init);
+    reveal(declaration);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn close_local_step(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool)
+    requires st is CloseLocal,
+    ensures step_in(st,g,x,s,resolve)==close_init(st->CloseLocal_0@,st->CloseLocal_1@,g,st->CloseLocal_2)(x,s),
+{
+    hide(close_init);
+    reveal(checked_step);
+    reveal(step_direct);
+    reveal(step_in);
+}
+
 pub(in crate::bindings::interleave::expression) proof fn checked_global_step(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool)
     requires st is Global,
     ensures step_in(st,g,x,s,resolve)==match super::super::global_declaration::globals(st->Global_0@,st->Global_1@,g,x,s) {

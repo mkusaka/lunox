@@ -25,6 +25,8 @@ mod writes;
 mod globals;
 #[path = "packed_tables.rs"]
 mod tables;
+#[path = "packed_scope.rs"]
+mod scope;
 
 verus! {
 
