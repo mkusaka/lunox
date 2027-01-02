@@ -222,6 +222,13 @@ pub(super) open spec fn related_heap(r:Renaming,h:Heap,p:Heap,private:usize) -> 
     &&& public_heap(private,p)==rename_heap(r,h,p.id)
 }
 
+pub(super) open spec fn related_frame(r:Renaming,h:Store,p:Store,private:usize,slot:usize) -> bool {
+    &&& related_heap(r,store_heap(h),store_heap(p),private)
+    &&& names_values(r,h.locals) && slot<h.locals.len()
+    &&& h.locals[slot as int]==Value::Nil
+    &&& p.locals==rename_values(r,h.locals).update(slot as int,Value::Table(private))
+}
+
 pub(super) proof fn public_raw(r:Renaming,h:Heap,p:Heap,private:usize,at:Address)
     requires related_heap(r,h,p,private), names_address(r,at),
     ensures raw(p.log,rename_address(r,at))==rename(r,raw(h.log,at)), names(r,raw(h.log,at)),
@@ -252,6 +259,62 @@ proof fn stable_entry(r:Renaming,m:Renaming,e:Entry)
         Entry::CloseError(v)=>stable_name(r,m,v),
         _=>{},
     }
+}
+
+pub(super) open spec fn identity_names(r:Renaming) -> bool {
+    forall |i:Identity| r.dom().contains(i) ==> #[trigger] r[i]==i
+}
+
+pub(super) proof fn identity_excludes(r:Renaming,i:Identity)
+    requires identity_names(r), !r.dom().contains(i),
+    ensures !in_range(r,i),
+{
+    reveal(in_range);
+    if in_range(r,i) {
+        let j=choose |j:Identity| r.dom().contains(j) && #[trigger] r[j]==i;
+        assert(r[j]==j);
+    }
+}
+
+proof fn identity_value(r:Renaming,v:Value)
+    requires identity_names(r), names(r,v),
+    ensures rename(r,v)==v,
+{
+    reveal(rename);
+    if let Some(i)=identity(v) { assert(r[i]==i); }
+}
+
+pub(super) proof fn identity_values(r:Renaming,vs:Seq<Value>)
+    requires identity_names(r), names_values(r,vs),
+    ensures rename_values(r,vs)==vs,
+{
+    assert forall |i:int| 0<=i<vs.len() implies rename(r,#[trigger] vs[i])==vs[i] by { identity_value(r,vs[i]); }
+    assert(rename_values(r,vs) =~= vs);
+}
+
+pub(super) proof fn identity_heap(r:Renaming,h:Heap,next:usize)
+    requires identity_names(r), names_heap(r,h),
+    ensures injective(r), rename_heap(r,h,next)==(Heap{id:next,..h}),
+{
+    reveal(injective);
+    reveal(names_heap);
+    identity_values(r,h.outside);
+    assert forall |i:int| 0<=i<h.log.len() implies rename_entry(r,#[trigger] h.log[i])==h.log[i] by {
+        match h.log[i] {
+            Entry::Write{at,value}=>{
+                assert(r[Identity::Table(at.table)]==Identity::Table(at.table));
+                identity_value(r,at.key);
+                identity_value(r,value);
+            },
+            Entry::Metatable{table,meta}=>{
+                assert(r[Identity::Table(table)]==Identity::Table(table));
+                if let Some(id)=meta { assert(r[Identity::Table(id)]==Identity::Table(id)); }
+            },
+            Entry::CloseError(value)=>identity_value(r,value),
+            _=>{},
+        }
+    }
+    assert(h.log.map_values(|e:Entry| rename_entry(r,e)) =~= h.log);
 }
 
 pub(super) proof fn stable_values(r:Renaming,m:Renaming,vs:Seq<Value>)

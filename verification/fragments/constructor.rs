@@ -94,6 +94,21 @@ pub(super) proof fn fresh_refs(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usiz
     } by { assert(older(log[i],id)); }
 }
 
+pub(super) proof fn fresh_owners(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
+    requires fresh(l,cells,log,id),
+    ensures id<usize::MAX, forall |i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
+        Entry::Write {at,..} => at.table!=id,
+        Entry::Metatable {table,..} => table!=id,
+        _ => true,
+    },
+{
+    assert forall |i:int| 0<=i<log.len() implies match #[trigger] log[i] {
+        Entry::Write {at,..} => at.table!=id,
+        Entry::Metatable {table,..} => table!=id,
+        _ => true,
+    } by { assert(older(log[i],id)); }
+}
+
 pub(super) proof fn fresh_fields(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
     requires fresh(l,cells,log,id),
     ensures forall |key:Value| #[trigger] raw(log,Address {table:id,key})==Value::Nil,

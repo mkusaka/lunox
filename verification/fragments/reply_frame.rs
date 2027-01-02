@@ -51,6 +51,24 @@ pub(super) proof fn public_clock(id:usize,h:Heap,next:usize)
         inaccessible(id,Seq::empty(),Heap {id:next,..h})==inaccessible(id,Seq::empty(),h),
 { reveal(public_heap); reveal(inaccessible); }
 
+pub(super) proof fn unowned_heap(id:usize,h:Heap)
+    requires forall |i:int| 0<=i<h.log.len() ==> !owns(id,#[trigger] h.log[i]),
+    ensures public_heap(id,h)==h,
+    decreases h.log.len(),
+{
+    reveal(public_heap);
+    reveal_with_fuel(Seq::filter,2);
+    if h.log.len()>0 {
+        let before=Heap{log:h.log.drop_last(),..h};
+        let e=h.log.last();
+        assert(h.log =~= before.log.push(e));
+        assert forall |i:int| 0<=i<before.log.len() implies !owns(id,#[trigger] before.log[i]) by {
+            assert(before.log[i]==h.log[i]);
+        }
+        unowned_heap(id,before);
+    }
+}
+
 pub(super) proof fn empty_heap_frame(id:usize,clock:usize)
     ensures ({let h=Heap{outside:Seq::empty(),log:Seq::empty(),id:clock};
         public_heap(id,h)==h && inaccessible(id,Seq::empty(),h)}),

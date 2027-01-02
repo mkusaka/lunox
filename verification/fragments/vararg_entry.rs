@@ -401,6 +401,41 @@ proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
     assert(heap(*l,d)==(Heap {log:packed,..h}));
 }
 
+// At entry the public objects are shared, but packing consumes one physical
+// identity. Give each view its actual fresh frontier in the relation.
+#[verifier::spinoff_prover]
+proof fn packed_entry_renamed(x:Ctx,g:Gen,initial:Snapshot,id:usize,r:super::vararg_identities::Renaming)
+    requires bind::constructor::fresh(&x.l,initial.0,initial.1,id),
+        x.l.fixed<g.top<=x.l.regs.len()<=initial.0.len(), x.l.args.len()<=i64::MAX,
+        initial.2==id, initial.0[x.l.fixed as int]==Value::Nil,
+        super::vararg_identities::identity_names(r),
+        !r.dom().contains(super::vararg_identities::Identity::Table(id)),
+        super::vararg_identities::names_heap(r,heap(x.l,initial)),
+        super::vararg_identities::names_values(r,store(g,x,initial).locals),
+    ensures super::vararg_identities::related_frame(r,store(g,x,initial),store(g,x,after_packing(&x.l,initial,id)),id,x.l.fixed),
+        store(g,x,initial).id==id, store(g,x,after_packing(&x.l,initial,id)).id==id+1,
+{
+    use super::vararg_identities::{Identity,identity_excludes,identity_heap,identity_values};
+    use super::reply_frame::{owns,unowned_heap};
+    let h=heap(x.l,initial);
+    packed_entry_is_private(&x.l,initial,id);
+    bind::constructor::fresh_owners(&x.l,initial.0,initial.1,id);
+    identity_excludes(r,Identity::Table(id));
+    identity_heap(r,h,(id+1) as usize);
+    identity_values(r,store(g,x,initial).locals);
+    reveal(heap);
+    reveal(after_packing);
+    reveal(store);
+    reveal(store_heap);
+    let without=Heap{id:(id+1) as usize,..h};
+    assert forall |i:int| 0<=i<without.log.len() implies !owns(id,#[trigger] without.log[i]) by {
+        assert(without.log[i]==initial.1[i]);
+    }
+    unowned_heap(id,without);
+    let packed=after_packing(&x.l,initial,id);
+    assert(packed.0.take(g.top) =~= initial.0.take(g.top).update(x.l.fixed as int,Value::Table(id)));
+}
+
 // The two representations feed the same ordinary block semantics. The
 // packed representation keeps the installed table in the normal local
 // slot; subsequent reads of ... consult the updated fields, not l.args.
