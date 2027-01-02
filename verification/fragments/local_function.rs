@@ -1,7 +1,7 @@
 //! The fresh local is in scope at closure creation, and is the cell written.
 use super::*;
 use super::super::closure_lowering::{binds_child_slot,binds_named_slot,child_slot_layout,named_slot_exact};
-use super::super::child_prototype::child_index;
+use super::super::child_prototype::{child_index,make_source_closure,source_closure_effect,source_closure_log};
 use super::super::function_body::{body_adjustment,body_returns,compiled_block_returns,function_body_words};
 use crate::bindings::capture;
 use crate::lowering::fixed::sequence::upvalues;
@@ -16,7 +16,7 @@ pub(super) closed spec fn local_definition(name:String,rhs:Expr,g:Scope,x:Ctx,s:
         let base=s.locals.len() as int;
         let h=bound(g,seq![name],base);
         let reserved=Store {locals:s.locals.push(Value::Nil),..s};
-        match eval(rhs,h,x,reserved) {
+        match make_source_closure(x,reserved) {
             Some((value,next)) => Some((h,Outcome::Normal,Store {locals:next.locals.update(base,value),..next})),
             None => None,
         }
@@ -29,7 +29,8 @@ pub(super) proof fn local_preserves_closing(name:String,rhs:Expr,g:Scope,x:Ctx,s
         local_definition(name,rhs,g,x,s).unwrap().1 is Normal,
 {
     reveal(local_definition);
-    reveal(eval);
+    let reserved=Store {locals:s.locals.push(Value::Nil),..s};
+    source_closure_effect(x,reserved);
     reveal(no_live_exit);
 }
 
@@ -52,6 +53,7 @@ proof fn local_scope(a:Gen,reserved:Gen,b:Gen,name:String)
     assert(prefix(a.scope.locals,b.scope.locals));
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn installed_local(a:Gen,reserved:Gen,b:Gen,name:String,rhs:Expr)
     requires rhs is Function, sane(a), binds_child_slot(a,reserved,name@), binds_named_slot(a,reserved,name),
         grows(reserved,b), a.top<b.stack,
@@ -72,22 +74,24 @@ pub(super) proof fn installed_local(a:Gen,reserved:Gen,b:Gen,name:String,rhs:Exp
         begins_frame(a.code.len() as int,b,x,code,c);
         let s=store(a,x,c);
         assert(s.locals.len()==a.top) by { reveal(store); reveal(starts); reveal(wired); }
-        assert(act(x,s)==local_definition(name,rhs,a.scope,x,s)) by {
-            reveal(one); reveal(stmt_step); reveal(local_definition); reveal(eval); reveal(no_live_exit);
-        }
         let target=act(x,s).unwrap();
+        assert(act(x,s)==local_definition(name,rhs,a.scope,x,s)) by {
+            reveal(one); reveal(stmt_step); reveal(step_in);
+        }
+        let seed=Store {locals:s.locals.push(Value::Nil),..s};
+        let (value,next)=make_source_closure(x,seed).unwrap();
+        assert(target==(b.scope,Outcome::Normal,Store {locals:next.locals.update(a.top,value),..next})) by {
+            reveal(local_definition);
+        }
         let m=meaning(rhs,reserved.scope);
         let old=store(b,x,c);
-        assert(m(x,old).is_some()) by { reveal(local_definition); reveal(eval); reveal(store); }
+        assert(old.locals.len()==seed.locals.len());
+        let out=(value,Store {locals:old.locals,..next});
+        assert(m(x,old)==Some(out));
         let d=run(a.code.len() as int,b,m,a.top,255,true,x,code,c);
-        assert(m(x,old).unwrap().0==target.2.locals[a.top]) by { reveal(local_definition); reveal(eval); reveal(store); }
-        assert forall |i:int| 0<=i<a.top implies #[trigger] d.0[i]==c.0[i] by { reveal(lands); reveal(frame); }
-        assert(d.0.take(b.top) =~= target.2.locals) by { reveal(local_definition); reveal(eval); reveal(lands); reveal(store); }
-        assert(store(b,x,d)==target.2) by { reveal(lands); reveal(local_definition); reveal(eval); reveal(store); }
-        assert(ended(b,x,code,c,d,target.2)) by { reveal(lands); reveal(ended); }
-        assert(arrived(a,b,x,code,c,d,Outcome::Normal,target.2,to));
+        assert(old.locals.update(a.top,value) =~= seed.locals.update(a.top,value));
+        assert(ended(b,x,code,c,d,target.2));
         witness(a,b,x,code,c,d,Outcome::Normal,target.2,to);
-        assert(target.0==b.scope && target.1 is Normal) by { reveal(local_definition); }
     }
 }
 
@@ -103,8 +107,10 @@ proof fn recursive_cell(a:Gen,reserved:Gen,name:Seq<char>,parent:Seq<String>,d:c
 
 proof fn defined_fresh(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store)
     requires rhs is Function, s.id<usize::MAX, s.locals.len()<usize::MAX,
+        capture::open_below(source_closure_log(x,s.id,s.log),s.locals.len() as int+1),
     ensures stmt_step(Stmt::LocalFunction(name,rhs),g,x,s)==Some((bound(g,seq![name],s.locals.len() as int),
-        Outcome::Normal,Store {locals:s.locals.push(Value::Closure(s.id,child_index(x,s.id))),id:(s.id+1) as usize,..s})),
+        Outcome::Normal,Store {locals:s.locals.push(Value::Closure(s.id,child_index(x,s.id))),
+            log:source_closure_log(x,s.id,s.log),id:(s.id+1) as usize,..s})),
 {
     reveal(local_definition);
     reveal(eval);
@@ -138,16 +144,18 @@ proof fn declared_value_returned(block:Block,name:String,rhs:Expr,ret:Vec<Expr>,
     requires rhs is Function, ret@==seq![Expr::Var(name)],
         block@==seq![Stmt::LocalFunction(name,rhs),Stmt::Return(ret)],
         s.id<usize::MAX, s.locals.len()<usize::MAX, !close_pending(s.log,s.locals.len() as int),
+        capture::open_below(source_closure_log(x,s.id,s.log),s.locals.len() as int+1),
     ensures ({ let v=Value::Closure(s.id,child_index(x,s.id));
         &&& linear_block_run(block,g,x,s).is_some()
-        &&& block_run(block,g,x,s)==Some((Outcome::Returned(seq![v],s.locals.push(v)),Store {id:(s.id+1) as usize,..s})) }),
+        &&& block_run(block,g,x,s)==Some((Outcome::Returned(seq![v],s.locals.push(v)),
+            Store {log:source_closure_log(x,s.id,s.log),id:(s.id+1) as usize,..s})) }),
 {
     let base=s.locals.len() as int;
     let head=Stmt::LocalFunction(name,rhs);
     let tail=Stmt::Return(ret);
     let h=bound(g,seq![name],base);
     let value=Value::Closure(s.id,child_index(x,s.id));
-    let t=Store {locals:s.locals.push(value),id:(s.id+1) as usize,..s};
+    let t=Store {locals:s.locals.push(value),log:source_closure_log(x,s.id,s.log),id:(s.id+1) as usize,..s};
     reveal(bound);
     let added=Seq::new(1,|i:int| (seq![name][i],(base+i) as usize));
     assert(added =~= seq![(name,base as usize)]);
@@ -172,9 +180,10 @@ proof fn compiled_self_return(a:Gen,b:Gen,block:Block,name:String,rhs:Expr,ret:V
         (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83),
         rhs is Function, ret@==seq![Expr::Var(name)],
         block@==seq![Stmt::LocalFunction(name,rhs),Stmt::Return(ret)],
-        c.2<usize::MAX, !close_pending(c.1,a.top),
+        c.2<usize::MAX, !close_pending(c.1,a.top), capture::open_below(source_closure_log(x,c.2,c.1),a.top+1),
     ensures ({ let s=store(a,x,c); let v=Value::Closure(c.2,child_index(x,c.2));
-        body_returns(b,x,c,a.top,Some((Outcome::Returned(seq![v],s.locals.push(v)),Store {id:(c.2+1) as usize,..s}))) }),
+        body_returns(b,x,c,a.top,Some((Outcome::Returned(seq![v],s.locals.push(v)),
+            Store {log:source_closure_log(x,c.2,c.1),id:(c.2+1) as usize,..s}))) }),
 {
     begins_frame(a.code.len() as int,b,x,b.code,c);
     assert(store(a,x,c).locals.len()==a.top && store(a,x,c).log==c.1) by { reveal(store); reveal(starts); reveal(wired); }

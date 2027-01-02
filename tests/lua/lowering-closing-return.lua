@@ -28,3 +28,17 @@ end
 print(direct(false))
 print(pcall(direct, true))
 print(many())
+
+local function fallthrough(saved, fail)
+  local value = 10
+  saved.read = function() return value end
+  local closer <close> = guard(function()
+    value = 20
+    if fail then error('closing fallthrough', 0) end
+  end)
+end
+
+local saved = {}
+assert(select('#', fallthrough(saved, false)) == 0 and saved.read() == 20)
+local ok, err = pcall(fallthrough, saved, true)
+assert(not ok and err == 'closing fallthrough' and saved.read() == 20)

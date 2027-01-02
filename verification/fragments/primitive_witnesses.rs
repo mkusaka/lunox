@@ -3,19 +3,49 @@ use super::*;
 use super::super::super::strings;
 
 verus! {
+proof fn empty_open(regs:Seq<Value>)
+    ensures super::super::super::capture::publish(super::super::super::capture::open_slots(Seq::empty()),regs)==Map::<int,Value>::empty(),
+{
+    use super::super::super::capture;
+    capture::owners_initial(Seq::empty());
+    capture::owned_below(Seq::empty(),Seq::empty());
+    let slots=capture::open_slots(Seq::empty());
+    capture::published(slots,regs);
+    assert(capture::publish(slots,regs) =~= Map::<int,Value>::empty());
+}
+
+proof fn binary_example(e:Expr,g:Scope,x:Ctx,s:Store,a:Value,out:(Value,Store))
+    requires e is Binary, eval(*e->Binary_1,g,x,s)==Some((a,s)),
+        eval(*e->Binary_2,g,x,s).is_some() && eval(*e->Binary_2,g,x,s).unwrap().1==s,
+        combine(e->Binary_0@,a,*e->Binary_2,g,x,s)==Some(out),
+    ensures eval(e,g,x,s)==Some(out),
+{
+    let (op,left,right)=(e->Binary_0@,*e->Binary_1,*e->Binary_2);
+    operand_syntax_agrees(left,g,x,s,a,s);
+    assert(operand_read(left,g,s,a)==a);
+    assert(eval(e,g,x,s)==combine_operand(op,left,a,right,g,x,s));
+    assert(combine_operand(op,left,a,right,g,x,s)==combine(op,a,right,g,x,s)) by {
+        reveal(combine_operand); reveal(combine);
+    }
+}
+
+#[verifier::spinoff_prover]
 fn integer_folds(Ghost(g): Ghost<Scope>, Ghost(x): Ghost<Ctx>, Ghost(s): Ghost<Store>) {
     let negated = Expr::Unary("-", Box::new(Expr::Int(2)));
     let added = Expr::Binary("+", Box::new(Expr::Int(2)), Box::new(Expr::Int(3)), None);
     proof {
         words();
-        reveal_with_fuel(eval, 3);
-        reveal(combine);
         assert(folding::numeric_binary(6, Value::Int(2), Value::Int(3)) == Some(Value::Int(5))) by {
             lowering::binary_integer(6, 2, 3);
         }
         assert(binary_effect(x, "+"@, Value::Int(2), Value::Int(3), s) == Some((Value::Int(5), s)));
-        assert(eval(negated, g, x, s) == Some((Value::Int(-2i64), s)));
-        assert(eval(added, g, x, s) == Some((Value::Int(5), s)));
+        assert(unary("-"@,Value::Int(2))==Some(Value::Int(-2i64)));
+        assert(eval(Expr::Int(2),g,x,s)==Some((Value::Int(2),s)));
+        assert(eval(negated,g,x,s)==unary_action("-"@)(x,Value::Int(2),s));
+        assert(eval(negated,g,x,s)==Some((Value::Int(-2i64),s)));
+        let out=(Value::Int(5),s);
+        assert(combine("+"@,Value::Int(2),Expr::Int(3),g,x,s)==Some(out));
+        binary_example(added,g,x,s,Value::Int(2),out);
     }
     let _ = folded_number(&negated);
     let _ = folded_number(&added);
@@ -111,7 +141,9 @@ fn integral_float_key(Ghost(x): Ghost<Ctx>) {
         assert(bind::table_key(Value::FloatBits(0x7ff8_0000_0000_0000u64)).is_none()) by (compute_only);
         assert(bind::table_key(Value::Nil).is_none()) by (compute_only);
         assert(field(Value::Table(1), float) == Some(Ref::Field(at)));
-        assert(!hidden(a, g) && !pending(a, b, g, x));
+        assert(!hidden(a,g) && captured_receiver(a,g,x).is_none());
+        local_operand(a,g);
+        assert(operand_read(a,g,s,Value::Table(1))==Value::Table(1));
         assert(place_of(index, g, x, s) == Some((Ref::Field(at), s))) by { reveal(place_of); };
         assert(raw(s.log, at) == Value::Int(7)) by {
             bind::last_write(Seq::empty(), entry, at);
@@ -157,9 +189,9 @@ fn hidden_vararg_float_key() {
 
 fn missing_nil_key(Ghost(x): Ghost<Ctx>)
     requires table_world(Request::Index,Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }) is Raw,
+        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }) is Raw,
         table_world(Request::NewIndex,Address { table:1, key:Value::Nil },
-            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }) is Raw,
+            Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }) is Raw,
 {
     let name = "t".to_string();
     let left = Expr::Var("t".to_string());
@@ -176,6 +208,8 @@ fn missing_nil_key(Ghost(x): Ghost<Ctx>)
         assert(!hidden(a, g) && !pending(a, Expr::Nil, g, x));
         assert(place_of(index, g, x, s) == Some((Ref::Field(at), s))) by { reveal(place_of); };
         assert(raw(s.log, at) == Value::Nil);
+        empty_open(s.locals);
+        assert(store_heap(s).open==Map::<int,Value>::empty());
         assert(!needs_field(Request::Index, at, store_heap(s)));
         assert(!needs_field(Request::NewIndex, at, store_heap(s)));
         assert(eval(index, g, x, s) == Some((Value::Nil, s)));
@@ -185,7 +219,7 @@ fn missing_nil_key(Ghost(x): Ghost<Ctx>)
 
 fn unanswered_table_index()
     requires table_world(Request::Index,Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 })==TableAction::Handler(|_:Option<Value>| None),
+        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 })==TableAction::Handler(|_:Option<Value>| None),
 {
     let l = Layout { strings: Vec::new(), descriptors: Vec::new(), bodies: Vec::new(),
         arity: Vec::new(), budget: Vec::new(), hidden: false, fixed: 0, args: Vec::new(),
@@ -200,8 +234,10 @@ fn unanswered_table_index()
         assert(bind::valid(&l, a.0, bind::decode_spec(w)));
         assert(bind::read(&l,a.0,bind::Source::Reg(0))==Value::Table(1));
         assert(bind::read(&l,a.0,bind::Source::Reg(1))==Value::Nil);
-        let h = Heap { outside:Seq::empty(), log:Seq::empty(), id:2 };
+        let h = Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 };
         assert(a.0.skip(l.regs.len() as int) =~= h.outside);
+        empty_open(a.0);
+        assert(heap(l,a).open==h.open);
         assert(heap(l,a)==h);
         assert(needs_field(Request::Index, Address { table:1,key:Value::Nil }, h));
         assert(needs_index_reply(l,a,w));
@@ -241,12 +277,16 @@ fn immediate_signed_zero_word(Ghost(x): Ghost<Ctx>)
         lowering::emitted_words(prior,w,1,0);
         source_arithmetic::signed_zero_selection(negative,positive);
         assert(combine("-"@,negative,b,g,x,s)==Some((positive,s))) by { reveal(combine); };
-        assert(eval(e,g,x,s)==Some((positive,s)));
+        binary_example(e,g,x,s,negative,(positive,s));
+        empty_open(d.0);
+        empty_open(s.locals);
+        assert(heap(x.l,d)==store_heap(s));
         selected_subtraction_word(x,code,d,s,0,w,1,0,prior,positive);
         assert(completed_value(x,code,d,s,(positive,s),1,2));
     }
 }
 
+#[verifier::spinoff_prover]
 fn native_division_examples(Ghost(x):Ghost<Ctx>)
     requires folding::numeric_binary_reply(11,Value::Int(7),Value::Int(2))
         ==Some(Value::FloatBits(0x400c_0000_0000_0000u64)),
@@ -289,16 +329,16 @@ fn native_division_examples(Ghost(x):Ghost<Ctx>)
         assert(eval(Expr::Int(2),g,x,s)==Some((Value::Int(2),s)));
         assert(combine("/"@,Value::Int(7),b,g,x,t)==Some((v,t))) by { reveal(combine); };
         assert(combine("/"@,Value::Int(7),Expr::Int(2),g,x,s)==Some((v,s))) by { reveal(combine); };
-        assert(eval(register,g,x,t)==Some((v,t)));
-        assert(eval(local,g,x,s)==Some((v,s)));
-        assert(eval(folded,g,x,s)==Some((v,s)));
+        binary_example(register,g,x,t,Value::Int(7),(v,t));
+        binary_example(local,g,x,s,Value::Int(7),(v,s));
+        binary_example(folded,g,x,s,Value::Int(7),(v,s));
         assert(variable("y"@,g.locals,x,s)==Some(Ref::Slot(1)));
         assert(place_of(y,g,x,s)==Some((Ref::Slot(1),s)));
         assert(eval(y,g,x,s)==Some((Value::Int(2),s)));
         assert(combine("/"@,Value::Int(7),y,g,x,s)==Some((v,s))) by { reveal(combine); };
         assert(place_of(ax,g,x,s)==Some((Ref::Slot(0),s)));
         assert(eval(ax,g,x,s)==Some((Value::Int(7),s)));
-        assert(eval(locals,g,x,s)==Some((v,s)));
+        binary_example(locals,g,x,s,Value::Int(7),(v,s));
     }
 }
 
@@ -306,8 +346,10 @@ fn default_string_subtraction(Ghost(x):Ghost<Ctx>)
     requires super::super::super::capture::detached(&x.l,0), x.l.strings.len()>0,
         x.l.strings@[0]@==seq![45u8,48u8,46u8,48u8],
         numeric_string_bytes(seq![45u8,48u8,46u8,48u8])==Some(Value::FloatBits(0x8000_0000_0000_0000u64)),
+        folding::numeric_binary_reply(7,Value::FloatBits(0x8000_0000_0000_0000u64),Value::Int(0))
+            ==Some(Value::FloatBits(0x8000_0000_0000_0000u64)),
         builtin_string_arithmetic(1,seq![Value::Text(0,4),Value::Int(0)],
-            Heap { outside:Seq::empty(),log:Seq::empty(),id:0 }),
+            Heap { outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:0 }),
 {
     let name="x".to_string();
     let left=Expr::Var("x".to_string());
@@ -321,21 +363,26 @@ fn default_string_subtraction(Ghost(x):Ghost<Ctx>)
         let s=Store { locals:seq![Value::Text(0,4)],outside:Seq::empty(),log:Seq::empty(),id:0 };
         let negative=Value::FloatBits(0x8000_0000_0000_0000u64);
         strings::token_bytes(&x.l,0);
+        empty_open(s.locals);
+        assert(store_heap(s).open==Map::<int,Value>::empty());
         assert(numeric_coercion(x.l,Value::Text(0,4))==Some(negative));
         assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
         assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
         assert(eval(a,g,x,s)==Some((Value::Text(0,4),s)));
         assert(eval(b,g,x,s)==Some((Value::Int(0),s)));
+        super::super::super::capture::refresh_empty(s.locals,store_heap(s).open);
+        assert(reply_store(s,store_heap(s))==s);
+        assert(binary_reply(x.l,1,seq![Value::Text(0,4),Value::Int(0)],store_heap(s))==Some((seq![negative],store_heap(s))));
         assert(combine("-"@,Value::Text(0,4),b,g,x,s)==Some((negative,s))) by { reveal(combine); };
-        assert(eval(e,g,x,s)==Some((negative,s)));
+        binary_example(e,g,x,s,Value::Text(0,4),(negative,s));
     }
 }
 
 fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
     requires super::super::super::capture::detached(&x.l,0),
         ask(Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],
-            Heap { outside:Seq::empty(),log:Seq::empty(),id:0 })
-            ==Some((seq![Value::Int(42)],Heap { outside:Seq::empty(),log:Seq::empty(),id:0 })),
+            Heap { outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:0 })
+            ==Some((seq![Value::Int(42)],Heap { outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:0 })),
 {
     let left=Expr::Bool(true);
     let right=Expr::Int(0);
@@ -346,6 +393,10 @@ fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
     let ghost s=Store { locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0 };
     proof {
         words();
+        empty_open(s.locals);
+        assert(store_heap(s).open==Map::<int,Value>::empty());
+        super::super::super::capture::refresh_empty(s.locals,store_heap(s).open);
+        assert(reply_store(s,store_heap(s))==s);
         assert(request_value(x,Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],s)
             ==Some((Value::Int(42),s)));
         reveal_strlit("-");
@@ -356,7 +407,7 @@ fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
         assert(eval(a,g,x,s)==Some((Value::Bool(true),s)));
         assert(eval(b,g,x,s)==Some((Value::Int(0),s)));
         assert(combine("-"@,Value::Bool(true),b,g,x,s)==Some((Value::Int(42),s))) by { reveal(combine); };
-        assert(eval(e,g,x,s)==combine("-"@,Value::Bool(true),b,g,x,s));
+        binary_example(e,g,x,s,Value::Bool(true),(Value::Int(42),s));
     }
 }
 
@@ -368,7 +419,8 @@ proof fn unanswered_non_table_access(x:Ctx,s:Store,v:Value,k:Value,new:Value)
 {}
 
 fn non_table_nan_index(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
-    requires super::super::super::capture::detached(&x.l,0),
+    requires h==store_heap(Store {locals:seq![Value::Bool(false),Value::FloatBits(0x7ff8_0000_0000_0000u64)],
+            outside:h.outside,log:h.log,id:h.id}),
         ask(Request::Index,seq![Value::Bool(false),Value::FloatBits(0x7ff8_0000_0000_0000u64)],h)
             ==Some((seq![Value::Int(7)],h)),
 {
@@ -388,14 +440,19 @@ fn non_table_nan_index(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
         assert(variable("t"@,g.locals,x,s)==Some(Ref::Slot(0)) && variable("k"@,g.locals,x,s)==Some(Ref::Slot(1)));
         assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)) && place_of(b,g,x,s)==Some((Ref::Slot(1),s)));
         assert(eval(a,g,x,s)==Some((Value::Bool(false),s)) && eval(b,g,x,s)==Some((nan,s)));
+        local_operand(a,g); local_operand(b,g);
+        super::super::super::capture::refresh_published(super::super::super::capture::open_slots(s.log),s.locals);
+        assert(reply_store(s,h)==s);
         assert(!hidden(a,g) && !pending(a,b,g,x));
         assert(place_of(e,g,x,s)==Some((Ref::Index(Value::Bool(false),nan),s))) by { reveal(place_of); };
         assert(eval(e,g,x,s)==Some((Value::Int(7),s)));
     }
 }
 
+#[verifier::spinoff_prover]
 fn string_receiver_method(Ghost(h):Ghost<Heap>)
-    requires ask(Request::Index,seq![Value::Text(0,1),Value::Text(2,1)],h)==Some((seq![Value::Opaque(1)],h)),
+    requires h==store_heap(Store {locals:seq![Value::Text(0,1)],outside:h.outside,log:h.log,id:h.id}),
+        ask(Request::Index,seq![Value::Text(0,1),Value::Text(2,1)],h)==Some((seq![Value::Opaque(1)],h)),
         ask(Request::Call(1),seq![Value::Opaque(1),Value::Text(0,1)],h)==Some((seq![Value::Text(1,1)],h)),
 {
     let key=vec!['m' as u8];
@@ -425,6 +482,8 @@ fn string_receiver_method(Ghost(h):Ghost<Heap>)
         vstd::utf8::is_ascii_chars_encode_utf8("m"@);
         assert(vstd::utf8::encode_utf8("m"@) =~= bytes);
         assert(text(l,bytes)==Value::Text(2,1));
+        super::super::super::capture::refresh_published(super::super::super::capture::open_slots(s.log),s.locals);
+        assert(reply_store(s,h)==s);
         assert(read_ref(x,field(Value::Text(0,1),Value::Text(2,1)).unwrap(),s)==Some((Value::Opaque(1),s)));
         assert(argument_values(es,g,x,s)==Some((Seq::<Value>::empty(),s)));
         assert(call_window(e,g,x,s)==Some((seq![Value::Opaque(1),Value::Text(0,1)],s)));
@@ -433,8 +492,8 @@ fn string_receiver_method(Ghost(h):Ghost<Heap>)
 }
 
 fn raw_table_length(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
-    requires !length_handler(1,h),
-        raw(h.log,Address { table:1,key:Value::Int(1) })==Value::Bool(true),
+    requires h==store_heap(Store {locals:seq![Value::Table(1)],outside:h.outside,log:h.log,id:h.id}),
+        !length_handler(1,h), raw(h.log,Address { table:1,key:Value::Int(1) })==Value::Bool(true),
         raw(h.log,Address { table:1,key:Value::Int(2) })==Value::Nil,
         ask(Request::RawLength,seq![Value::Table(1)],h)==Some((seq![Value::Int(1)],h)),
 {
@@ -454,6 +513,7 @@ fn raw_table_length(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
     }
 }
 
+#[verifier::spinoff_prover]
 fn comparison_examples() {
     let a_bytes=vec![107u8];
     let b_bytes=vec![122u8];
@@ -505,9 +565,9 @@ fn comparison_examples() {
         assert(combine("<"@,Value::FloatImmediate(3),Expr::Int(4),g,x,t)==Some((Value::Bool(true),t))) by { reveal(combine); };
         assert(combine("=="@,Value::Text(1,1),k,g,x,s)==Some((Value::Bool(true),s))) by { reveal(combine); };
         assert(combine("<"@,Value::Text(1,1),d,g,x,s)==Some((Value::Bool(true),s))) by { reveal(combine); };
-        assert(eval(imm,g,x,t)==Some((Value::Bool(true),t)));
-        assert(eval(pool,g,x,s)==Some((Value::Bool(true),s)));
-        assert(eval(regs,g,x,s)==Some((Value::Bool(true),s)));
+        binary_example(imm,g,x,t,Value::FloatImmediate(3),(Value::Bool(true),t));
+        binary_example(pool,g,x,s,Value::Text(1,1),(Value::Bool(true),s));
+        binary_example(regs,g,x,s,Value::Text(1,1),(Value::Bool(true),s));
     }
 }
 
@@ -558,10 +618,13 @@ fn float_concat()
         assert(concat_reduce(l, vs.skip(1), h) == Some((Value::Text(0, 1), h)));
         assert(concat_pair_result(l, v, Value::Text(0, 1), h) == Some((Value::Text(1, 4), h)));
         assert(concat_reduce(l, vs, h) == Some((Value::Text(1, 4), h)));
+        use super::super::super::capture;
+        capture::refresh_published(capture::open_slots(s.log),s.locals);
+        assert(reply_store(s,h)==s);
         assert(concat_result(x, vs, s) == Some((Value::Text(1, 4), s)));
         assert(binary_effect(x, ".."@, v, Value::Text(0, 1), s) == Some((Value::Text(1, 4), s)));
         assert(combine(".."@, v, b, g, x, s) == Some((Value::Text(1, 4), s)));
-        assert(eval(expr, g, x, s) == Some((Value::Text(1, 4), s)));
+        binary_example(expr,g,x,s,v,(Value::Text(1,4),s));
     }
 }
 }

@@ -195,7 +195,7 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires sane(old(self)@), lowered_frame::fixed_end(word)<=old(self)@.stack,
-        ensures pushed(old(self)@, final(self)@, word),
+        ensures tag(word)!=79 ==> pushed(old(self)@,final(self)@,word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
             final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
@@ -204,10 +204,14 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! { frame_pipeline::frame_append(self@.code,word,self@.stack,self@.stack); }
         self.proto.code.push(word);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if tag(word)!=79 { closure_lowering::appended_plain_closures(old(self)@,self@,word); }
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@), lowered_frame::frame_need(op.number(),a as int,b as int,c as int,false)<=old(self)@.stack,
+        requires sane(old(self)@), op.number()!=79, lowered_frame::frame_need(op.number(),a as int,b as int,c as int,false)<=old(self)@.stack,
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
             final(self)@.constants == old(self)@.constants,
@@ -219,7 +223,7 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@), lowered_frame::frame_need(op.number(),a as int,b as int,c as int,k)<=old(self)@.stack,
+        requires sane(old(self)@), op.number()!=79, lowered_frame::frame_need(op.number(),a as int,b as int,c as int,k)<=old(self)@.stack,
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
             final(self)@.constants == old(self)@.constants,
@@ -237,7 +241,9 @@ impl Generator<'_> {
         ensures final(self).proto.protos@ == old(self).proto.protos@,
             out.is_ok() ==> ({
                 let w = final(self)@.code.last();
-                pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
+                &&& final(self)@==(Gen {code:old(self)@.code.push(w),..old(self)@})
+                &&& op.number()!=79 ==> pushed(old(self)@,final(self)@,w)
+                &&& tag(w)==op.number() && a_of(w)==dest && bx_of(w)==index
             }),
     ))]
     pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
@@ -253,15 +259,21 @@ impl Generator<'_> {
     pub(crate) fn emit_boolean(&mut self, dest: usize) -> Result<()> {
         let words = boolean_words(byte(dest)?);
         self.push(words[0]);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost jump=self@; }
         self.push(words[1]);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost skipped=self@; }
         self.push(words[2]);
+        #[cfg(verus_keep_ghost)]
+        proof! { grown(old(self)@,jump,skipped); grown(old(self)@,skipped,self@); }
         Ok(())
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), dest<old(self)@.stack, reg<old(self)@.stack,
             immediate.op==21 || immediate.op==32 || immediate.op==33,
-        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && later(0, old(self)@, final(self)@)
+        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && grows(old(self)@, final(self)@)
             && final(self)@.code == lowering::emitted(old(self)@.code, immediate, dest as u8, reg as u8),
     ))]
     pub(crate) fn emit_immediate(
@@ -277,12 +289,15 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             let a=old(self)@;
-            let n=a.code.len() as int;
-            let (w,h)=(self@.code[n],self@.code[n+1]);
+            let w=self@.code[a.code.len() as int];
+            let mid=Gen {code:a.code.push(w),..a};
+            assert(self@.code =~= mid.code.push(self@.code.last()));
+            closure_lowering::appended_plain_closures(a,mid,w);
+            closure_lowering::appended_plain_closures(mid,self@,self@.code.last());
+            closure_lowering::closure_extensions_join(a,mid,self@);
             lowering::immediate_registers(a.code,immediate,dest,reg);
             frame_pipeline::frame_append(a.code,w,a.stack,a.stack);
-            frame_pipeline::frame_append(a.code.push(w),h,a.stack,a.stack);
-            assert(self@.code =~= a.code.push(w).push(h));
+            frame_pipeline::frame_append(mid.code,self@.code.last(),a.stack,a.stack);
             kept(a,self@);
         }
         Ok(())
@@ -291,7 +306,7 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), dest<old(self)@.stack, lhs<old(self)@.stack, rhs<old(self)@.stack,
         ensures out.is_ok() ==> 6 <= event <= 17 && dest <= 255 && lhs <= 255 && rhs <= 255
-            && later(0, old(self)@, final(self)@)
+            && grows(old(self)@, final(self)@)
             && final(self)@.code == old(self)@.code
                 .push(lowering::packed((event + 28) as u32, dest as u8, lhs as u8, rhs as u8))
                 .push(lowering::packed(46, lhs as u8, rhs as u8, event as u8)),
@@ -310,12 +325,17 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             let a=old(self)@;
-            let w=lowering::packed((event+28) as u32,dest,lhs,rhs);
-            let h=lowering::packed(46,lhs,rhs,event as u8);
-            lowering::fields((event+28) as u32,dest,lhs,rhs);
+            let op=(event+28) as u32;
+            let w=lowering::packed(op,dest,lhs,rhs);
+            let mid=Gen {code:a.code.push(w),..a};
+            lowering::fields(op,dest,lhs,rhs);
             lowering::fields(46,lhs,rhs,event as u8);
+            closure_lowering::appended_plain_closures(a,mid,w);
+            closure_lowering::appended_plain_closures(mid,self@,self@.code.last());
+            closure_lowering::closure_extensions_join(a,mid,self@);
+            let h=lowering::packed(46,lhs,rhs,event as u8);
             frame_pipeline::frame_append(a.code,w,a.stack,a.stack);
-            frame_pipeline::frame_append(a.code.push(w),h,a.stack,a.stack);
+            frame_pipeline::frame_append(mid.code,h,a.stack,a.stack);
             kept(a,self@);
         }
         Ok(())
@@ -324,7 +344,8 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
         ensures out.is_ok() ==> out.unwrap() == old(self)@.code.len()
-            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56,
+            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56
+            && final(self).proto.protos@ == old(self).proto.protos@,
     ))]
     pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
         let pc = self.proto.code.len();
@@ -485,10 +506,10 @@ impl Generator<'_> {
                         if i<source.scope.locals.len() { assert(self@.scope.locals[i]==source.scope.locals[i]); }
                         else { assert(self@.scope.locals[i]==self@.scope.locals.last()); }
                     }
-                    assert forall |i:int| 0<=i<self@.protos.len() implies lowered_frame::framed(#[trigger] self@.protos[i])
-                        && lowered_frame::capture_fits(self@.protos[i],self@.stack) by {
-                        assert(self@.protos[i]==source.protos[i]);
-                        assert(lowered_frame::capture_fits(source.protos[i],source.stack));
+                    assert forall |i:int| 0<=i<self@.children.len() implies lowered_frame::framed(#[trigger] self@.children[i])
+                        && lowered_frame::capture_fits(self@.children[i],self@.stack) by {
+                        assert(self@.children[i]==source.children[i]);
+                        assert(lowered_frame::capture_fits(source.children[i],source.stack));
                     }
                     assert forall |i:int| 0<=i<self@.code.len() implies lowered_frame::fixed_end(#[trigger] self@.code[i])<=self@.stack by {
                         assert(self@.code[i]==old(self)@.code[i]);
@@ -656,7 +677,11 @@ impl Generator<'_> {
         };
         self.push(load.0);
         if let Some(extra) = extra {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost loaded=self@; }
             self.push(extra.0);
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(old(self)@,loaded,self@); }
         }
         #[cfg(verus_keep_ghost)]
         proof! {

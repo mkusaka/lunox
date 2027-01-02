@@ -73,7 +73,7 @@ pub(crate) closed spec fn published_frame(p:Proto,b:Gen) -> bool {
 
 pub(super) proof fn publish_frame(raw:Proto,p:Proto,b:Gen)
     requires sane(b), raw.code@==b.code, raw.max_stack==b.stack, raw.num_params==b.scope.fixed,
-        raw.flags==b.scope.flags, raw.protos@==b.protos, same_executable(raw,p),
+        raw.flags==b.scope.flags, raw.protos@==b.children, same_executable(raw,p),
     ensures published_frame(p,b), framed(p),
 {
     reveal(sane);

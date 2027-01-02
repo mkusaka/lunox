@@ -73,6 +73,7 @@ pub(crate) open spec fn child_at(l:LayoutBlock,lo:int,hi:int) -> bool {
     lo<=l.left<=l.right<=hi
 }
 
+#[verifier::opaque]
 pub(crate) open spec fn layout_site(st:Stmt,p:LayoutSite) -> bool
     decreases st,
 {
@@ -530,7 +531,7 @@ pub(crate) closed spec fn routes_match(b:Block,l:LayoutBlock) -> bool {
 proof fn site_child(st:Stmt,site:LayoutSite,j:int)
     requires layout_site(st,site), 0<=j<site.blocks.len(),
     ensures source_child(st,j).is_some(), layout_block(source_child(st,j).unwrap(),site.blocks[j]),
-{}
+{ reveal(layout_site); }
 
 proof fn pending_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), l.pending.contains(o),
@@ -583,7 +584,9 @@ proof fn site_goto_span(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
     requires layout_site(st,p), site_goto(p,o),
     ensures p.left<=goto_lowering::goto_entry(o) && goto_lowering::goto_entry(o)+2<=p.right,
 {
-    if p.jump!=Some(o) {
+    if p.jump==Some(o) {
+        reveal(layout_site);
+    } else {
         let j=choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o);
         site_child(st,p,j);
         let child=source_child(st,j).unwrap();
@@ -591,6 +594,8 @@ proof fn site_goto_span(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
         assert(block_goto(image.sites,o)) by { reveal(pending_at); }
         let path=select_route(child,image,o);
         layout_lookup(child,image,path);
+        reveal(layout_site);
+        assert(child_at(image,p.left,p.right));
     }
 }
 
@@ -615,14 +620,8 @@ pub(super) proof fn route_from_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering:
     root_layout_site(b,l,i);
     goto_in_block(l.sites,i,o);
     let path=select_route(b,l,o);
+    layout_origin_at_path(b,l,path,o);
     let j=path[0];
-    layout_lookup(b,l,path);
-    root_layout_site(b,l,j);
-    if path.len()>1 {
-        selected_layout_child(b,l,path);
-        let child=source_child(b@[j],path[1]).unwrap();
-        layout_lookup(child,l.sites[j].blocks[path[1]],path.skip(2));
-    } else { assert(layout_at(l,path)==Some(l.sites[j])); }
     site_goto_span(b@[i],l.sites[i],o);
     let pc=goto_lowering::goto_entry(o);
     assert(l.sites[j].left<=pc && pc+2<=l.sites[j].right);
@@ -658,6 +657,7 @@ pub(crate) proof fn selected_layout_child(b:Block,l:LayoutBlock,path:Seq<int>)
         &&& scope_path(b,l,path)==seq![ScopeId {body:child,pc:image.left}]+scope_path(child,image,tail)
     }),
 {
+    root_layout_site(b,l,path[0]);
     site_child(b@[path[0]],l.sites[path[0]],path[1]);
 }
 
@@ -677,6 +677,7 @@ pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
             && layout_map(l)[path]==site.left }),
     decreases path.len(),
 {
+    reveal(layout_site);
     if path.len()>1 && 0<=path[0]<b@.len() {
         let st=b@[path[0]];
         let site=l.sites[path[0]];
@@ -688,6 +689,22 @@ pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
             layout_lookup(child,site.blocks[j],path.skip(2));
         }
     }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn layout_origin_at_path(b:Block,l:LayoutBlock,path:Seq<int>,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+    ensures ({ let s=layout_at(l,path).unwrap();
+        &&& s.left==goto_lowering::goto_entry(o) && s.right==s.left+2
+        &&& path.len()>0 && 0<=path[0]<l.sites.len()
+        &&& l.sites[path[0]].left<=s.left<s.right<=l.sites[path[0]].right
+        &&& layout_map(l).dom().contains(path) && layout_map(l)[path]==s.left
+        &&& source_at(b,path).is_some() && source_at(b,path).unwrap() is Goto && source_at(b,path).unwrap()->Goto_0@==o.name
+    }),
+{
+    hide(layout_block);
+    layout_lookup(b,l,path);
+    reveal(layout_site);
 }
 
 // The path crosses only blocks where the source lookup failed. At each
@@ -706,7 +723,10 @@ proof fn layout_size(b:Block,l:LayoutBlock)
 proof fn layout_child(b:Block,l:LayoutBlock,i:int,j:int)
     requires layout_block(b,l), 0<=i<b.len(), 0<=j<l.sites[i].blocks.len(),
     ensures source_child(b@[i],j).is_some(), layout_block(source_child(b@[i],j).unwrap(),l.sites[i].blocks[j]),
-{}
+{
+    root_layout_site(b,l,i);
+    site_child(b@[i],l.sites[i],j);
+}
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(45)]
@@ -724,6 +744,7 @@ pub(crate) proof fn origin_path(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigi
         assert(layout_at(l,seq![i])==Some(s));
         root_layout_site(b,l,i);
         source_at_root(b,i);
+        assert(b@[i] is Goto && b@[i]->Goto_0@==o.name) by { reveal(layout_site); }
         seq![i]
     } else {
         let j=choose |j:int| 0<=j<s.blocks.len() && child_origin(#[trigger] s.blocks[j],o);
@@ -796,7 +817,7 @@ pub(crate) proof fn root_layout_site(b:Block,l:LayoutBlock,i:int)
     ensures layout_site(b@[i],l.sites[i]), l.sites.len()==b.len(),
         layout_at(l,seq![i])==Some(l.sites[i]), scope_path(b,l,seq![i]).len()==0,
         layout_map(l).dom().contains(seq![i]) && layout_map(l)[seq![i]]==l.sites[i].left,
-{}
+{ reveal(layout_site); }
 
 pub(crate) proof fn do_layout(b:Block,l:LayoutBlock,i:int)
     requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do,
@@ -804,6 +825,7 @@ pub(crate) proof fn do_layout(b:Block,l:LayoutBlock,i:int)
         source_child(b@[i],0)==Some(b@[i]->Do_0),
 {
     root_layout_site(b,l,i);
+    reveal(layout_site);
 }
 
 pub(crate) proof fn root_goto_bound(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
@@ -820,6 +842,7 @@ pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(S
         layout_map(l).dom().contains(path) && pair.1.pc as int==layout_map(l)[path] && pair.1.marked@==Some(pair.1.pc),
 {
     layout_lookup(b,l,path);
+    reveal(layout_site);
     layout_at(l,path).unwrap().mark.unwrap()
 }
 
@@ -887,6 +910,7 @@ pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
         }),
     ensures layout_block(b,l),
 {
+    reveal(layout_site);
     assert forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) implies
         l.routes.dom().contains(o) && routed(b,l,o) by { record_route(b,l,o); }
 }
@@ -914,5 +938,6 @@ pub(super) proof fn layout_fused(st:Stmt,p:LayoutSite)
     requires st is Local || st is Assign, layout_site(st,p), p.left+1==p.right,
     ensures layout_site(st,LayoutSite {left:p.left-1,right:p.right-1,..p}),
 {
+    reveal(layout_site);
 }
 }

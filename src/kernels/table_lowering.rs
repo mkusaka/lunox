@@ -188,7 +188,6 @@ impl Generator<'_> {
             store_field(self, Op::Settable, table, index, value, end)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                constructor_places(table,index);
                 assert(settled(Place::Index(table,index),end as int));
                 emit_computed_field(old(self)@,pooled,ready,self@,table,*key,*value,index,next as int,end as int);
             }

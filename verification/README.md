@@ -839,9 +839,13 @@ successor. [`retained_tail_return`](fragments/tail_delivery.rs) uses
 `deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
 its destination with the shared stack kernel over the model `Cells`, and fetches
 the matching open RETURN at the retained PC. The returned sequence is
-the entire reply, even for an empty reply or a spill. The model assumes
-no intervening observer mutation and does not compose the exiting
-transfer with physical frame replacement.
+the entire reply, even for an empty reply or a spill. For the exiting
+branch, `tail_block` connects the selected callee, open or fixed argument
+window, and reply to ordinary `block_run`. `replaced_tail_reply` in
+[transitions.rs](transitions.rs) preserves the original activation below
+the replacement; `exiting_tail_return` sends the whole reply to that
+caller's saved destination, not the popped frame. Callee execution is
+supplied by the replies premise, and hooks do not edit the values.
 
 For a validated open CALL or native TAILCALL followed by a matching
 open RETURN, `spilled_return` connects the selected PC, logical top
@@ -2997,11 +3001,11 @@ globals, indexed reads, NOT with De Morgan and double negation, unary and
 binary arithmetic with register, immediate and constant operands,
 comparisons, `and`, `or` and flattened operator chains.
 
-A source evaluation that is undefined proves nothing about the emitted
-code beyond an unchanged prefix. This includes general floats, errors,
-constructors and closures, and a key whose result `retarget` moves after
-loading a captured table. A calling key on a captured receiver needs the
-receiver to stay stable across its effects. The differential fixture
+An undefined source evaluation proves nothing about the emitted code
+beyond an unchanged prefix. In particular, the ordinary request model
+does not yet distinguish a raised error from an unanswered request.
+
+The differential fixture
 [`captured-index-suspension.lua`](../tests/lua/captured-index-suspension.lua)
 checks the concrete ordering when a key yields and replaces the capture.
 An indexed read with a direct call key or a relocated indexed key
@@ -3013,15 +3017,10 @@ write to the relocated result register before the captured receiver is read.
 The fixture checks the outer callback's error identity
 in the `xpcall` handler, nested `pcall` completion, and the transformed
 error identity in the closer and the protected result. It runs in source,
-dumped, and stripped reference chunk form. These cases do not extend the
-source simulation theorem to calling keys.
-
-The next lowering obligation is a direct `Call` key that changes the
-captured receiver. `place_of` currently uses `stable_receiver` for this
-shape because `unplaced` omits a direct call. Its source interpretation
-needs the post-call upvalue read used by `captured_last`. The distinct
-relocation classification should still reserve `retarget` for instructions
-whose destination can be rewritten.
+dumped, and stripped reference chunk form. These execution checks do
+not prove the raised-error path. For answered keys, `place_of` reads
+the bare capture from the reached store; `captured_last` and `retarget`
+relate the deferred and relocated reads to their corresponding words.
 
 [Source arithmetic selection](fragments/source_arithmetic.rs) states the
 numeric choice independently of emitted instructions: subtracting a
@@ -3036,6 +3035,25 @@ integer zero preserves negative zero. The fixture
 [`primitive-selection.lua`](../tests/lua/primitive-selection.lua) checks
 that distinction, the string coercion path, and the immediate and pooled
 literal boundaries against the reference.
+
+A local in an arithmetic, bitwise or comparison operand denotes its
+binding, including through parentheses. The operation reads the current
+binding after both operands have been evaluated. A compile-time short
+circuit can expose that local: `(false or n) + f()` reads `n` after `f()`,
+as does `((0 + 0) and n) + f()`. Floating zero is not folded, so
+`((0.0 + 0.0) and n) + f()` keeps the earlier value. An upvalue in an
+arithmetic operand is copied instead, and a literal `<const>` supplies
+its constant value.
+
+Indexing also reads a local receiver and key when the access takes
+place. A bare upvalue receiver in `t[f()]` is read after the key, but
+`(t)[f()]` copies that receiver before evaluating the key. An indexed
+assignment can therefore see a change made by its right-hand side. When
+a later assignment target names the same local, as in `t[n], n = f(), 2`,
+the earlier target keeps the old key. Call arguments, concatenation
+operands, list fields and return values are copied in order. The fixture
+[`lowering-live-operands.lua`](../tests/lua/lowering-live-operands.lua)
+checks these choices against Lua 5.5.1 in source and both chunk forms.
 
 A recorded line span no longer disables these binary instruction forms.
 Arithmetic and its fallback carry the operator line, as does a binary
@@ -3205,21 +3223,27 @@ a value to a new store.
   true and goes where that jump is finally patched to when it is false.
 - `adjust` leaves the first values in consecutive registers, fills with
   nil and still evaluates values without a target.
-- `assign` resolves every target from the left, evaluates the values and
-  stores from the right. `protect` copies a local or upvalue that an
-  earlier target reads, so later stores do not move that target. A last
-  value that is a local is read in place before the first store.
+- `assign` evaluates assignment places from the left, then evaluates the
+  values, then stores from the right. A place can still name a binding
+  when its store runs: a setter on the right can change an earlier key.
+  When a later target assigns that same binding, `protect` copies its
+  value at the later target, before the right-hand sides. The source
+  `protect_place` and `protect_projects` describe which receiver or key
+  becomes a saved value. A last value that is a local is read in place
+  before the first store.
 - `local_declaration` brings the names into scope after their values.
 
 Distinct captures of one function must name distinct cells. A trailing
 call or vararg in a list that needs adjustment is outside the source model;
 a lone indexed assignment instead requests one result, so `t[f()] = g()`
 is in scope. Effects of each target and each value reach the next one.
-An already resolved field remains in scope only when those evaluations do
-not change a captured cell containing its receiver: an `Upfield` reads that
-cell at the store, and the premise also conservatively covers other field
-places that could alias it. Physical replacement of a tail caller's frame
-is separate from the logical return-window proof.
+Each assignment resolves a retained place against the store left by the
+stores to its right. A single-field assignment has no later target to
+protect against, but it still resolves the place after evaluating the
+right-hand side. Record fields in constructors likewise read a retained
+local key after evaluating the value; list fields still copy their values
+in order. Physical replacement of a tail caller's frame is separate from
+the logical return-window proof.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
@@ -3234,9 +3258,10 @@ ends the loop normally. Where no break is pending, `unbroken_runs` and
 `unbroken_steps` give the plain statement: the run reaches the end of the
 words. Fixed-argument call statements are covered by the world model
 with zero results. The remaining statements perform `other_step`, about
-which nothing is known. The pre-patch emitter certificate still uses
-`linear_block_run` and excludes directly labelled blocks. Ordinary
-`block_run` instead walks source statement indices with an existential fuel;
+which nothing is known. The pre-patch statement-list certificate uses
+`body_meaning`, retaining the complete local prefix before lexical exit and
+excluding directly labelled blocks. Ordinary `block_run` instead walks
+source statement indices with an existential fuel;
 `walk_agrees` makes the result independent of which sufficient fuel is
 chosen. A goto carries the live frame past intermediate blocks until the
 nearest declaring block resolves it. The source walk closes to that label's
@@ -3254,6 +3279,20 @@ only surviving locals, the reply heap, and the cells retained by closures
 under the `Detach` contract. `scope_continuation` does not constrain the
 contents of the reused suffix. While and repeat theorems cover runs that end
 within any number of tests.
+
+`heap_owners` relates the open-cell map to its log. Its `cells_owned`
+clause relates each open register to its declaring scope's close flag.
+`closure_range` records the child indices used by CLOSURE words in an
+emitted range. Child installation establishes the singleton range and
+`closures_marked`, using the same child interval as the close scan.
+`ranges_join` and `marked_ranges_join` compose adjacent ranges.
+`marked_range_step` uses the reached word and its child's descriptors,
+not the preceding trace. Ordinary function evaluation opens the same
+registers as CLOSURE. `jump_keeps_owners` retains only the owners below
+the jump destination. `scope_registers` projects the register prefix
+independently of ownership; `scope_unmarked_cells` rules out live cells
+in an unmarked suffix. The complete `left_block` proof still needs the
+range certificate from every statement in a scope that omits CLOSE.
 
 `chosen_first`, `conditional`, and `if_step` connect the first true source
 branch (or `else`) to its ordinary `block_run`. The selected branch alone
