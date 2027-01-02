@@ -1786,73 +1786,94 @@ impl Lua {
             None => false,
         };
         loop {
-            if !skip_hook {
-                self.tick()?;
-                self.gc_checkpoint();
-            }
-            match advance_close(&mut r.closers, &mut r.closing) {
-                CloseAction::Call(cell) => {
-                    let value = cell.borrow().clone();
+            // Read the asynchronous latch without consuming it: tick still
+            // owns error precedence, including a pending exit or C hook poll.
+            let tick = self.exit_request.is_some()
+                | self.budget.is_some()
+                | (self.command_diagnostics & crate::interrupt_requested());
+            #[cfg(feature = "c-host")]
+            let tick = tick | self.peer.is_some();
+            let gc = self.gc_checkpoint_due();
+            let slow = tick
+                | gc
+                | skip_hook
+                | self.debug_state.hook_enabled
+                | r.closing.is_some()
+                | r.concat.is_some();
+            if slow {
+                if !skip_hook {
+                    if tick {
+                        self.tick()?;
+                    }
+                    if gc || tick {
+                        self.gc_checkpoint();
+                    }
+                }
+                match advance_close(&mut r.closers, &mut r.closing) {
+                    CloseAction::Call(cell) => {
+                        let value = cell.borrow().clone();
+                        if r.spill_extent != 0 {
+                            r.materialize_spill();
+                            r.refresh(self);
+                            self.roots.value(&value);
+                        }
+                        // A close method can inspect the locals live at CLOSE
+                        // or RETURN, which need not match the preceding CALL.
+                        let pc = r.pc - 1;
+                        if let Some(locals) = self.debug_state.locals.last_mut() {
+                            locals.registers(&f, pc, &r.regs, extra, r.regs.len());
+                        }
+                        self.debug_state.byte_line(f.clone(), pc);
+                        return close_call(r, self.close_metamethod(&value), value);
+                    }
+                    CloseAction::Return(count) => {
+                        let mut values = vec![Value::Nil; count];
+                        // A closer can update both locals and temporary results
+                        // through debug.setlocal, including across a suspension.
+                        let start = Instruction(p.code[r.pc - 1]).a();
+                        commit_return(start, &r.regs, &mut values)
+                            .ok_or("invalid return registers")?;
+                        // The return hook reports these values, not the locals
+                        // published for the last close method.
+                        if self.debug_state.hook_enabled
+                            && let Some(locals) = self.debug_state.locals.last_mut()
+                        {
+                            locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                        }
+                        return Ok(Step::End(ByteExit::Return(values)));
+                    }
+                    CloseAction::Continue => {}
+                }
+                if let Some((start, end)) = r.concat.take() {
+                    let (start, end) = (usize::from(start), usize::from(end));
+                    if let Some(step) = concat_step(self, r, start, end)? {
+                        return Ok(step);
+                    }
+                    continue;
+                }
+                let skip = std::mem::take(&mut skip_hook);
+                if self.debug_state.hook_enabled {
                     if r.spill_extent != 0 {
                         r.materialize_spill();
                         r.refresh(self);
-                        self.roots.value(&value);
                     }
-                    // A close method can inspect the locals live at CLOSE
-                    // or RETURN, which need not match the preceding CALL.
-                    let pc = r.pc - 1;
-                    if let Some(locals) = self.debug_state.locals.last_mut() {
-                        locals.registers(&f, pc, &r.regs, extra, r.regs.len());
+                    if let Some(l) = self.debug_state.locals.last_mut() {
+                        l.registers(&f, r.pc, &r.regs, extra, r.regs.len());
                     }
-                    self.debug_state.byte_line(f.clone(), pc);
-                    return close_call(r, self.close_metamethod(&value), value);
-                }
-                CloseAction::Return(count) => {
-                    let mut values = vec![Value::Nil; count];
-                    // A closer can update both locals and temporary results
-                    // through debug.setlocal, including across a suspension.
-                    let start = Instruction(p.code[r.pc - 1]).a();
-                    commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
-                    // The return hook reports these values, not the locals
-                    // published for the last close method.
-                    if self.debug_state.hook_enabled
-                        && let Some(locals) = self.debug_state.locals.last_mut()
-                    {
-                        locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                    // Already counted and inspected before a hook suspension.
+                    if !skip {
+                        self.frame_line_hook(r, r.pc)?;
+                        if std::mem::take(&mut self.debug_state.hook_yield) {
+                            return Ok(r.suspension.pause_hook(Pause::Instruction));
+                        }
                     }
-                    return Ok(Step::End(ByteExit::Return(values)));
-                }
-                CloseAction::Continue => {}
-            }
-            if let Some((start, end)) = r.concat.take() {
-                let (start, end) = (usize::from(start), usize::from(end));
-                if let Some(step) = concat_step(self, r, start, end)? {
-                    return Ok(step);
-                }
-                continue;
-            }
-            if self.debug_state.hook_enabled && r.spill_extent != 0 {
-                r.materialize_spill();
-                r.refresh(self);
-            }
-            if self.debug_state.hook_enabled
-                && let Some(l) = self.debug_state.locals.last_mut()
-            {
-                l.registers(&f, r.pc, &r.regs, extra, r.regs.len());
-            }
-            if std::mem::take(&mut skip_hook) {
-                // Already counted and inspected before the hook suspended.
-            } else if self.debug_state.hook_enabled {
-                self.frame_line_hook(r, r.pc)?;
-                if std::mem::take(&mut self.debug_state.hook_yield) {
-                    return Ok(r.suspension.pause_hook(Pause::Instruction));
                 }
             }
             let ins = r.fetch()?;
             let name = ins.opcode()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
-            if self.debug_state.hook_enabled
-                && matches!(name, Opcode::Return | Opcode::Return0 | Opcode::Return1)
+            if matches!(name, Opcode::Return | Opcode::Return0 | Opcode::Return1)
+                && self.debug_state.hook_enabled
                 && let Some(locals) = self.debug_state.locals.last_mut()
             {
                 // The returned values begin at A, not at maxstacksize.
@@ -2990,6 +3011,22 @@ print(coroutine.resume(co))
             ));
             assert_eq!(frame.pc, 3);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn instruction_boundary_services_gc_without_hooks_or_budget() -> Result<()> {
+        let mut vm = Lua::new();
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![abc("RETURN0", 0, 0, 0)?],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        vm.collector.charge(usize::MAX);
+        assert!(vm.gc_checkpoint_due());
+        assert!(matches!(vm.step_frame_inner(&mut frame)?, Step::End(_)));
+        assert!(!vm.gc_checkpoint_due());
         Ok(())
     }
 

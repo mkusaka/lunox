@@ -1662,9 +1662,14 @@ impl Lua {
         }
     }
 
+    #[inline]
+    pub(super) fn gc_checkpoint_due(&self) -> bool {
+        !self.gc_paused && !self.finalizers.busy && self.collector.due()
+    }
+
     // Called only with the lexical environment or all registers rooted.
     pub(super) fn gc_checkpoint(&mut self) {
-        if !self.gc_paused && !self.finalizers.busy && self.collector.due() {
+        if self.gc_checkpoint_due() {
             self.gc_step(0);
         }
     }

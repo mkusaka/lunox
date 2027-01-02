@@ -4101,7 +4101,7 @@ impl Sweeping for Lua {
             raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
-                     "CloseAction::Call(cell) => {\n                    let value = cell.borrow().clone();",
+                     "CloseAction::Call(cell) => {\n                        let value = cell.borrow().clone();",
                      "for cell in &self.closers.values {\n            vm.roots.slot(cell);"):
             if rust.count(call) != 1:
                 raise ValueError("close cell selection or roots changed")
