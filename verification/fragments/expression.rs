@@ -38,6 +38,9 @@ mod function_parameters;
 #[path = "vararg_entry.rs"]
 mod vararg_entry;
 
+#[path = "vararg_identities.rs"]
+mod vararg_identities;
+
 #[path = "vararg_scan.rs"]
 mod vararg_scan;
 

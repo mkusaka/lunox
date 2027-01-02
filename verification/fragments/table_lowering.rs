@@ -548,6 +548,16 @@ pub(super) closed spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Sco
     }
 }
 
+pub(super) proof fn empty_table_value(g:Scope,x:Ctx,s:Store)
+    requires s.id<usize::MAX, s.log.len()<=usize::MAX,
+    ensures eval_table(Seq::empty(),constructor_width(x,s.id),g,x,s)==Some((Value::Table(s.id),Store{id:(s.id+1) as usize,..s})),
+{
+    reveal(eval_table);
+    reveal(source_prefix);
+    reveal(open_field);
+    table::publish_empty(s.log,s.id,0,Seq::empty());
+}
+
 proof fn singleton_table_child(fields:Seq<(Option<Expr>,Expr)>,g:Scope,x:Ctx,s:Store,v:Value,t:Store)
     requires fields.len()==1, fields[0].0.is_none(), !open_field(fields), s.id<usize::MAX,
         eval(fields[0].1,g,x,Store {id:(s.id+1) as usize,..s})==Some((v,t)),

@@ -51,6 +51,11 @@ pub(super) proof fn public_clock(id:usize,h:Heap,next:usize)
         inaccessible(id,Seq::empty(),Heap {id:next,..h})==inaccessible(id,Seq::empty(),h),
 { reveal(public_heap); reveal(inaccessible); }
 
+pub(super) proof fn empty_heap_frame(id:usize,clock:usize)
+    ensures ({let h=Heap{outside:Seq::empty(),log:Seq::empty(),id:clock};
+        public_heap(id,h)==h && inaccessible(id,Seq::empty(),h)}),
+{ reveal(public_heap); reveal(inaccessible); reveal(Seq::filter); }
+
 pub(super) proof fn public_close_slots(id:usize,h:Heap)
     ensures bind::close_slots(public_heap(id,h).log)==bind::close_slots(h.log),
     decreases h.log.len(),
@@ -126,7 +131,7 @@ pub(super) proof fn framed_ask(id:usize,request:Request,operands:Seq<Value>,h:He
     private_lookup(h.log,at);
 }
 
-proof fn public_lookup(id:usize,h:Heap,at:Address)
+pub(super) proof fn public_lookup(id:usize,h:Heap,at:Address)
     requires at.table!=id,
     ensures raw(public_heap(id,h).log,at)==raw(h.log,at),
     decreases h.log.len(),
