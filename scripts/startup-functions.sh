@@ -3,9 +3,44 @@
 # x86-64 GNU/Linux. The list only affects placement. A stale name is ignored.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bash scripts/linux-dynamic.sh "${1:-cargo}"
 tmp=$(mktemp -d)
 trap 'rm -r "$tmp"' EXIT
+
+# Compare instruction costs without changing the startup placement list.
+# Both executables must agree on stdout. Set LUNOX_COST_MAX_PCT to the
+# maximum candidate cost as a percentage of the baseline (e.g. 105).
+if [[ ${1:-} == --cost ]]; then
+    if (( $# < 4 )); then
+        echo 'usage: startup-functions.sh --cost BASELINE CANDIDATE SOURCE...' >&2
+        exit 2
+    fi
+    cost() {
+        valgrind --quiet --tool=callgrind --callgrind-out-file="$tmp/$1.trace" \
+            "$2" - <"$3" >"$tmp/$1.out" || return
+        awk '/^summary: [0-9]+$/ {print $2; found=1} END {if (!found) exit 1}' "$tmp/$1.trace"
+    }
+    baseline=$2 candidate=$3 cap=${LUNOX_COST_MAX_PCT:-} status=0
+    if [[ -n $cap && ! $cap =~ ^[1-9][0-9]*$ ]]; then
+        echo 'LUNOX_COST_MAX_PCT must be a positive integer' >&2
+        exit 2
+    fi
+    shift 3
+    echo 'case,baseline_instructions,candidate_instructions'
+    for source in "$@"; do
+        base_cost=$(cost baseline "$baseline" "$source")
+        candidate_cost=$(cost candidate "$candidate" "$source")
+        diff -u "$tmp/baseline.out" "$tmp/candidate.out" >&2
+        printf '%s,%s,%s\n' "${source##*/}" "$base_cost" "$candidate_cost"
+        if [[ -n $cap ]] && ! awk -v b="$base_cost" -v c="$candidate_cost" -v cap="$cap" \
+            'BEGIN { exit !(100*c <= cap*b) }'; then
+            printf '%s exceeds %s%% of baseline instructions\n' "$source" "$cap" >&2
+            status=1
+        fi
+    done
+    exit "$status"
+fi
+
+bash scripts/linux-dynamic.sh "${1:-cargo}"
 trace() {
     valgrind --quiet --tool=callgrind --demangle=no --callgrind-out-file="$tmp/$1.trace" \
         target/release/lunox "$2"
