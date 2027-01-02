@@ -309,10 +309,11 @@ pub(crate) closed spec fn operand_leaf_syntax(e:Expr) -> OperandSyntax
 }
 
 closed spec fn operand_prefix(e:Expr,n:nat) -> bool
-    recommends e is Chain, n<=e->Chain_1.len(),
     decreases e,0int,n,
 {
-    if n==0 { true } else {
+    if n==0 { true }
+    else if !(e is Chain) || n>e->Chain_1@.len() { false }
+    else {
         let (op,_)=e->Chain_1@[n-1];
         let prev=if n==1 {*e->Chain_0} else {e->Chain_1@[n-2].1};
         operand_prefix(e,(n-1) as nat) && logical(op@) && operand_syntax(prev).truth==Some(op@=="and"@)
@@ -2346,9 +2347,12 @@ proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
                 d: Snapshot, r: int, lo: int)
     requires
         0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
-        lands(a, x, code, c, out, d, r, lo, false), a.top <= lo,
+        lands(a, x, code, c, out, d, r, lo, false),
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
-{}
+{
+    allocation_schedule_reached(x,code,c,d);
+    assert(wired(a.code.len() as int,b,x,code,d)) by { reveal(wired); }
+}
 
 proof fn run(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, x: Ctx, code: Seq<u32>, c: Snapshot)
     -> (d: Snapshot)
@@ -3072,11 +3076,13 @@ proof fn settle(a: Gen, b: Gen, e: Expr, dest: int, lo: int, direct: bool)
 // A register write straight from the start of the range.
 proof fn landed(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, start: int, dest: int, v: Value)
     requires
-        starts(start, b, x, code, c), 0 <= dest < b.stack,
+        starts(start, b, x, code, c), 0 <= b.top, 0 <= dest < b.stack,
         reaches(x.l, code, c, (c.0.update(dest, v), c.1, c.2, b.code.len() as int)),
     ensures lands(b, x, code, c, (v, store(b, x, c)), (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true),
 {
-    assert(c.0.update(dest, v).skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+    let d:Snapshot=(c.0.update(dest,v),c.1,c.2,b.code.len() as int);
+    assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+    assert(d.0.take(b.top) =~= if dest<b.top { c.0.take(b.top).update(dest,v) } else { c.0.take(b.top) });
 }
 
 pub(crate) closed spec fn stands_constant(e: Expr, k: Constant) -> bool {
@@ -3244,14 +3250,6 @@ proof fn local_found(e: Expr, out: Expr, g: Gen)
 
 // One more operand after the first
 
-proof fn resumed(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store),
-                 d: Snapshot, r: int, lo: int)
-    requires
-        0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
-        lands(a,x,code,c,out,d,r,lo,false), a.top<=lo || lo==255,
-    ensures starts(a.code.len() as int,b,x,code,d), store(b,x,d)==out.1,
-{}
-
 // A reused local is read by the eventual instruction, not snapshotted
 // before the next operand. A temporary retains the earlier value.
 closed spec fn operand_value(s:Store,slot:int,held:Value) -> Value {
@@ -3285,7 +3283,7 @@ proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: i
         earlier(start, a, b, x, code, c);
         let one = m1(x, store(b, x, c)).unwrap();
         let d = run(start, a, m1, r1, lo1, false, x, code, c);
-        resumed(start, a, b, x, code, c, one, d, r1, lo1);
+        resume(start, a, b, x, code, c, one, d, r1, lo1);
         let e = run(a.code.len() as int, b, m2, r2, lo2, false, x, code, d);
         join(x.l,code,c,d,e);
         let n=x.l.regs.len() as int;
@@ -3361,7 +3359,7 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
         let lhs=operand_value(two.1,r1,one.0);
         let d=choose |d:Snapshot| #[trigger] lands(a,x,code,c,two,d,r2,lo,false)
             && 0<=r1<x.l.regs.len() && d.0[r1]==lhs;
-        resumed(start,a,b,x,code,c,two,d,r2,lo);
+        resume(start,a,b,x,code,c,two,d,r2,lo);
         assert(store(b,x,d)==two.1);
         assert(two.1.locals.len()==a.top);
         assert(lhs==operand_value(two.1,left,one.0));
@@ -3400,7 +3398,7 @@ proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: ValueAction, src: int, lo
         earlier(start, a, b, x, code, c);
         let out = m(x, store(b, x, c)).unwrap();
         let d = run(start, a, m, src, lo, false, x, code, c);
-        resumed(start, a, b, x, code, c, out, d, src, lo);
+        resume(start, a, b, x, code, c, out, d, src, lo);
         assert(store(b, x, d) == out.1);
         let e = land_action(a, b, x, code, c, d, out, f(x, out.0, out.1).unwrap(), src, lo, dest);
         assert(lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), e, dest, lo, true));
@@ -5996,7 +5994,7 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
                 earlier(start, read, b, x, code, c);
                 let bound = if low == lo { 255 } else { lo };
                 let d = run(start, read, meaning(table, a.scope), reg as int, bound, false, x, code, c);
-                resumed(start, read, b, x, code, c, (v, t), d, reg as int, bound);
+                resume(start, read, b, x, code, c, (v, t), d, reg as int, bound);
                 assert(starts(pool.code.len() as int, b, x, code, d));
                 assert(source_ok(from,x,low));
                 assert(d.0[reg as int]==v && store(b,x,d)==t);

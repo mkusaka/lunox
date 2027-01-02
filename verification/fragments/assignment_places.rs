@@ -556,7 +556,7 @@ proof fn reached_register_field(a:Gen,read:Gen,pool:Gen,b:Gen,table:Expr,reg:usi
     let start=a.code.len() as int;
     earlier(start,read,b,x,code,c);
     let d=run(start,read,meaning(table,a.scope),reg as int,bound,false,x,code,c);
-    resumed(start,read,b,x,code,c,(v,t),d,reg as int,bound);
+    resume(start,read,b,x,code,c,(v,t),d,reg as int,bound);
     assert(starts(pool.code.len() as int,b,x,code,d));
     assert(source_ok(TableSource::Register(reg),x,low));
     let kv=constant_value(pool.constants[k],x.l);
