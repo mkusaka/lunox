@@ -1163,16 +1163,23 @@ other live register. An error preserves the exact reply token and the edited
 registers and leaves the destination parked for unwinding.
 The lookup replies and callback edit are adapter inputs. The theorem assumes
 the frame's native charge is clear and the call has room to enter. It
-covers direct selection without redirects and stops before protected
+covers direct selection and stops before protected unwinding.
+`redirected_geti_native_reply` composes one noncallable `__index` redirect
+with the same reply and destination kernels. The native handler receives
+the terminal receiver and the original integer key. A successful reply
+writes the first result or nil, and an error retains its payload and the
+parked destination. The theorem ends at delivery or propagation before
 unwinding. [geti-metamethod-reply.lua](../tests/lua/geti-metamethod-reply.lua)
 checks the raw path, native and Lua handlers, a live upvalue edit, an error
-with a table payload, and the callback's write before raising.
+with a table payload, and the callback's write before raising. It distinguishes
+the redirected receiver by returning its metatable or raising that receiver
+as the error payload.
 
 ### Register simulation closing matrix
 
 A full table does not close the entry. The general call composition covers
-successful delivery. The direct GETI native reply theorem also covers a
-callee error before unwinding.
+successful delivery. The GETI native reply theorems also cover a callee
+error before unwinding for direct selection and one redirect.
 Open RETURN with pending close work still needs composition across failed
 or yielded close calls. SETUPVAL does not tie its status
 to the write. CONCAT covers one pending reduction at a time.
@@ -1335,7 +1342,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
 | 11 GETTABUP | `register_step` | R | `read_post` (local) | Cells, upvalue read, constant key, raw probes, blame |
 | 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
-| 13 GETI | `register_step` | R and `geti_native_reply` | `read_post` and direct native errors | raw probes, callback effects, redirects, blame |
+| 13 GETI | `register_step` | R and both GETI native reply theorems | `read_post` and native errors with up to one redirect | raw probes, callback effects, longer redirect chains, blame |
 | 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
 | 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
