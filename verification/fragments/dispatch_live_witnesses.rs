@@ -336,7 +336,8 @@ fn witness_live_return(mut vm: Lua) {
         stops: vec![Exchange { yielded: vec![Value::Bytes(9)], resume: Vec::new(), state: no_live_edits() }],
         end: GuestEnd::Return(copy(&answer.reply), update),
     };
-    let mut offers = vec![GuestOffer { budget: live_budget(), reply: script }];
+    let offer = GuestOffer { budget: live_budget(), reply: script };
+    let mut offers = vec![offer];
     let (end, Ghost(trace)) = live_return_with_closers(&mut s, &mut offers);
     proof {
         reveal_with_fuel(probe, 3);
@@ -345,6 +346,16 @@ fn witness_live_return(mut vm: Lua) {
         let h = trace.visits;
         assert(h.len() == 1);
         let v = h[0];
+        assert(v.before == trace.installed);
+        assert(close_visit_live(v, offer, 2));
+        assert(live_close_method(v.before) == Some(f));
+        assert(v.run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), label))
+            && callee == f && args@ =~= seq![t] && label == Some(("close", "metamethod")));
+        assert(v.before == trace.installed);
+        assert(close_visit_live(v, offer, 12));
+        assert(live_close_method(v.before) == Some(f));
+        assert(v.run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), label))
+            && callee == f && args@ =~= seq![t] && label == Some(("close", "metamethod")));
         assert(v.run.end is Accepted);
         assert(active(v.after).regs@[9] == Value::Int(99));
         assert(end matches LiveCloseEnd::Committed(step)
@@ -399,7 +410,8 @@ fn witness_live_return_in_bank(mut vm: Lua, open: bool) {
     let first = Exchange { yielded: vec![Value::Bytes(1)], state: no_live_edits(), resume: Vec::new() };
     let second = Exchange { yielded: vec![Value::Bytes(2)], state: no_live_edits(), resume: Vec::new() };
     let reply = GuestScript { stops: vec![second, first], end: GuestEnd::Return(vec![Value::Int(80)], edit) };
-    let mut offers = vec![GuestOffer { budget: live_budget(), reply }];
+    let offer = GuestOffer { budget: live_budget(), reply };
+    let mut offers = vec![offer];
     let (end, Ghost(trace)) = live_return_with_closers(&mut s, &mut offers);
     proof {
         reveal_with_fuel(probe, 3);
