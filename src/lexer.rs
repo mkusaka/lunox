@@ -280,6 +280,7 @@ pub(crate) enum ParseEvent {
     Refill,
     ChildPrototype,
     ChildVarargPrep,
+    ChildVarargFinish,
     CloseChild,
     GrowLexer(usize),
 }

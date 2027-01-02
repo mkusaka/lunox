@@ -973,6 +973,121 @@ static void parser_finish_quota(int guest, int contiguous) {
     }
 }
 
+typedef struct {
+    ParserQuota quota;
+    void *vector;
+    size_t old, size, live_bytes;
+    int attempts, refusals, contiguous, enabled;
+} ChildFinishQuota;
+
+static void *child_finish_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    ChildFinishQuota *probe = ud;
+    if (ptr && ptr == probe->vector && !size) {
+        assert(old == probe->live_bytes);
+        probe->vector = NULL;
+    }
+    int target = probe->enabled && ptr && old == probe->old && size == probe->size;
+    if (target) {
+        assert(probe->quota.reads == (probe->contiguous ? 0 : 2));
+        if (++probe->attempts == 1) {
+            assert(probe->quota.retry_garbage);
+            probe->vector = ptr;
+            probe->live_bytes = old;
+        } else {
+            assert(probe->attempts == 2 && probe->vector == ptr && !probe->quota.retry_garbage);
+        }
+        if (probe->attempts <= probe->refusals) return NULL;
+    }
+    void *result = parser_alloc(&probe->quota, ptr, old, size);
+    if (target && result) {
+        probe->vector = result;
+        probe->live_bytes = size;
+    }
+    return result;
+}
+
+static const char child_finish_source[] = "return function(...) end ";
+
+static const char *read_child_finish(lua_State *L, void *ud, size_t *len) {
+    ChildFinishQuota *probe = ud;
+    switch (++probe->quota.reads) {
+        case 1:
+            *len = sizeof(child_finish_source) - 1;
+            return child_finish_source;
+        case 2:
+            assert(!probe->attempts);
+            drop_parser_garbage(L, &probe->quota, LUA_TUSERDATA);
+            *len = 2;
+            return "; ";
+        default:
+            assert(probe->quota.reads == 3 && probe->vector && probe->live_bytes == probe->size);
+            *len = 0;
+            return NULL;
+    }
+}
+
+static int guest_child_finish_reader(lua_State *L) {
+    ChildFinishQuota *probe = lua_touserdata(L, lua_upvalueindex(1));
+    size_t len;
+    const char *piece = read_child_finish(L, probe, &len);
+    if (!piece) return 0;
+    lua_pushlstring(L, piece, len);
+    return 1;
+}
+
+static void parser_child_finish_quota(int guest, int contiguous, size_t old) {
+    for (int refusals = 0; refusals <= 2; ++refusals) {
+        ChildFinishQuota probe = {
+            .old = old, .size = old / 2, .refusals = refusals, .contiguous = contiguous
+        };
+        lua_State *L = lua_newstate(child_finish_alloc, &probe, 42);
+        assert(L);
+        lua_gc(L, LUA_GCSTOP);
+        lua_pushinteger(L, 19);
+        if (guest) {
+            luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
+            lua_pop(L, 1);
+            assert(luaL_loadstring(L, "return load(..., '=child finish', 't')") == LUA_OK);
+            if (contiguous) lua_pushstring(L, child_finish_source);
+            else {
+                lua_pushlightuserdata(L, &probe);
+                lua_pushcclosure(L, guest_child_finish_reader, 1);
+            }
+        }
+        if (contiguous) drop_parser_garbage(L, &probe.quota, LUA_TUSERDATA);
+        probe.enabled = 1;
+        int status;
+        if (guest) {
+            assert(lua_pcall(L, 1, 2, 0) == LUA_OK);
+            status = lua_isnil(L, 2) ? LUA_ERRMEM : LUA_OK;
+            if (status == LUA_ERRMEM) lua_remove(L, 2);
+            else lua_pop(L, 1);
+        } else {
+            status = contiguous ? luaL_loadbufferx(L, child_finish_source,
+                sizeof(child_finish_source) - 1, "=child finish", "t")
+                : lua_load(L, read_child_finish, &probe, "=child finish", "t");
+        }
+        probe.enabled = 0;
+        assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
+        assert(probe.attempts == (refusals ? 2 : 1));
+        assert(probe.quota.reads == (contiguous ? 0 : refusals == 2 ? 2 : 3));
+        if (refusals == 2) {
+            assert(status == LUA_ERRMEM && !strcmp(lua_tostring(L, 2), "not enough memory"));
+        } else {
+            assert(status == LUA_OK && probe.vector);
+            assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_isfunction(L, 2));
+            lua_gc(L, LUA_GCCOLLECT);
+            assert(probe.vector);
+            lua_pushinteger(L, 42);
+            assert(lua_pcall(L, 1, LUA_MULTRET, 0) == LUA_OK && lua_gettop(L) == 1);
+        }
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(!probe.vector && !probe.quota.retry_garbage);
+        lua_close(L);
+        assert(!probe.quota.live);
+    }
+}
+
 static void parser_child_quota(void) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
         ParserQuota probe = {.refusals = refusals, .child_quota = 1};
@@ -1529,6 +1644,14 @@ int main(int argc, char **argv) {
             for (int contiguous = 0; contiguous <= 1; ++contiguous) {
                 parser_initial_vector_quota(guest, contiguous, 16, 1);
                 parser_initial_vector_quota(guest, contiguous, 4, 1);
+            }
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "child-finish-vectors")) {
+        for (int guest = 0; guest <= 1; ++guest)
+            for (int contiguous = 0; contiguous <= 1; ++contiguous) {
+                parser_child_finish_quota(guest, contiguous, 16);
+                parser_child_finish_quota(guest, contiguous, 4);
             }
         return 0;
     }

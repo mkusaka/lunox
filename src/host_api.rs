@@ -1354,6 +1354,7 @@ impl Lua {
         &mut self,
         closure: Option<usize>,
         lineinfo: bool,
+        finish: bool,
     ) -> Result<()> {
         let wire = if let Some(id) = closure {
             *self
@@ -1364,11 +1365,12 @@ impl Lua {
         } else {
             1 // An unpublished C load uses the active reader's prototype.
         };
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+        let payload = [u8::from(lineinfo) | (u8::from(finish) << 1)];
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_parser_retry()?;
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_quota_error()
@@ -2222,7 +2224,9 @@ impl Lua {
             crate::lexer::ParseEvent::Refill => 0,
             crate::lexer::ParseEvent::ChildPrototype => 1,
             crate::lexer::ParseEvent::CloseChild => 2,
-            crate::lexer::ParseEvent::ChildVarargPrep | crate::lexer::ParseEvent::GrowLexer(_) => {
+            crate::lexer::ParseEvent::ChildVarargPrep
+            | crate::lexer::ParseEvent::ChildVarargFinish
+            | crate::lexer::ParseEvent::GrowLexer(_) => {
                 unreachable!()
             }
         };

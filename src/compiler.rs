@@ -1690,6 +1690,14 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.check_scope(violation)?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
+        if vararg.is_some() && body.is_empty() {
+            // An empty variadic body has only VARARGPREP and the implicit
+            // return. Consuming 'end' may already have refilled the reader.
+            self.function_event(
+                crate::lexer::ParseEvent::ChildVarargFinish,
+                "cannot shrink function code",
+            )?;
+        }
         self.function_event(
             crate::lexer::ParseEvent::CloseChild,
             "cannot close function prototype",

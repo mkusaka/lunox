@@ -105,6 +105,14 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   16-byte instruction vector and 4-byte line-info vector for `VARARGPREP`.
   The quota matrix covers C and guest loads with contiguous and split
   input. A second refusal prevents a reader refill for the function body.
+  An empty variadic child shrinks its instruction vector from 16 to 8
+  bytes and its line-info vector from 4 to 2 bytes after consuming
+  `end`. The matrix covers both reallocations for contiguous and split
+  C and guest loads. It checks emergency reclamation before retry, release
+  of the original block after a second refusal, and retention of a resized
+  block while the child closure survives. The split reader provides the
+  token after `end` before either reallocation and reaches EOF only
+  when both succeed.
   C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes

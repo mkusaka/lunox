@@ -2281,8 +2281,8 @@ impl Lua {
                         vm.host_add_parser_cache(anchor, &mut hash_bytes)?;
                         parser_anchor = Some((anchor, hash_bytes));
                         // The main function emits VARARGPREP before creating _ENV.
-                        vm.host_parser_code(Some(id), false)?;
-                        vm.host_parser_code(Some(id), true)?;
+                        vm.host_parser_code(Some(id), false, false)?;
+                        vm.host_parser_code(Some(id), true, false)?;
                     }
                     vm.host_parser_upvalues(id, false)?;
                 }
@@ -2460,7 +2460,7 @@ impl Lua {
         _c_load: bool,
     ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
         use crate::lexer::ParseEvent::{
-            ChildPrototype, ChildVarargPrep, CloseChild, GrowLexer, Refill,
+            ChildPrototype, ChildVarargFinish, ChildVarargPrep, CloseChild, GrowLexer, Refill,
         };
         let depth = self.native_depth + self.sync_dispatches;
         let allow_deep = self.depth < 10;
@@ -2482,13 +2482,14 @@ impl Lua {
             if failure.is_some() {
                 return false;
             }
-            if matches!(event, ChildVarargPrep) {
+            if matches!(event, ChildVarargPrep | ChildVarargFinish) {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if anchor.is_some() {
                     let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                    let finish = matches!(event, ChildVarargFinish);
                     let reserve = self
-                        .host_parser_code(_parser_closure, false)
-                        .and_then(|()| self.host_parser_code(_parser_closure, true));
+                        .host_parser_code(_parser_closure, false, finish)
+                        .and_then(|()| self.host_parser_code(_parser_closure, true, finish));
                     if let Err(error) = reserve {
                         failure = Some(if _c_load {
                             Err(error)
@@ -2739,6 +2740,7 @@ impl Lua {
                         }
                         crate::lexer::ParseEvent::ChildPrototype
                         | crate::lexer::ParseEvent::ChildVarargPrep
+                        | crate::lexer::ParseEvent::ChildVarargFinish
                         | crate::lexer::ParseEvent::CloseChild
                         | crate::lexer::ParseEvent::GrowLexer(_) => {
                             Ok(ControlFlow::Continue(Rc::default()))
