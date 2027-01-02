@@ -51,6 +51,22 @@ pub(super) proof fn public_clock(id:usize,h:Heap,next:usize)
         inaccessible(id,Seq::empty(),Heap {id:next,..h})==inaccessible(id,Seq::empty(),h),
 { reveal(public_heap); reveal(inaccessible); }
 
+pub(super) proof fn public_close_slots(id:usize,h:Heap)
+    ensures bind::close_slots(public_heap(id,h).log)==bind::close_slots(h.log),
+    decreases h.log.len(),
+{
+    reveal(public_heap);
+    reveal_with_fuel(Seq::filter,2);
+    if h.log.len()>0 {
+        let before=Heap {log:h.log.drop_last(),..h};
+        let e=h.log.last();
+        assert(h.log =~= before.log.push(e));
+        public_close_slots(id,before);
+        bind::close_slots_after(before.log,e);
+        if !owns(id,e) { bind::close_slots_after(public_heap(id,before).log,e); }
+    }
+}
+
 // The original frame and a frame with its private table erased have the
 // same public reply. Reserve the same identity in both frames so this
 // relation does not claim allocator numbers are externally observable.

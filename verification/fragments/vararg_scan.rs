@@ -79,8 +79,9 @@ pub(crate) open spec fn confined_stmt(name:Seq<char>,st:Stmt) -> bool
     decreases st,
 {
     match st {
-        Stmt::Local(_,values) | Stmt::CloseLocal(_,values,_) | Stmt::Return(values) =>
-            forall |i:int| 0<=i<values.len() ==> confined_expr(name,#[trigger] values@[i]),
+        Stmt::Local(_,values) => forall |i:int| 0<=i<values.len() ==> confined_expr(name,#[trigger] values@[i]),
+        Stmt::CloseLocal(_,values,_) => forall |i:int| 0<=i<values.len() ==> confined_expr(name,#[trigger] values@[i]),
+        Stmt::Return(values) => forall |i:int| 0<=i<values.len() ==> confined_expr(name,#[trigger] values@[i]),
         Stmt::LocalFunction(local,rhs) => local@==name || confined_expr(name,rhs),
         Stmt::Global(_,values) => name!="_ENV"@
             && forall |i:int| 0<=i<values.len() ==> confined_expr(name,#[trigger] values@[i]),
@@ -130,6 +131,31 @@ pub(super) proof fn confined_method_args(name:Seq<char>,e:Expr)
         assert forall |i:int| 0<=i<args.len() implies confined_expr(name,#[trigger] args@[i]) by {
             assert(args@[i]==Expr::Method(f,key,args,line)->Method_2@[i]);
         }
+    }
+}
+
+pub(super) proof fn confined_call_stmt(name:Seq<char>,e:Expr)
+    requires confined_stmt(name,Stmt::Call(e)),
+    ensures confined_expr(name,e),
+{ reveal(confined_stmt); }
+
+pub(super) proof fn confined_value_list(name:Seq<char>,st:Stmt,es:Vec<Expr>)
+    requires st==Stmt::Return(es) || st is Local && st->Local_1==es, confined_stmt(name,st),
+    ensures forall |i:int| 0<=i<es.len() ==> confined_expr(name,#[trigger] es@[i]),
+{
+    reveal(confined_stmt);
+    match st {
+        Stmt::Local(names,args) => {
+            assert forall |i:int| 0<=i<es.len() implies confined_expr(name,#[trigger] es@[i]) by {
+                assert(es@[i]==Stmt::Local(names,args)->Local_1@[i]);
+            }
+        },
+        Stmt::Return(args) => {
+            assert forall |i:int| 0<=i<es.len() implies confined_expr(name,#[trigger] es@[i]) by {
+                assert(es@[i]==Stmt::Return(args)->Return_0@[i]);
+            }
+        },
+        _=>{},
     }
 }
 

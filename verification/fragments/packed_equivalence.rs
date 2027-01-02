@@ -1,6 +1,7 @@
 //! Local form laws for packed/hidden varargs in aligned logical coordinates.
 use super::*;
-use super::super::vararg_scan::{confined_expr, confined_target};
+use super::super::vararg_scan::{confined_expr, confined_stmt, confined_target};
+use super::super::statement::{Outcome,Step,step_in};
 
 #[path = "packed_values.rs"]
 mod values;
@@ -10,6 +11,8 @@ mod indices;
 mod calls;
 #[path = "packed_operators.rs"]
 mod operators;
+#[path = "packed_statements.rs"]
+mod statements;
 
 verus! {
 
@@ -105,6 +108,32 @@ spec fn expr_law(v:Views,e:Expr) -> bool {
         &&& read_safe ==> results(v,call_window(e,g,v.hidden,s),call_window(e,q,v.packed,t),public_values)
         &&& place_safe ==> results(v,place_of(e,g,v.hidden,s),place_of(e,q,v.packed,t),|r:Ref| public_place(v,r))
     })
+}
+
+spec fn outcomes(v:Views,h:Outcome,p:Outcome) -> bool {
+    match (h,p) {
+        (Outcome::Normal,Outcome::Normal) => true,
+        (Outcome::Raised(a),Outcome::Raised(b)) => a==b && a!=Value::Table(v.private),
+        (Outcome::Goto(a,s),Outcome::Goto(b,t)) => a==b && related_stores(v,s,t),
+        (Outcome::Broke(a),Outcome::Broke(b)) | (Outcome::LoopDone(a),Outcome::LoopDone(b)) => related_locals(v,a,b),
+        (Outcome::Returned(a,s),Outcome::Returned(b,t)) => a==b && !a.contains(Value::Table(v.private)) && related_locals(v,s,t),
+        _ => false,
+    }
+}
+
+spec fn steps(v:Views,h:Step,p:Step) -> bool {
+    match (h,p) {
+        (None,None) => true,
+        (Some((g,a,s)),Some((q,b,t))) => related_scopes(v,g,q) && outcomes(v,a,b) && related_stores(v,s,t),
+        _ => false,
+    }
+}
+
+spec fn stmt_law(v:Views,st:Stmt) -> bool {
+    forall |g:Scope,q:Scope,s:Store,t:Store,resolve:bool|
+        #[trigger] related_scopes(v,g,q) && #[trigger] related_stores(v,s,t)
+        && (!live_name(v,g) || confined_stmt(v.name,st)) ==>
+        #[trigger] steps(v,step_in(st,g,v.hidden,s,resolve),step_in(st,q,v.packed,t,resolve))
 }
 
 } // verus!

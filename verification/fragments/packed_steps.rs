@@ -1,0 +1,127 @@
+//! Ordinary statement equations used by the vararg form lemmas.
+use super::*;
+
+verus! {
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_transfer(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool)
+    requires st is Break || st is Label || st is Goto,
+    ensures step_in(st,g,x,s,resolve)==Some((g,match st {
+        Stmt::Break => Outcome::Broke(s.locals),
+        Stmt::Goto(name) => Outcome::Goto(name@,s),
+        _ => Outcome::Normal,
+    },s)),
+{
+    reveal_with_fuel(step_in,2);
+    reveal(no_live_exit);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_given(es:Seq<Expr>,n:int,g:Scope,x:Ctx,s:Store)
+    ensures given(es,n,g,x,s)==if es.len()>0 && opens(es.last()) {
+        match evals(es.drop_last(),g,x,s) {
+            Some((vs,t))=>match fixed_values(es.last(),tail_count(n,es.len()-1),g,x,t) {
+                Some((rest,u))=>Some((vs+rest,u)),None=>None,
+            },
+            None=>None,
+        }
+    } else {evals(es,g,x,s)},
+{ reveal(given); reveal(tail_open); }
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_fixed(e:Expr,n:int,g:Scope,x:Ctx,s:Store)
+    ensures fixed_values(e,n,g,x,s)==if e is Vararg {
+        match extra_values(g,x.l,s) { Some(vs)=>Some((padded(vs,n),s)),None=>None }
+    } else {
+        match call_window(e,g,x,s) {
+            Some((vs,t)) if crate::bindings::calls::external(&x.l,vs[0]) && crate::bindings::capture::detached(&x.l,0) =>
+                match ask(Request::Call(n),vs,store_heap(t)) {
+                    Some((out,h))=>Some((padded(out,n),Store{outside:h.outside,log:h.log,id:h.id,..t})),
+                    None=>None,
+                },
+            _=>None,
+        }
+    },
+{ reveal(fixed_values); reveal(fixed_reply); reveal(window); }
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_padding(vs:Seq<Value>,n:int,id:usize)
+    requires n>=0, !vs.contains(Value::Table(id)),
+    ensures padded(vs,n).len()==n, !padded(vs,n).contains(Value::Table(id)),
+{
+    reveal(padded);
+    let out=padded(vs,n);
+    if out.contains(Value::Table(id)) {
+        let i=choose |i:int| 0<=i<out.len() && out[i]==Value::Table(id);
+        if i<vs.len() { assert(vs.contains(vs[i])); }
+    }
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_bound(g:Scope,q:Scope,names:Seq<String>,base:int)
+    requires g.locals==q.locals,
+    ensures bound(g,names,base).locals==bound(q,names,base).locals,
+        bound(g,names,base).fixed==g.fixed, bound(q,names,base).fixed==q.fixed,
+        bound(g,names,base).flags==g.flags, bound(q,names,base).flags==q.flags,
+        bound(g,names,base).vararg==g.vararg, bound(q,names,base).vararg==q.vararg,
+{ reveal(bound); }
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_local_function(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures step_in(Stmt::LocalFunction(name,rhs),g,x,s,resolve)==if rhs is Function {
+        let base=s.locals.len() as int;
+        let h=bound(g,seq![name],base);
+        let reserved=Store{locals:s.locals.push(Value::Nil),..s};
+        match eval(rhs,h,x,reserved) {
+            Some((value,next))=>Some((h,Outcome::Normal,Store{locals:next.locals.update(base,value),..next})),
+            None=>None,
+        }
+    } else {None},
+{
+    local_functions::vararg_plan_definition(name,rhs,g,x,s);
+    if local_functions::local_definition(name,rhs,g,x,s).is_some() {
+        local_functions::local_preserves_closing(name,rhs,g,x,s);
+    }
+    reveal_with_fuel(step_in,2);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_local(names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures step_in(Stmt::Local(names,es),g,x,s,resolve)==match given(es@,names.len() as int,g,x,s) {
+        Some((vs,t)) if registrations(s)==registrations(t)=>Some((bound(g,names@,s.locals.len() as int),
+            Outcome::Normal,Store {locals:t.locals+padded(vs,names.len() as int),..t})),
+        _=>None,
+    },
+{
+    reveal(no_live_exit);
+    reveal(registrations);
+    reveal_with_fuel(step_in,2);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_return(es:Vec<Expr>,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures step_in(Stmt::Return(es),g,x,s,resolve)==match argument_values(es@,g,x,s) {
+        Some((values,t))=>Some((g,Outcome::Returned(values,t.locals),t)),None=>None,
+    },
+{
+    reveal_with_fuel(step_in,2);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_called(e:Expr,g:Scope,x:Ctx,s:Store)
+    ensures called(e,g,x,s)==match call_window(e,g,x,s) {
+        Some((vs,t)) if crate::bindings::calls::external(&x.l,vs[0]) && crate::bindings::capture::detached(&x.l,0) =>
+            match ask(Request::Call(0),vs,store_heap(t)) {
+                Some((_,h))=>Some(Store{outside:h.outside,log:h.log,id:h.id,..t}),None=>None,
+            },
+        _=>None,
+    },
+{
+    reveal(called);
+    reveal(window);
+    reveal(store_heap);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_call(e:Expr,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures step_in(Stmt::Call(e),g,x,s,resolve)==match called(e,g,x,s) {
+        Some(t) if registrations(s)==registrations(t)=>Some((g,Outcome::Normal,t)),_=>None,
+    },
+{
+    reveal(no_live_exit);
+    reveal(kept);
+    reveal(normal);
+    reveal_with_fuel(step_in,2);
+}
+
+} // verus!

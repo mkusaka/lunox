@@ -15,6 +15,9 @@ use generic::*;
 mod local_functions;
 use local_functions::kernels::local_function;
 
+#[path = "packed_steps.rs"]
+pub(super) mod packed_steps;
+
 #[path = "label_witnesses.rs"]
 mod label_witnesses;
 

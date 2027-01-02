@@ -23,6 +23,18 @@ pub(super) closed spec fn local_definition(name:String,rhs:Expr,g:Scope,x:Ctx,s:
     } else { None }
 }
 
+pub(super) proof fn vararg_plan_definition(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store)
+    ensures local_definition(name,rhs,g,x,s)==if rhs is Function {
+        let base=s.locals.len() as int;
+        let h=bound(g,seq![name],base);
+        let reserved=Store{locals:s.locals.push(Value::Nil),..s};
+        match eval(rhs,h,x,reserved) {
+            Some((value,next))=>Some((h,Outcome::Normal,Store{locals:next.locals.update(base,value),..next})),
+            None=>None,
+        }
+    } else {None},
+{ reveal(local_definition); }
+
 pub(super) proof fn local_preserves_closing(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store)
     requires local_definition(name,rhs,g,x,s).is_some(),
     ensures no_live_exit(s,local_definition(name,rhs,g,x,s).unwrap().2),
