@@ -32,8 +32,8 @@ pub(crate) fn error_argument(
     if arg < len { Some(arg) } else { None }
 }
 
-// A real coroutine resume turns the interrupted native tail call into
-// open delivery at A; the saved instruction will consume that window.
+// A yield or protected coroutine unwind interrupts the native call.
+// Its continuation delivers open results at A to the saved instruction.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures *final(waiting) == match *old(waiting) {

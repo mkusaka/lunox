@@ -64,6 +64,30 @@ end, handler)), pack(true, 'first'))
 same(pack(coroutine.resume(co)), pack(true, 5, false, 'handled'))
 assert(seen == 2)
 
+-- A protected error in a yieldable thread also abandons the native call,
+-- even without a yield. A synchronous protected call still skips the trailer.
+local function fails() error(marker, 0) end
+same(pack(many(pcall, fails)), pack(false, marker))
+same(pack(many(xpcall, fails, handler)), pack(false, 'handled'))
+for _, protect in ipairs{pcall, xpcall} do
+  co = coroutine.create(many)
+  same(pack(coroutine.resume(co, protect, fails, handler)),
+       pack(true, 5, false, protect == pcall and marker or 'handled'))
+end
+co = coroutine.create(many)
+same(pack(coroutine.resume(co, pcall, function()
+  local ok, err = pcall(fails)
+  assert(not ok and err == marker)
+  return 7, nil, 9
+end)), pack(true, 5, true, 7, nil, 9))
+co = coroutine.create(function()
+  return many(string.gsub, 'a', '.', function()
+    same(pack(many(pcall, fails)), pack(false, marker))
+    return 'ok'
+  end)
+end)
+same(pack(coroutine.resume(co)), pack(true, 'ok', 1))
+
 -- __call forwards through two nonfunctions before entering the native.
 local inner = setmetatable({}, {__call = coroutine.yield})
 local outer = setmetatable({}, {__call = inner})

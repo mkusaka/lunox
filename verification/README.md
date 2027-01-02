@@ -1322,8 +1322,11 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   protected receiver, and check the synchronous path does not prepend
   `[5]`. [native-tail-departure.lua](../tests/lua/native-tail-departure.lua)
   compares patched RETURN, CALL and SETLIST trailers with pinned Lua.
-  The proof models reply delivery and departure, not native execution,
-  actual suspension detection, hooks or physical frame lifetimes.
+  It also exercises `pcall` and `xpcall` recovery without a yield: a
+  protected unwind back to coroutine resume uses the same open-delivery
+  kernel, unlike a synchronous protected call. The proof models reply
+  delivery and departure, not native execution, detection of yields or
+  protected unwinds, hooks or physical frame lifetimes.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil

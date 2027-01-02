@@ -2398,6 +2398,14 @@ impl Lua {
         // from the resumer's saved level, even without an earlier yield.
         if coroutine_resume {
             rebase_pairs(stack, &mut self.native_depth, native_floor);
+            // The throw also unwound the pending native calls below the
+            // catcher. They finish through their continuations, not their
+            // original synchronous TAILCALL instruction.
+            for entry in &mut stack[..index] {
+                if let Activation::Lua(frame) = entry {
+                    crate::kernels::continuation::resume_native_tail(&mut frame.suspension.waiting);
+                }
+            }
         } else {
             repay_region(
                 stack,

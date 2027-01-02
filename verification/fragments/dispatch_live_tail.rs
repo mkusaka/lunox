@@ -304,6 +304,8 @@ spec fn live_tail_site(before: LiveView) -> bool {
     &&& r.no_closers
 }
 
+// The native offer here is uninterrupted: a protected coroutine unwind
+// that restarts a native continuation is not a synchronous reply.
 #[verifier::spinoff_prover]
 fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecovery)
     -> (out: (TailEnd, Ghost<TailTrace>))
