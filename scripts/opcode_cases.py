@@ -197,7 +197,10 @@ def check_index_immediates(cwd, tools, compilers):
 
 
 def check_index_pool(cwd, tools, compilers):
-    expressions = ["x[1] == (129)", "x[1] ~= (129)", "x[1] == 'short'", "x[1] ~= 'short'"]
+    expressions = [
+        "x[1] == (129)", "x[1] ~= (129)", "x[1] == 'short'", "x[1] ~= 'short'",
+        "x[1] == nil", "x[1] ~= false", "x[1] == (true)", "x[1] == ('short')",
+    ]
     params = "x,y," + ",".join(f"p{i}" for i in range(198))
     # The short pool fits at 254. A full pool falls back to a second
     # register, which fits at 253 but cannot fit at 254.

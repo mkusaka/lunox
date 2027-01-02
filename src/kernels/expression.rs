@@ -641,7 +641,9 @@ fn compare_index_literal(
         return Ok(false);
     }
     let equality = *op == "==" || *op == "~=";
-    let literal = match &**right {
+    let literal = match unparen(right) {
+        Expr::Nil if equality => Constant::Nil,
+        Expr::Bool(value) if equality => Constant::Bool(*value),
         Expr::Bytes(bytes) if equality => Constant::Bytes(bytes.clone()),
         _ => match folded_number(right) {
             Some(number) => number,
@@ -654,6 +656,8 @@ fn compare_index_literal(
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost constant=literal; }
+    #[cfg(verus_keep_ghost)]
+    proof! { indexed_literal_constant(**right,constant); }
     if let Some((line, _)) = *span {
         g.move_to_line(line);
     }
@@ -683,7 +687,8 @@ fn compare_index_literal(
             Constant::Int(i) => g.constant(Constant::Int(*i)),
             Constant::Float(f) => g.constant(Constant::Float(*f)),
             Constant::Bytes(bytes) => g.constant(Constant::Bytes(bytes.clone())),
-            _ => return failure("invalid comparison literal"),
+            Constant::Nil => g.constant(Constant::Nil),
+            Constant::Bool(value) => g.constant(Constant::Bool(*value)),
         };
         if !short_constant(index) {
             #[cfg(verus_keep_ghost)]
@@ -691,7 +696,19 @@ fn compare_index_literal(
             g.register(next)?;
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost reserve=g@; }
-            load(g, next, literal)?;
+            let primitive = match literal {
+                Constant::Nil => Some(Op::Loadnil),
+                Constant::Bool(false) => Some(Op::Loadfalse),
+                Constant::Bool(true) => Some(Op::Loadtrue),
+                _ => None,
+            };
+            if let Some(opcode) = primitive {
+                g.emit(opcode, next, 0, 0)?;
+                #[cfg(verus_keep_ghost)]
+                proof! { indexed_primitive_load(reserve,g@,constant,next as int); }
+            } else {
+                load(g, next, literal)?;
+            }
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost read=g@; }
             let Some(word) = relation(op, byte(reg)?, byte(next)?, jump) else {
@@ -700,7 +717,7 @@ fn compare_index_literal(
             g.push(word);
             #[cfg(verus_keep_ghost)]
             proof! {
-                words(); literal_constant(**right,constant);
+                words();
                 grown(first,pool,reserve); grown(first,reserve,read);
                 same(first);
                 rebase_read(start,ready,first,first,**left,reg as int,scratch as int,next as int);
@@ -724,7 +741,6 @@ fn compare_index_literal(
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
-        literal_constant(**right,constant);
         rebase_read(start,ready,first,read,**left,reg as int,scratch as int,next as int);
         literal_test(start,read,g@,*expr,op@,**left,**right,false,constant,reg as int,scratch as int,jump,word);
     }

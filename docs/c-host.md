@@ -259,9 +259,14 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   comparison isolates the nested transfer from later loader scratch
   writes. One automatic-GC route loads the C function through a raw
   environment lookup and reads an existing string argument in the
-  callback. An index metamethod invalidates the saved suffix because
-  it can write above the caller's registers. Other fresh library opens can leave deeper scratch values from
-  table growth and library initializers.
+  callback. A second route registers the C function once in the plain
+  global table after opening libraries. The light C function uses the
+  first slot. A slow assignment can write the name and the global
+  table into the next two slots. The saved string table and metatable
+  are deeper in the stack. An index metamethod invalidates the saved
+  suffix because it can write above the caller's registers. Other
+  fresh library opens can leave deeper scratch values from table
+  growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native
