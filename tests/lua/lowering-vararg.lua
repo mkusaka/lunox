@@ -46,3 +46,18 @@ local function indexed_reply(k, t, ...args)
 end
 show(indexed_reply(key, public, 7))
 print(public.touched)
+
+-- The same reached block in hidden and forced-packed prototypes. The
+-- second key call reads the first call's public mutation.
+local body = 'local a = args[k(t)]; return a, args[k(t)], args.missing, args.n'
+local function check_repeated_reads(prefix)
+  local f = assert(load('return function(k, t, ...args) ' .. prefix .. body .. ' end'))()
+  local t = {count = 0}
+  local a, b, missing, n = f(function(h)
+    h.count = h.count + 1
+    return h.count
+  end, t, 7, 11)
+  assert(a == 7 and b == 11 and missing == nil and n == 2 and t.count == 2)
+end
+check_repeated_reads('')
+check_repeated_reads('if false then return args end; ')
