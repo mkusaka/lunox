@@ -3568,6 +3568,30 @@ proof fn marked_statement(a:Gen,st:Stmt)
 
 // The linear certificate stops before the goto's CLOSE or JMP. The
 // enclosing layout resolves the recorded site with its full jumping store.
+#[verifier::spinoff_prover]
+proof fn park_goto(a:Gen,b:Gen,site:goto_lowering::SiteOrigin,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires halts(a,b,x,code,c,to), goto_lowering::goto_words(a,b,site.level as int,site.pc as int),
+    ensures ran(a,b,x,code,c,to,Outcome::Goto(site.name,store(a,x,c)),store(a,x,c)),
+{
+    reveal(halts);
+    reveal(aim);
+    reveal(starts);
+    reveal(wired);
+    goto_lowering::goto_word_view(a,b,site.level as int,site.pc as int);
+    assert(a.exits==b.exits) by { reveal(grows); reveal(later); }
+    assert(a.top==b.top) by { reveal(grows); reveal(later); }
+    let s=store(a,x,c);
+    let o=Outcome::Goto(site.name,s);
+    assert(code[site.pc as int]==b.code[site.pc as int]);
+    if site.level<a.top { assert(code[c.3]==b.code[c.3] && tag(code[c.3])==54); }
+    stay(x.l,code,c);
+    assert(clip(s,a.top).locals =~= s.locals);
+    assert(reached_with_locals(a,x,code,c,c,s,s.locals));
+    reached_live_heap(a,x,code,c,c,s,s.locals);
+    witness(a,b,x,code,c,c,o,s,to);
+}
+
+#[verifier::spinoff_prover]
 proof fn goto_statement(a:Gen,b:Gen,st:Stmt,site:goto_lowering::SiteOrigin)
     requires sane(a), st is Goto, st->Goto_0@==site.name,
         goto_lowering::goto_words(a,b,site.level as int,site.pc as int),
@@ -3578,14 +3602,10 @@ proof fn goto_statement(a:Gen,b:Gen,st:Stmt,site:goto_lowering::SiteOrigin)
         stepped(a,b,x,code,c,to,one(st,a.scope)(x,store(a,x,c)).unwrap()) by {
         let s=store(a,x,c);
         let o=Outcome::Goto(site.name,s);
-        assert(one(st,a.scope)(x,s)==Some((a.scope,o,s)));
-        assert(aim(a,b,code)==b);
-        assert(code[site.pc as int]==b.code[site.pc as int]);
-        if site.level<a.top { assert(code[c.3]==b.code[c.3]); }
-        stay(x.l,code,c);
-        assert(clip(s,a.top).locals =~= s.locals);
-        assert(arrived(a,b,x,code,c,c,o,s,to));
-        witness(a,b,x,code,c,c,o,s,to);
+        assert(one(st,a.scope)(x,s)==Some((a.scope,o,s))) by {
+            reveal(one); reveal(stmt_step); reveal_with_fuel(step_in,1);
+        }
+        park_goto(a,b,site,x,code,c,to);
     }
 }
 

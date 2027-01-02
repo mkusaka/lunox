@@ -176,6 +176,7 @@ proof fn settles_once(test:Expr,g:Scope,x:Ctx,s:Store,t:Store,r:spec_fn(Store)->
     requires meaning(test,g)(x,s)==Some((Value::Bool(true),s)), meaning(test,g)(x,t)==Some((Value::Bool(false),t)),
         r(s)==Some((Outcome::Normal,t)), s.locals.len()==t.locals.len()<=usize::MAX,
         !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures settle(test,g,r,x,s)==Some((Outcome::Normal,t)),
 {
     reveal_with_fuel(whirl,2);
@@ -192,6 +193,7 @@ proof fn continue_once(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
         eval(st->While_0,g,x,t)==Some((Value::Bool(false),t)),
         block_run(st->While_1,g,x,s)==Some((Outcome::Normal,t)),
         s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)),
 {
     let test=st->While_0;
@@ -230,6 +232,8 @@ fn while_goto_continues(Ghost(x):Ghost<Ctx>) {
         assert(variable(target->Var_0@,g.locals,x,s)==Some(Ref::Slot(0)));
         assert(b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
         let t=assign_false(b@[0],g,x,s);
+        super::super::super::super::capture::owners_initial(seq![false]);
+        super::super::super::super::capture::owned_below(t.log,seq![false]);
         assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
         assert(no_live_exit(s,t) && no_live_exit(t,t)) by { reveal(no_live_exit); }
         read_flag(test,g,x,s,true);
