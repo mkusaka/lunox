@@ -33,27 +33,17 @@ proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
 {
     let dst=st->Assign_0@;
     let values=st->Assign_1@;
-    let refs=seq![Ref::Slot(0)];
-    assert(place_of(dst[0],g,x,s)==Some((refs[0],s)));
-    assert(dst.drop_last() =~= Seq::<Expr>::empty());
-    assert(places_of(dst.drop_last(),g,x,s)==Some((Seq::<Ref>::empty(),s)));
-    assert(places_of(dst,g,x,s)==Some((refs,s)));
+    assert(slot(dst[0]->Var_0@,g)==Some(0usize));
+    assignment_places::assign_one_local(dst,values,g,x,s,0);
     let vs=seq![Value::Bool(false)];
     assert(values.drop_last() =~= Seq::<Expr>::empty());
     assert(evals(values.drop_last(),g,x,s)==Some((Seq::<Value>::empty(),s)));
     assert(eval(values[0],g,x,s)==Some((vs[0],s)));
     assert(given(values,1,g,x,s)==Some((vs,s)));
-    assert(keeps_receivers(x,refs,s,s)) by {
-        assert forall |j:int| 0<=j<refs.len() implies keeps_receiver(x,#[trigger] refs[j],s.outside,s.outside) by {
-            assert(j==0 && refs[j] is Slot);
-        }
-    }
-    padded_len(vs,1);
     assert(padded(vs,1) =~= vs);
-    puts_one(x,s,refs,vs);
     let t=Store {locals:vs,..s};
     assert(s.locals.update(0,vs[0]) =~= vs);
-    assert(put_ref(x,s,refs[0],vs[0])==Some(t));
+    assert(assignment(dst,values,g)(x,s)==Some(t));
     assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
     t
 }

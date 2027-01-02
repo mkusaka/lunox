@@ -212,6 +212,17 @@ pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
     }
 }
 
+pub(super) proof fn folded_is_number(e:Expr)
+    ensures unfolded_number(e).is_some() ==> model_number(unfolded_number(e).unwrap()),
+    decreases e,
+{
+    match e {
+        Expr::Paren(inner)=>folded_is_number(*inner),
+        Expr::Chain(first,steps) if steps@.len()==0=>folded_is_number(*first),
+        _=>{},
+    }
+}
+
 pub(super) proof fn variable_does_not_fold(e:Expr)
     requires bare(e) is Var,
     ensures unfolded_number(e).is_none(),
@@ -335,7 +346,7 @@ pub(super) proof fn unfolded_refines(e:Expr,k:Constant)
     }
 }
 
-proof fn numeral_operand(e:Expr,g:Scope)
+pub(in crate::bindings::interleave::expression) proof fn numeral_operand(e:Expr,g:Scope)
     requires unfolded_number(e).is_some(),
     ensures operand_slot(e,g).is_none(),
     decreases e,
@@ -359,7 +370,7 @@ proof fn numeral_operand(e:Expr,g:Scope)
     }
 }
 
-proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
+pub(in crate::bindings::interleave::expression) proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
     requires unfolded_number(e)==Some(k), eval(e,g,x,s).is_some(),
     ensures eval(e,g,x,s)==Some((k,s)),
     decreases e, 1int,

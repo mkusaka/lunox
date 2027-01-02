@@ -2956,21 +2956,27 @@ a value to a new store.
   true and goes where that jump is finally patched to when it is false.
 - `adjust` leaves the first values in consecutive registers, fills with
   nil and still evaluates values without a target.
-- `assign` resolves every target from the left, evaluates the values and
-  stores from the right. `protect` copies a local or upvalue that an
-  earlier target reads, so later stores do not move that target. A last
-  value that is a local is read in place before the first store.
+- `assign` evaluates assignment places from the left, then evaluates the
+  values, then stores from the right. A place can still name a binding
+  when its store runs: a setter on the right can change an earlier key.
+  When a later target assigns that same binding, `protect` copies its
+  value at the later target, before the right-hand sides. The source
+  `protect_place` and `protect_projects` describe which receiver or key
+  becomes a saved value. A last value that is a local is read in place
+  before the first store.
 - `local_declaration` brings the names into scope after their values.
 
 Distinct captures of one function must name distinct cells. A trailing
 call or vararg in a list that needs adjustment is outside the source model;
 a lone indexed assignment instead requests one result, so `t[f()] = g()`
 is in scope. Effects of each target and each value reach the next one.
-An already resolved field remains in scope only when those evaluations do
-not change a captured cell containing its receiver: an `Upfield` reads that
-cell at the store, and the premise also conservatively covers other field
-places that could alias it. Physical replacement of a tail caller's frame
-is separate from the logical return-window proof.
+Each assignment resolves a retained place against the store left by the
+stores to its right. A single-field assignment has no later target to
+protect against, but it still resolves the place after evaluating the
+right-hand side. Record fields in constructors likewise read a retained
+local key after evaluating the value; list fields still copy their values
+in order. Physical replacement of a tail caller's frame is separate from
+the logical return-window proof.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),

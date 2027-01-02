@@ -3,7 +3,7 @@ use super::*;
 use crate::bindings::constructor as table;
 use table::{constructor_batch,constructor_hints};
 use crate::bindings::interleave as vm;
-use super::statement::{constructor_places,field_of,field_stored,store_field,run_field_store,put_ref,multiple,opens};
+use super::statement::{assignment_places,constructor_places,field_of,field_stored,store_field,run_field_store,put_ref,multiple,opens};
 
 #[path = "../../src/kernels/table_lowering.rs"]
 mod kernels;
@@ -188,14 +188,15 @@ proof fn list_field_evaluates(a:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snapshot,
         let (v,s)=eval(e,at_slot(e,a.scope,dest+1+values.len()),x,store(a,x,c)).unwrap();
         &&& lands(b,x,code,c,(v,s),d,dest+1+values.len(),dest+1+values.len(),false)
         &&& list_window(d.0,dest,id,values.push(v))
-        &&& store(b,x,d)==s
+        &&& reflects(b,x,d,s)
     }),
 {
     earlier(a.code.len() as int,a,b,x,code,c);
     let next=dest+1+values.len();
     let (v,s)=eval(e,at_slot(e,a.scope,next),x,store(a,x,c)).unwrap();
     let d=run_at_slot(a,b,e,x,code,c,next,next,next);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert(super::super::super::capture::open_below(d.1,b.top as int));
+    assert(d.0[dest]==c.0[dest]);
     assert forall |i:int| 0<=i<values.push(v).len() implies
         #[trigger] d.0[dest+1+i]==values.push(v)[i] by {
         if i<values.len() { assert(d.0[dest+1+i]==c.0[dest+1+i]); }
@@ -248,7 +249,7 @@ proof fn list_batch_finishes(a:Gen,m:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snap
         &&& reaches(x.l,code,c,done) && done.3==b.code.len()
         &&& list_window(done.0,dest,id,values.push(v))
         &&& frame(x,c,done,dest+1+values.len(),0,false)
-        &&& store(b,x,done)==Store { log:table::publish_values(s.log,id,stored,values.push(v),values.len()+1), ..s }
+        &&& reflects(b,x,done,Store { log:table::publish_values(s.log,id,stored,values.push(v),values.len()+1), ..s })
     }),
 {
     let start=a.code.len() as int;
@@ -259,13 +260,14 @@ proof fn list_batch_finishes(a:Gen,m:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snap
     resume(start,m,b,x,code,c,(v,s),d,next,next);
     let queued=values.push(v);
     flush_list_window(m,b,x,code,d,dest,id,stored,queued);
+    table::publish_keeps_registrations(d.1,id,stored,queued,queued.len());
     let done=(d.0,table::publish_values(s.log,id,stored,queued,queued.len()),d.2,b.code.len() as int);
     join(x.l,code,c,d,done);
     done
 }
 
 pub(crate) closed spec fn specialized_key(b:Gen,e:Expr,op:Op,i:usize) -> bool {
-    i<=255 && exists |source:Expr| #[trigger] stands_for(source,e) && (
+    i<=255 && operand_syntax(e).name.is_none() && exists |source:Expr| #[trigger] stands_for(source,e) && (
         (op is Setfield && source is Bytes && i<b.constants.len()
             && constant_key(b.constants[i as int])==Key::Bytes(source->Bytes_0@)
             && source->Bytes_0@.len()<=MAX_SHORT_STRING)
@@ -274,14 +276,14 @@ pub(crate) closed spec fn specialized_key(b:Gen,e:Expr,op:Op,i:usize) -> bool {
 }
 
 pub(super) proof fn string_key(b:Gen,e:Expr,source:Expr,i:usize)
-    requires stands_for(source,e), source is Bytes, source->Bytes_0@.len()<=MAX_SHORT_STRING,
+    requires stands_for(source,e), operand_syntax(e).name.is_none(), source is Bytes, source->Bytes_0@.len()<=MAX_SHORT_STRING,
         i<=255, i<b.constants.len(), same_constant(b.constants[i as int],Constant::Bytes(source->Bytes_0)),
     ensures specialized_key(b,e,Op::Setfield,i),
 {
 }
 
 pub(super) proof fn numeric_key(b:Gen,e:Expr,source:Expr,i:u8)
-    requires stands_for(source,e), folds_to(source,Constant::Int(i as i64)),
+    requires stands_for(source,e), operand_syntax(e).name.is_none(), folds_to(source,Constant::Int(i as i64)),
     ensures specialized_key(b,e,Op::Seti,i as usize),
 {
 }
@@ -344,9 +346,11 @@ spec fn record_at_slot(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_
     let value_scope=match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
     let key_scope=match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
     if f.0.is_none() { None } else { match eval(f.0.unwrap(),key_scope,x,s) {
-        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,value_scope,x,t)) {
-            (Some(r),Some((v,u))) => put_ref(x,u,r,v),
-            _ => None,
+        Some((k,t)) => match eval(f.1,value_scope,x,t) {
+            Some((v,u))=>match field(Value::Table(id),if key_slot.is_some() {operand_read(f.0.unwrap(),g,u,k)} else {k}) {
+                Some(r)=>put_ref(x,u,r,v), None=>None,
+            },
+            None => None,
         },
         None => None,
     } }
@@ -355,7 +359,7 @@ spec fn record_at_slot(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_
 spec fn record_slots(f:(Option<Expr>,Expr),next:int) -> (Option<int>,Option<int>) {
     // A constructor-valued key is never specialized or a reusable local.
     if f.0.is_some() && table_expr(f.0.unwrap()) { (Some(next),Some(next+1)) }
-    else { (None,None) }
+    else { (Some(next),None) }
 }
 
 spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int) -> Option<Store>
@@ -399,7 +403,7 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
     ensures
         reaches(x.l,code,c,d), d.3==b.code.len(),
         frame(x,c,d,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
-        store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),record_key_slot(op,dest+1+queued.len()),Some(end)).unwrap(),
+        reflects(b,x,d,record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),record_key_slot(op,dest+1+queued.len()),Some(end)).unwrap()),
 {
     let start=a.code.len() as int;
     let next=dest+1+queued.len();
@@ -408,7 +412,6 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
     let s=store(a,x,c);
     let scope=if op is Settable { at_slot(key,a.scope,next) } else { a.scope };
     let (k,t)=eval(key,scope,x,s).unwrap();
-    let r=field(Value::Table(id),k).unwrap();
     constructor_places(dest,i);
     let ready=if op is Settable {
         let low=if next==end {255int} else {next};
@@ -424,24 +427,28 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
         c
     };
     assert(!(p is Upfield));
-    assert(denotes(x,ready.0,p,r));
+    let initial=Ref::Field(Address {table:id,key:k});
+    assert(denotes(x,ready.0,p,initial));
     assert(starts(mid.code.len() as int,b,x,code,ready));
     assert(store(b,x,ready)==t);
     assert(eval(value,at_slot(value,a.scope,end),x,t).is_some()) by {};
     let (v,u)=eval(value,at_slot(value,a.scope,end),x,t).unwrap();
     if table_expr(value) { fresh_suffix(x.l,code,c,ready); }
     assert(a.top==b.top && next<=end);
+    eval_locals(key,scope,x,s);
+    eval_locals(value,at_slot(value,a.scope,end),x,t);
+    assert(u.locals.len()==b.top);
+    assignment_places::constructor_field_ref(b,x,ready,p,id,k,key,u);
+    let actual=if op is Settable {operand_read(key,a.scope,u,k)} else {k};
+    let r=Ref::Field(Address {table:id,key:actual});
     let d=run_field_store(mid,b,x,code,ready,p,r,value,end,v,u);
     join(x.l,code,c,ready,d);
-    assert forall |j:int| 0<=j<c.0.len() && j<next && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
-        assert(d.0[j]==ready.0[j] && ready.0[j]==c.0[j]);
-    }
+    compose_frame(x,c,ready,d,next,end,next);
+    assert(super::super::super::capture::open_below(d.1,b.top as int));
+    assert(d.0[dest as int]==c.0[dest as int]);
     assert forall |j:int| 0<=j<queued.len() implies #[trigger] d.0[dest+1+j]==queued[j] by {
         assert(c.0[dest+1+j]==queued[j]);
     }
-    eval_locals(key,scope,x,s);
-    eval_locals(value,at_slot(value,a.scope,end),x,t);
-    assert(d.0.take(b.top) =~= c.0.take(a.top));
     d
 }
 
@@ -473,6 +480,32 @@ proof fn record_placement(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:i
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn record_selected_slots(a:Gen,mid:Gen,b:Gen,x:Ctx,dest:usize,id:usize,key:Expr,value:Expr,
+                               s:Store,next:int,op:Op,i:usize,end:int)
+    requires field_parts(a,mid,b,dest,key,value,next,op,i,end),
+        record_value(a.scope,x,id,(Some(key),value),s,next).is_some(),
+    ensures record_value(a.scope,x,id,(Some(key),value),s,next)
+        ==record_at_slot(a.scope,x,id,(Some(key),value),s,record_key_slot(op,next),Some(end)),
+        table_expr(value) ==> table_expr(key),
+{
+    let g=a.scope;
+    if table_expr(key) {
+        assert(op is Settable && end==next+1);
+    } else {
+        let (k,t)=eval(key,g,x,s).unwrap();
+        assert(at_slot(key,g,next)==g);
+        if table_expr(value) { unplaced_table(value,g,x,t); }
+        assert(!table_expr(value) && at_slot(value,g,end)==g);
+        let (_,u)=eval(value,g,x,t).unwrap();
+        if !(op is Settable) {
+            assert(operand_syntax(key).name.is_none());
+            assert(operand_read(key,g,u,k)==k);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 proof fn record_field_finishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:usize,id:usize,
                               key:Expr,value:Expr,queued:Seq<Value>) -> (d:Snapshot)
     requires
@@ -484,15 +517,13 @@ proof fn record_field_finishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:u
     ensures
         reaches(x.l,code,c,d), d.3==b.code.len(),
         frame(x,c,d,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
-        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c),dest+1+queued.len()).unwrap(),
+        reflects(b,x,d,record_value(a.scope,x,id,(Some(key),value),store(a,x,c),dest+1+queued.len()).unwrap()),
 {
+    hide(record_value);
+    hide(record_at_slot);
     let next=dest+1+queued.len();
     let (mid,op,i,end)=choose |mid:Gen,op:Op,i:usize,end:int| #[trigger] field_parts(a,mid,b,dest,key,value,next,op,i,end);
-    if !table_expr(key) && table_expr(value) {
-        let t=eval(key,a.scope,x,store(a,x,c)).unwrap().1;
-        unplaced_table(value,a.scope,x,t);
-        assert(false);
-    }
+    record_selected_slots(a,mid,b,x,dest,id,key,value,store(a,x,c),next,op,i,end);
     record_field_at(a,mid,b,x,code,c,dest,id,key,value,queued,op,i,end)
 }
 
@@ -582,9 +613,11 @@ proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_sl
         let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
         let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
         if f.0.is_none() { None } else { match eval(f.0.unwrap(),kg,x,s) {
-            Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
-                (Some(r),Some((v,u))) => put_ref(x,u,r,v),
-                _ => None,
+            Some((k,t)) => match eval(f.1,vg,x,t) {
+                Some((v,u))=>match field(Value::Table(id),if key_slot.is_some() {operand_read(f.0.unwrap(),g,u,k)} else {k}) {
+                    Some(r)=>put_ref(x,u,r,v), None=>None,
+                },
+                None=>None,
             },
             None => None,
         } }
@@ -604,7 +637,9 @@ proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr)
     let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
     let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
     if let Some((k,t)) = eval(f.0.unwrap(),kg,x,s) {
-        if let (Some(r),Some((v,u))) = (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
+        if let Some((v,u))=eval(f.1,vg,x,t) {
+            let actual=if key_slot.is_some() {operand_read(f.0.unwrap(),g,u,k)} else {k};
+            let r=field(Value::Table(id),actual).unwrap();
             eval_locals(f.0.unwrap(),kg,x,s);
             eval_locals(f.1,vg,x,t);
             let out=put_ref(x,u,r,v).unwrap();
@@ -752,7 +787,7 @@ spec fn constructor_starts(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int) 
 spec fn prefix_landed(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,p:Progress,dest:int,stored:int,pending:int) -> bool {
     &&& reaches(x.l,code,c,d) && d.3==b.code.len()
     &&& frame(x,c,d,dest,0,false)
-    &&& store(b,x,d)==p.mem
+    &&& reflects(b,x,d,p.mem)
     &&& p.stored==stored && p.queued.len()==pending
     &&& dest+pending<x.l.regs.len() && list_window(d.0,dest,c.2,p.queued)
 }
@@ -808,7 +843,7 @@ closed spec fn produce_list_tail(l:Layout,c:Snapshot,code:Seq<u32>,top:Option<Op
         Some(((c.0,c.1,c.2,c.3+1),ListTail {base:a,values:l.args@}))
     } else if let Some(args)=call_args(l,c,code,top) {
         match ask(Request::CallAll,args,heap(l,c)) {
-            Some((values,h)) => Some(((c.0.take(l.regs.len() as int)+h.outside,h.log,h.id,c.3+1),ListTail {base:a,values})),
+            Some((values,h)) => Some(((reply_regs(l,c,h)+h.outside,h.log,h.id,c.3+1),ListTail {base:a,values})),
             None => None,
         }
     } else { None }
@@ -899,9 +934,9 @@ proof fn open_call_publishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,top:Opti
         0<=c.3, c_of(code[c.3])==0, a_of(code[c.3])==dest+1+queued.len(),
         a_of(code[c.3])<x.l.regs.len()<=c.0.len(),
         call_args(x.l,c,code,top)==Some(args), ask(Request::CallAll,args,heap(x.l,c))==Some((reply,h)),
-        list_window(c.0,dest,id,queued), stored+queued.len()+reply.len()<=usize::MAX,
+        list_window(reply_regs(x.l,c,h),dest,id,queued), stored+queued.len()+reply.len()<=usize::MAX,
         h.log.len()+queued.len()+reply.len()<=usize::MAX,
-    ensures open_list_edge(x.l,c,code,top)==Some((c.0.take(x.l.regs.len() as int)+h.outside,
+    ensures open_list_edge(x.l,c,code,top)==Some((reply_regs(x.l,c,h)+h.outside,
         table::publish_values(h.log,id,stored,queued+reply,queued.len()+reply.len()),h.id,b.code.len() as int)),
 {
     let pc=c.3+1;
@@ -910,7 +945,7 @@ proof fn open_call_publishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,top:Opti
     assert(w==words.0.0);
     if words.1.is_some() { assert(code[pc+1]==words.1.unwrap().0); }
     let base=dest+1+queued.len();
-    let cells=c.0.take(x.l.regs.len() as int)+h.outside;
+    let cells=reply_regs(x.l,c,h)+h.outside;
     let d=(cells,h.log,h.id,pc);
     let tail=ListTail {base,values:reply};
     assert(produce_list_tail(x.l,c,code,top)==Some((d,tail)));
@@ -920,10 +955,11 @@ proof fn open_call_publishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,top:Opti
     assert(stored==(stored/1024)*1024+stored%1024);
     assert(table::offset(w,table::high(w,code,pc))==stored);
     assert(pc+if table::extended(w) {2int} else {1int} == b.code.len());
+    super::super::super::capture::refresh_length(c.0.take(x.l.regs.len() as int),h.open);
     assert(cells[dest]==Value::Table(id));
     assert(cells.subrange(dest+1,base) =~= queued) by {
         assert forall |i:int| 0<=i<queued.len() implies #[trigger] cells.subrange(dest+1,base)[i]==queued[i] by {
-            assert(cells[dest+1+i]==c.0[dest+1+i]);
+            assert(cells[dest+1+i]==reply_regs(x.l,c,h)[dest+1+i]);
         }
     }
 }
@@ -948,8 +984,7 @@ spec fn open_constructor_result(a:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,x:Ctx
                     Some((reply,h)) if p.stored+p.queued.len()+reply.len()<=usize::MAX
                         && h.log.len()+p.queued.len()+reply.len()<=usize::MAX => {
                         let values=p.queued+reply;
-                        Some(Store { locals:t.locals, outside:h.outside, id:h.id,
-                            log:table::publish_values(h.log,s.id,p.stored,values,values.len()) })
+                        Some(Store { log:table::publish_values(h.log,s.id,p.stored,values,values.len()), ..reply_store(t,h) })
                     },
                     _ => None,
                 },
@@ -965,6 +1000,7 @@ pub(crate) closed spec fn constructed_open_call(a:Gen,b:Gen,fs:Seq<(Option<Expr>
             open_constructor_result(a,fs,dest,x,store(a,x,c)).unwrap())
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn finish_open_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int)
     requires grows(a,m), grows(m,tail), i+1==fs.len(), open_field(fs),
         0<=pending, constructor_prefix(a,m,fs,dest,i,stored,pending),
@@ -988,24 +1024,31 @@ pub(super) proof fn finish_open_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Seq<(O
         earlier(m.code.len() as int,tail,b,x,code,d);
         let (first,call,top,n)=statement::open_call_input(m,tail,e,base,x,code,d);
         let (reply,h)=ask(Request::CallAll,args,store_heap(t)).unwrap();
-        assert(list_window(call.0,dest,c.2,p.queued)) by {
-            assert forall |j:int| 0<=j<p.queued.len() implies #[trigger] call.0[dest+1+j]==p.queued[j] by {
-                assert(call.0[dest+1+j]==d.0[dest+1+j]);
+        let after=place_reply(x.l,call,base,0,x.l.regs.len() as int,reply,h);
+        place_reply_current(tail,x,call,t,base,0,x.l.regs.len() as int,reply,h);
+        assert(after.0==reply_regs(x.l,call,h)+h.outside) by {
+            let regs=reply_regs(x.l,call,h);
+            super::super::super::capture::refresh_length(call.0.take(x.l.regs.len() as int),h.open);
+            assert(Seq::new(x.l.regs.len() as nat,|i:int| regs[i]) =~= regs);
+            assert(after.0 =~= regs+h.outside);
+        };
+        compose_frame(x,d,call,after,base,base,base);
+        assert(list_window(reply_regs(x.l,call,h),dest,c.2,p.queued)) by {
+            assert(super::super::super::capture::open_below(after.1,tail.top as int));
+            assert(after.0[dest]==d.0[dest]);
+            assert forall |j:int| 0<=j<p.queued.len() implies #[trigger] reply_regs(x.l,call,h)[dest+1+j]==p.queued[j] by {
+                assert(after.0[dest+1+j]==d.0[dest+1+j]);
             }
         }
         open_call_publishes(tail,b,x,code,call,top,dest,stored,c.2,p.queued,args,reply,h);
         let f=open_list_edge(x.l,call,code,top).unwrap();
         join(x.l,code,c,d,first);
-        assert(f.0.take(b.top) =~= c.0.take(a.top));
-        assert(f.0.skip(x.l.regs.len() as int) =~= h.outside);
-        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] f.0[j]==c.0[j] by {
-            assert(f.0[j]==call.0[j] && call.0[j]==d.0[j] && d.0[j]==c.0[j]);
-        }
+        table::publish_keeps_registrations(h.log,c.2,stored,p.queued+reply,p.queued.len()+reply.len());
+        assert(frame(x,d,f,base,0,false));
+        compose_frame(x,c,d,f,dest,base,dest);
         assert(f.3==b.code.len() && f.0[dest]==Value::Table(c.2));
         let expected=open_constructor_result(a,fs,dest,x,s).unwrap();
-        assert(t.locals==s.locals);
         assert(store(b,x,f)==expected);
-        assert(frame(x,c,f,dest,0,false));
         assert(open_constructor_lands(a,b,x,code,c,f,dest,expected));
     }
 }
@@ -1099,6 +1142,8 @@ pub(super) proof fn finish_expanded_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Se
         let (first,filled,n)=statement::open_yields_at(m.code.len() as int,tail,meaning,base,x,code,d);
         let (reply,h)=meaning(x,p.mem).unwrap();
         assert(list_window(filled.0,dest,c.2,p.queued)) by {
+            assert(super::super::super::capture::open_below(filled.1,tail.top as int));
+            assert(filled.0[dest]==d.0[dest]);
             assert forall |j:int| 0<=j<p.queued.len() implies #[trigger] filled.0[dest+1+j]==p.queued[j] by {
                 assert(filled.0[dest+1+j]==d.0[dest+1+j]);
             }
@@ -1109,15 +1154,13 @@ pub(super) proof fn finish_expanded_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Se
         reached_settle_list(x.l,code,first,filled,n,top,f);
         join(x.l,code,c,d,first);
         join(x.l,code,c,first,f);
-        assert(f.0.take(b.top) =~= c.0.take(a.top));
-        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] f.0[j]==c.0[j] by {
-            assert(f.0[j]==filled.0[j] && filled.0[j]==d.0[j] && d.0[j]==c.0[j]);
-        }
         assert(a.scope==m.scope);
         assert(eval_all(fs.last().1,a.scope,x,p.mem)==Some((reply,h)));
-        assert(h.locals==d.0.take(b.top));
-        assert(f.0.skip(x.l.regs.len() as int)==h.outside);
-        assert(f.0.take(b.top) =~= d.0.take(b.top));
+        table::publish_keeps_registrations(h.log,c.2,p.stored,p.queued+reply,p.queued.len()+reply.len());
+        assert(f.0==filled.0);
+        assert(frame(x,filled,f,base,0,false));
+        compose_frame(x,d,filled,f,base,base,dest);
+        compose_frame(x,c,d,f,dest,dest,dest);
         assert(store(b,x,f)==expanded_result(a.scope,fs,dest,x,s).unwrap());
         assert(frame(x,c,f,dest,0,false));
         let expected=expanded_result(a.scope,fs,dest,x,s).unwrap();
@@ -1319,6 +1362,7 @@ pub(super) proof fn started_constructor(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn prefix_end(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int,
                     x:Ctx,code:Seq<u32>,c:Snapshot,p:Progress) -> (d:Snapshot)
     requires grows(a,m), grows(m,b), constructor_prefix(a,m,fs,dest,i,stored,pending), constructor_starts(a,b,x,code,c,dest),
@@ -1357,13 +1401,12 @@ pub(super) proof fn constructor_record(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
         fresh_suffix(x.l,code,c,z);
         let d=record_field_finishes(m,b,x,code,z,dest as usize,c.2,key.unwrap(),value,p.queued);
         join(x.l,code,c,z,d);
-        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
-            assert(d.0[j]==z.0[j] && z.0[j]==c.0[j]);
-        }
+        compose_frame(x,c,z,d,dest,dest+1+pending,dest);
         assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending));
     }
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn constructor_list(a:Gen,m:Gen,r:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int)
     requires grows(a,m), grows(m,r), grows(r,b), constructor_header(a,m,fs,dest),
         i<fs.len(), fs[i as int].0.is_none(), 0<=pending<batch_width(dest),
@@ -1402,15 +1445,14 @@ pub(super) proof fn constructor_list(a:Gen,m:Gen,r:Gen,b:Gen,fs:Seq<(Option<Expr
             list_field_evaluates(m,b,e,x,code,z,dest,c.2,p.queued)
         };
         join(x.l,code,c,z,d);
-        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
-            assert(d.0[j]==z.0[j] && z.0[j]==c.0[j]);
-        }
+        compose_frame(x,c,z,d,dest,next,dest);
         if flush { assert(Seq::<Value>::empty().len()==0); }
         assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending));
     }
     assert(constructor_prefix(a,b,fs,dest,i+1,done_stored,done_pending));
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn finish_constructor(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,stored:int,pending:int)
     requires grows(a,m), grows(m,b), constructor_header(a,m,fs,dest), 0<=pending,
         constructor_prefix(a,m,fs,dest,fs.len(),stored,pending),
@@ -1433,7 +1475,8 @@ pub(super) proof fn finish_constructor(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
             stay(x.l,code,z);
         }
         join(x.l,code,c,z,d);
-        assert(d.0.take(b.top) =~= c.0.take(a.top));
+        table::publish_keeps_registrations(p.mem.log,c.2,p.stored,p.queued,p.queued.len());
+        assert(frame(x,c,d,dest,0,false));
         assert(lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false));
     }
 }

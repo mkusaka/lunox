@@ -846,7 +846,9 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &[Expr], values: &[Expr]) -
         invariant
             i <= targets.len(), start == old(g)@, sane(start), start.top <= next <= 255,
             grows(start, g@),
-            located(start, g@, targets@.take(i as int), places@, next as int),
+            apart(places@,start.top),
+            forall |j:int| 0<=j<places@.len() ==> settled(#[trigger] places@[j],next as int),
+            assignment_places::located_live(start,g@,targets@.take(i as int),places@,next as int),
         decreases targets.len() - i,
     ))]
     while i < targets.len() {
@@ -954,6 +956,8 @@ fn assign_places(
         invariant
             i <= count, count == places.len(), start == old(g)@, sane(g@), sane(start), start.top <= next <= 255, grows(start, g@),
             i > 0 ==> next + i <= 255, srcs == sources(next as int, count as int, direct), direct.is_some() ==> i < count,
+            count==1 && values.len()==1 && !(places@[0] is Local || places@[0] is Upvalue)
+                ==> values@[0] is Var && reads_local(values@[0],start.scope),
             apart(places@, start.top), valued(start, ready, values@, srcs, next as int), grows(start, ready), grows(ready, g@),
             stores_down(ready, g@, places@, srcs, i as int),
         decreases i,
@@ -1195,7 +1199,7 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
-        && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
+        && runs(old(g)@, final(g)@, body_meaning(*body, old(g)@.scope))
         && out.unwrap() == declares_closer(body@, body@.len() as int)
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (!declares_label(body@) ==>

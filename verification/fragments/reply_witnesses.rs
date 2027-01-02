@@ -184,6 +184,172 @@ fn live_addition(Ghost(x):Ghost<Ctx>)
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn assignment_normal_block(b:Block,st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
+    requires b@==seq![st], st is Assign,
+        assignment(st->Assign_0@,st->Assign_1@,g)(x,s)==Some(t), registrations(s)==registrations(t),
+        !close_pending(s.log,s.locals.len() as int),
+    ensures block_run(b,g,x,s)==leave_store(s.locals.len() as usize,t),
+{
+    reveal(no_live_exit);
+    assert(step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)));
+    singleton_source(b,st,g,x,s);
+    ordinary_exit(b,g,x,s,g,Outcome::Normal,t);
+}
+
+#[verifier::spinoff_prover]
+proof fn changed_caller_reply(s:Store,g:Scope,x:Ctx,rhs:Expr,fun:Expr)
+    requires s.locals==seq![Value::Int(0),Value::Table(0),Value::Closure(0,0)], s.log==caller().log,
+        s.outside==caller().outside, s.id==caller().id, fun is Var,
+        variable(fun->Var_0@,g.locals,x,s)==Some(Ref::Slot(2)),
+        rhs is Call, *rhs->Call_0==fun, rhs->Call_1@.len()==0,
+        world(Request::Call(1),seq![Value::Closure(0,0)],store_heap(caller()))==Some((seq![Value::Int(1)],incremented())),
+    ensures eval(rhs,g,x,s)==Some((Value::Int(1),reply_store(s,incremented()))),
+        store_heap(reply_store(s,incremented()))==incremented(),
+        reply_shape(store_heap(s),incremented()), registrations(s).len()==0, !close_pending(s.log,3),
+{
+    let h=incremented();
+    let slots=Set::empty().insert(0int);
+    let stamp=Entry::OpenCells(Ghost(slots));
+    assert(s.log =~= Seq::empty().push(stamp));
+    capture::open_after(Seq::empty(),stamp);
+    capture::published(slots,s.locals);
+    capture::published(slots,caller().locals);
+    assert(store_heap(s).open =~= store_heap(caller()).open);
+    assert(store_heap(s)==store_heap(caller()));
+    valid_increment();
+    read_slot(fun,g,x,s,2);
+    assert(argument_values(rhs->Call_1@,g,x,s)==Some((Seq::<Value>::empty(),s)));
+    assert(call_window(rhs,g,x,s)==Some((seq![Value::Closure(0,0)],s)));
+    republish_reply(s,h);
+    super::super::super::super::close_slots_after(Seq::empty(),stamp);
+    reveal(super::super::super::super::close_slots);
+}
+
+#[verifier::spinoff_prover]
+proof fn single_live_block(b:Block,st:Stmt,g:Scope,x:Ctx,s:Store,u:Store,entry:Entry)
+    requires b@==seq![st], st is Assign,
+        assignment(st->Assign_0@,st->Assign_1@,g)(x,s)==Some(Store {log:u.log.push(entry),..u}),
+        entry is Write, u.locals.len()==s.locals.len()<=usize::MAX, registrations(u)==registrations(s),
+        !close_pending(s.log,s.locals.len() as int), registrations(s).len()==0,
+        capture::open_below(u.log,u.locals.len() as int),
+    ensures block_run(b,g,x,s)==Some((Outcome::Normal,Store {log:u.log.push(entry),..u})),
+{
+    let result=Store {log:u.log.push(entry),..u};
+    bind::close_slots_after(u.log,entry);
+    capture::open_after(u.log,entry);
+    assignment_normal_block(b,st,g,x,s,result);
+    leave_store_idle(result);
+}
+
+#[verifier::spinoff_prover]
+fn assignment_reads_live_key(Ghost(x):Ghost<Ctx>)
+    requires world(Request::Call(1),seq![Value::Closure(0,0)],store_heap(caller()))
+        ==Some((seq![Value::Int(1)],incremented())),
+        !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},incremented()),
+{
+    let n="n".to_string();
+    let table="t".to_string();
+    let f="f".to_string();
+    let target=Expr::Index(Box::new(Expr::Var("t".to_string())),Box::new(Expr::Var("n".to_string())));
+    let ghost first=target;
+    let other=Expr::Var("f".to_string());
+    let ghost second=other;
+    let callee=Expr::Var("f".to_string());
+    let ghost fun=callee;
+    let call=Expr::Call(Box::new(callee),Vec::new(),1);
+    let ghost rhs=call;
+    let st=Stmt::Assign(vec![target,other],vec![call,Expr::Int(7)]);
+    let ghost assign=st;
+    let body=vec![st];
+    proof {
+        let g=Scope {locals:seq![(n,0usize),(table,1usize),(f,2usize)],vararg:None,
+            fixed:0,flags:0,table_slot:None};
+        let s=Store {locals:seq![Value::Int(0),Value::Table(0),Value::Closure(0,0)],..caller()};
+        let h=incremented();
+        changed_caller_reply(s,g,x,rhs,fun);
+        let u=reply_store(s,h);
+        let stamp=Entry::OpenCells(Ghost(Set::empty().insert(0int)));
+        assert(u.log =~= Seq::empty().push(stamp));
+        capture::open_after(Seq::empty(),stamp);
+        reply_local(s,h,0);
+        reply_local(s,h,1);
+        reply_local(s,h,2);
+        assert(u.locals =~= seq![Value::Int(1),Value::Table(0),Value::Closure(0,0)]);
+        let es=assign->Assign_0@;
+        let vs=assign->Assign_1@;
+        let at=Address {table:0,key:Value::Int(1)};
+        let entry=Entry::Write {at,value:Value::Int(1)};
+        let result=Store {locals:u.locals.update(2,Value::Int(7)),log:u.log.push(entry),..u};
+        assert(slot((*first->Index_0)->Var_0@,g)==Some(1usize)
+            && slot((*first->Index_1)->Var_0@,g)==Some(0usize)
+            && slot(second->Var_0@,g)==Some(2usize)) by { reveal_with_fuel(lookup,4); };
+        assignment_places::two_local_targets(g,x,s,u,first,second,rhs,es,vs,result);
+        assert(body@ =~= seq![assign]);
+        bind::close_slots_after(u.log,entry);
+        capture::open_after(u.log,entry);
+        assert(registrations(s)==registrations(result));
+        assignment_normal_block(body,assign,g,x,s,result);
+        assert(result.locals.len()==3);
+        leave_store_idle(result);
+        assert(block_run(body,g,x,s)==Some((Outcome::Normal,result)));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn singleton_reads_live_key(Ghost(x):Ghost<Ctx>)
+    requires world(Request::Call(1),seq![Value::Closure(0,0)],store_heap(caller()))
+        ==Some((seq![Value::Int(1)],incremented())),
+        !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},incremented()),
+{
+    let target=Expr::Index(Box::new(Expr::Var("t".to_string())),Box::new(Expr::Var("n".to_string())));
+    let ghost first=target;
+    let callee=Expr::Var("f".to_string());
+    let ghost fun=callee;
+    let call=Expr::Call(Box::new(callee),Vec::new(),1);
+    let ghost rhs=call;
+    let n="n".to_string();
+    let t="t".to_string();
+    let f="f".to_string();
+    let st=Stmt::Assign(vec![target],vec![call]);
+    let ghost assign=st;
+    let body=vec![st];
+    proof {
+        let g=Scope {locals:seq![(n,0usize),(t,1usize),(f,2usize)],
+            vararg:None,fixed:0,flags:0,table_slot:None};
+        let s=Store {locals:seq![Value::Int(0),Value::Table(0),Value::Closure(0,0)],..caller()};
+        let table=*first->Index_0;
+        let key=*first->Index_1;
+        assert(variable(fun->Var_0@,g.locals,x,s)==Some(Ref::Slot(2))
+            && slot(table->Var_0@,g)==Some(1usize) && slot(key->Var_0@,g)==Some(0usize)) by {
+            reveal_with_fuel(lookup,4);
+        };
+        changed_caller_reply(s,g,x,rhs,fun);
+        read_slot(table,g,x,s,1);
+        read_slot(key,g,x,s,0);
+        let u=reply_store(s,incremented());
+        local_operand(table,g);
+        local_operand(key,g);
+        reply_local(s,incremented(),1);
+        reply_local(s,incremented(),0);
+        let at=Address {table:0,key:Value::Int(1)};
+        let entry=Entry::Write {at,value:Value::Int(1)};
+        let es=assign->Assign_0@;
+        let vs=assign->Assign_1@;
+        assignment_places::index_assignment(es,vs,g,x,s,table,key,Value::Table(0),Value::Int(0),Value::Int(1),s,s,u);
+        assignment_places::witness_write(x,u);
+        reply_keeps_locals(s,incremented());
+        assert(capture::open_below(s.log,3)) by {
+            let stamp=Entry::OpenCells(Ghost(Set::empty().insert(0int)));
+            assert(s.log =~= Seq::empty().push(stamp));
+            capture::open_after(Seq::empty(),stamp);
+        };
+        assert(body@ =~= seq![assign]);
+        single_live_block(body,assign,g,x,s,u,entry);
+        assert(block_run(body,g,x,s)==Some((Outcome::Normal,Store {log:u.log.push(entry),..u})));
+    }
+}
+
 proof fn evals_push(es:Seq<Expr>,e:Expr,g:Scope,x:Ctx,s:Store,t:Store,u:Store,vs:Seq<Value>,v:Value)
     requires evals(es,g,x,s)==Some((vs,t)), eval(e,g,x,t)==Some((v,u)),
     ensures evals(es.push(e),g,x,s)==Some((vs.push(v),u)),

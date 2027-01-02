@@ -1133,7 +1133,8 @@ pub(crate) fn global(
         && settled(out.unwrap(), *final(next) as int) && homed(out.unwrap(), old(g)@.top)
         && (*final(next) <= 255 || *final(next) == *old(next))
         && locates(old(g)@.code.len() as int, final(g)@, target(*expr, old(g)@.scope), out.unwrap(),
-            *old(next) as int),
+            *old(next) as int)
+        && statement::assignment_places::target_locates(old(g)@,final(g)@,*expr,out.unwrap(),*old(next) as int),
     decreases expr, 0int,
 ))]
 pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<Place> {
@@ -1153,9 +1154,9 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
             }
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost free = g@; }
-            let (place, _) = global(g, name, next)?;
+            let (place, _key) = global(g, name, next)?;
             #[cfg(verus_keep_ghost)]
-            proof! { global_place(start, free, g@, *expr, place, lo); }
+            proof! { global_place(start, free, g@, *expr, place, _key, lo, *next as int); }
             Ok(place)
         }
         Expr::Index(table, source) => {
@@ -1179,7 +1180,10 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                 proof_decl! { let ghost pool = g@; }
                 let place = string_field(g, from, k, bytes.len(), next)?;
                 #[cfg(verus_keep_ghost)]
-                proof! { string_place(start, begin, read, pool, g@, *expr, *key, from, k as int, place, lo, low); }
+                proof! {
+                    reveal(selected_field);
+                    string_place(start,begin,read,pool,g@,*expr,*key,from,k as int,place,lo,low);
+                }
                 return Ok(place);
             }
             if let Some(index) = immediate_key(key) {
@@ -1282,6 +1286,7 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_some() ==> folds_to(*expr, Constant::Int(out.unwrap() as i64))
+        && !(*expr is Var)
         && folding::unfolded_number(*expr)==Some(Value::Int(out.unwrap() as i64)),
 ))]
 pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {

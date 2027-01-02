@@ -21,6 +21,15 @@ print('protected key', t[1], t[5], n)
 t[1] = 'first'
 n = 1; t[n], t.extra = f(), 2
 print('live key', t[1], t[5], t.extra, n)
+local sink = setmetatable({}, { __newindex = function() n = 5 end })
+n = 1; t[n], sink.key = 'after setter', true
+print('key after later store', t[1], t[5], n)
+n = 1; t[n], sink.key, n = 'before setter', true, 2
+print('key protected from later stores', t[1], t[5], n)
+n = 1; t[n] = f()
+print('key in one field store', t[1], t[5], n)
+n = 1; local record = { [n] = f() }
+print('record key after value', record[1], record[5], n)
 
 local nested = { { [1] = 'inner first', [5] = 'inner fifth' } }
 n = 1; print('nested key', nested[n][f(5)])
