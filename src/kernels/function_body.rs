@@ -21,7 +21,8 @@ impl Generator<'_> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
-    ensures out.is_ok() ==> function_body_words(old(g)@,final(g)@,*body,adjustment as int,main),
+    ensures out.is_ok() ==> function_body_words(old(g)@,final(g)@,*body,adjustment as int,main)
+        && (pool_consumers::literal_return_body(*body) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,body@[0]->Return_0@[0])),
     decreases body,2int,
 ))]
 pub(crate) fn lower_function_body(
@@ -77,6 +78,9 @@ pub(crate) fn lower_function_body(
     proof! {
         reveal(body_layout);
         body_words(entry,emitted,raw,g@,*body,adjustment as int,main,specialized,layout@);
+        if pool_consumers::literal_return_body(*body) {
+            pool_consumers::finalize_literal_site(entry,g@,*body,adjustment as int,main,emitted,body@[0]->Return_0@[0]);
+        }
     }
     Ok(())
 }
@@ -102,7 +106,8 @@ pub(crate) fn lower_child_words(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires main_seed(old(g)@),
-    ensures out.is_ok() ==> sane(final(g)@) && main_words(old(g)@,final(g)@,*body),
+    ensures out.is_ok() ==> sane(final(g)@) && main_words(old(g)@,final(g)@,*body)
+        && (pool_consumers::literal_return_body(*body) ==> pool_consumers::literal_site(1,final(g)@,body@[0]->Return_0@[0])),
 ))]
 pub(crate) fn lower_main_words(
     g: &mut Generator<'_>,
@@ -127,7 +132,8 @@ pub(crate) fn lower_main_words(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall |name:String| #[trigger] bytes.requires((name,)),
         forall |captures:Vec<String>| #[trigger] names.requires((captures,)),
-    ensures out.is_ok() ==> main_refines(out.unwrap().proto,*body),
+    ensures out.is_ok() ==> main_refines(out.unwrap().proto,*body)
+        && (pool_consumers::literal_return_body(*body) ==> pool_consumers::published_literal(out.unwrap().proto,body@[0]->Return_0@[0])),
 ))]
 pub(crate) fn lower_main_prototype(
     body: &Block,
@@ -148,6 +154,9 @@ pub(crate) fn lower_main_prototype(
     #[cfg(verus_keep_ghost)]
     proof! {
         publish_main(initial,finished,proto,out.proto,*body);
+        if pool_consumers::literal_return_body(*body) {
+            pool_consumers::publish_literal(proto,out.proto,finished,body@[0]->Return_0@[0]);
+        }
         main_refinement(out.proto,*body);
     }
     Ok(out)

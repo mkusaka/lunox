@@ -36,3 +36,5 @@ local function across_goto(n)
 end
 local marker_after, sum = across_goto(3)
 assert(marker_after == 'before the branch' and sum == 132.5)
+assert(assert(load('return 65537'))() == 65537)
+assert(assert(load('return "pool literal"'))() == 'pool literal')

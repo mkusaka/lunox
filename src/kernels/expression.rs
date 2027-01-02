@@ -215,6 +215,9 @@ pub(crate) fn relational(op: &str) -> bool {
     requires sane(old(g)@), dest < 255, dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && yields(old(g)@.code.len() as int, final(g)@, constant(value), dest as int, 255, true)
+        && old(g)@.code.len()<final(g)@.code.len()
+        && (tag(final(g)@.code[old(g)@.code.len() as int])==1 || tag(final(g)@.code[old(g)@.code.len() as int])==2
+            || pool_consumers::pool_index(final(g)@.code,old(g)@.code.len() as int,pool_consumers::PoolUse::Load).is_some())
         && (pool_consumers::pool_index(final(g)@.code,old(g)@.code.len() as int,pool_consumers::PoolUse::Load).is_some()
             ==> pool_consumers::selected_at(final(g)@,old(g)@.code.len() as int,pool_consumers::PoolUse::Load,value))
         && (value is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, value->Float_0.to_bits_spec())),
@@ -228,7 +231,7 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
         proof! {
             small_loaded(start, g@, value, dest as int);
             reveal(pushed); reveal(emitted);
-            assert(tag(g@.code[start.code.len() as int])!=3 && tag(g@.code[start.code.len() as int])!=4);
+            assert(tag(g@.code[start.code.len() as int])==1 || tag(g@.code[start.code.len() as int])==2);
             if let Constant::Float(f) = value { emitted_immediate_float(start, g@, dest as int, f); }
         }
         return Ok(());
@@ -240,6 +243,7 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
     #[cfg(verus_keep_ghost)]
     proof! {
         pool_loaded(start, pooled, g@, input, index as int, dest as int);
+        pool_consumers::selected_slot(g@,start.code.len() as int,pool_consumers::PoolUse::Load,input);
         if let Constant::Float(f) = input { emitted_pool_float(start, pooled, g@, dest as int, f, index as int); }
     }
     Ok(())
@@ -668,6 +672,7 @@ fn compare_left_literal(
 
 // A lookup supplies the register. A small numeral or a short constant
 // index for equality fits in the comparison word without another slot.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover, verifier::rlimit(40))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= scratch, *expr is Binary, known(expr->Binary_0@),
     ensures out.is_ok() ==> grows(old(g)@,final(g)@) && if out.unwrap() {
@@ -1798,7 +1803,8 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
     requires sane(old(g)@) || (pending_slot(old(g)@) && dest+1==old(g)@.top && *expr is Function),
         old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
-        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int)),
+        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
+        && (pool_consumers::literal_syntax(*expr) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,*expr)),
     decreases expr, 3int, 1int,
 ))]
 pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -1810,6 +1816,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
+        && (pool_consumers::literal_syntax(*expr) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,*expr))
         && (!fold && relocation_shape(*expr) ==>
             tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int))),
     decreases expr, 3int, 0int,

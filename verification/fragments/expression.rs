@@ -3240,10 +3240,13 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
 proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), stands_constant(e, k) || folds_to(e, k), dest < 255,
-        yields(begin.code.len() as int, b, constant(k), dest, 255, true),
+        yields(begin.code.len() as int, b, constant(k), dest, 255, true), a.code.len()<b.code.len(),
+        tag(b.code[a.code.len() as int])==1 || tag(b.code[a.code.len() as int])==2
+            || pool_consumers::pool_index(b.code,a.code.len() as int,pool_consumers::PoolUse::Load).is_some(),
         pool_consumers::pool_index(b.code,a.code.len() as int,pool_consumers::PoolUse::Load).is_some()
             ==> pool_consumers::selected_at(b,a.code.len() as int,pool_consumers::PoolUse::Load,k),
     ensures grows(a, b), emits(a, b, e, dest, 255, true), a.top <= dest ==> emits(a, b, e, dest, dest, false),
+        pool_consumers::literal_site(a.code.len() as int,b,e),
         pool_consumers::pool_index(b.code,a.code.len() as int,pool_consumers::PoolUse::Load).is_some()
             ==> pool_consumers::selected_source_at(b,a.code.len() as int,pool_consumers::PoolUse::Load,e),
 {

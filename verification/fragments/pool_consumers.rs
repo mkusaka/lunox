@@ -466,6 +466,78 @@ proof fn published_reached_named_key(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main
     published_key(p,a,b,body,adj,main,x,end,pc,bytes);
 }
 
+pub(crate) open spec fn literal_syntax(e:Expr) -> bool { e is Int || e is Float || e is Bytes }
+
+// This is a production-emission certificate, before any publication
+// code or constant operands are inspected by the consumer.
+pub(crate) open spec fn literal_site(pc:int,b:Gen,e:Expr) -> bool {
+    0<=pc<b.code.len() && (tag(b.code[pc])==1 || tag(b.code[pc])==2 || selected_source_at(b,pc,PoolUse::Load,e))
+}
+
+pub(crate) open spec fn literal_return_exprs(es:Seq<Expr>) -> bool {
+    es.len()==1 && literal_syntax(es[0])
+}
+
+pub(crate) open spec fn literal_return(st:Stmt) -> bool {
+    st is Return && literal_return_exprs(st->Return_0@)
+}
+
+pub(crate) open spec fn literal_return_body(body:Block) -> bool {
+    body.len()==1 && literal_return(body@[0])
+}
+
+pub(super) proof fn append_literal_site(site:Gen,b:Gen,pc:int,e:Expr)
+    requires literal_site(pc,site,e), grows(site,b),
+    ensures literal_site(pc,b,e),
+{
+    reveal(grows); reveal(later);
+    assert(prefix(site.code,b.code));
+    if !(tag(site.code[pc])==1 || tag(site.code[pc])==2) {
+        let k=choose |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Load,k) && stands_constant(e,k);
+        carry_appended_operand(site,b,pc,PoolUse::Load,k);
+        certify_source(b,pc,PoolUse::Load,e,k);
+    }
+}
+
+pub(super) proof fn finalize_literal_site(a:Gen,b:Gen,body:Block,adj:int,main:bool,site:Gen,e:Expr)
+    requires emitted_body_words(a,b,body,adj,main,site), literal_site(a.code.len() as int,site,e),
+    ensures literal_site(a.code.len() as int,b,e),
+{
+    let pc=a.code.len() as int;
+    if tag(site.code[pc])==1 || tag(site.code[pc])==2 {
+        finalized_body_word(a,b,body,adj,main,site,pc);
+    } else {
+        let k=choose |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Load,k) && stands_constant(e,k);
+        selected_slot(site,pc,PoolUse::Load,k);
+        finalized_operand(a,b,body,adj,main,site,pc,PoolUse::Load);
+        carry_selected(site,b,pc,PoolUse::Load,k);
+        certify_source(b,pc,PoolUse::Load,e,k);
+    }
+}
+
+pub(crate) closed spec fn published_literal(p:Proto,e:Expr) -> bool {
+    exists |b:Gen| #[trigger] pool_image(p,b) && literal_site(1,b,e)
+}
+
+pub(super) proof fn publish_literal(raw:Proto,p:Proto,b:Gen,e:Expr)
+    requires raw.code@==b.code, raw.constants@==b.constants, same_executable(raw,p), literal_site(1,b,e),
+    ensures published_literal(p,e),
+{
+    publish_pool(raw,p,b);
+}
+
+// A reached LOADK(X) in a compiled singleton literal return has the
+// certificate from its real source emitter, not a premise on its slot.
+proof fn singleton_return_pool(p:Proto,e:Expr,g:Scope,x:Ctx,s:Store)
+    requires published_literal(p,e), eval(e,g,x,s).is_some(), pool_index(p.code@,1,PoolUse::Load).is_some(),
+    ensures pool_value(p,x.l,1,PoolUse::Load)==Some(eval(e,g,x,s).unwrap().0),
+{
+    let b=choose |b:Gen| #[trigger] pool_image(p,b) && literal_site(1,b,e);
+    let k=choose |k:Constant| #[trigger] selected_at(b,1,PoolUse::Load,k) && stands_constant(e,k);
+    selected_slot(b,1,PoolUse::Load,k);
+    reveal(pool_image); reveal(same_constant); reveal(stands_constant); reveal(constant_value);
+}
+
 // A source integer outside LOADI's range, loaded from slot zero.
 proof fn loadk_example(p:Proto,a:Gen,b:Gen,x:Ctx,g:Scope,s:Store)
     requires pool_image(p,b), serves(x,b), a.code.len()==0, index_load(a,b,0,0), b.constants==seq![Constant::Int(65537)],

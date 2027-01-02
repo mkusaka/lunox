@@ -375,6 +375,7 @@ pub(crate) fn adjust(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int)
+        && (pool_consumers::literal_return_exprs(exprs@) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,exprs@[0]))
         && (out.unwrap()>1 ==> base+out.unwrap()-1<=final(g)@.stack),
     decreases exprs@, 0int,
 ))]
@@ -387,7 +388,8 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= exprs.len(), start == old(g)@, sane(start), start.top <= base <= 255,
-            i>0 ==> base+i<=g@.stack<=255, grows(start,g@),
+            i>0 ==> base+i<=g@.stack<=255, grows(start,g@), i==0 ==> g@==start,
+            i==1 && pool_consumers::literal_return_exprs(exprs@) ==> pool_consumers::literal_site(start.code.len() as int,g@,exprs@[0]),
             i == exprs.len() ==> !tail_open(exprs@),
             computed(start, g@, exprs@.take(i as int), base as int),
         decreases exprs.len() - i,
@@ -656,6 +658,7 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
     requires sane(old(g)@), old(g)@.top <= 255,
     ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope)
         && grows(old(g)@,final(g)@) && returned_values(old(g)@,final(g)@,exprs@,old(g).inside_closing_scope)
+        && (pool_consumers::literal_return_exprs(exprs@) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,exprs@[0]))
         && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@))
         && (!old(g).inside_closing_scope && exprs@.len()==1 && (exprs@[0] is Call || exprs@[0] is Method)
             ==> tail_block_result(old(g)@,final(g)@,exprs@[0])),
@@ -724,6 +727,9 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
             let adj = choose|adj: int| #[trigger] appended_word(ready, g@, 70, base as int, b as int, adj, true);
             assert(valued_list(start, ready, exprs@, start.top, b as int) && grows(start, ready)
                 && appended_word(ready, g@, 70, start.top, b as int, adj, true));
+            if pool_consumers::literal_return_exprs(exprs@) {
+                pool_consumers::append_literal_site(ready,g@,start.code.len() as int,exprs@[0]);
+            }
             assert(returned(start, g@, exprs@, closing));
             return_executes(start, g@, exprs@, closing);
         }
@@ -1184,6 +1190,7 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
+        && (pool_consumers::literal_return(*stmt) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,stmt->Return_0@[0]))
         && lexical_step(*stmt,old(g)@,final(g)@)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && site_history(old(g)@,final(g)@,final(layout)@)
@@ -1525,6 +1532,7 @@ pub(crate) fn statement(
         && pending_recorded(final(layout)@,final(stack)@)
         && layout_block(*body, final(layout)@) && final(layout)@.left == old(g)@.code.len()
         && final(layout)@.right == final(g)@.code.len()
+        && (pool_consumers::literal_return_body(*body) ==> pool_consumers::literal_site(old(g)@.code.len() as int,final(g)@,body@[0]->Return_0@[0]))
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (!declares_label(body@) ==>
             layout_image(final(layout)@,old(g)@)==final(g)@
@@ -1593,6 +1601,7 @@ pub(crate) fn statements(
             }),
             close_local == declares_closer(body@, i as int),
             i == 0 ==> g@ == first && !previous_nil,
+            i==1 && pool_consumers::literal_return_body(*body) ==> pool_consumers::literal_site(first.code.len() as int,g@,body@[0]->Return_0@[0]),
             previous_nil ==> i>0 && !(body@[i as int-1] is Label)
                 && sites.last().left+1==g@.code.len() && sites.last().right==g@.code.len()
                 && open_nil(first, m, g@, before, last, upto(body@, first.scope, i as int)),
