@@ -260,6 +260,7 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         reaches(x.l, code, d, end) && end.0.len() == d.0.len() && end.3 == w.code.len()-2
             && end.0.take(p.top) == v.locals && store(a, x, end) == clip(v, a.top)
     } else { arrived(a, w, x, code, d, end, o, clip(v, a.top), to) },
+        o is Goto ==> halts(p,q,x,code,d,to) && arrived(p,q,x,code,d,end,o,v,to),
 {
     generic_body(a, p, q, w, x, code, origin, d, to);
     assert(ran(p, q, x, code, d, to, o, v));
@@ -376,6 +377,7 @@ proof fn iterator_body_edge(a: Gen,p: Gen,q: Gen,w: Gen,names: Seq<String>,body:
         reaches(x.l,code,c,next) && next.3 == w.code.len()-2 && next.0.len() == c.0.len()
             && next.0.take(p.top) == v.locals && store(a,x,next) == clip(v,a.top)
     } else { pending_loop_arrived(a,w,x,code,c,next,bo,clip(v,a.top),to) },
+        bo is Goto ==> loop_goto_entry(p,q,body,x,code,c,next,bo,v,to),
 {
     let d = iterator_fetch(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
     let u = Store{ locals:c.0.take(a.top+3)+padded(reply,names.len() as int),outside:h.outside,log:h.log,id:h.id };
@@ -384,7 +386,34 @@ proof fn iterator_body_edge(a: Gen,p: Gen,q: Gen,w: Gen,names: Seq<String>,body:
     let next = iterator_body_result(a,p,q,w,names,body,x,code,origin,d,to,bo,v);
     if bo is Normal { join(x.l,code,c,d,next); }
     else { prepend_pending(a,w,x,code,c,d,next,bo,clip(v,a.top),to); }
+    if bo is Goto { assert(loop_goto_entry(p,q,body,x,code,c,next,bo,v,to)); }
     next
+}
+
+// The outer result drops the hidden slots; the body-entry witness retains them.
+closed spec fn generic_goto_entry(a:Gen,p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,
+    c:Snapshot,d:Snapshot,o:Outcome,t:Store,to:int) -> bool
+{
+    exists |v:Store| #[trigger] loop_goto_entry(p,q,body,x,code,c,d,o,v,to) && clip(v,a.top)==t
+}
+
+proof fn generic_goto_body(a:Gen,p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,
+    c:Snapshot,d:Snapshot,o:Outcome,v:Store,to:int)
+    requires loop_goto_entry(p,q,body,x,code,c,d,o,v,to),
+    ensures generic_goto_entry(a,p,q,body,x,code,c,d,o,clip(v,a.top),to),
+{}
+
+proof fn prepend_generic_goto(a:Gen,p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,
+    start:Snapshot,c:Snapshot,d:Snapshot,o:Outcome,t:Store,to:int)
+    requires reaches(x.l,code,start,c), generic_goto_entry(a,p,q,body,x,code,c,d,o,t,to),
+    ensures generic_goto_entry(a,p,q,body,x,code,start,d,o,t,to),
+{
+    let v=choose |v:Store| #[trigger] loop_goto_entry(p,q,body,x,code,c,d,o,v,to) && clip(v,a.top)==t;
+    let entry=choose |entry:Snapshot| #[trigger] arrived(p,q,x,code,entry,d,o,v,to)
+        && reaches(x.l,code,c,entry) && halts(p,q,x,code,entry,to)
+        && block_meaning(body,p.scope)(x,store(p,x,entry))==Some((o,v));
+    join(x.l,code,start,c,entry);
+    assert(loop_goto_entry(p,q,body,x,code,start,d,o,v,to));
 }
 
 #[verifier::spinoff_prover]
@@ -403,10 +432,15 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
             &&& d.3==c.3 && d.0.len()==c.0.len()
             &&& advance(iterable(body,p.scope,x),x,store(a,x,d),d.0[a.top],d.0[a.top+1],d.0[a.top+2],d.0[a.top+3],
                 names.len() as int,(n-1) as nat)==run
-        } else { pending_loop_arrived(a,w,x,code,c,d,run.unwrap().0,run.unwrap().1,to) }
+        } else {
+            &&& pending_loop_arrived(a,w,x,code,c,d,run.unwrap().0,run.unwrap().1,to)
+            &&& run.unwrap().0 is Goto ==> generic_goto_entry(a,p,q,body,x,code,c,d,run.unwrap().0,run.unwrap().1,to)
+        }
     }),
 {
     hide(pending_loop_arrived);
+    hide(generic_goto_entry);
+    hide(loop_goto_entry);
     let base = a.top;
     let count = names.len() as int;
     let round = iterable(body, p.scope, x);
@@ -420,6 +454,7 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     assert(c.0.take(base+3) =~= s.locals + seq![f,state,close]);
     if slots[0] == Value::Nil {
         iterator_exhausted(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
+        assert(o is LoopDone);
         let d=choose |d:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to);
         return (d,false);
     }
@@ -439,6 +474,7 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
         (next,true)
     } else {
         assert(o == bo && t == clip(v,base));
+        if o is Goto { generic_goto_body(a,p,q,body,x,code,c,next,o,v,to); }
         (next,false)
     }
 }
@@ -454,16 +490,20 @@ proof fn generic_passes(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:C
     ensures ({
         let (o,t)=advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n).unwrap();
         exists |d:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to)
+            && (o is Goto ==> generic_goto_entry(a,p,q,body,x,code,c,d,o,t,to))
     }),
     decreases n,
 {
     hide(pending_loop_arrived);
+    hide(generic_goto_entry);
     let (o,t)=advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n).unwrap();
     let (d,retry)=generic_turn(a,p,q,w,names,body,x,code,origin,c,to,n,f,state,close,ctrl);
     if retry {
         let b=a.top;
         generic_passes(a,p,q,w,names,body,x,code,origin,d,to,(n-1) as nat,d.0[b],d.0[b+1],d.0[b+2],d.0[b+3]);
-        let end=choose |end:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,d,end,o,t,to);
+        let end=choose |end:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,d,end,o,t,to)
+            && (o is Goto ==> generic_goto_entry(a,p,q,body,x,code,d,end,o,t,to));
+        if o is Goto { prepend_generic_goto(a,p,q,body,x,code,c,d,end,o,t,to); }
         prepend_pending(a,w,x,code,c,d,end,o,t,to);
     }
 }

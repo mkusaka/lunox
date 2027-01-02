@@ -75,3 +75,14 @@ do
     end
 end
 assert(order == "ioio" and saved_outer() == 10 and saved_inner() == 20)
+
+local exit_value, iterator_closed = 0, 0
+local function next_index(_, i) return i + 1 end
+for i in next_index, nil, 0, close_with(function() iterator_closed = iterator_closed + 1 end) do
+    if i == 2 then
+        exit_value = i
+        goto after_iterator
+    end
+end
+::after_iterator::
+assert(exit_value == 2 and iterator_closed == 1)
