@@ -28,7 +28,9 @@ impl Generator<'_> {
         requires sane(old(self)@),
         ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
             final(self).line == old(self).line,
-            out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int),
+            out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int)
+                && closure_range(final(self)@.code,old(self)@.code.len() as int,final(self)@.code.len() as int,
+                    old(self).proto.protos.len() as int,final(self).proto.protos.len() as int),
     ))]
     pub(crate) fn install_child(&mut self, child: Proto, dest: usize, end_line: u32) -> Result<()> {
         let index = self.proto.protos.len();
@@ -39,6 +41,10 @@ impl Generator<'_> {
         self.move_to_line(end_line);
         let result = self.emit_bx(Op::Closure, dest, index);
         self.leave_line(outer_line);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if result.is_ok() { installed_range(old(self)@,self@,dest as int,index as int); }
+        }
         result
     }
 

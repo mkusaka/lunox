@@ -2,7 +2,7 @@
 use super::*;
 use super::function_body::{body_adjustment,body_returns,child_fallthrough,compiled_block_returns,kernels::lower_child_words};
 use crate::lowering::fixed::sequence::upvalues::{self,descriptors};
-use super::closure_lowering::{closure_opcode,installed_closure,installs_child};
+use super::closure_lowering::{closure_opcode,closure_range,installed_closure,installs_child};
 use super::function_parameters::kernels::parameter_layout;
 use super::vararg_entry::kernels::child_vararg_entry;
 use super::vararg_scan::kernels::select_child_vararg;

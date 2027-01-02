@@ -347,7 +347,10 @@ impl Generator<'_> {
 
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int),
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int)
+            && super::closure_lowering::closure_range(final(self)@.code,old(self)@.code.len() as int,final(self)@.code.len() as int,
+                old(self).proto.protos.len() as int,final(self).proto.protos.len() as int),
         decreases body, 6int,
     {
         let variadic=match vararg { Some(name)=>Some(name.as_str()),None=>None };

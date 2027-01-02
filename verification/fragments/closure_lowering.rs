@@ -58,6 +58,108 @@ pub(crate) open spec fn installs_child(a:Gen,b:Gen,dest:int,i:int) -> bool {
     pushed(a,b,w) && tag(w)==79 && a_of(w)==dest && bx_of(w)==i
 }
 
+#[verifier::opaque]
+pub(crate) closed spec fn closure_range(code:Seq<u32>,lo:int,hi:int,first:int,end:int) -> bool {
+    &&& 0<=lo<=hi<=code.len() && 0<=first<=end
+    &&& forall |pc:int| lo<=pc<hi && tag(#[trigger] code[pc])==79 ==> first<=bx_of(code[pc])<end
+}
+
+pub(crate) open spec fn marked_child(p:crate::lowering::fixed::sequence::Proto,owners:Seq<bool>) -> bool {
+    forall |i:int| 0<=i<p.upvalues.len() && (#[trigger] p.upvalues@[i]).in_stack
+        ==> p.upvalues@[i].index<owners.len() && owners[p.upvalues@[i].index as int]
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn marked_range(code:Seq<u32>,lo:int,hi:int,
+    children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>) -> bool {
+    &&& 0<=lo<=hi<=code.len()
+    &&& forall |pc:int| lo<=pc<hi && tag(#[trigger] code[pc])==79
+        ==> bx_of(code[pc])<children.len() && marked_child(children[bx_of(code[pc])],owners)
+}
+
+pub(super) proof fn single_closure_range(code:Seq<u32>,pc:int,i:int)
+    requires 0<=pc<code.len(), 0<=i, tag(code[pc])==79, bx_of(code[pc])==i,
+    ensures closure_range(code,pc,pc+1,i,i+1),
+{ reveal(closure_range); }
+
+pub(super) proof fn installed_range(a:Gen,b:Gen,dest:int,i:int)
+    requires installs_child(a,b,dest,i), 0<=i,
+    ensures closure_range(b.code,a.code.len() as int,b.code.len() as int,i,i+1),
+{
+    reveal(pushed);
+    single_closure_range(b.code,a.code.len() as int,i);
+}
+
+pub(super) proof fn ranges_join(code:Seq<u32>,lo:int,mid:int,hi:int,first:int,next:int,end:int)
+    requires closure_range(code,lo,mid,first,next), closure_range(code,mid,hi,next,end),
+    ensures closure_range(code,lo,hi,first,end),
+{ reveal(closure_range); }
+
+pub(super) proof fn marked_ranges_join(code:Seq<u32>,lo:int,mid:int,hi:int,
+    children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>)
+    requires marked_range(code,lo,mid,children,owners), marked_range(code,mid,hi,children,owners),
+    ensures marked_range(code,lo,hi,children,owners),
+{ reveal(marked_range); }
+
+pub(super) proof fn closure_range_preserved(raw:Seq<u32>,code:Seq<u32>,lo:int,hi:int,first:int,end:int)
+    requires closure_range(raw,lo,hi,first,end), hi<=code.len(),
+        forall |pc:int| lo<=pc<hi && tag(#[trigger] code[pc])==79 ==> code[pc]==raw[pc],
+    ensures closure_range(code,lo,hi,first,end),
+{ reveal(closure_range); }
+
+pub(super) proof fn mark_range_from_children(code:Seq<u32>,lo:int,hi:int,first:int,end:int,
+    children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>)
+    requires closure_range(code,lo,hi,first,end), end<=children.len(),
+        forall |p:int| first<=p<end ==> marked_child(#[trigger] children[p],owners),
+    ensures marked_range(code,lo,hi,children,owners),
+{ reveal(closure_range); reveal(marked_range); }
+
+pub(super) proof fn marked_child_addresses(l:&Layout,desc:Seq<capture::Descriptor>,
+    child:crate::lowering::fixed::sequence::Proto,owners:Seq<bool>)
+    requires capture::descriptor_cells(desc,child.upvalues@), marked_child(child,owners),
+        owners.len()<=l.regs.len(),
+        forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
+        forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
+        forall |i:int| 0<=i<child.upvalues.len() && !(#[trigger] child.upvalues@[i]).in_stack
+            ==> child.upvalues@[i].index<l.up.len(),
+    ensures capture::captured_marked(l,desc,owners),
+{
+    let ds=child.upvalues@;
+    let refs=capture::captured(l,desc);
+    capture::captured_count(l,desc,ds);
+    assert forall |i:int| 0<=i<refs.len() && #[trigger] refs[i]<l.regs.len()
+        implies refs[i]<owners.len() && owners[refs[i] as int] by {
+        capture::captured_slot(l,desc,ds,i);
+        assert(ds[i].in_stack);
+        assert(refs[i]==ds[i].index);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn marked_range_step(l:Layout,code:Seq<u32>,lo:int,hi:int,d:Snapshot,
+    children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>)
+    requires marked_range(code,lo,hi,children,owners), lo<=d.3<hi, world_enabled(l,d,code),
+        heap_owners(heap(l,d),owners), owners.len()<=l.regs.len(),
+        tag(code[d.3])==79 ==> {
+            let p=bx_of(code[d.3]);
+            &&& p<l.descriptors.len() && p<children.len()
+            &&& capture::descriptor_cells(l.descriptors@[p]@,children[p].upvalues@)
+            &&& forall |i:int| 0<=i<children[p].upvalues.len() && !(#[trigger] children[p].upvalues@[i]).in_stack
+                ==> children[p].upvalues@[i].index<l.up.len()
+        },
+        forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
+        forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
+    ensures heap_owners(heap(l,world_step(l,d,code)),owners),
+{
+    reveal(marked_range);
+    let w=code[d.3];
+    if tag(w)==79 {
+        let p=bx_of(w);
+        marked_child_addresses(&l,l.descriptors@[p]@,children[p],owners);
+    }
+    world_owners_step(l,d,code,owners);
+}
+
 pub(super) proof fn closure_opcode(a:Gen,b:Gen,dest:int,i:int)
     requires installs_child(a,b,dest,i),
     ensures grows(a,b), b.code==a.code.push(b.code.last()), tag(b.code.last())==79, a_of(b.code.last())==dest,

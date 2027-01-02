@@ -4831,32 +4831,21 @@ pub(super) closed spec fn scope_owners(outer:Seq<bool>,top:int,close:bool) -> Se
 }
 
 #[verifier::spinoff_prover]
-proof fn scope_capture_marks(l:&Layout,children:Seq<Proto>,first:int,p:int,outer:Seq<bool>,top:int,forced:bool)
-    requires
-        0<=first<=p<children.len(), p<l.descriptors.len(), outer.len()<=top<=l.regs.len(),
-        super::super::super::capture::descriptor_cells(l.descriptors@[p]@,children[p].upvalues@),
-        forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
-        forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
-        forall |i:int| 0<=i<children[p].upvalues.len() ==> {
-            let d=#[trigger] children[p].upvalues@[i];
-            if d.in_stack { d.index<top && (d.index<outer.len() ==> outer[d.index as int]) }
-            else { d.index<l.up.len() }
+proof fn scope_capture_marks(children:Seq<Proto>,first:int,p:int,outer:Seq<bool>,top:int,forced:bool)
+    requires 0<=first<=p<children.len(), outer.len()<=top,
+        forall |i:int| 0<=i<children[p].upvalues.len() && (#[trigger] children[p].upvalues@[i]).in_stack ==> {
+            let r=children[p].upvalues@[i].index as int;
+            r<top && (r<outer.len() ==> outer[r])
         },
-    ensures super::super::super::capture::captured_marked(l,l.descriptors@[p]@,
+    ensures super::closure_lowering::marked_child(children[p],
         scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
 {
-    use super::super::super::capture;
     let ds=children[p].upvalues@;
-    let refs=capture::captured(l,l.descriptors@[p]@);
-    capture::captured_count(l,l.descriptors@[p]@,ds);
     let mark=forced || children_capture(children,first,children.len() as int,None);
     let owners=scope_owners(outer,top,mark);
-    assert forall |i:int| 0<=i<refs.len() && #[trigger] refs[i]<l.regs.len()
-        implies refs[i]<owners.len() && owners[refs[i] as int] by {
-        capture::captured_slot(l,l.descriptors@[p]@,ds,i);
-        let slot=ds[i];
-        assert(slot.in_stack);
-        if slot.index>=outer.len() {
+    assert forall |i:int| 0<=i<ds.len() && (#[trigger] ds[i]).in_stack
+        implies ds[i].index<owners.len() && owners[ds[i].index as int] by {
+        if ds[i].index>=outer.len() {
             assert(has_capture(children[p],None,ds.len() as int));
             assert(children_capture(children,first,children.len() as int,None));
         }
@@ -4884,8 +4873,11 @@ pub(super) proof fn marked_child_step(a:Gen,b:Gen,dest:int,p:int,first:int,child
         scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
 {
     let owners=scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None));
-    scope_capture_marks(&l,children,first,p,outer,top,forced);
-    world_owners_step(l,d,code,owners);
+    scope_capture_marks(children,first,p,outer,top,forced);
+    super::closure_lowering::single_closure_range(code,d.3,p);
+    super::closure_lowering::mark_range_from_children(code,d.3,d.3+1,p,p+1,children,owners);
+    super::super::super::capture::published(super::super::super::capture::open_slots(d.1),d.0);
+    super::closure_lowering::marked_range_step(l,code,d.3,d.3+1,d,children,owners);
 }
 
 impl Generator<'_> {
@@ -5068,6 +5060,28 @@ proof fn scope_registers(inner:Gen,outer:Gen,x:Ctx,d:Snapshot,t:Store)
 {
     reveal(scope_register_prefix);
     assert(d.0.take(inner.top).take(outer.top) =~= d.0.take(outer.top));
+}
+
+// The compiler may omit CLOSE when its child scan is negative. Each child
+// in the emitted range then has no stack descriptor, regardless of the PC path.
+#[verifier::spinoff_prover]
+proof fn unmarked_scope_words(a:Gen,inner:Gen,first:int,children:Seq<Proto>,outer:Seq<bool>)
+    requires super::closure_lowering::closure_range(inner.code,a.code.len() as int,inner.code.len() as int,
+        first,children.len() as int), !children_capture(children,first,children.len() as int,None),
+    ensures super::closure_lowering::marked_range(inner.code,a.code.len() as int,inner.code.len() as int,
+        children,scope_owners(outer,inner.top,false)),
+{
+    let owners=scope_owners(outer,inner.top,false);
+    assert forall |p:int| first<=p<children.len() implies super::closure_lowering::marked_child(#[trigger] children[p],owners) by {
+        assert forall |i:int| 0<=i<children[p].upvalues.len() implies !(#[trigger] children[p].upvalues@[i]).in_stack by {
+            if children[p].upvalues@[i].in_stack {
+                assert(has_capture(children[p],None,children[p].upvalues.len() as int));
+                assert(children_capture(children,first,children.len() as int,None));
+            }
+        }
+    }
+    super::closure_lowering::mark_range_from_children(inner.code,a.code.len() as int,inner.code.len() as int,
+        first,children.len() as int,children,owners);
 }
 
 #[verifier::opaque]

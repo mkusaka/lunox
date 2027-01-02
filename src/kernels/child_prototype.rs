@@ -18,7 +18,8 @@ use crate::{
         hash_set_inv(&old(parent).outer),
         forall |name:String| #[trigger] bytes.requires((name,)),
         forall |captures:Vec<String>| #[trigger] names.requires((captures,)),
-    ensures out.is_ok() ==> prepared_child(old(parent)@,final(parent)@,child@,out.unwrap().proto,*body),
+    ensures final(parent).proto.protos@==old(parent).proto.protos@,
+        out.is_ok() ==> prepared_child(old(parent)@,final(parent)@,child@,out.unwrap().proto,*body),
     decreases body,4int,
 ))]
 pub(crate) fn lower_and_bind_child(
@@ -62,7 +63,9 @@ pub(crate) fn lower_and_bind_child(
     requires sane(old(parent)@),
         forall |name:String| #[trigger] encode.0.requires((name,)),
         forall |captures:Vec<String>| #[trigger] encode.1.requires((captures,)),
-    ensures out.is_ok() ==> appended_closure(old(parent)@,final(parent)@,dest as int),
+    ensures out.is_ok() ==> appended_closure(old(parent)@,final(parent)@,dest as int)
+        && closure_range(final(parent)@.code,old(parent)@.code.len() as int,final(parent)@.code.len() as int,
+            old(parent).proto.protos.len() as int,final(parent).proto.protos.len() as int),
     decreases body,5int,
 ))]
 pub(crate) fn emit_child(
