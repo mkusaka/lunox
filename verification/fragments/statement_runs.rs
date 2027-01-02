@@ -198,6 +198,7 @@ pub(in super::super) closed spec fn group_index(groups:Seq<RunGroup>,i:int) -> i
 
 // The grouped edge at each mapped position is available independently
 // of execution from the block's entry, including after a backward goto.
+#[verifier::spinoff_prover]
 proof fn group_index_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,i:int) -> (j:int)
     requires grouped_runs(ss,sites,groups,a,b), 0<=i<sites.len(),
     ensures j==group_index(groups,i), 0<=j<groups.len(), groups[j].from<=i<groups[j].to,
@@ -325,6 +326,99 @@ pub(in super::super) closed spec fn related_group_entry(ast:Block,l:LayoutBlock,
         && span(ast@,r.from,i,r.pre.scope)(x,store(r.pre,x,c))==Some((g,Outcome::Normal,s))
 }
 
+#[verifier::spinoff_prover]
+proof fn prefix_span(ss:Seq<Stmt>,lo:int,hi:int,g:Scope)
+    requires 0<=lo<=hi<=ss.len(),
+    ensures upto(ss,g,hi)==chain(upto(ss,g,lo),|h:Scope| span(ss,lo,hi,h)),
+{
+    reveal(upto);
+    reveal(chain);
+    assert(ss.subrange(0,lo) =~= ss.take(lo) && ss.subrange(0,hi) =~= ss.take(hi));
+    assert forall |x:Ctx,s:Store| #[trigger] upto(ss,g,hi)(x,s)
+        ==chain(upto(ss,g,lo),|h:Scope| span(ss,lo,hi,h))(x,s) by {
+        if let Some((h,Outcome::Normal,t))=stmt_run(ss.take(lo),g,x,s) {
+            span_resume(ss,0,lo,hi,g,x,s,h,t);
+        } else {
+            assert(ss.take(hi).take(lo) =~= ss.take(lo));
+            linear_stopped(ss.take(hi),g,x,s,lo);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn group_prefix_steps(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,k:int)
+    requires sane(a), grouped_runs(ss,sites,groups,a,b), 0<=k<groups.len(),
+    ensures entered(a,groups[k].pre), steps(a,groups[k].pre,upto(ss,a.scope,groups[k].from)),
+    decreases k,
+{
+    if k==0 { no_statements(a,ss); }
+    else {
+        let r=groups[k-1];
+        assert(r.post==groups[k].pre && r.to==groups[k].from);
+        group_prefix_steps(ss,sites,groups,a,b,k-1);
+        prefix_span(ss,r.from,r.to,a.scope);
+        chained(a,r.pre,r.post,upto(ss,a.scope,r.from),|h:Scope| span(ss,r.from,r.to,h));
+    }
+}
+
+proof fn group_suffix_entered(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,k:int)
+    requires grouped_runs(ss,sites,groups,a,b), 0<=k<groups.len(),
+    ensures entered(groups[k].pre,b), entered(groups[k].post,b),
+    decreases groups.len()-k,
+{
+    let r=groups[k];
+    if k+1==groups.len() {
+        assert(groups.last()==r && r.post==b);
+        entered_sane(r.pre,b);
+        assert(entered(b,b)) by { reveal(entered); }
+    } else {
+        group_suffix_entered(ss,sites,groups,a,b,k+1);
+        assert(r.post==groups[k+1].pre);
+        joined(r.pre,r.post,b);
+    }
+}
+
+// Reach the physical group of a normal source prefix without taking a
+// fictitious machine step for a source position inside a fused LOADNIL.
+#[verifier::spinoff_prover]
+proof fn raw_prefix_reaches_position(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store)
+    -> (d:Snapshot)
+    requires layout_block(ast,l), 0<=i<ast.len(), ({let a=l.image.unwrap().entry;
+        &&& sane(a) && halts(a,layout_image(l,a),x,code,c,to)
+        &&& stmt_run(ast@.take(i),a.scope,x,store(a,x,c))==Some((g,Outcome::Normal,s))
+    }),
+    ensures reaches(x.l,code,c,d), d.3==l.sites[i].left,
+        related_group_entry(ast,l,i,x,code,d,to,g,s),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
+    let r=l.runs[k];
+    group_prefix_steps(ast@,l.sites,l.runs,a,b,k);
+    group_suffix_entered(ast@,l.sites,l.runs,a,b,k);
+    first_part(a,r.pre,b,x,code,c,to);
+    let start=store(a,x,c);
+    let prefix=stmt_run(ast@.take(r.from),a.scope,x,start);
+    if prefix.is_none() || !(prefix.unwrap().1 is Normal) {
+        assert(ast@.take(i).take(r.from) =~= ast@.take(r.from));
+        linear_stopped(ast@.take(i),a.scope,x,start,r.from);
+        assert(false);
+    }
+    let (head,_,t)=prefix.unwrap();
+    assert(stepped(a,r.pre,x,code,c,to,(head,Outcome::Normal,t))) by { reveal(upto); reveal(steps); }
+    assert(head==r.pre.scope && ran(a,r.pre,x,code,c,to,Outcome::Normal,t)) by { reveal(stepped); }
+    let d=choose |d:Snapshot| #[trigger] arrived(a,r.pre,x,code,c,d,Outcome::Normal,t,to);
+    assert(ended(r.pre,x,code,c,d,t)) by { reveal(arrived); }
+    assert(d.3==r.pre.code.len() && store(r.pre,x,d)==t && d.0.len()==c.0.len() && reaches(x.l,code,c,d)) by { reveal(ended); }
+    rest_part(a,r.pre,b,x,code,c,d,to);
+    first_part(r.pre,r.post,b,x,code,d,to);
+    assert(ast@.subrange(0,r.from) =~= ast@.take(r.from) && ast@.subrange(0,i) =~= ast@.take(i));
+    span_resume(ast@,0,r.from,i,a.scope,x,start,head,t);
+    d
+}
+
 proof fn layout_groups(ast:Block,l:LayoutBlock)
     requires layout_block(ast,l),
     ensures l.image.is_some(), l.sites.len()==ast.len(),
@@ -409,6 +503,40 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
     goto_path_in_group(ast,l,k,i,o,path);
     layout_lookup(ast,l,path);
     (d,o,path)
+}
+
+#[verifier::spinoff_prover]
+proof fn raw_prefix_direct_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store)
+    -> (d:Snapshot)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Goto, ({let a=l.image.unwrap().entry;
+        &&& sane(a) && halts(a,layout_image(l,a),x,code,c,to)
+        &&& stmt_run(ast@.take(i),a.scope,x,store(a,x,c))==Some((g,Outcome::Normal,s))
+    }),
+    ensures ({let o=l.sites[i].jump.unwrap();
+        &&& l.sites[i].jump.is_some() && o.name==ast@[i]->Goto_0@
+        &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o)
+        &&& o.top==s.locals.len() && d.0.take(o.top as int)==s.locals && heap(x.l,d)==store_heap(s)
+        &&& scope_path(ast,l,seq![i]).len()==0
+    }),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    root_layout_site(ast,l,i);
+    let a=l.image.unwrap().entry;
+    let k=group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),i);
+    let r=l.runs[k];
+    assert(r.to==r.from+1 && r.from==i);
+    let entry=raw_prefix_reaches_position(ast,l,i,x,code,c,to,g,s);
+    span_one(ast@,i,g);
+    direct_goto(ast@[i],g,x,s);
+    let (d,o,path)=indexed_pending_goto(ast,l,i,x,code,entry,to,g,s,g,ast@[i]->Goto_0@,s,s);
+    if path.len()>1 {
+        selected_layout_child(ast,l,path);
+        assert(false);
+    }
+    assert(path =~= seq![i]);
+    join(x.l,code,c,entry,d);
+    d
 }
 
 #[verifier::spinoff_prover]
