@@ -1995,7 +1995,11 @@ verus! {
 //         // lua_load catches every error up to "loadend".
 //         self.debug_state.add_guards(1);
 //         if let Some(peer) = &mut self.peer {
-//             peer.loads.push(LoadScope::default());
+//             peer.loads.push(LoadScope {
+//                 #[cfg(target_os = "linux")]
+//                 contiguous_thread: (a != 0).then_some(self.threads.current),
+//                 ..LoadScope::default()
+//             });
 //         }
 //     }
 //     n = s.top();
@@ -2060,7 +2064,7 @@ verus! {
 //                           const char *input,size_t input_len,const char *name,const char *mode) {
 //     /* The checkpoint precedes the protected parser and its first
 //      * allocation. Re-read the caller top after any finalizer. */
-//     int base=(int)R("loadtop",0,0);
+//     int base=(int)R("loadtop",read_fn==NULL,0);
 //     int reading=L->reading;
 //     L->reading=1;
 //     jmp_buf scope;

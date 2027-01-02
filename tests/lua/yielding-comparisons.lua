@@ -131,4 +131,32 @@ local function right_eq()
     assert(not ok and rawequal(caught, marker) and changed == "after")
 end
 right_eq()
+local function left_eq()
+    local method = {}
+    local left = setmetatable({}, method)
+    local right = setmetatable({}, {__eq = assert})
+    local calls = 0
+
+    local function compare(reply)
+        local witness = "before"
+        method.__eq = function(a, b)
+            assert(rawequal(a, left) and rawequal(b, right))
+            calls = calls + 1
+            witness = "after"
+            return table.unpack(reply, 1, reply.n)
+        end
+        if left == right then return true, witness end
+        return false, witness
+    end
+
+    for _, reply in ipairs{table.pack(), table.pack(false, true), table.pack(0, false)} do
+        local before = calls
+        local equal, witness = compare(reply)
+        assert(equal == not not reply[1] and witness == "after")
+        assert(calls == before + 1)
+    end
+    method.__eq = nil
+    assert(left == right and calls == 3)
+end
+left_eq()
 print("yielding comparisons OK")

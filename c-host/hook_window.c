@@ -802,7 +802,10 @@ static int enter_nested_open(lua_State *L) {
     return 0;
 }
 
-enum nested_open_route { NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER, NESTED_METATABLE };
+enum nested_open_route {
+    NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER, NESTED_METATABLE,
+    NESTED_LOAD_TEXT, NESTED_LOAD_BINARY
+};
 
 static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
                             enum nested_open_route route) {
@@ -811,12 +814,20 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     assert(L);
     *(FirstOpen **)lua_getextraspace(L) = &probe;
     lua_gc(L, LUA_GCSTOP);
+    const char *load_source = "return 16";
+    struct chunk extra = {0};
+    if (route == NESTED_LOAD_BINARY) {
+        assert(luaL_loadstring(L, load_source) == LUA_OK);
+        assert(lua_dump(L, write_chunk, &extra, 0) == LUA_OK);
+        lua_pop(L, 1);
+    }
     static const char *const sources[] = {
         [NESTED_CAPTURED] = "local c=...; local function target() end; return function() c(18,target) end",
         [NESTED_LOOKUP] = "local _ENV=...; local function target() end; return function() c('hook',target) end",
         [NESTED_REGISTER] = "local function target() end; return function() nested_open_probe('hook',target) end",
     };
-    const char *source = sources[route == NESTED_METATABLE ? NESTED_LOOKUP : route];
+    int private_environment = route != NESTED_CAPTURED && route != NESTED_REGISTER;
+    const char *source = sources[private_environment ? NESTED_LOOKUP : route];
     assert(luaL_loadstring(L, source) == LUA_OK);
     if (binary) {
         struct chunk chunk = {0};
@@ -824,7 +835,7 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
         lua_pop(L, 1);
         assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=nested-open", "b") == LUA_OK);
     }
-    if (route == NESTED_LOOKUP || route == NESTED_METATABLE) {
+    if (private_environment) {
         lua_newtable(L);
         lua_pushcfunction(L, enter_nested_open);
         lua_setfield(L, -2, "c");
@@ -846,6 +857,13 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     assert(lua_gettop(L) == 0);
     lua_pushinteger(L, 27);
     lua_pushinteger(L, 38);
+    if (route == NESTED_LOAD_TEXT || route == NESTED_LOAD_BINARY) {
+        int status = route == NESTED_LOAD_BINARY
+            ? luaL_loadbufferx(L, extra.bytes, extra.len, "=nested-extra", "b")
+            : luaL_loadbufferx(L, load_source, strlen(load_source), "=nested-extra", "t");
+        assert(status == LUA_OK && lua_gettop(L) == 3 && lua_isfunction(L, -1));
+        lua_pop(L, 1);
+    }
     lua_rawgeti(L, LUA_REGISTRYINDEX, closure);
     if (mode == NESTED_COLLECT) lua_gc(L, LUA_GCCOLLECT);
     int status = lua_pcall(L, 0, 0, 0);
@@ -862,6 +880,7 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     static const char *const routes[] = {
         [NESTED_CAPTURED] = "open", [NESTED_LOOKUP] = "lookup",
         [NESTED_REGISTER] = "register", [NESTED_METATABLE] = "metatable",
+        [NESTED_LOAD_TEXT] = "load-text", [NESTED_LOAD_BINARY] = "load-binary",
     };
     printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
            routes[route], binary, automatic, mode, refusals, status,
@@ -881,6 +900,8 @@ static void nested_open_matrix(void) {
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOOKUP);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_REGISTER);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_METATABLE);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOAD_TEXT);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOAD_BINARY);
         }
 }
 

@@ -60,6 +60,10 @@ struct FileReply {
 pub(super) struct LoadScope {
     pub(super) source: Option<Rc<Vec<u8>>>,
     pub(super) cache: Option<(usize, usize, u64)>,
+    #[cfg(target_os = "linux")]
+    contiguous_thread: Option<usize>,
+    #[cfg(target_os = "linux")]
+    loaded: bool,
 }
 
 pub(super) struct Peer {
@@ -1951,6 +1955,12 @@ impl Lua {
                     && matches!(stack.get(-1), Bytes(_))
                     && matches!(if a == 0 { self.host_globals() } else { stack.get(a) },
                         table @ Table(_) if self.raw_metatable(&table).is_none());
+                let contiguous = base_row
+                    .then(|| self.peer.as_ref()?.loads.last())
+                    .flatten()
+                    .filter(|scope| scope.contiguous_thread == Some(id));
+                let loaded_contiguous = contiguous.is_some_and(|scope| scope.loaded);
+                let contiguous = contiguous.is_some();
                 let windows = &mut self.peer.as_mut().unwrap().windows;
                 if let Some((absolute, local, count)) = suffix {
                     windows.inherit_api_suffix(id, api_frame, absolute, local, count);
@@ -2017,6 +2027,15 @@ impl Lua {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
                     }
                     "allocationgc" | "tablecommit" if base_row => {}
+                    "loadtop" if base_row && a != 0 => {
+                        // A successful readerless parse uses the anchor and
+                        // one temporary above the caller's existing stack.
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 2);
+                    }
+                    "parseranchor" | "binarymore" | "binarystring" | "parsersource"
+                    | "parsercache" | "loadbuffer"
+                        if contiguous => {}
+                    "loadend" if loaded_contiguous => {}
                     "tostring" if existing_string => {}
                     "open" => {}
                     // These edits write only slots below the current top.
@@ -2976,7 +2995,11 @@ impl Lua {
                     // lua_load catches every error up to "loadend".
                     self.debug_state.add_guards(1);
                     if let Some(peer) = &mut self.peer {
-                        peer.loads.push(LoadScope::default());
+                        peer.loads.push(LoadScope {
+                            #[cfg(target_os = "linux")]
+                            contiguous_thread: (a != 0).then_some(self.threads.current),
+                            ..LoadScope::default()
+                        });
                     }
                 }
                 n = s.top();
@@ -3325,7 +3348,14 @@ impl Lua {
                             .ok_or("no host")?
                             .identity(super::gc::Object::Function(id))?;
                     }
-                    s.values.push(function)
+                    s.values.push(function);
+                    #[cfg(target_os = "linux")]
+                    if op == "loadbuffer"
+                        && let Some(scope) =
+                            self.peer.as_mut().and_then(|peer| peer.loads.last_mut())
+                    {
+                        scope.loaded = true;
+                    }
                 }
             }
             "get" | "rawget" | "set" | "rawset" | "setfield" | "geti" | "rawgeti" | "seti"
