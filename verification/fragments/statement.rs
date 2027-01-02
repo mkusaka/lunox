@@ -7796,6 +7796,41 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
     &&& tag(w.code[back]) == 73 && a_of(w.code[back]) == a.top && back + 1 - bx_of(w.code[back]) == pc + 1
 }
 
+#[verifier::spinoff_prover]
+proof fn counted_body_frame(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen,
+    first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int)
+    requires sane(a), counted_parts(a, v1, v2, v3, p, q, w, first, last, step, body), widened(a, outside(a, w)),
+        p.scope.flags==a.scope.flags, c.3==v3.code.len()+1, halts(a,outside(a,w),x,code,origin,to),
+        reaches(x.l,code,origin,c), c.0.len()==origin.0.len(),
+    ensures halts(p,q,x,code,c,to),
+{
+    let v=outside(a,w);
+    let av=aim(a,v,code);
+    allocation_schedule_reached(x,code,origin,c);
+    served(x,av,av);
+    let pq = aim(p, q, code);
+    assert forall |i: int| p.code.len() <= i < q.code.len() implies #[trigger] code[i] == pq.code[i] by {
+        if !stopped(p, q, i) {
+            assert(!stopped(a, v, i)) by {
+                assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != i by {
+                    assert(q.exits[j] == v.exits[j]);
+                }
+            }
+            assert(code[i] == av.code[i]);
+            assert(w.code[i] == q.code[i]);
+        }
+    }
+    assert forall |j: int| p.exits.len() <= j < q.exits.len() implies
+        jumps_to(code, #[trigger] q.exits[j] as int, to) by { assert(v.exits[j] == q.exits[j]); }
+    assert(serves(x, pq)) by {
+        assert forall |i: int| 0 <= i < pq.constants.len() implies
+            x.l.constants@[i] == constant_value(#[trigger] pq.constants[i], x.l) by {
+            assert(av.constants[i] == pq.constants[i]);
+        }
+    }
+    assert(halts(p, q, x, code, c, to));
+}
+
 // From the start of the body, with n further passes to go.
 #[verifier::spinoff_prover]
 #[verifier::rlimit(70)]
@@ -7819,34 +7854,9 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     let back = w.code.len() - 1;
     let base = a.top;
     let av = aim(a, v, code);
-    allocation_schedule_reached(x,code,origin,c);
-    served(x, av, av);
-    assert(serves(x, av));
-    assert(a.code.len() <= v3.code.len());
-    assert(p.top <= x.l.regs.len());
-    assert(x.l.regs.len() <= c.0.len());
     let t = store(p, x, c);
-    let pq = aim(p, q, code);
-    assert forall |i: int| p.code.len() <= i < q.code.len() implies #[trigger] code[i] == pq.code[i] by {
-        if !stopped(p, q, i) {
-            assert(!stopped(a, v, i)) by {
-                assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != i by {
-                    assert(q.exits[j] == v.exits[j]);
-                }
-            }
-            assert(code[i] == av.code[i]);
-            assert(w.code[i] == q.code[i]);
-        }
-    }
-    assert forall |j: int| p.exits.len() <= j < q.exits.len() implies
-        jumps_to(code, #[trigger] q.exits[j] as int, to) by { assert(v.exits[j] == q.exits[j]); }
-    assert(serves(x, pq)) by {
-        assert forall |i: int| 0 <= i < pq.constants.len() implies
-            x.l.constants@[i] == constant_value(#[trigger] pq.constants[i], x.l) by {
-            assert(av.constants[i] == pq.constants[i]);
-        }
-    }
-    assert(halts(p, q, x, code, c, to));
+    assert(p.scope.flags==a.scope.flags) by { reveal(counting); }
+    counted_body_frame(a,v1,v2,v3,p,q,w,first,last,step,body,x,code,origin,c,to);
     let act = block_meaning(body, p.scope);
     assert(act(x,t)==linear_block_run(body,p.scope,x,t));
     let (oc,u)=linear_block_run(body,p.scope,x,t).unwrap();
