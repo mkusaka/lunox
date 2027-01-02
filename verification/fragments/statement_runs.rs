@@ -506,6 +506,71 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
 }
 
 #[verifier::spinoff_prover]
+proof fn raw_goto_prefix(ss:Seq<Stmt>,g:Scope,x:Ctx,s:Store,h:Scope,name:Seq<char>,live:Store,t:Store)
+    -> (head:(int,Scope,Store))
+    requires stmt_run(ss,g,x,s)==Some((h,Outcome::Goto(name,live),t)),
+    ensures ({let (i,a,u)=head;
+        &&& 0<=i<ss.len() && stmt_run(ss.take(i),g,x,s)==Some((a,Outcome::Normal,u))
+        &&& stmt_step(ss[i],a,x,u)==Some((h,Outcome::Goto(name,live),t))
+    }),
+    decreases ss.len(),
+{
+    reveal_with_fuel(stmt_run,1);
+    let i=ss.len()-1;
+    assert(ss.len()>0 && ss.take(i) =~= ss.drop_last() && ss.last()==ss[i]);
+    if let Some((a,Outcome::Normal,u))=stmt_run(ss.drop_last(),g,x,s) {
+        (i,a,u)
+    } else {
+        let (j,a,u)=raw_goto_prefix(ss.drop_last(),g,x,s,h,name,live,t);
+        assert(ss.drop_last().take(j) =~= ss.take(j) && ss.drop_last()[j]==ss[j]);
+        (j,a,u)
+    }
+}
+
+proof fn span_abrupt(ss:Seq<Stmt>,i:int,hi:int,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store)
+    requires 0<=i<hi<=ss.len(), !(o is Normal), stmt_step(ss[i],g,x,s)==Some((h,o,t)),
+    ensures span(ss,i,hi,g)(x,s)==Some((h,o,t)),
+{
+    let suffix=ss.subrange(i,hi);
+    assert(suffix.take(1) =~= seq![ss[i]]);
+    singleton_run(ss[i],g,x,s);
+    linear_stopped(suffix,g,x,s,1);
+}
+
+// A raw escaping block selects the emitting group and its actual park;
+// neither the source index nor an execution trace is a caller premise.
+#[verifier::spinoff_prover]
+proof fn raw_block_pending_goto(ast:Block,l:LayoutBlock,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,h:Scope,
+    name:Seq<char>,live:Store,t:Store) -> (result:(Snapshot,goto_lowering::SiteOrigin,Seq<int>))
+    requires layout_block(ast,l), ({let a=l.image.unwrap().entry;
+        &&& sane(a) && halts(a,layout_image(l,a),x,code,c,to)
+        &&& stmt_run(ast@,a.scope,x,store(a,x,c))==Some((h,Outcome::Goto(name,live),t))
+    }),
+    ensures ({let (d,o,path)=result;
+        &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o)
+        &&& o.name==name && o.top==live.locals.len() && d.0.take(o.top as int)==live.locals && heap(x.l,d)==store_heap(live)
+        &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
+        &&& source_at(ast,path).is_some() && source_at(ast,path).unwrap() is Goto
+        &&& block_goto(l.sites,o) ==> l.routes.dom().contains(o) && path==l.routes[o]
+    }),
+{
+    hide(layout_block);
+    hide(stmt_run);
+    hide(span);
+    layout_groups(ast,l);
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    let (i,g,s)=raw_goto_prefix(ast@,a.scope,x,store(a,x,c),h,name,live,t);
+    let entry=raw_prefix_reaches_position(ast,l,i,x,code,c,to,g,s);
+    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
+    let r=l.runs[k];
+    span_abrupt(ast@,i,r.to,g,x,s,h,Outcome::Goto(name,live),t);
+    let result=indexed_pending_goto(ast,l,i,x,code,entry,to,g,s,h,name,live,t);
+    join(x.l,code,c,entry,result.0);
+    result
+}
+
+#[verifier::spinoff_prover]
 proof fn raw_prefix_direct_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store)
     -> (d:Snapshot)
     requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Goto, ({let a=l.image.unwrap().entry;
