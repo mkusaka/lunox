@@ -11,7 +11,7 @@ use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_retur
 use super::statement::linear_goto::linear_function_cannot_goto;
 use super::statement::source_layout::{LayoutBlock, empty_layout, layout_block, pending_recorded};
 use super::statement::statement_runs::{group_pool_prefix, grouped_runs,layout_image};
-use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane, ended_heap, leave_store_heap,
+use super::statement::{Outcome, Run, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane, ended_heap, leave_store_heap,
     function_block_view, function_statement_exit, housed, leave_store_quiet_cut, linear_block_run, runs, statements, steps, stmt_run,
     terminal_entry_goto, terminal_goto_block, upto};
 use super::exit_rewrite::{rewritten_reaches, rewritten_return};
@@ -319,12 +319,11 @@ proof fn raw_body_start(a:Gen,emitted:Gen,raw:Gen,b:Gen,x:Ctx,c:Snapshot,adj:int
     requires entered(a,emitted), implicit_return(emitted,raw,adj), b==(Gen {code:b.code,..raw}),
         raw.code.len()==special.len(), raw.code==special || forall |i:int| 0<=i<raw.code.len() ==> rewritten(raw.code[i],#[trigger] special[i]),
         same_jump_exits(special,b.code),
-        begins(a.code.len() as int,b,x,b.code,c),
+        starts(a.code.len() as int,b,x,b.code,c),
         x.l.hidden || raw.scope.flags==2 ==> tag(raw.code[0])==83,
-    ensures begins(a.code.len() as int,emitted,x,raw.code,c),
+    ensures starts(a.code.len() as int,emitted,x,raw.code,c),
 {
     implicit_return_grows(emitted,raw,adj);
-    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     published_schedule(x,raw.code,special,b.code,c);
     assert(starts(a.code.len() as int,raw,x,raw.code,c)) by {
         reveal(serves);
@@ -332,7 +331,6 @@ proof fn raw_body_start(a:Gen,emitted:Gen,raw:Gen,b:Gen,x:Ctx,c:Snapshot,adj:int
         assert(x.l.hidden || raw.scope.flags==2 ==> tag(raw.code[0])==83);
     }
     earlier(a.code.len() as int,emitted,raw,x,raw.code,c);
-    statement::begins_recode(a.code.len() as int,b,emitted,x,c,b.code,raw.code);
 }
 
 proof fn publish_return(x:Ctx,raw:Seq<u32>,special:Seq<u32>,finished:Seq<u32>,c:Snapshot,d:Snapshot,
@@ -378,7 +376,7 @@ proof fn terminal_return(a:Gen,b:Gen,raw:Gen,adj:int,x:Ctx,c:Snapshot,d:Snapshot
 #[verifier::spinoff_prover]
 proof fn compiled_terminal_goto(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main), terminal_entry_goto(body),
-        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255,
+        starts(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255,
         !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
     ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
@@ -390,7 +388,6 @@ proof fn compiled_terminal_goto(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c
     implicit_return_grows(mid,raw,adj);
     reveal(grows);
     reveal(later);
-    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     reveal(starts);
     reveal(wired);
     reveal(serves);
@@ -435,7 +432,7 @@ pub(super) open spec fn body_supported(body:Block,g:Scope,x:Ctx,s:Store) -> bool
 // return terminal and a reached rejecting close are distinct exits.
 pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main),
-        begins(a.code.len() as int,b,x,b.code,c),
+        starts(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
@@ -454,7 +451,6 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
     implicit_return_grows(mid,raw,adj);
     assert(a.exits==mid.exits) by { reveal(grows); reveal(later); }
     let s=store(a,x,c);
-    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     assert(s.locals.len()==a.top && x.l.regs.len()<=c.0.len() && mid.top<=x.l.regs.len()) by {
         reveal(starts); reveal(serves); reveal(store); reveal(grows); reveal(later);
         statement::housed_top(a,mid,x.l.regs.len() as int);
@@ -499,7 +495,7 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
 // No successful linear execution or source trace is an input for this fragment.
 pub(super) proof fn compiled_flat_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main), statement::flat_returns::flat_body(body),
-        begins(a.code.len() as int,b,x,b.code,c),
+        starts(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
@@ -514,7 +510,7 @@ pub(super) proof fn compiled_flat_returns(a:Gen,b:Gen,body:Block,adj:int,main:bo
 // result survives both return specialization and source-generated jumps.
 pub(super) proof fn compiled_if_while_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main), statement::flat_returns::structured_body(body),
-        begins(a.code.len() as int,b,x,b.code,c),
+        starts(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
@@ -578,7 +574,7 @@ proof fn prepend_body_returns(b:Gen,x:Ctx,start:Snapshot,entry:Snapshot,base:int
 // Interpret the published main certificate at a hidden-argument frame.
 proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>)
     requires published_main(p,body), main_seed(a), main_words(a,b,body), p.code@==b.code,
-        begins(0,b,x,b.code,c),
+        starts(0,b,x,b.code,c),
         x.l.hidden, x.l.fixed==0, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], c.0[x.l.regs.len() as int]==env,
         !close_pending(c.1,0), super::super::super::capture::open_below(c.1,0),
@@ -587,13 +583,12 @@ proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,
 {
     let e=main_entry_words(a,b,body);
     let d:Snapshot=(c.0,c.1,c.2,1);
-    statement::begins_frame(0,b,x,b.code,c);
     assert(c.3==0) by { reveal(starts); }
     super::super::variadic::prep_keeps_cells(&x.l,c.0,c.1,b.code[0]);
     assert(vm::valid(&x.l,c.0,c.1,c.2,0,b.code)) by { reveal(vm::valid); }
     once(x.l,b.code,c);
     assert(vm::transition(&x.l,c.0,c.1,c.2,0,b.code)==d);
-    statement::begins_pc(b,x,b.code,c,d);
+    statement::starts_pc(b,x,b.code,c,d);
     reveal(main_seed);
     assert(store(e,x,d)==store(a,x,c));
     compiled_block_returns(e,b,body,1,true,x,d);
@@ -601,7 +596,7 @@ proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,
 }
 
 closed spec fn main_frame(b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>) -> bool {
-    begins(0,b,x,b.code,c) && x.l.hidden && x.l.fixed==0 && x.l.args@==args && args.len()<=i64::MAX
+    starts(0,b,x,b.code,c) && x.l.hidden && x.l.fixed==0 && x.l.args@==args && args.len()<=i64::MAX
         && 0<x.l.regs.len()<c.0.len() && x.l.up@==seq![x.l.regs.len()] && c.0[x.l.regs.len() as int]==env
         && !close_pending(c.1,0) && super::super::super::capture::open_below(c.1,0)
 }
@@ -622,7 +617,6 @@ proof fn reached_singleton_return_pool(p:Proto,body:Block,a:Gen,b:Gen,x:Ctx,c:Sn
 {
     reveal(main_refines); reveal(main_frame);
     main_entry_words(a,b,body);
-    statement::begins_frame(0,b,x,b.code,c);
     assert(c.3==0) by { reveal(starts); }
     super::super::variadic::prep_keeps_cells(&x.l,c.0,c.1,b.code[0]);
     assert(vm::valid(&x.l,c.0,c.1,c.2,0,b.code)) by { reveal(vm::valid); }
@@ -670,7 +664,7 @@ closed spec fn empty_fallthrough(a:Gen,b:Gen,x:Ctx,c:Snapshot,s:Store) -> bool {
 
 pub(crate) closed spec fn child_fallthrough(a:Gen,b:Gen,body:Block) -> bool {
     &&& function_body_words(a,b,body,body_adjustment(a),false)
-    &&& forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
+    &&& forall |x:Ctx,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
         && !close_pending(store(a,x,c).log,a.top) && super::super::super::capture::open_below(c.1,a.top)
         && body_supported(body,a.scope,x,store(a,x,c))
@@ -701,7 +695,7 @@ proof fn child_return_rule(a:Gen,b:Gen,body:Block,adj:int)
     ensures child_fallthrough(a,b,body),
 {
     reveal(child_fallthrough);
-    assert forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
+    assert forall |x:Ctx,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
         && !close_pending(store(a,x,c).log,a.top) && super::super::super::capture::open_below(c.1,a.top)
         && body_supported(body,a.scope,x,store(a,x,c))
@@ -714,7 +708,7 @@ proof fn child_return_rule(a:Gen,b:Gen,body:Block,adj:int)
 
 proof fn published_return_allocations(a:Gen,b:Gen,body:Block,es:Vec<Expr>,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,body_adjustment(a),false),
-        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
+        starts(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         body@==seq![Stmt::Return(es)], es@.len()==2,
         es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
@@ -724,7 +718,6 @@ proof fn published_return_allocations(a:Gen,b:Gen,body:Block,es:Vec<Expr>,x:Ctx,
     ensures exists |d:Snapshot,h:Heap,vs:Seq<Value>| #[trigger] return_trace(x.l,b.code,c,d,vs,h)
         && vs==seq![Value::Table(c.2),Value::Closure((c.2+1) as usize,child_prototype::child_index(x,(c.2+1) as usize))],
 {
-    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     let s=store(a,x,c);
     assert(s.locals.len()==a.top && s.id==c.2 && s.log==c.1) by { reveal(store); reveal(starts); reveal(wired); }
     statement::return_allocations(body,es,a.scope,x,s);
@@ -735,7 +728,7 @@ proof fn published_return_allocations(a:Gen,b:Gen,body:Block,es:Vec<Expr>,x:Ctx,
 
 proof fn published_child_empty(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,x:Ctx,c:Snapshot)
     requires child_fallthrough(a,b,body), raw.code@==b.code, same_executable(raw,p),
-        begins(a.code.len() as int,b,x,p.code@,c), a.exits==b.exits, 0<=a.top<=255,
+        starts(a.code.len() as int,b,x,p.code@,c), a.exits==b.exits, 0<=a.top<=255,
         !x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top), body_supported(body,a.scope,x,store(a,x,c)),
         block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal,

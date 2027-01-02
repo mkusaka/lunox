@@ -55,8 +55,7 @@ closed spec fn no_live_exit(before: Store, after: Store) -> bool {
     registrations(before) == registrations(after)
 }
 
-// Distinct captures of one function name distinct cells. Only
-// debug.upvaluejoin breaks this.
+// Compatibility predicate for callers that know their entry is injective.
 pub(crate) closed spec fn begins(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot) -> bool {
     starts(start, g, x, code, c)
         && forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j]
@@ -65,18 +64,12 @@ pub(crate) closed spec fn begins(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: 
 pub(super) proof fn begins_frame(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
     requires begins(start,g,x,code,c),
     ensures starts(start,g,x,code,c),
-{
-}
+{}
 
-pub(super) proof fn begins_recode(start:int,a:Gen,b:Gen,x:Ctx,c:Snapshot,old:Seq<u32>,new:Seq<u32>)
-    requires begins(start,a,x,old,c), starts(start,b,x,new,c),
-    ensures begins(start,b,x,new,c),
-{ reveal(begins); }
-
-pub(super) proof fn begins_pc(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
-    requires begins(c.3,a,x,code,c), d.0==c.0, d.1==c.1, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
-    ensures begins(d.3,a,x,code,d),
-{ reveal(begins); reveal(starts); allocation_schedule_reached(x,code,c,d); }
+pub(super) proof fn starts_pc(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
+    requires starts(c.3,a,x,code,c), d.0==c.0, d.1==c.1, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
+    ensures starts(d.3,a,x,code,d),
+{ reveal(starts); reveal(wired); allocation_schedule_reached(x,code,c,d); }
 
 pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store) -> bool {
     reaches(x.l,code,c,d) && d.3==g.code.len() && d.0.len()==c.0.len() && reflects(g,x,d,t)
@@ -107,7 +100,7 @@ pub(super) proof fn ended_heap(g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t
 // The simulation theorem for a statement. Scratch registers above the
 // locals are free afterwards.
 pub(crate) closed spec fn performs(a: Gen, b: Gen, act: Act) -> bool {
-    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(a.code.len() as int, b, x, code, c)
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && super::super::super::capture::open_below(c.1,a.top as int) ==>
         match act(x, store(a, x, c)) {
             None => true,
@@ -1228,7 +1221,7 @@ proof fn local_assigned(a: Gen, b: Gen, targets: Seq<Expr>, values: Seq<Expr>, d
     slot_below(a, targets[0]->Var_0@);
     let start = a.code.len() as int;
     let act = assignment(targets, values, a.scope);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start, b, x, code, c)
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && act(x, store(a, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
         let s = store(b, x, c);
@@ -1316,7 +1309,7 @@ proof fn declared_close(a:Gen,mid:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i
         && act(x,store(a,x,c)).is_some() implies stepped(a,b,x,code,c,to,act(x,store(a,x,c)).unwrap()) by {
         plain(a,b,x,code,c,to);
         earlier(start,mid,b,x,code,c);
-        assert(begins(start,mid,x,code,c));
+        assert(starts(start,mid,x,code,c));
         let s = store(a,x,c);
         assert(init(x,s).is_some());
         let t = init(x,s).unwrap();
@@ -1387,7 +1380,7 @@ proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Se
     }
     let start = a.code.len() as int;
     let act = declaration(names, values, a.scope);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start, b, x, code, c)
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && super::super::super::capture::open_below(c.1,a.top as int)
         && act(x, store(a, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
@@ -3758,7 +3751,7 @@ pub(crate) closed spec fn jumps_to(code: Seq<u32>, at: int, to: int) -> bool {
 
 // About to run the words from a to b, once every break in them jumps to `to`.
 pub(crate) closed spec fn halts(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, to: int) -> bool {
-    &&& begins(a.code.len() as int, aim(a, b, code), x, code, c)
+    &&& starts(a.code.len() as int, aim(a, b, code), x, code, c)
     &&& super::super::super::capture::open_below(c.1,a.top as int)
     &&& forall|j: int| a.exits.len() <= j < b.exits.len() ==> jumps_to(code, #[trigger] b.exits[j] as int, to)
     &&& a.exits.len() < b.exits.len() ==> b.code.len() <= to < code.len()
@@ -3882,7 +3875,7 @@ pub(crate) closed spec fn steps(a: Gen, b: Gen, act: Steps) -> bool {
 pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot)
     -> (d:Snapshot)
     requires steps(a,b,upto(body@,a.scope,body@.len() as int)), a.exits==b.exits,
-        begins(a.code.len() as int,b,x,code,c), super::super::super::capture::open_below(c.1,a.top),
+        starts(a.code.len() as int,b,x,code,c), super::super::super::capture::open_below(c.1,a.top),
         stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
         !(stmt_run(body@,a.scope,x,store(a,x,c)).unwrap().1 is Goto),
     ensures ({ let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
@@ -4255,7 +4248,6 @@ proof fn return_arrival(a:Gen,b:Gen,es:Seq<Expr>,closing:bool,x:Ctx,code:Seq<u32
     ensures ran(a,b,x,code,c,to,Outcome::Returned(vs,t.locals),t),
 {
     plain(a,b,x,code,c,to);
-    begins_frame(a.code.len() as int,b,x,code,c);
     let s=store(a,x,c);
     assert(s==store(b,x,c));
     args_locals(es,a.scope,x,s);
@@ -5211,7 +5203,6 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
         c.3 <= code.len(), x.l.hidden || b.scope.flags == 2 ==> 0 < c.3 && tag(code[0]) == 83,
         super::super::super::capture::open_below(c.1,m.top as int),
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len(),
-        forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j],
         act(x, store(m, x, c)).is_some(),
     ensures ({
         let w = b.code.last();
@@ -5239,7 +5230,7 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
         reveal(allocation_word);
     }
     assert(allocation_schedule(x,probe,c)) by { reveal(allocation_schedule); }
-    assert(begins(at, b, x, probe, c)) by {
+    assert(starts(at, b, x, probe, c)) by {
         if x.l.hidden || b.scope.flags == 2 { assert(probe[0] == code[0]); }
         assert forall |i: int| at <= i < b.code.len() implies #[trigger] probe[i] == b.code[i] by {
             assert(i == at);
@@ -5355,7 +5346,7 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
 
 // Words with no pending break run off their end, as `performs` says.
 pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
-    requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c), a.top==b.top,
+    requires runs(a, b, act), a.exits == b.exits, starts(a.code.len() as int, b, x, code, c), a.top==b.top,
         act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().0 is Returned || act(x, store(a, x, c)).unwrap().0 is Raised
           || act(x, store(a, x, c)).unwrap().0 is Goto),
@@ -5364,13 +5355,12 @@ pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq
         out.0 is Normal && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.1)
     }),
 {
-    begins_frame(a.code.len() as int,b,x,code,c);
     assert(super::super::super::capture::open_below(c.1,a.top)) by { reveal(starts); reveal(wired); }
     plain(a, b, x, code, c, 0);
 }
 
 proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot)
-    requires steps(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
+    requires steps(a, b, act), a.exits == b.exits, starts(a.code.len() as int, b, x, code, c),
         super::super::super::capture::open_below(c.1,a.top), act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().1 is Returned || act(x, store(a, x, c)).unwrap().1 is Raised
           || act(x, store(a, x, c)).unwrap().1 is Goto),
@@ -5384,7 +5374,7 @@ proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: S
 
 proof fn plain(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, to: int)
     requires a.exits == b.exits,
-    ensures halts(a, b, x, code, c, to) == (begins(a.code.len() as int, b, x, code, c)
+    ensures halts(a, b, x, code, c, to) == (starts(a.code.len() as int, b, x, code, c)
         && super::super::super::capture::open_below(c.1,a.top)),
 {
 }
@@ -6105,7 +6095,7 @@ proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c
         implies #[trigger] code[i]==raw.code[i] by {
         assert(l.right==patched.len() && patched.len()<=b.code.len()) by { reveal(prefix); }
         goto_lowering::unowned_patch_word(raw.code,patched,l.labels,i);
-        assert(code[i]==aimed.code[i]) by { reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim); }
+        assert(code[i]==aimed.code[i]) by { reveal(halts); reveal(starts); reveal(wired); reveal(aim); }
         assert(aimed.code[i]==b.code[i]) by { reveal(aim); }
         assert(b.code[i]==patched[i]);
     }
@@ -6134,7 +6124,7 @@ pub(super) proof fn executing_park_words(body:Block,l:LayoutBlock,b:Gen,x:Ctx,co
     assert(l.right==patched.len()<=b.code.len()) by { reveal(prefix); }
     assert(aimed.code.len()==b.code.len() && b.code.len()<code.len()
         && code[at]==aimed.code[at] && code[o.pc as int]==aimed.code[o.pc as int]) by {
-        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+        reveal(halts); reveal(starts); reveal(wired); reveal(aim);
     }
     assert(aimed.code[at]==b.code[at] && aimed.code[o.pc as int]==b.code[o.pc as int]) by { reveal(aim); }
     assert(b.code[at]==patched[at] && b.code[o.pc as int]==patched[o.pc as int]);
@@ -6162,7 +6152,7 @@ proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:S
     let a=l.image.unwrap().entry;
     stay(x.l,code,c);
     assert(c.3==l.left && b.top<=x.l.regs.len()<=c.0.len()) by {
-        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+        reveal(halts); reveal(starts); reveal(wired); reveal(aim);
     }
     if body.len()==0 {
         assert(l.left==l.right) by { reveal(layout_block); }
@@ -6194,7 +6184,7 @@ proof fn left_block_raw_entry(a:Gen,raw:Gen,b:Gen)
         }
         assert(halts(a,raw,x,code,c,to)) by {
             use super::super::super::capture;
-            reveal(halts); reveal(begins); reveal(starts); reveal(wired);
+            reveal(halts); reveal(starts); reveal(wired);
             assert forall |r:int| #[trigger] capture::open_slots(c.1).contains(r) implies 0<=r<raw.top by {}
         }
     }
@@ -6359,7 +6349,7 @@ proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: in
             jumps_to(words,#[trigger] b.exits[j] as int,to) by {
             assert(a.code.len() <= b.exits[j] < b.code.len());
         }
-        assert(begins(a.code.len() as int,aim(a,b,words),x,words,c)) by {
+        assert(starts(a.code.len() as int,aim(a,b,words),x,words,c)) by {
             assert forall |i: int| a.code.len() <= i < b.code.len() implies #[trigger] words[i] == aim(a,b,words).code[i] by {
                 assert(code[i] == aim(a,b,code).code[i]);
             }
@@ -6702,7 +6692,6 @@ pub(crate) closed spec fn pending_ends(a: Gen, b: Gen, ends: Seq<usize>, x: Ctx,
     &&& c.3 == a.code.len() && a.top <= x.l.regs.len() <= c.0.len()
     &&& super::super::super::capture::open_below(c.1,a.top)
     &&& forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len()
-    &&& forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j]
 }
 
 pub(crate) closed spec fn opened(ends: Seq<usize>, i: int) -> bool {
@@ -7088,7 +7077,7 @@ proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:S
         d
     } else {
         assert(0<=at<code.len() && code[at]==b.code[at]) by {
-            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+            reveal(halts); reveal(starts); reveal(wired); reveal(aim);
         }
         lexical_close(a,x,code,d,d,t)
     }
@@ -7682,7 +7671,7 @@ proof fn repeat_unmarked_condition(a:Gen,h:Gen,r:Gen,w:Gen,test:Expr,body:Block,
     let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
     world_threading::masked_allocations(x,code,probe,c);
     assert(halts(a,v,x,probe,c,to)) by {
-        reveal(halts); reveal(begins); reveal(starts); reveal(wired);
+        reveal(halts); reveal(starts); reveal(wired);
         assert forall |i:int| lo<=i<w.code.len() implies #[trigger] probe[i]==aim(a,v,probe).code[i] by {
             assert(code[i]==aim(a,v,code).code[i]);
             if hi<=i && !stopped(a,v,i) {

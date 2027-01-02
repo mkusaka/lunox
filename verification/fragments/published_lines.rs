@@ -2,7 +2,7 @@
 //! before observing the published executable.
 use super::*;
 use super::function_body::{body_returns,body_supported,compiled_block_returns,function_body_words};
-use super::statement::{begins,block_run};
+use super::statement::{block_run};
 
 verus! {
 closed spec fn anchor_at(records:Seq<(u32,u32)>,pc:int) -> Option<u32>
@@ -100,7 +100,7 @@ proof fn publication(b:Gen,raw:Proto,p:Proto,pending:u32,selected:Seq<u32>)
 proof fn published_body_values(a:Gen,b:Gen,raw:Proto,p:Proto,path:Seq<int>,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main), same_executable(raw,p),
         prototype_at(raw,path).is_some() && prototype_at(raw,path).unwrap().code@==b.code,
-        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
+        starts(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
         body_supported(body,a.scope,x,store(a,x,c)),
@@ -118,7 +118,7 @@ proof fn published_body_lines(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,adj:int,m
     requires function_body_words(a,b,body,adj,main), raw.code@==b.code,
         selected_lines(b,raw,pending,selected), same_executable(raw,p), raw.line_defined==p.line_defined,
         records_flushed(raw.debug,p.debug,raw.line_defined,pending,raw.code.len() as int),
-        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
+        starts(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
         body_supported(body,a.scope,x,store(a,x,c)),

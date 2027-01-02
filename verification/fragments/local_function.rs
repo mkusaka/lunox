@@ -72,7 +72,6 @@ pub(super) proof fn installed_local(a:Gen,reserved:Gen,b:Gen,name:String,rhs:Exp
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
         && act(x,store(a,x,c)).is_some() implies stepped(a,b,x,code,c,to,act(x,store(a,x,c)).unwrap()) by {
         plain(a,b,x,code,c,to);
-        begins_frame(a.code.len() as int,b,x,code,c);
         let s=store(a,x,c);
         assert(s.locals.len()==a.top) by { reveal(store); reveal(starts); reveal(wired); }
         let target=act(x,s).unwrap();
@@ -177,7 +176,7 @@ proof fn declared_value_returned(block:Block,name:String,rhs:Expr,ret:Vec<Expr>,
 
 proof fn compiled_self_return(a:Gen,b:Gen,block:Block,name:String,rhs:Expr,ret:Vec<Expr>,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,block,body_adjustment(a),false), a.exits==b.exits,
-        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255,
+        starts(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255,
         (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83),
         rhs is Function, ret@==seq![Expr::Var(name)],
         block@==seq![Stmt::LocalFunction(name,rhs),Stmt::Return(ret)],
@@ -186,7 +185,6 @@ proof fn compiled_self_return(a:Gen,b:Gen,block:Block,name:String,rhs:Expr,ret:V
         body_returns(b,x,c,a.top,Some((Outcome::Returned(seq![v],s.locals.push(v)),
             Store {log:source_closure_log(x,c.2,c.1),id:(c.2+1) as usize,..s}))) }),
 {
-    begins_frame(a.code.len() as int,b,x,b.code,c);
     assert(store(a,x,c).locals.len()==a.top && store(a,x,c).log==c.1) by { reveal(store); reveal(starts); reveal(wired); }
     declared_value_returned(block,name,rhs,ret,a.scope,x,store(a,x,c));
     compiled_block_returns(a,b,block,body_adjustment(a),false,x,c);

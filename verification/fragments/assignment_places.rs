@@ -775,6 +775,40 @@ pub(in crate::bindings::interleave::expression) proof fn global_target(a:Gen,b:G
     }
 }
 
+// Both projections update one cell, even if several captures name it.
+proof fn capture_write_agrees(g:Gen,x:Ctx,d:Snapshot,i:int,v:Value,pc:int)
+    requires reflects(g,x,d,store(g,x,d)), 0<=i<store(g,x,d).outside.len(),
+    ensures ({
+        let s=store(g,x,d);
+        let t=put(s,Ref::Outside(i),v);
+        let e=written(x,d,Ref::Outside(i),v,pc);
+        &&& reflects(g,x,e,t) && e.0.len()==d.0.len()
+        &&& forall |j:int| 0<=j<x.l.up.len() && x.l.regs.len()<=x.l.up@[j]<d.0.len() ==> {
+            let at=x.l.up@[j] as int;
+            let observed=if at==x.l.regs.len()+i {v} else {d.0[at]};
+            &&& #[trigger] e.0[x.l.up@[j] as int]==observed
+            &&& deref(binding_ref(x,BindingName::Capture(j as usize)),t)==observed
+        }
+    }),
+{
+    let s=store(g,x,d);
+    let t=put(s,Ref::Outside(i),v);
+    let e=written(x,d,Ref::Outside(i),v,pc);
+    let n=x.l.regs.len() as int;
+    assert(e.0.take(g.top) =~= s.locals);
+    assert(e.0.skip(n) =~= s.outside.update(i,v));
+    assert(reflects(g,x,e,t));
+    assert forall |j:int| 0<=j<x.l.up.len() && n<=x.l.up@[j]<d.0.len() implies {
+        let at=x.l.up@[j] as int;
+        let observed=if at==n+i {v} else {d.0[at]};
+        &&& #[trigger] e.0[x.l.up@[j] as int]==observed
+        &&& deref(binding_ref(x,BindingName::Capture(j as usize)),t)==observed
+    } by {
+        let at=x.l.up@[j] as int;
+        assert(e.0.skip(n)[at-n]==e.0[at]);
+    }
+}
+
 #[verifier::spinoff_prover]
 proof fn written_agrees(g:Gen,x:Ctx,d:Snapshot,r:Ref,v:Value,pc:int,t:Store)
     requires reflects(g,x,d,store(g,x,d)), put_ref(x,store(g,x,d),r,v)==Some(t),
@@ -794,10 +828,7 @@ proof fn written_agrees(g:Gen,x:Ctx,d:Snapshot,r:Ref,v:Value,pc:int,t:Store)
             assert(e.0.take(g.top) =~= s.locals.update(i,v));
             assert(e.0.skip(n) =~= s.outside);
         },
-        Ref::Outside(i)=>{
-            assert(e.0.take(g.top) =~= s.locals);
-            assert(e.0.skip(n) =~= s.outside.update(i,v));
-        },
+        Ref::Outside(i)=>capture_write_agrees(g,x,d,i,v,pc),
         Ref::Field(_) | Ref::Index(..)=>{
             let h=write_index(x.l,r,v,store_heap(s)).unwrap();
             write_keeps_registrations(x.l,r,v,store_heap(s),h);
@@ -881,7 +912,7 @@ proof fn live_written_pc(g:Gen,x:Ctx,d:Snapshot,ps:Seq<Place>,vs:Seq<Value>,i:in
 }
 
 pub(crate) closed spec fn live_stores(a:Gen,b:Gen,ps:Seq<Place>,srcs:Seq<int>,i:int) -> bool {
-    forall |x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>| #[trigger] begins(a.code.len() as int,b,x,code,d)
+    forall |x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>| #[trigger] starts(a.code.len() as int,b,x,code,d)
         && 0<=i<=ps.len()==vs.len()==srcs.len()
         && (forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j]) && homed(ps[j],a.top))
         && (forall |j:int| 0<=j<ps.len() ==> 0<=#[trigger] srcs[j]<x.l.regs.len() && d.0[srcs[j]]==vs[j])
@@ -892,7 +923,7 @@ pub(crate) closed spec fn live_stores(a:Gen,b:Gen,ps:Seq<Place>,srcs:Seq<int>,i:
 pub(super) proof fn live_no_stores(a:Gen,ps:Seq<Place>,srcs:Seq<int>)
     ensures live_stores(a,a,ps,srcs,ps.len() as int),
 {
-    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>| #[trigger] begins(a.code.len() as int,a,x,code,d)
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>| #[trigger] starts(a.code.len() as int,a,x,code,d)
         && #[trigger] live_written(a,x,d,ps,vs,ps.len() as int,a.code.len() as int).is_some()
         implies reaches(x.l,code,d,live_written(a,x,d,ps,vs,ps.len() as int,a.code.len() as int).unwrap()) by {
         stay(x.l,code,d);
@@ -909,14 +940,14 @@ pub(super) proof fn live_next_store(a:Gen,mid:Gen,b:Gen,ps:Seq<Place>,srcs:Seq<i
     grown(a,mid,b);
     let start=a.code.len() as int;
     let pc=b.code.len() as int;
-    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>| #[trigger] begins(start,b,x,code,d)
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>| #[trigger] starts(start,b,x,code,d)
         && 0<=i<ps.len()==vs.len()==srcs.len()
         && (forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j]) && homed(ps[j],a.top))
         && (forall |j:int| 0<=j<ps.len() ==> 0<=#[trigger] srcs[j]<x.l.regs.len() && d.0[srcs[j]]==vs[j])
         && #[trigger] live_written(a,x,d,ps,vs,i,pc).is_some()
         implies reaches(x.l,code,d,live_written(a,x,d,ps,vs,i,pc).unwrap()) by {
         earlier(start,mid,b,x,code,d);
-        assert(begins(start,mid,x,code,d));
+        assert(starts(start,mid,x,code,d));
         let e=live_written(a,x,d,ps,vs,i+1,mid.code.len() as int).unwrap();
         live_written_pc(a,x,d,ps,vs,i+1,pc,mid.code.len() as int);
         assert(live_written(a,x,d,ps,vs,i+1,mid.code.len() as int).is_some());
@@ -942,7 +973,7 @@ pub(super) proof fn live_next_store(a:Gen,mid:Gen,b:Gen,ps:Seq<Place>,srcs:Seq<i
 }
 
 pub(crate) closed spec fn fills_live(a:Gen,b:Gen,ps:Seq<Place>,values:Seq<Expr>) -> bool {
-    forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,code,c)
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
         && (forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j])) ==>
         match assign(x,store(b,x,c),projected_targets(a,x,c,ps),values,a.scope) {
             Some(t)=>exists |d:Snapshot| #[trigger] ended(b,x,code,c,d,t), None=>true,
@@ -957,7 +988,7 @@ pub(super) proof fn one_field_live(a:Gen,b:Gen,ps:Seq<Place>,values:Seq<Expr>,lo
 {
     let p=ps[0];
     let start=a.code.len() as int;
-    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(start,b,x,code,c)
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && (forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j]))
         && #[trigger] assign(x,store(b,x,c),projected_targets(a,x,c,ps),values,a.scope).is_some()
         implies exists |d:Snapshot| #[trigger] ended(b,x,code,c,d,
@@ -987,7 +1018,7 @@ pub(super) proof fn stored_live_all(a:Gen,ready:Gen,b:Gen,ps:Seq<Place>,values:S
 {
     grown(a,ready,b);
     let start=a.code.len() as int;
-    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(start,b,x,code,c)
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && (forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j]))
         && #[trigger] assign(x,store(b,x,c),projected_targets(a,x,c,ps),values,a.scope).is_some()
         implies exists |e:Snapshot| #[trigger] ended(b,x,code,c,e,
@@ -1017,7 +1048,7 @@ pub(super) proof fn stored_live_all(a:Gen,ready:Gen,b:Gen,ps:Seq<Place>,values:S
             project_kept(x,c.0,d.0,ps[j],a.top,limit);
         }
         assert(projected_targets(ready,x,d,ps) =~= targets);
-        assert(begins(ready.code.len() as int,b,x,code,d));
+        assert(starts(ready.code.len() as int,b,x,code,d));
         let pc=b.code.len() as int;
         live_written_agrees(ready,x,d,ps,vs,0,pc);
         let e=live_written(ready,x,d,ps,vs,0,pc).unwrap();
@@ -1030,7 +1061,7 @@ pub(super) proof fn stored_live_all(a:Gen,ready:Gen,b:Gen,ps:Seq<Place>,values:S
 pub(crate) closed spec fn located_live(a:Gen,b:Gen,es:Seq<Expr>,ps:Seq<Place>,next:int) -> bool {
     &&& es.len()==ps.len()
     &&& forall |j:int| 0<=j<ps.len() ==> settled(#[trigger] ps[j],next)
-    &&& forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,code,c) ==>
+    &&& forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c) ==>
         match target_places(es,a.scope,x,store(b,x,c)) {
             Some((qs,t)) => (forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j])) &&
                 (exists |d:Snapshot| #[trigger] moved(x,code,c,d,b.code.len() as int,a.top)
@@ -1055,7 +1086,7 @@ pub(super) proof fn no_live_targets(a:Gen,b:Gen)
     requires grows(a,b), a.code==b.code,
     ensures located_live(a,b,Seq::empty(),Seq::empty(),a.top as int),
 {
-    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,code,c) implies
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c) implies
         exists |d:Snapshot| #[trigger] moved(x,code,c,d,b.code.len() as int,a.top)
             && reflects(b,x,d,store(b,x,c)) && projected_targets(b,x,d,Seq::empty())==Seq::<TargetPlace>::empty() by {
         stayed(x,code,c,a.top);
@@ -1123,7 +1154,7 @@ pub(super) proof fn next_live_target(a:Gen,before:Gen,mid:Gen,b:Gen,es:Seq<Expr>
     let list=es.push(e);
     let start=a.code.len() as int;
     assert(list.drop_last() =~= es);
-    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(start,b,x,code,c)
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && target_places(list,a.scope,x,store(b,x,c)).is_some() implies
         (forall |j:int| 0<=j<all.len() ==> formed(x,#[trigger] all[j])) &&
         (exists |f:Snapshot| #[trigger] moved(x,code,c,f,b.code.len() as int,a.top)
@@ -1131,7 +1162,7 @@ pub(super) proof fn next_live_target(a:Gen,before:Gen,mid:Gen,b:Gen,es:Seq<Expr>
             && projected_targets(b,x,f,all)==target_places(list,a.scope,x,store(b,x,c)).unwrap().0) by {
         let s=store(b,x,c);
         earlier(start,before,b,x,code,c);
-        assert(begins(start,before,x,code,c));
+        assert(starts(start,before,x,code,c));
         let (prior,t)=target_places(es,a.scope,x,s).unwrap();
         let d=choose |d:Snapshot| #[trigger] moved(x,code,c,d,before.code.len() as int,a.top)
             && reflects(before,x,d,t) && projected_targets(before,x,d,old)==prior;
@@ -1191,16 +1222,16 @@ pub(super) proof fn all_live_assigned(a:Gen,mid:Gen,b:Gen,targets:Seq<Expr>,valu
     grown(a,mid,b);
     let start=a.code.len() as int;
     let act=live_assignment(targets,values,a.scope);
-    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] begins(start,b,x,code,c)
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && act(x,store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] ended(b,x,code,c,d,act(x,store(a,x,c)).unwrap()) by {
         earlier(start,mid,b,x,code,c);
-        assert(begins(start,mid,x,code,c));
+        assert(starts(start,mid,x,code,c));
         let (qs,t)=target_places(targets,a.scope,x,store(a,x,c)).unwrap();
         let z=choose |z:Snapshot| #[trigger] moved(x,code,c,z,mid.code.len() as int,a.top)
             && reflects(mid,x,z,t) && projected_targets(mid,x,z,ps)==qs;
         onward(start,mid,b,x,code,c,z,a.top);
-        assert(begins(mid.code.len() as int,b,x,code,z));
+        assert(starts(mid.code.len() as int,b,x,code,z));
         assert(forall |j:int| 0<=j<ps.len() ==> formed(x,#[trigger] ps[j]));
         let out=act(x,store(a,x,c)).unwrap();
         assert(assign(x,store(b,x,z),projected_targets(mid,x,z,ps),values,mid.scope)==Some(out));

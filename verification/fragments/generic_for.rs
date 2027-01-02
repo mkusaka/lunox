@@ -272,7 +272,6 @@ proof fn generic_body(a: Gen, p: Gen, q: Gen, w: Gen, x: Ctx, code: Seq<u32>, c:
 {
     let (aq, aw) = (aim(p, q, code), aim(a, w, code));
     reveal(halts);
-    reveal(begins);
     reveal(starts);
     reveal(wired);
     allocation_schedule_reached(x,code,c,d);
@@ -341,7 +340,7 @@ proof fn iterator_unmarked(p:Gen,q:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,to:int,lev
     let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
     world_threading::masked_allocations(x,code,probe,d);
     assert(halts(p,q,x,probe,d,to)) by {
-        reveal(halts); reveal(begins); reveal(starts); reveal(wired);
+        reveal(halts); reveal(starts); reveal(wired);
         assert forall |i:int| lo<=i<hi implies #[trigger] probe[i]==aim(p,q,probe).code[i] by {
             assert(code[i]==aim(p,q,code).code[i]);
         }
@@ -474,7 +473,7 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         iterator_normal_cut(a,p,q,w,names,body,x,code,origin,d,z,to,v)
     } else {
         assert(0<=a.top<=p.top<=x.l.regs.len()<=d.0.len()) by {
-            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves);
+            reveal(halts); reveal(starts); reveal(wired); reveal(serves);
         }
         iterator_outer_exit(a,p,q,w,x,code,d,z,to,o,v);
         z
@@ -523,7 +522,7 @@ proof fn iterator_fetch(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     let d = iterator_footer(x.l, code, c, a.top, names.len() as int, p.code.len() as int, reply, h);
     let base = a.top;
     let n=x.l.regs.len() as int;
-    assert(0<=base && p.top<=n<=c.0.len()) by { reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves); }
+    assert(0<=base && p.top<=n<=c.0.len()) by { reveal(halts); reveal(starts); reveal(wired); reveal(serves); }
     iterator_window_heap(a,x,c);
     let t=reply_store(iterator_window(a,x,c),h);
     capture::refresh_prefix(c.0.take(n),h.open,base+3);
@@ -558,7 +557,7 @@ proof fn iterator_exhausted(a: Gen,p: Gen,q: Gen,w: Gen,names: Seq<String>,body:
     let t=reply_store(iterator_window(a,x,c),h);
     let post=clip(t,a.top);
     assert(0<=a.top && a.top+4<=x.l.regs.len()<=c.0.len()) by {
-        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves);
+        reveal(halts); reveal(starts); reveal(wired); reveal(serves);
     }
     assert(clip(post,a.top)==post) by { assert(post.locals.take(a.top) =~= post.locals); }
     assert(reached_with_locals(a,x,code,c,d,post,t.locals));
@@ -625,7 +624,6 @@ proof fn generic_turn_frame(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block
 {
     reveal(halts); reveal(aim); reveal(widened); reveal(entered);
     assert(0<=w.top) by { reveal(sane); }
-    begins_frame(a.code.len() as int,aim(a,w,code),x,code,origin);
     reveal(wired); reveal(serves);
     assert(aim(a,w,code).stack==w.stack);
 }

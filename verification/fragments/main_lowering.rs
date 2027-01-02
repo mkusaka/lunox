@@ -3,7 +3,7 @@ use super::*;
 use crate::bindings::variadic;
 use crate::lowering::fixed::sequence::Upvalue;
 use super::super::function_body::{main_seed, seeded_main};
-use super::super::statement::{begins, block_meaning, ended, ended_at, runs, unbroken_runs};
+use super::super::statement::{block_meaning, ended, ended_at, runs, unbroken_runs};
 
 #[path = "../../src/kernels/main_lowering.rs"]
 pub(super) mod kernels;
@@ -35,7 +35,7 @@ proof fn main_fallthrough(a:Gen,entry:Gen,body:Gen,terminal:Gen,source:Block,x:C
         x.l.fixed==0, x.l.hidden, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], x.l.descriptors.len()==0,
         c.0[x.l.regs.len() as int]==env, c.3==0,
-        begins(1,Gen { top:0,..body },x,terminal.code,(c.0,c.1,c.2,1)),
+        starts(1,Gen { top:0,..body },x,terminal.code,(c.0,c.1,c.2,1)),
         prefix(entry.code,body.code),
         block_meaning(source,entry.scope)(x,store(entry,x,c)).is_some(),
         block_meaning(source,entry.scope)(x,store(entry,x,c)).unwrap().0 is Normal,

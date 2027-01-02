@@ -418,7 +418,7 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
     requires child_prologue(fixed,a,Some(name)), fixed.code.len()==0, fixed.top==a.scope.fixed,
         child_vararg_choice(Some(name),a.scope.vararg,a.scope.flags,body),
         super::function_body::function_body_words(a,b,body,super::function_body::body_adjustment(a),false),
-        super::statement::begins(a.code.len() as int,b,x,b.code,c), a.exits==b.exits,
+        starts(a.code.len() as int,b,x,b.code,c), a.exits==b.exits,
         0<=fixed.top, a.top<=255, a.top<=x.l.regs.len()<=c.0.len(), x.l.fixed==fixed.top,
         x.l.args@==extras(args,fixed.top,true),
         if x.l.hidden {a.scope.flags==1 && c==initial && x.l.args.len()<=i64::MAX} else {

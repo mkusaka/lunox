@@ -2,7 +2,7 @@
 //! Open results use a dynamically checked window, not additional fixed slots.
 use super::*;
 use super::function_body::{body_frame,body_returns,body_supported,compiled_block_returns,function_body_words};
-use super::statement::{begins,block_run};
+use super::statement::{block_run};
 
 verus! {
 pub(crate) open spec fn max(a:int,b:int) -> int { if a<b { b } else { a } }
@@ -98,7 +98,7 @@ proof fn preserve_frame(a:Proto,b:Proto)
 
 proof fn whole_function_frame(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main), published_frame(p,b),
-        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
+        starts(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
         body_supported(body,a.scope,x,store(a,x,c)),

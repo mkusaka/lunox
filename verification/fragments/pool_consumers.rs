@@ -4,7 +4,7 @@
 use super::*;
 use super::function_body::{body_pool_word, body_returns, body_supported, compiled_block_returns, emitted_body_words,
     emitted_group, emitted_group_bounds, emitted_group_word, finalized_body_word, function_body_words};
-use super::statement::{begins, block_run};
+use super::statement::{block_run};
 
 verus! {
 pub(crate) enum PoolUse { Load, Key, Stored, Compare, Arithmetic, Helper, DiagnosticName }
@@ -469,7 +469,7 @@ proof fn finalized_operand(a:Gen,b:Gen,body:Block,adj:int,main:bool,site:Gen,pc:
 pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
     site:Gen,pc:int,use_:PoolUse,e:Expr,s:Store)
     requires
-        function_body_words(a,b,body,adj,main), pool_image(p,b), begins(a.code.len() as int,b,x,b.code,c),
+        function_body_words(a,b,body,adj,main), pool_image(p,b), starts(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
@@ -483,7 +483,6 @@ pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:i
     let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
     selected_slot(site,pc,use_,k);
     finalized_operand(a,b,body,adj,main,site,pc,use_);
-    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     reveal(starts);
     published_operand(p,b,x,site,pc,use_,e,a.scope,s);
     compiled_block_returns(a,b,body,adj,main,x,c);
@@ -618,7 +617,7 @@ proof fn reached_emitted_pool(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x
 // either its word or its LOADKX suffix with a branch.
 proof fn published_reached_pool(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
     site:Gen,group:Gen,end:Gen,pc:int,use_:PoolUse,e:Expr,s:Store)
-    requires function_body_words(a,b,body,adj,main), pool_image(p,b), begins(a.code.len() as int,b,x,b.code,c),
+    requires function_body_words(a,b,body,adj,main), pool_image(p,b), starts(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),

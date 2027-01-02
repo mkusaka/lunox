@@ -191,7 +191,7 @@ proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:C
         !close_pending(store(entry,x,c).log,entry.top), capture::open_below(c.1,entry.top),
         body_supported(body,entry.scope,x,store(entry,x,c)),
         forall |b:Gen| #[trigger] child_fallthrough(entry,b,body) && p.code@==b.code && closure_bindings(parent,p,b.captured)
-            ==> statement::begins(entry.code.len() as int,b,x,p.code@,c) && b.exits==entry.exits,
+            ==> starts(entry.code.len() as int,b,x,p.code@,c) && b.exits==entry.exits,
     ensures exists |b:Gen| b.code==p.code@ && #[trigger] body_returns(b,x,c,entry.top,
         statement::block_run(body,entry.scope,x,store(entry,x,c))),
 {

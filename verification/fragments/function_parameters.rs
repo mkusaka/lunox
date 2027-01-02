@@ -1,6 +1,6 @@
 //! Source parameter names and the real frame's value prefix.
 use super::*;
-use super::statement::{begins, block_run, parameter_slots};
+use super::statement::{block_run, parameter_slots};
 use super::function_body::{body_adjustment, body_returns, body_supported, compiled_block_returns, function_body_words};
 
 #[path = "../../src/kernels/function_parameters.rs"]
@@ -68,7 +68,7 @@ proof fn named_parameters(a:Gen,x:Ctx,c:Snapshot,params:Seq<String>,args:Seq<Val
 // Once the call route supplies its argument list, the frame initializer
 // needs no distinction between an open result list and fixed arguments.
 proof fn parameterized_child(a:Gen,b:Gen,x:Ctx,c:Snapshot,body:Block,params:Seq<String>,args:Seq<Value>)
-    requires function_body_words(a,b,body,body_adjustment(a),false), begins(a.code.len() as int,b,x,b.code,c),
+    requires function_body_words(a,b,body,body_adjustment(a),false), starts(a.code.len() as int,b,x,b.code,c),
         a.scope.fixed==params.len(), params.len()<=a.top<=255, a.top<=x.l.regs.len()<=c.0.len(), a.exits==b.exits,
         forall |i:int| 0<=i<params.len() ==> (#[trigger] a.scope.locals[i]).1==i
             && a.scope.locals[i].0@==params[i]@,
