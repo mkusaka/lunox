@@ -2433,7 +2433,7 @@ mod tests {
                 let Value::Function(id) = value else {
                     return Err("expected function".into());
                 };
-                queue_prototype(&vm.byte_functions[id], &mut cycle);
+                queue_prototype(vm.byte_functions.get(id).unwrap(), &mut cycle);
                 // Both child closures are offered twice before their parent
                 // is scanned. A distinct load of identical code is still fresh.
                 assert_eq!(cycle.prototypes.len(), if index < 5 { 3 } else { 6 });
@@ -2918,6 +2918,14 @@ mod tests {
         assert!(!lua.byte_functions.contains_key(&f));
         assert!(lua.tables[b].len() == 1 && lua.metatables[&b] == metatable);
         assert!(lua.byte_functions.contains_key(&g));
+        assert_eq!(lua.alloc_function(), f);
+        assert!(lua.byte_functions.get(&f).is_none());
+        let replacement = lua.byte_functions.get(&g).unwrap().clone();
+        lua.byte_functions.insert(f, replacement.clone());
+        assert!(Rc::ptr_eq(
+            lua.byte_functions.get(&f).unwrap(),
+            &replacement
+        ));
         Ok(())
     }
 

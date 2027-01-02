@@ -356,7 +356,7 @@ impl DebugState {
     // label table to every frame.
     pub(super) fn register_name<'a>(
         &'a self,
-        functions: &'a super::DeferredMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        functions: &'a super::ByteFunctions,
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {
