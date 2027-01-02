@@ -10,7 +10,11 @@ impl Lua {
     #[cfg(target_os = "linux")]
     pub(in crate::vm) fn host_line_iterator(&mut self, id: usize, slots: usize) -> Result<()> {
         let handle = self.native_id(NAME)?;
-        self.host_register_object(super::super::gc::Object::Function(id), [slots as u64, 1])?;
+        self.host_register_object(
+            super::super::gc::Object::Function(id),
+            [slots as u64, 1],
+            None,
+        )?;
         self.callbacks.insert(id, Callback::Peer(handle));
         Ok(())
     }

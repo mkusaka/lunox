@@ -184,7 +184,7 @@ static void rehash(lua_State *L) {
     size_t before=live;
     uint64_t layout[]={48,22};
     int64_t id=256;
-    assert(register_constructor(L,id,0,layout));
+    assert(register_constructor(L,id,0,layout,NULL));
     ObjectAddress *address=(ObjectAddress *)*identity_slot(L,id);
     assert(address && live==before+3);
     void *hash=address->capacity[0].data,*array=address->capacity[1].data;
@@ -214,15 +214,15 @@ static void delayed_identity_release(lua_State *L, int function) {
     uint64_t layout[]={8,16},closure[]={8,1};
     int64_t fresh=INT64_MAX, missing=fresh-HOST_BUCKETS;
     int64_t older=missing-HOST_BUCKETS, first=older-HOST_BUCKETS;
-    assert(register_constructor(L,first,0,layout));
+    assert(register_constructor(L,first,0,layout,NULL));
     /* The second table capacity is not a valid closure kind. */
-    assert(!register_constructor(L,older,1,layout));
+    assert(!register_constructor(L,older,1,layout,NULL));
     assert(!*identity_slot(L,older));
-    assert(register_constructor(L,older,1,closure));
+    assert(register_constructor(L,older,1,closure,NULL));
     deny=sizeof(ObjectAddress);
-    assert(!register_constructor(L,missing,0,layout));
+    assert(!register_constructor(L,missing,0,layout,NULL));
     deny=0;
-    assert(register_constructor(L,fresh,function,function ? closure : layout));
+    assert(register_constructor(L,fresh,function,function ? closure : layout,NULL));
     Identity *saved=*identity_slot(L,fresh);
     assert(saved && saved->id==(function ? -fresh : fresh));
     release_identity(L,identity_slot(L,older));

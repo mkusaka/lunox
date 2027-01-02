@@ -128,6 +128,12 @@ pub(super) proof fn publish_keeps_registrations(log:Seq<Entry>,id:usize,base:int
     }
 }
 
+pub(super) proof fn publish_one(log:Seq<Entry>,id:usize,value:Value)
+    ensures publish_values(log,id,0,seq![value],1)==log.push(Entry::Write {
+        at:Address {table:id,key:Value::Int(1)},value,
+    }),
+{ reveal_with_fuel(publish_values,2); }
+
 pub(super) proof fn publish_empty(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>)
     ensures publish_values(log,id,base,values,0)==log,
 {

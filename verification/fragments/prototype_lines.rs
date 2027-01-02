@@ -26,6 +26,12 @@ pub(crate) closed spec fn same_executable(a:Proto,b:Proto) -> bool
         same_executable(#[trigger] a.protos@[i],#[trigger] b.protos@[i])
 }
 
+pub(crate) proof fn published_header(a:Proto,b:Proto)
+    requires same_executable(a,b),
+    ensures a.code@==b.code@, a.flags==b.flags, a.num_params==b.num_params,
+        a.max_stack==b.max_stack, a.upvalues@==b.upvalues@,
+{ reveal(same_executable); }
+
 pub(super) proof fn same_children(a:Proto,b:Proto)
     requires same_header(a,b), a.protos@==b.protos@,
     ensures same_executable(a,b),

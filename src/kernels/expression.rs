@@ -580,10 +580,12 @@ pub(crate) fn compare(
         let word = compare_small(op, byte(a)?, n, float, jump_on_true);
         #[cfg(verus_keep_ghost)]
         proof! {
+            words(); branch::small_tags(op@);
+            assert(1u32<<15==32768u32) by(bit_vector);
             if value is Float && word.is_some() {
                 assert(float_result(value->Float_0.to_bits_spec()) == Value::FloatImmediate(n));
-                assert(against_float(word.unwrap(),op@,a as int,value,jump_on_true));
             }
+            if let Some(w)=word { assert(against_encoded(w,ready,op@,a as int,value,jump_on_true)); }
         }
         word
     } else if let Some(index) = pooled {
@@ -627,9 +629,13 @@ pub(crate) fn compare(
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
-        if value is Float && (small.is_some() || pooled.is_some()) {
-            words();
-            assert(against_float(word,op@,a as int,value,jump_on_true));
+        words();
+        assert(1u32<<15==32768u32) by(bit_vector);
+        if let Some(i)=pooled {
+            assert(read.constants[i as int]==ready.constants[i as int]);
+        }
+        if small.is_some() || pooled.is_some() {
+            assert(against_encoded(word,read,op@,a as int,value,jump_on_true));
         }
         comparison(start, ready, read, g@, *expr, op@, var, *literal, swap, value, local, a as int, scratch as int,
             jump_on_true, word, small.is_some() || pooled.is_some());
@@ -1467,7 +1473,6 @@ fn expression_with_folding(
             g.constructor(fields, dest)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                no_value(start, begin, g@, *expr, dest as int);
                 table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
                 table_lowering::table_expression_at(start, begin, g@, *expr, dest as int);
             }
@@ -1556,7 +1561,7 @@ fn expression_with_folding(
                 } else if expr is Concat {
                     concat_expression(start, begin, g@, *expr, dest as int);
                 } else {
-                    no_value(start, begin, g@, *expr, dest as int);
+                    closure_expression(start, begin, g@, *expr, dest as int);
                 }
             }
             Ok(())

@@ -93,7 +93,8 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_RESUME_YIELD: case LX_RESUME_ERROR:
     case LX_RESUME_HANDLER: case LX_RESUME_MEMORY:
         return n == 8;
-    case LX_NEW_TABLE: case LX_NEW_CLOSURE: case LX_BEGIN_RESIZE:
+    case LX_NEW_CLOSURE: return n==16 || n==32;
+    case LX_NEW_TABLE: case LX_BEGIN_RESIZE:
     case LX_FILE_OPERATION:
         return n == 16;
     case LX_NEW_RANDOM: case LX_WRITE_RANDOM:

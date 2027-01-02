@@ -101,6 +101,10 @@ pub(crate) type Identifiers = Option<Rc<IdentifierSet>>;
 #[derive(Clone, Default)]
 pub(crate) struct IdentifierSet {
     pub(crate) names: HashSet<Rc<Vec<u8>>>,
+    // Each function owns a distinct statement vector. Use its identity
+    // to carry the source child index through lowering without changing the AST.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(crate) prototype_indices: HashMap<*const Vec<u32>, usize>,
 }
 
 impl IdentifierSet {
@@ -268,6 +272,8 @@ fn parse_tokens<'a, const STREAM: bool>(
     let mut parser = Parser::<STREAM> {
         #[cfg(feature = "c-host")]
         functions: 1,
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        child_index: 0,
         input: source,
         limit: if allow_deep { 104 } else { 48 },
         main_scope: FunctionScope::default(),
@@ -615,6 +621,8 @@ impl ReaderTokens<'_> {
 struct Parser<'a, const STREAM: bool> {
     #[cfg(feature = "c-host")]
     functions: usize,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    child_index: usize,
     limit: usize,
     main_scope: FunctionScope,
     scopes: FunctionScopes,
@@ -1595,6 +1603,8 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         {
             self.functions += 1;
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let parser_child_index = std::mem::take(&mut self.child_index);
         if STREAM {
             let reader = self.reader.as_mut().unwrap();
             if reader.error.is_some()
@@ -1685,6 +1695,13 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.bindings.truncate(saved);
         (self.loops, self.vararg, self.expression_slots) = old;
         let last = self.token_lines()[self.position - 1];
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if STREAM {
+            self.child_index = parser_child_index + 1;
+            Rc::make_mut(self.identifiers.get_or_insert_with(Rc::default))
+                .prototype_indices
+                .insert(Rc::as_ptr(&statements), parser_child_index);
+        }
         Ok(Expr::Function(
             params,
             vararg,

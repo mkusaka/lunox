@@ -7,7 +7,6 @@ pub(crate) use super::meta::{AssignmentKey, Operation, integer_operand, numeric_
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
-use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::binary_fallback::arithmetic_helper_operation;
 use crate::kernels::closing::{close_register_in_order, pop_close_register, push_close_register};
 use crate::kernels::concat::concat_window;
@@ -34,6 +33,7 @@ use crate::kernels::register::primitive_integer;
 use crate::kernels::stack::{self, Spill, clear_from};
 use crate::kernels::stack_limit::{ERROR_STACK, MAX_STACK, stack_fits};
 use crate::kernels::upvalues::bind_slots;
+use crate::kernels::vararg_entry::bind_arguments;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
@@ -199,38 +199,6 @@ pub(crate) struct Frame {
     // CALL clears everything above its arguments. Retain the logical
     // extent for debug hooks without rewriting an already-cleared tail.
     spill_extent: usize,
-}
-
-// Binding fixed parameters consumes a prefix of the argument vector.
-// Where the varargs start with nils, keep them in the vacated slots and
-// shift only the suffix after the run. No register or debug view aliases
-// this owned buffer until after binding.
-pub(super) fn bind_arguments(
-    mut args: Values,
-    fixed: usize,
-    variadic: bool,
-    mut bind: impl FnMut(usize, Value),
-) -> Values {
-    if variadic && fixed != 0 && fixed < args.len() {
-        let holes = hole_prefix(&args[fixed..]);
-        if holes != 0 {
-            for (i, value) in args[..fixed].iter_mut().enumerate() {
-                bind(i, std::mem::replace(value, Value::Nil));
-            }
-            // The first fixed + holes elements are now all nil. Removing
-            // the last fixed of them leaves exactly holes before the suffix.
-            args.drain(argument_gap(fixed, holes));
-            return args;
-        }
-    }
-    let mut args = args.into_iter();
-    for i in 0..fixed {
-        bind(i, args.next().unwrap_or(Value::Nil));
-    }
-    if !variadic {
-        return Vec::new();
-    }
-    args.collect()
 }
 
 #[cfg(kani)]
@@ -454,7 +422,7 @@ impl Frame {
         }
         let mut regs = Vec::with_capacity(size);
         let variadic = function.proto.flags & 3 != 0;
-        let extra = bind_arguments(args, fixed, variadic, |_, v| regs.push(slot(v)));
+        let extra = bind_arguments(args, fixed, variadic, &mut regs, slot);
         regs.resize_with(size, || slot(Value::Nil));
         Ok(Self {
             function,
@@ -1631,12 +1599,13 @@ impl Lua {
             .clone();
         let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;
         let id = self.guest_function()?;
+        let origin = f.origin.children()[index].clone();
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            self.host_new_closure(id, upvalues.len())?;
+            self.host_new_closure(id, upvalues.len(), r.owner.zip(origin.parser_child_index))?;
         }
         let child = ByteFn {
-            origin: f.origin.children()[index].clone(),
+            origin,
             proto,
             upvalues,
         };
@@ -2152,10 +2121,8 @@ assert(ok==false and line==origin and calls==2)
                 for input in cases {
                     for variadic in [false, true] {
                         let mut bound = Vec::new();
-                        let tail = bind_arguments(input.clone(), fixed, variadic, |i, v| {
-                            assert_eq!(i, bound.len());
-                            bound.push(v);
-                        });
+                        let tail =
+                            bind_arguments(input.clone(), fixed, variadic, &mut bound, |v| v);
                         let expected: Vec<_> = (0..fixed).map(|i| at(&input, i)).collect();
                         assert_eq!(bound, expected);
                         if variadic {

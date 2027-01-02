@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 #[derive(Clone,Copy)]
-pub(super) struct Descriptor { in_stack:bool, index:usize }
+pub(super) struct Descriptor { pub(super) in_stack:bool, pub(super) index:usize }
 
 spec fn address(l:&Layout,d:Descriptor) -> usize {
     if d.in_stack { l.regs@[d.index as int] } else { l.up@[d.index as int] }
@@ -19,6 +19,11 @@ spec fn valid(l:&Layout,d:Descriptor,n:usize) -> bool {
 pub(super) closed spec fn captured(l:&Layout,desc:Seq<Descriptor>) -> Seq<usize> {
     Seq::new(desc.len(),|i:int| address(l,desc[i]))
 }
+
+pub(super) proof fn captured_at(l:&Layout,desc:Seq<Descriptor>,i:int)
+    requires 0<=i<desc.len(),
+    ensures captured(l,desc)[i]==if desc[i].in_stack {l.regs@[desc[i].index as int]} else {l.up@[desc[i].index as int]},
+{ reveal(captured); }
 
 fn capture(l:&Layout, desc:&Vec<Descriptor>, n:usize) -> (out:Vec<usize>)
     requires forall |i:int| 0 <= i < desc.len() ==> valid(l,#[trigger] desc@[i],n),

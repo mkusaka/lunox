@@ -25,7 +25,8 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if ((tag >= 108 && tag <= 110) || (tag >= 112 && tag <= 115) ||
         tag == 122 || tag == 128 || tag == 203 || tag == 208)
         return length == 0;
-    if ((tag >= 117 && tag <= 119) || tag == 210) return length == 16;
+    if (tag == 118) return length == 16 || length == 32;
+    if (tag == 117 || tag == 119 || tag == 210) return length == 16;
     if (tag == 121 || tag == 123) return length == 32;
     if (tag == 103) return value >= 0 && value <= 1;
     if (tag == 116) return value >= 1 && !length;

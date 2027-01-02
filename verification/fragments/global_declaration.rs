@@ -438,7 +438,7 @@ proof fn new_heap(x:Ctx,b:Gen,d:Snapshot,s:Store,pc:int)
 proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,key:int,
     temp:int,value:int,read:(Value,Store)) -> (res:CheckedResult)
     requires
-        checked_store_words(a,end,t.name,p,key,temp,value), grows(end,b), starts(a.code.len() as int,b,x,code,c),
+        checked_store_words(a,end,t.name,p,key,temp,value), grows(end,b), wired(a.code.len() as int,b,x,code,c),
         literal_frame(x,b), sane(b), 0<=key<b.constants.len(),
         constant_key(b.constants[key])==Key::Bytes(vstd::utf8::encode_utf8(t.name)),
         t.key==text(x.l,vstd::utf8::encode_utf8(t.name)),
@@ -466,7 +466,7 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
     grown(r.addressed,r.loaded,r.checked);
     grown(r.addressed,r.checked,end);
     grown(r.addressed,end,b);
-    assert(starts(first,r.addressed,x,code,c)) by { earlier(first,r.addressed,b,x,code,c); }
+    earlier_wired(first,r.addressed,b,x,code,c);
     let s=store(b,x,c);
     let keyval=t.key;
     let current=deref(env,s);
@@ -567,9 +567,18 @@ proof fn prepare_growth(a:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,next:in
 
 proof fn continues(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
     requires starts(a.code.len() as int,b,x,code,c), d.3==pc, d.0.len()==c.0.len(), a.code.len()<=pc<=b.code.len(),
+        reaches(x.l,code,c,d),
     ensures starts(pc,b,x,code,d),
 {
-    reveal(starts);
+    allocation_schedule_reached(x,code,c,d);
+    continues_wired(a,b,x,code,c,d,pc);
+}
+
+proof fn continues_wired(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
+    requires wired(a.code.len() as int,b,x,code,c), d.3==pc, d.0.len()==c.0.len(), a.code.len()<=pc<=b.code.len(),
+    ensures wired(pc,b,x,code,d),
+{
+    reveal(wired);
     assert forall |i:int| pc<=i<b.code.len() implies #[trigger] code[i]==b.code[i] by {}
 }
 
@@ -894,7 +903,7 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
     checks:Seq<CheckRange>,base:int,ts:Seq<GlobalTarget>,vs:Seq<Value>) -> (res:CheckedResult)
     requires
         sane(rhs), sane(b), grows(end,b), checked(rhs,end,names,plan,checks,base),
-        starts(rhs.code.len() as int,b,x,code,c), literal_frame(x,b), b.top<=base,
+        wired(rhs.code.len() as int,b,x,code,c), literal_frame(x,b), b.top<=base,
         binding("_ENV"@,b.scope.locals,x,store(b,x,c))==Some(env),
         names.len()==plan.len()==checks.len()==ts.len()==vs.len(), targets_ready(x,c,env,ts,plan,base),
         forall |i:int| 0<=i<names.len() ==> #[trigger] ts[i].name==names[i]@
@@ -948,7 +957,7 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
             assert(put(x,receiver(env,t,read.1),t.key,c.0[value],read.1)==Some(u));
             later_scope(rhs,q.after);
             later_scope(q.after,b);
-            continues(rhs,b,x,code,c,d,q.after.code.len() as int);
+            continues_wired(rhs,b,x,code,c,d,q.after.code.len() as int);
             put_frame(x,receiver(env,t,read.1),t.key,c.0[value],read.1,u);
             get_frame(x,deref(env,s),t.key,s,read.0,read.1);
             stable_binding(b,x,env,s,u);

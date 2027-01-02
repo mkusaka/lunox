@@ -165,7 +165,7 @@ fn live_addition(Ghost(x):Ghost<Ctx>)
     let sum=Expr::Binary("+",Box::new(local),Box::new(call),None);
     proof {
         let g=Scope {locals:seq![(n,0usize),(saved,1usize),(f,2usize)],vararg:None,
-            fixed:0,flags:0,table_slot:None};
+            fixed:0,flags:0};
         let s=caller();
         let t=reply_store(s,incremented());
         valid_increment();
@@ -264,7 +264,7 @@ fn assignment_reads_live_key(Ghost(x):Ghost<Ctx>)
     let body=vec![st];
     proof {
         let g=Scope {locals:seq![(n,0usize),(table,1usize),(f,2usize)],vararg:None,
-            fixed:0,flags:0,table_slot:None};
+            fixed:0,flags:0};
         let s=Store {locals:seq![Value::Int(0),Value::Table(0),Value::Closure(0,0)],..caller()};
         let h=incremented();
         changed_caller_reply(s,g,x,rhs,fun);
@@ -316,7 +316,7 @@ fn singleton_reads_live_key(Ghost(x):Ghost<Ctx>)
     let body=vec![st];
     proof {
         let g=Scope {locals:seq![(n,0usize),(t,1usize),(f,2usize)],
-            vararg:None,fixed:0,flags:0,table_slot:None};
+            vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Int(0),Value::Table(0),Value::Closure(0,0)],..caller()};
         let table=*first->Index_0;
         let key=*first->Index_1;
@@ -410,7 +410,7 @@ fn captured_reply(Ghost(x):Ghost<Ctx>,Ghost(b):Ghost<Gen>)
     let body = vec![ret];
     proof {
         let g = Scope { locals:seq![(n,0usize),(saved,1usize),(f,2usize)], vararg:None,
-            fixed:0, flags:0, table_slot:None };
+            fixed:0, flags:0 };
         let s = caller();
         let h = incremented();
         let t = reply_store(s,h);

@@ -134,7 +134,15 @@ by a pending list field. A complete batch commits immediately, while
 a final open list can span more than one batch. The model assumes
 successful reserve and stores and the supplied live register count.
 The evaluated-call fixture compares delayed writes at 49, 50 and 51
-entries in a fresh main chunk.
+entries in a fresh main chunk. Ordinary `eval` allocates table identities
+without passing a result register to the constructor or its fields.
+`table_expression_at` connects that evaluation to the emitted words
+when the source flush width agrees with each reached NEWTABLE. This is
+an explicit layout correspondence, not a consequence of the allocation
+succeeds premise. `lowering-constructor-context.lua` shows why the width
+matters: the same list and record fields yield `1` with no parameters but
+`record` with 180. Deriving the width independently from source layout
+and covering replies that write captured locals are separate obligations.
 The source-linked
 `register_overflow` check uses a projected scope with at most 200 live
 slots and checks the 55-slot shortcut against exact occupancy.
@@ -2845,6 +2853,24 @@ built-in arithmetic method and parses its bytes; unsuccessful coercion
 or a replaced method uses the ordinary ordered reply, not an assumed
 number.
 
+Small comparisons, EQK and register comparisons decode to the same
+primitive comparison as source evaluation. The model uses byte equality
+and lexicographic byte order (the C locale); binary64 order uses the
+existing numeric adapter. NaN is unordered and unequal, signed zeros
+compare equal, and equality consults a handler only for distinct pairs
+of tables or full userdata. An order metamethod sees the normalized
+left/right order. `comparison_examples` witnesses all three word forms.
+
+For `#t` with no `__len`, the source and LEN consume the same raw storage
+observation without a call or a change to the visible heap. The observer
+may choose among valid borders for tables with holes. The model checks
+both adjacent raw entries, including the zero and `math.maxinteger`
+boundaries. An installed `__len` instead uses its ordered unary reply; an
+unanswered handler cannot use the raw observation. `raw_table_length`
+witnesses a length-one table. This does not prove which sparse border the
+storage algorithm chooses; its shared search kernel is checked separately
+in `verification/border.rs`.
+
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
 its arguments and passes the evaluated receiver as the first argument. Both
@@ -3040,6 +3066,57 @@ executing the store. This models the declaration's error exit, not the
 caller's protected unwind or its source-location prefix. The source
 premises are syntax, replies and resources; the frame relates the literal
 bytes to the VM string pool.
+
+[Function-body compilation](fragments/function_body.rs) uses the same
+body emitter for the main chunk and children. `lower_main_prototype`
+refines a main chunk to `block_run` at its hidden-argument entry frame:
+`VARARGPREP` leaves the cells intact, normal fallthrough reaches the
+implicit empty return and consumes the ordinary close reply, and an
+explicit return or a reached close error survives both finalization
+passes. The statement theorem uses the live-scope projection rather than
+requiring the child's descriptors to avoid stack captures. The model
+observes a return window or an error exit, not host stack unwinding;
+syntax, replies, closing, resources and observers delimit the claim.
+
+[Parameter entry](fragments/function_parameters.rs) pairs the compiler's
+parameter names and indices with the value prefix produced by the same
+iterator and sparse-prefix kernels used by `Frame::new`. Each formal
+receives its supplied argument or nil. The argument sequence may come
+from a fixed or open call window, and variadic functions use the same
+fixed prefix. The model observes the contents of the new register cells.
+
+The **replies** premise permits ordinary call and metamethod effects. A
+reply neither observes nor changes a fresh table unreachable from its
+operands, outside cells, globals, and the existing heap. The
+[reply frame](fragments/reply_frame.rs) states this as a relation on
+replies with and without the private table, not an axiom about `world`.
+Its witness writes to a table passed to the callee while leaving an
+unrelated private table untouched. Debugger-local interference is under
+**observers**, not this condition.
+
+[Variadic entry](fragments/vararg_entry.rs) checks the production argument
+binder and named-table packing cursor. Its frame model relates the packed
+and hidden entry states to `block_run` via the shared body theorem. The
+fresh packed fields agree with hidden indexed reads, including after a
+framed key reply. The production `indexed_only` scanner proves lexical
+confinement: only a direct indexed read uses the receiver itself, writes
+use only the evaluated key/base, and a nested function's capture list
+cannot include that binding. Shadowing starts after local initializers
+and also applies to a `repeat` condition. This is a lexical certificate,
+not a proof that every parser capture list or `world` satisfies its own
+contract.
+
+[Child prototypes](fragments/child_prototype.rs) checks the production
+body-lowering/descriptor/publication sequence. Ordinary `eval` allocates
+function values without a destination. Its context relates each fresh
+closure identity to the installed executable body; the `CLOSURE` proof
+uses the exact descriptor order and projects the live lexical cell
+addresses, not their current contents. The shared function-body theorem
+handles execution with the related child entry frame. Calls from other
+code remain under **replies**. A [local function](fragments/local_function.rs)
+uses the same emitter after binding its name at the old top. The recursive
+capture therefore names the exact cell `CLOSURE` writes, and a following
+ordinary source return reads the newly allocated closure from that cell.
 
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every

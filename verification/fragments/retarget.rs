@@ -191,9 +191,12 @@ pub(crate) closed spec fn tail_probe(code:Seq<u32>,at:int) -> Seq<u32> {
 }
 
 pub(crate) proof fn probe_starts(start:int,b:Gen,x:Ctx,code:Seq<u32>,s:Snapshot,at:int)
-    requires 0<=start, 0<=at, starts(start,b,x,code,s), b.code.len()<=at+1,
+    requires 0<=start, starts(start,b,x,code,s), b.code.len()<=at+1,
+        0<=at<code.len(), result_word(code[at]),
     ensures starts(start,b,x,tail_probe(code,at),s),
 {
+    assert(same_except(code,code,at));
+    allocation_probe_schedule(x,code,code,s,at,at);
     let probe=tail_probe(code,at);
     reveal(starts);
     assert(probe.len()==code.len());
@@ -259,6 +262,84 @@ proof fn beyond_probe(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat)
         assert(world_step(l,s,probe)==s);
         beyond_probe(l,code,s,at,(n-1) as nat);
     }
+}
+
+proof fn result_advances(l:Layout,s:Snapshot,code:Seq<u32>)
+    requires 0<=s.3<code.len(), result_word(code[s.3]), world_enabled(l,s,code),
+    ensures world_step(l,s,code).3>=s.3+1,
+        21<=tag(code[s.3])<=45 ==> world_step(l,s,code).3==s.3+2,
+{
+    let w=code[s.3];
+    assert(open_step(l,s,code,None).is_none() && drained(l,s,code).is_none());
+    reveal(world_step);
+    reveal(world_enabled);
+    reveal(indexed_answer);
+    reveal(vm::transition);
+    reveal(crate::next_pc);
+}
+
+// In the probe, only states before the result word can allocate. Replay
+// those states in the unmodified execution, not in the invented suffix.
+proof fn allocation_probe_trace(x:Ctx,code:Seq<u32>,original:Seq<u32>,s:Snapshot,d:Snapshot,at:int,cut:int,n:nat)
+    requires same_except(original,code,at), at<=cut<code.len(),
+        cut!=at ==> cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]),
+        allocation_schedule(x,code,s), world_trace(x.l,s,tail_probe(original,cut),n)==Some(d),
+        x.l.regs.len()<=d.0.len(), 0<=d.3<code.len(),
+    ensures allocation_word(x,tail_probe(original,cut),d),
+    decreases n,
+{
+    let probe=tail_probe(original,cut);
+    let p=s.3;
+    let tag_d=tag(probe[d.3]);
+    if tag_d!=19 && tag_d!=79 { reveal(allocation_word); return; }
+    assert(d.3<at) by {
+        if d.3>cut { assert(tag(sentinel())==56) by(bit_vector); }
+    }
+    if n==0 {
+        assert(d==s && probe[p]==code[p]);
+        stay(x.l,code,s);
+        reveal(allocation_schedule);
+        reveal(allocation_word);
+        return;
+    }
+    super::super::world_threading::trace_entry_size(x.l,probe,s,n);
+    if p>cut {
+        beyond_probe(x.l,original,s,cut,n);
+        assert(false);
+    } else if p==at {
+        result_advances(x.l,s,probe);
+        let next=world_step(x.l,s,probe);
+        assert(next.3>cut);
+        beyond_probe(x.l,original,next,cut,(n-1) as nat);
+        assert(false);
+    } else if p>at {
+        assert(fallback_word(probe[p]));
+        assert(!world_enabled(x.l,s,probe)) by { reveal(world_enabled); reveal(vm::valid); }
+    } else {
+        probe_agrees(x.l,original,s,at,cut);
+        replied_preceding_step(original,code,at,x.l,s);
+        let next=world_step(x.l,s,code);
+        assert(world_trace(x.l,s,code,1)==Some(next)) by { reveal_with_fuel(world_trace,2); }
+        assert(reaches(x.l,code,s,next));
+        allocation_schedule_reached(x,code,s,next);
+        allocation_probe_trace(x,code,original,next,d,at,cut,(n-1) as nat);
+    }
+}
+
+proof fn allocation_probe_schedule(x:Ctx,code:Seq<u32>,original:Seq<u32>,s:Snapshot,at:int,cut:int)
+    requires same_except(original,code,at), at<=cut<code.len(),
+        cut!=at ==> cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]),
+        allocation_schedule(x,code,s),
+    ensures allocation_schedule(x,tail_probe(original,cut),s),
+{
+    let probe=tail_probe(original,cut);
+    assert(probe.len()==code.len());
+    assert forall |d:Snapshot| #[trigger] reaches(x.l,probe,s,d) && x.l.regs.len()<=d.0.len()
+        && 0<=d.3<probe.len() implies allocation_word(x,probe,d) by {
+        let n=choose |n:nat| #[trigger] world_trace(x.l,s,probe,n)==Some(d);
+        allocation_probe_trace(x,code,original,s,d,at,cut,n);
+    }
+    reveal(allocation_schedule);
 }
 
 pub(crate) proof fn prefix_from_probe(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat,d:Snapshot)
@@ -693,10 +774,20 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     assert(code[at]==edit.code[at]);
     let original=code.update(at,b.code[at]);
     assert(same_except(original,code,at));
-    assert(starts(start,b,x,original,c));
-    earlier(start,read,b,x,original,c);
-    retarget::probe_starts(start,read,x,original,c,cut);
     let probe=tail_probe(original,cut);
+    assert(cut==at || cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]));
+    allocation_probe_schedule(x,code,original,c,at,cut);
+    assert(wired(start,b,x,probe,c)) by {
+        reveal(starts);
+        reveal(wired);
+        assert(probe.len()==code.len());
+        if x.l.hidden || read.scope.flags==2 { assert(probe[0]==code[0]); }
+        assert forall |i:int| start<=i<b.code.len() implies #[trigger] probe[i]==b.code[i] by {
+            if i!=at { assert(original[i]==code[i] && b.code[i]==edit.code[i]); }
+        }
+    }
+    earlier_wired(start,read,b,x,probe,c);
+    assert(starts(start,read,x,probe,c));
     let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
     let done=run(start,read,meaning(e,a.scope),from,from,false,x,probe,c);
     let fuel=choose |m:nat| #[trigger] replied_prefix_to(l,probe,c,at,m).is_some();

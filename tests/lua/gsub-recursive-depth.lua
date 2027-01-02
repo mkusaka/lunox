@@ -87,4 +87,44 @@ assert(not ok and err == transformed)
 assert(entered == n and closed == n and seen == n)
 collectgarbage()
 assert(weak[1] == nil)
+
+local function repeated_overflow(subject, as_table)
+    local first, second = 0, 0
+    local replacement
+    local function replace(key)
+        if key == "a" then
+            first = first + 1
+            return "A"
+        end
+        assert(key == "b")
+        second = second + 1
+        -- Bound recursion even if the callback is missing its native charge.
+        if second <= 205 then
+            return string.gsub(subject, ".", replacement)
+        end
+        return "B"
+    end
+    replacement = as_table and setmetatable({}, {
+        __index = function(_, key) return replace(key) end,
+    }) or replace
+    local ok, reason = pcall(string.gsub, subject, ".", replacement)
+    assert(not ok and reason:find("C stack overflow", 1, true), tostring(reason))
+    return first, second
+end
+
+local function check(as_table)
+    local _, single = repeated_overflow("b", as_table)
+    local first, second = repeated_overflow("ab", as_table)
+    assert(single > 0 and first == single and second == single)
+    local result, count = string.gsub("ab", ".", string.upper)
+    assert(result == "AB" and count == 2)
+end
+
+for _, as_table in ipairs{false, true} do
+    check(as_table)
+    local thread = coroutine.create(check)
+    local ok, why = coroutine.resume(thread, as_table)
+    assert(ok, why)
+end
+
 print("gsub recursive depth OK")

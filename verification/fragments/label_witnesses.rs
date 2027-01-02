@@ -4,7 +4,7 @@ use super::*;
 verus! {
 fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
     let body=vec![Stmt::Goto("done".to_string()),Stmt::Local(vec!["skipped".to_string()],vec![Expr::Int(1)]),Stmt::Label("done".to_string())];
-    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
     let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
     proof {
         reveal_strlit("done");
@@ -47,6 +47,8 @@ proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
     assert(s.locals.update(0,vs[0]) =~= vs);
     assert(assignment(dst,values,g)(x,s)==Some(t));
     assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
+    assert(stmt_step(st,g,x,s)==Some((g,Outcome::Normal,t))) by { reveal(stmt_step); reveal(step_in); }
+    linear_step_agrees(st,g,x,s);
     t
 }
 
@@ -128,6 +130,10 @@ proof fn selected_backedge(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
     }
     assert(run_block(bs[0].1,g,x,s,true)==block_run(bs[0].1,g,x,s));
     assert(run_block(st->If_1,g,x,t,true)==Some((Outcome::Normal,t)));
+    if linear_block_run(bs[0].1,g,x,s).is_some() { linear_agrees(bs[0].1,g,x,s); }
+    assert(run_block(bs[0].1,g,x,s,false)==linear_block_run(bs[0].1,g,x,s));
+    assert(run_block(st->If_1,g,x,t,false)==Some((Outcome::Normal,t)));
+    reveal_with_fuel(step_in,2);
 }
 
 #[verifier::spinoff_prover]
@@ -140,7 +146,7 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
     let rest=vec![(Expr::Var("flag".to_string()),back)];
     let body=vec![Stmt::Label("again".to_string()),Stmt::If(rest,Vec::new())];
     proof {
-        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
         let branches=body@[1]->If_0@;
         let test=branches[0].0;
@@ -164,6 +170,86 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
         selected_backedge(body@[1],g,x,s,t,"again"@);
         finish_backward(body,g,x,s,t,"again"@);
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,t)));
+    }
+}
+proof fn settles_once(test:Expr,g:Scope,x:Ctx,s:Store,t:Store,r:spec_fn(Store)->Run)
+    requires meaning(test,g)(x,s)==Some((Value::Bool(true),s)), meaning(test,g)(x,t)==Some((Value::Bool(false),t)),
+        r(s)==Some((Outcome::Normal,t)), s.locals.len()==t.locals.len()<=usize::MAX,
+        !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+    ensures settle(test,g,r,x,s)==Some((Outcome::Normal,t)),
+{
+    reveal_with_fuel(whirl,2);
+    assert(whirl(test,g,r,2,x,s)==Some((Outcome::Normal,t)));
+    let n=choose |n:nat| #[trigger] whirl(test,g,r,n,x,s).is_some();
+    assert(n>1);
+    assert(whirl(test,g,r,n,x,s)==Some((Outcome::Normal,t)));
+    quiet_leave(s,t);
+}
+
+#[verifier::spinoff_prover]
+proof fn continue_once(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
+    requires st is While, eval(st->While_0,g,x,s)==Some((Value::Bool(true),s)),
+        eval(st->While_0,g,x,t)==Some((Value::Bool(false),t)),
+        block_run(st->While_1,g,x,s)==Some((Outcome::Normal,t)),
+        s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+    ensures step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)),
+{
+    let test=st->While_0;
+    let r=rounds_in(st->While_1,g,x,true);
+    assert(r(s)==block_run(st->While_1,g,x,s));
+    assert(meaning(test,g)(x,s)==Some((Value::Bool(true),s)));
+    assert(meaning(test,g)(x,t)==Some((Value::Bool(false),t)));
+    settles_once(test,g,x,s,t,r);
+    let old=rounds_in(st->While_1,g,x,false);
+    assert(old(s)==linear_block_run(st->While_1,g,x,s));
+    if old(s).is_some() {
+        linear_agrees(st->While_1,g,x,s);
+        settles_once(test,g,x,s,t,old);
+    } else {
+        assert forall |n:nat| (#[trigger] whirl(test,g,old,n,x,s)).is_none() by { reveal_with_fuel(whirl,1); }
+        assert(settle(test,g,old,x,s).is_none());
+    }
+    reveal_with_fuel(step_in,2);
+}
+
+#[verifier::spinoff_prover]
+fn while_goto_continues(Ghost(x):Ghost<Ctx>) {
+    let flag="flag".to_string();
+    let body=vec![Stmt::Assign(vec![Expr::Var("flag".to_string())],vec![Expr::Bool(false)]),
+        Stmt::Goto("continue".to_string()),Stmt::Label("continue".to_string())];
+    let program=vec![Stmt::While(Expr::Var("flag".to_string()),body)];
+    proof {
+        reveal_strlit("flag");
+        reveal_strlit("continue");
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
+        let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
+        let st=program@[0];
+        let b=st->While_1;
+        let test=st->While_0;
+        let target=b@[0]->Assign_0@[0];
+        assert(variable(target->Var_0@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
+        let t=assign_false(b@[0],g,x,s);
+        assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
+        assert(no_live_exit(s,t) && no_live_exit(t,t)) by { reveal(no_live_exit); }
+        read_flag(test,g,x,s,true);
+        read_flag(test,g,x,t,false);
+        assert(label_index(b@,"continue"@)==Some(2));
+        assert(label_frontier(b@,2,false)==0);
+        goto_lowering::no_declared_slots(b@);
+        leave_jump_view(1,t);
+        walk_end(b,g,1,false,g,x,t,0);
+        source_goto(b,g,1,false,1,g,x,t,1,"continue"@,2);
+        walk_next(b,g,1,false,0,g,x,s,2,g,t);
+        assert(label_walk(b,g,1,false,0,g,x,s,2)==Some((g,Outcome::Normal,t)));
+        completed_walk(b,g,x,s,false,2);
+        ordinary_exit(b,g,x,s,g,Outcome::Normal,t);
+        quiet_leave(s,t);
+        continue_once(st,g,x,s,t);
+        assert(program@ =~= seq![st]);
+        singleton_source(program,st,g,x,s);
+        ordinary_exit(program,g,x,s,g,Outcome::Normal,t);
+        assert(block_run(program,g,x,s)==Some((Outcome::Normal,t)));
     }
 }
 } // verus!

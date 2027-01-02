@@ -3,19 +3,42 @@ use super::*;
 use crate::bindings::{capture,interleave as vm};
 
 #[path = "../../src/kernels/closure_lowering.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 #[path = "main_lowering.rs"]
 mod main_lowering;
+pub(super) use main_lowering::kernels::main_generator;
 
 verus! {
 
 pub(crate) closed spec fn binds_child_slot(a:Gen,b:Gen,name:Seq<char>) -> bool {
-    &&& sane(b) && b.top==a.top+1 && b.code==a.code
+    &&& sane(b) && b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a})
     &&& b.scope.locals.drop_last()==a.scope.locals
     &&& b.scope.locals.last().0@==name && b.scope.locals.last().1==a.top
     &&& slot(name,b.scope)==Some(a.top as usize)
 }
+
+pub(crate) closed spec fn binds_named_slot(a:Gen,b:Gen,name:String) -> bool {
+    b.scope.locals==a.scope.locals.push((name,a.top as usize))
+}
+
+pub(super) proof fn named_slot_exact(a:Gen,b:Gen,name:String)
+    requires binds_named_slot(a,b,name),
+    ensures b.scope.locals==a.scope.locals.push((name,a.top as usize)),
+{ reveal(binds_named_slot); }
+
+pub(super) proof fn child_slot_is_visible(a:Gen,b:Gen,name:Seq<char>)
+    requires binds_child_slot(a,b,name),
+    ensures slot(name,b.scope)==Some(a.top as usize),
+{ reveal(binds_child_slot); }
+
+pub(super) proof fn child_slot_layout(a:Gen,b:Gen,name:Seq<char>)
+    requires binds_child_slot(a,b,name),
+    ensures sane(b), b.top==a.top+1, b.code==a.code,
+        b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a}),
+        b.scope.locals.drop_last()==a.scope.locals,
+        b.scope.locals.last().0@==name, b.scope.locals.last().1==a.top,
+{ reveal(binds_child_slot); }
 
 pub(super) proof fn local_for_child(a:Gen,b:Gen,name:Seq<char>)
     requires sane(a), b.scope.locals.len()==a.scope.locals.len()+1,
@@ -35,13 +58,28 @@ pub(crate) open spec fn installs_child(a:Gen,b:Gen,dest:int,i:int) -> bool {
     pushed(a,b,w) && tag(w)==79 && a_of(w)==dest && bx_of(w)==i
 }
 
+pub(super) proof fn closure_opcode(a:Gen,b:Gen,dest:int,i:int)
+    requires installs_child(a,b,dest,i),
+    ensures grows(a,b), b.code==a.code.push(b.code.last()), tag(b.code.last())==79, a_of(b.code.last())==dest,
+{ reveal(installs_child); reveal(pushed); }
+
 pub(crate) closed spec fn emits_vararg_prep(a:Gen,b:Gen) -> bool {
     emitted(a,b,83,0,0,0,false)
 }
 
+pub(super) proof fn vararg_prep_grows(a:Gen,b:Gen)
+    requires emits_vararg_prep(a,b),
+    ensures grows(a,b), b.code==a.code.push(b.code.last()), word(b.code.last(),83,0,0,0,false),
+{ reveal(emits_vararg_prep); }
+
 pub(crate) closed spec fn implicit_return(a:Gen,b:Gen,adjustment:int) -> bool {
     emitted(a,b,70,a.top,1,adjustment,true)
 }
+
+pub(super) proof fn implicit_return_grows(a:Gen,b:Gen,adjustment:int)
+    requires implicit_return(a,b,adjustment),
+    ensures grows(a,b), word(b.code.last(),70,a.top,1,adjustment,true), b.code==a.code.push(b.code.last()),
+{ reveal(implicit_return); }
 
 proof fn nothing_returned(a:Gen,b:Gen,adjustment:int,regs:Seq<Value>,i:int)
     requires implicit_return(a,b,adjustment), i>=0,
@@ -123,7 +161,7 @@ proof fn fallthrough_returns_empty(a:Gen,body:Gen,raw:Gen,st:Block,x:Ctx,c:Snaps
 
 // When the executable layout supplies the selected child's descriptors,
 // the closure points at their live cells, not at copies of the values.
-proof fn installed_closure(a:Gen,b:Gen,dest:int,child:int,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
+pub(super) proof fn installed_closure(a:Gen,b:Gen,dest:int,child:int,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
     requires installs_child(a,b,dest,child), vm::valid(l,cells,log,id,a.code.len() as int,b.code),
     ensures vm::trace(l,cells,log,id,a.code.len() as int,b.code,1)==
         Some((cells.update(dest,Value::Closure(id,child as usize)),log,(id+1) as usize,b.code.len() as int)),

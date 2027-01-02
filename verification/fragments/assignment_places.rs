@@ -964,10 +964,7 @@ pub(super) proof fn one_field_live(a:Gen,b:Gen,ps:Seq<Place>,values:Seq<Expr>,lo
         assign_one_index(a.scope,x,s,q,values);
         let e=values[0];
         let (v,u)=eval(e,a.scope,x,s).unwrap();
-        if table_lowering::table_expr(e) {
-            table_lowering::unplaced_table(e,a.scope,x,s);
-            assert(false);
-        }
+        if table_lowering::table_expr(e) { table_lowering::started_fresh(start,b,x,code,c); }
         let r=resolve(x,u,q).unwrap();
         assert(r is Field && formed(x,p) && field_target_ref(b,x,c,p,u)==Some(r));
         assert(eval(e,table_lowering::at_slot(e,a.scope,lo),x,s)==Some((v,u)));
@@ -1177,6 +1174,11 @@ pub(super) closed spec fn live_assignment(targets:Seq<Expr>,values:Seq<Expr>,g:S
         Some((ps,t))=>assign(x,t,ps,values,g), None=>None,
     }
 }
+
+pub(super) proof fn assignment_prepared(targets:Seq<Expr>,values:Seq<Expr>,g:Scope,x:Ctx,s:Store,ps:Seq<TargetPlace>,t:Store)
+    requires target_places(targets,g,x,s)==Some((ps,t)),
+    ensures assignment(targets,values,g)(x,s)==assign(x,t,ps,values,g),
+{}
 
 pub(super) proof fn all_live_assigned(a:Gen,mid:Gen,b:Gen,targets:Seq<Expr>,values:Seq<Expr>,ps:Seq<Place>,next:int)
     requires grows(a,mid), grows(mid,b), located_live(a,mid,targets,ps,next), fills_live(mid,b,ps,values), a.top<=next,

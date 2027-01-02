@@ -43,9 +43,24 @@ pub(crate) open spec fn resolved(locals:Seq<(String,usize)>,before:Seq<String>,a
     }
 }
 
+proof fn resolved_growth(locals:Seq<(String,usize)>,before:Seq<String>,after:Seq<String>,
+    outer:&HashSet<String>,name:Seq<char>,out:Option<(bool,usize)>)
+    requires resolved(locals,before,after,outer,name,out),
+    ensures extends(before,after), after.len()<=before.len()+1,
+        forall |j:int| before.len()<=j<after.len() ==> visible(outer,(#[trigger] after[j])@),
+{
+    reveal(extends);
+    if before.len()<after.len() { assert(after[before.len() as int]==after.last()); }
+}
+
 pub(crate) closed spec fn extends(before:Seq<String>,after:Seq<String>) -> bool {
     before.len()<=after.len() && (forall |j:int| 0<=j<before.len() ==> after[j]==before[j])
 }
+
+pub(crate) proof fn extension_indices(before:Seq<String>,after:Seq<String>)
+    requires extends(before,after),
+    ensures before.len()<=after.len(), forall |i:int| 0<=i<before.len() ==> (#[trigger] after[i])==before[i],
+{ reveal(extends); }
 
 spec fn first(slots:Seq<String>,name:Seq<char>,index:int) -> bool {
     0<=index<slots.len() && slots[index]@==name
@@ -58,6 +73,11 @@ pub(crate) closed spec fn selects(locals:Seq<(String,usize)>,parent:Seq<String>,
         None => !d.in_stack && first(parent,name,d.index as int),
     }
 }
+
+pub(crate) proof fn selected_local(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,d:Upvalue,at:usize)
+    requires selects(locals,parent,name,d), lowering::lookup(locals,name,locals.len())==Some(at),
+    ensures d.in_stack && d.index==at,
+{ reveal(selects); }
 
 pub(crate) closed spec fn available(locals:Seq<(String,usize)>,before:Seq<String>,outer:&HashSet<String>,name:Seq<char>) -> bool {
     match lowering::lookup(locals,name,locals.len()) {
@@ -109,7 +129,7 @@ pub(crate) open spec fn bound(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> Slot {
 
 // The chosen cell is determined by the newest visible local or the first
 // capture in the parent's completed namespace, independently of payloads.
-spec fn lexical(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
+pub(crate) closed spec fn lexical(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
                 regs:Seq<Slot>,up:Seq<Slot>,slot:Slot) -> bool {
     match lowering::lookup(locals,name,locals.len()) {
         Some(reg) => reg<regs.len() && slot==regs[reg as int],
@@ -117,7 +137,7 @@ spec fn lexical(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
     }
 }
 
-proof fn selected(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
+pub(crate) proof fn selected(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
                   regs:Seq<Slot>,up:Seq<Slot>,d:Upvalue)
     requires selects(locals,parent,name,d), valid(d,regs,up),
     ensures lexical(locals,parent,name,regs,up,bound(d,regs,up)),
@@ -264,4 +284,4 @@ fn from_names(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<
 }
 
 #[path = "environment.rs"]
-mod environment;
+pub(crate) mod environment;

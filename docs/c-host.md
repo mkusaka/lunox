@@ -99,12 +99,12 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   Streamed C and guest text loads reserve each child prototype header
   on entry to its body, before parsing the parameter list. The comparison
   refuses the second child allocation and checks whether the reader
-  refills, including a successful allocator retry. The main closure
-  owns these reservations. Guest constructor retries use the constructor
-  acknowledgment path. C and guest text loads resize the lexer buffer
-  when scanning an identifier, numeral, quoted string, long string or long comment
-  beyond its current capacity. Long strings count delimiter bytes and normalize
-  newlines. Long comments count scanned delimiters and reset the buffer
+  refills, including a successful allocator retry. The parser attaches
+  these reservations to their parent prototypes. Guest retries use the
+  constructor acknowledgment path. C and guest text loads resize the lexer
+  buffer when scanning an identifier, numeral, quoted string, long string
+  or long comment beyond its capacity. Long strings count delimiter bytes
+  and normalize newlines. Long comments count scanned delimiters and reset the buffer
   after a newline. Quoted strings count both quotes and temporary escape
   bytes, then keep only decoded bytes in the buffer.
   A numeral also reserves its terminating NUL after reading the next
@@ -118,8 +118,10 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   after growth, and final shrink for main and nested parents with
   contiguous and streamed input. It also checks growth from four to
   eight slots, retry after emergency reclamation, permanent refusal,
-  and cleanup. Child-prototype lifetimes across independently surviving
-  closures, guest child-count limit diagnostics, instruction-vector
+  and cleanup. A parent prototype and every closure instantiated from
+  its child retain that child's allocation. The loader matrix tracks
+  allocator frees across collections with a surviving child, grandchild,
+  and two closures that share a prototype. Guest child-count limit diagnostics, instruction-vector
   growth, and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison

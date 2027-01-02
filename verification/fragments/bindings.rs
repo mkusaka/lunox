@@ -413,6 +413,7 @@ fn execute(l:&Layout,s:&mut State,code:&Vec<u32>)
 
 #[path = "interleave.rs"]
 mod interleave;
+pub(crate) use interleave::expression::Proto as LoweringProto;
 
 #[path = "variadic.rs"]
 mod variadic;
