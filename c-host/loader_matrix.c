@@ -973,20 +973,45 @@ static void parser_finish_quota(int guest, int contiguous) {
     }
 }
 
+static const char child_finish_source[] = "return function(...) end ";
+static const char child_growth_source[] = "return function(...) return 1,2 end ";
+
+typedef struct {
+    size_t old, size, final_size;
+} ChildResize;
+
+static const ChildResize child_growth_resizes[] = {
+    {16, 32, 20}, {4, 8, 5}, {32, 20, 20}, {8, 5, 5}
+};
+
 typedef struct {
     ParserQuota quota;
     void *vector;
-    size_t old, size, live_bytes;
+    ChildResize resize;
+    size_t live_bytes;
+    const char *source;
+    char trace[6];
+    size_t trace_len;
     int attempts, refusals, contiguous, enabled;
 } ChildFinishQuota;
 
 static void *child_finish_alloc(void *ud, void *ptr, size_t old, size_t size) {
     ChildFinishQuota *probe = ud;
-    if (ptr && ptr == probe->vector && !size) {
+    int tracked = ptr && ptr == probe->vector;
+    if (tracked && !size) {
         assert(old == probe->live_bytes);
         probe->vector = NULL;
     }
-    int target = probe->enabled && ptr && old == probe->old && size == probe->size;
+    if (probe->enabled && ptr && probe->source == child_growth_source) {
+        for (size_t i = 0; i < sizeof(child_growth_resizes) / sizeof(*child_growth_resizes); ++i) {
+            const ChildResize *step = &child_growth_resizes[i];
+            if (old == step->old && size == step->size) {
+                assert(probe->trace_len < sizeof(probe->trace) - 1);
+                probe->trace[probe->trace_len++] = '1' + (char)i;
+            }
+        }
+    }
+    int target = probe->enabled && ptr && old == probe->resize.old && size == probe->resize.size;
     if (target) {
         assert(probe->quota.reads == (probe->contiguous ? 0 : 2));
         if (++probe->attempts == 1) {
@@ -999,28 +1024,26 @@ static void *child_finish_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (probe->attempts <= probe->refusals) return NULL;
     }
     void *result = parser_alloc(&probe->quota, ptr, old, size);
-    if (target && result) {
+    if ((target || tracked) && size && result) {
         probe->vector = result;
         probe->live_bytes = size;
     }
     return result;
 }
 
-static const char child_finish_source[] = "return function(...) end ";
-
 static const char *read_child_finish(lua_State *L, void *ud, size_t *len) {
     ChildFinishQuota *probe = ud;
     switch (++probe->quota.reads) {
         case 1:
-            *len = sizeof(child_finish_source) - 1;
-            return child_finish_source;
+            *len = strlen(probe->source);
+            return probe->source;
         case 2:
             assert(!probe->attempts);
             drop_parser_garbage(L, &probe->quota, LUA_TUSERDATA);
             *len = 2;
             return "; ";
         default:
-            assert(probe->quota.reads == 3 && probe->vector && probe->live_bytes == probe->size);
+            assert(probe->quota.reads == 3 && probe->vector && probe->live_bytes == probe->resize.final_size);
             *len = 0;
             return NULL;
     }
@@ -1035,10 +1058,13 @@ static int guest_child_finish_reader(lua_State *L) {
     return 1;
 }
 
-static void parser_child_finish_quota(int guest, int contiguous, size_t old) {
+static void parser_child_finish_quota(int guest, int contiguous, const char *source,
+                                      ChildResize resize) {
+    int growth = source == child_growth_source;
     for (int refusals = 0; refusals <= 2; ++refusals) {
         ChildFinishQuota probe = {
-            .old = old, .size = old / 2, .refusals = refusals, .contiguous = contiguous
+            .source = source, .resize = resize,
+            .refusals = refusals, .contiguous = contiguous
         };
         lua_State *L = lua_newstate(child_finish_alloc, &probe, 42);
         assert(L);
@@ -1048,7 +1074,7 @@ static void parser_child_finish_quota(int guest, int contiguous, size_t old) {
             luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
             lua_pop(L, 1);
             assert(luaL_loadstring(L, "return load(..., '=child finish', 't')") == LUA_OK);
-            if (contiguous) lua_pushstring(L, child_finish_source);
+            if (contiguous) lua_pushstring(L, source);
             else {
                 lua_pushlightuserdata(L, &probe);
                 lua_pushcclosure(L, guest_child_finish_reader, 1);
@@ -1063,8 +1089,8 @@ static void parser_child_finish_quota(int guest, int contiguous, size_t old) {
             if (status == LUA_ERRMEM) lua_remove(L, 2);
             else lua_pop(L, 1);
         } else {
-            status = contiguous ? luaL_loadbufferx(L, child_finish_source,
-                sizeof(child_finish_source) - 1, "=child finish", "t")
+            status = contiguous ? luaL_loadbufferx(L, source,
+                strlen(source), "=child finish", "t")
                 : lua_load(L, read_child_finish, &probe, "=child finish", "t");
         }
         probe.enabled = 0;
@@ -1074,17 +1100,27 @@ static void parser_child_finish_quota(int guest, int contiguous, size_t old) {
         if (refusals == 2) {
             assert(status == LUA_ERRMEM && !strcmp(lua_tostring(L, 2), "not enough memory"));
         } else {
-            assert(status == LUA_OK && probe.vector);
+            assert(status == LUA_OK && probe.vector && probe.live_bytes == resize.final_size);
             assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_isfunction(L, 2));
             lua_gc(L, LUA_GCCOLLECT);
             assert(probe.vector);
             lua_pushinteger(L, 42);
-            assert(lua_pcall(L, 1, LUA_MULTRET, 0) == LUA_OK && lua_gettop(L) == 1);
+            assert(lua_pcall(L, 1, LUA_MULTRET, 0) == LUA_OK);
+            assert(lua_gettop(L) == (growth ? 3 : 1));
+            if (growth) {
+                assert(lua_tointeger(L, 2) == 1 && lua_tointeger(L, 3) == 2);
+            }
         }
         lua_gc(L, LUA_GCCOLLECT);
         assert(!probe.vector && !probe.quota.retry_garbage);
         lua_close(L);
         assert(!probe.quota.live);
+        if (growth) {
+            printf("child-code-growth %s %s %zu %zu %d %d %d %d %s\n",
+                   guest ? "guest" : "c", contiguous ? "buffer" : "reader",
+                   resize.old, resize.size, refusals, probe.attempts, probe.quota.reads,
+                   status, probe.trace);
+        }
     }
 }
 
@@ -1647,11 +1683,22 @@ int main(int argc, char **argv) {
             }
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "child-code-growth")) {
+        for (int guest = 0; guest <= 1; ++guest) {
+            for (int contiguous = 0; contiguous <= 1; ++contiguous) {
+                for (size_t i = 0; i < sizeof(child_growth_resizes) / sizeof(*child_growth_resizes); ++i) {
+                    parser_child_finish_quota(guest, contiguous, child_growth_source,
+                                              child_growth_resizes[i]);
+                }
+            }
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "child-finish-vectors")) {
         for (int guest = 0; guest <= 1; ++guest)
             for (int contiguous = 0; contiguous <= 1; ++contiguous) {
-                parser_child_finish_quota(guest, contiguous, 16);
-                parser_child_finish_quota(guest, contiguous, 4);
+                parser_child_finish_quota(guest, contiguous, child_finish_source, (ChildResize){16, 8, 8});
+                parser_child_finish_quota(guest, contiguous, child_finish_source, (ChildResize){4, 2, 2});
             }
         return 0;
     }

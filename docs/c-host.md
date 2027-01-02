@@ -112,7 +112,13 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   of the original block after a second refusal, and retention of a resized
   block while the child closure survives. The split reader provides the
   token after `end` before either reallocation and reaches EOF only
-  when both succeed.
+  when both succeed. A single-line child with only a variadic parameter
+  and a return of two small integers fills both initial vectors. After
+  consuming `end`, its implicit return grows them from 16 to 32 and 4 to
+  8 bytes, then closing the prototype shrinks them to 20 and 5 bytes.
+  The quota matrix compares all four reallocations with Lua 5.5.1 for
+  contiguous and split C and guest loads, including a successful retry,
+  permanent refusal and the child closure's lifetime.
   C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes
@@ -231,8 +237,15 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   the hook after opening the library. It checks four combinations of
   spare hash capacity, retained values beyond the written slots, and
   clearing by full collection, with source and binary closures and an
-  optional caller slot. Other fresh library opens can leave deeper scratch
-  values from table growth and library initializers.
+  optional caller slot. The first full library open from an empty state
+  with collection stopped leaves `_PRELOAD`, four copies of the UTF-8
+  table, `utf8.charpattern`, the string table, and the string metatable in
+  the next eight slots. A direct C call hook on a source or binary closure
+  checks these identities before allocation and after emergency retry.
+  The fixture covers default and wrapped allocators during library open
+  and verifies that explicit collection before the call clears all eight
+  slots. Other fresh library opens can leave deeper scratch values from
+  table growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native
