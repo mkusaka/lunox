@@ -6903,6 +6903,11 @@ pub(crate) closed spec fn passed_on(u: Store, base: int, n: u64, step: i64) -> S
         .update(base + 2, Value::Int(u.locals[base + 2]->Int_0.wrapping_add(step))), ..u }
 }
 
+// The control registers remain live, but the visible variable's cell does not.
+closed spec fn counted_cut(base:int,u:Store) -> Store {
+    Store {log:detached_heap((base+2) as usize,store_heap(u)).log,..u}
+}
+
 #[verifier::opaque]
 closed spec fn iterate_in(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Store,resolve:bool) -> Run
     decreases body,3int,n,
@@ -6913,13 +6918,47 @@ closed spec fn iterate_in(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Sto
             else if !(u.locals.len() == base + 3 && u.locals[base] == Value::Int(n as i64)
                 && u.locals[base + 1] == Value::Int(step) && u.locals[base + 2] is Int
                 && !close_pending(u.log,base+2)) { None }
-            else if n == 0 { Some((o, u)) }
-            else { iterate_in(body,h,x,base,(n-1) as u64,step,passed_on(u,base,n,step),resolve) },
+            else if n == 0 { Some((o,counted_cut(base,u))) }
+            else { iterate_in(body,h,x,base,(n-1) as u64,step,passed_on(counted_cut(base,u),base,n,step),resolve) },
     }
 }
 
 pub(crate) closed spec fn iterate(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Store) -> Run {
     iterate_in(body,h,x,base,n,step,t,false)
+}
+
+proof fn counted_detached_entry(base:int,u:Store)
+    requires 0<=base<=253, u.locals.len()==base+3,
+        super::super::super::capture::open_slots(u.log).contains(base+2),
+    ensures ({let post=counted_cut(base,u);
+        &&& super::super::super::capture::open_below(post.log,base+2)
+        &&& post.log.len()==u.log.len()+2
+        &&& post.log[u.log.len() as int] is DetachedCells
+        &&& post.log[u.log.len() as int]->DetachedCells_0@[base+2]==u.locals[base+2]
+    }),
+{
+    use super::super::super::capture;
+    let h=store_heap(u);
+    capture::published(capture::open_slots(u.log),u.locals);
+    assert(detached_cells((base+2) as usize,h).dom().contains(base+2));
+    detached_heap_view((base+2) as usize,h);
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_final_cell(body:Block,g:Scope,x:Ctx,base:int,t:Store,u:Store,step:i64)
+    requires 0<=base<=253, linear_block_run(body,g,x,t)==Some((Outcome::Normal,u)),
+        u.locals.len()==base+3, u.locals[base]==Value::Int(0), u.locals[base+1]==Value::Int(step),
+        u.locals[base+2] is Int, !close_pending(u.log,base+2),
+        super::super::super::capture::open_slots(u.log).contains(base+2),
+    ensures ({let post=iterate(body,g,x,base,0,step,t).unwrap().1;
+        &&& iterate(body,g,x,base,0,step,t).is_some()
+        &&& super::super::super::capture::open_below(post.log,base+2)
+        &&& post.log[u.log.len() as int] is DetachedCells
+        &&& post.log[u.log.len() as int]->DetachedCells_0@[base+2]==u.locals[base+2]
+    }),
+{
+    reveal_with_fuel(iterate_in,1);
+    counted_detached_entry(base,u);
 }
 
 #[verifier::opaque]
@@ -7031,6 +7070,41 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
         && a_of(w.code[q.code.len() as int]) == a.top + 2
     &&& tag(w.code[pc]) == 74 && a_of(w.code[pc]) == a.top && pc + 1 + bx_of(w.code[pc]) == back
     &&& tag(w.code[back]) == 73 && a_of(w.code[back]) == a.top && back + 1 - bx_of(w.code[back]) == pc + 1
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_cut_step(q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,base:int,u:Store) -> (at:Snapshot)
+    requires ended(q,x,code,c,d,u), 0<=base+2<q.top<=x.l.regs.len(), !close_pending(u.log,base+2),
+        0<=d.3<code.len(), tag(code[d.3])==54, a_of(code[d.3])==base+2,
+    ensures reaches(x.l,code,d,at), at==(d.0,counted_cut(base,u).log,d.2,d.3+1),
+        super::super::super::capture::open_below(at.1,base+2),
+{
+    use super::super::super::capture;
+    let r=d.0.take(x.l.regs.len() as int);
+    let h=heap(x.l,d);
+    let level=(base+2) as usize;
+    ended_heap(q,x,code,c,d,u);
+    let k=detached_heap(level,h);
+    detached_heap_view(level,h);
+    assert(drain_scope(level,r,h,None)==Some((None,k))) by { reveal(drain_scope); }
+    let at=drained_step(x.l,code,d,base+2,(None,k));
+    let slots=capture::open_slots(h.log);
+    capture::publish_prefix(slots,d.0,x.l.regs.len() as int);
+    assert(h.open==capture::publish(slots,r));
+    capture::published(slots,r);
+    capture::refresh_length(r,k.open);
+    assert(reply_regs(x.l,d,k) =~= r) by {
+        assert forall |i:int| 0<=i<r.len() implies #[trigger] capture::refresh(r,k.open)[i]==r[i] by {
+            capture::refreshed(r,k.open,i);
+            if k.open.dom().contains(i) { assert(k.open[i]==h.open[i]); }
+        }
+    }
+    let size=x.l.regs.len() as int;
+    assert(at.0.skip(size)==d.0.skip(size)) by { reveal(heap); }
+    assert(at.0.take(size)+at.0.skip(size) =~= at.0);
+    assert(d.0.take(size)+d.0.skip(size) =~= d.0);
+    assert(at.0==d.0);
+    at
 }
 
 // From the start of the body, with n further passes to go.

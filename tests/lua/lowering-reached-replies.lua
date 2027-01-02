@@ -46,9 +46,12 @@ local function header(value)
   n = n + 1
   return value
 end
+local iterations = {}
 for i = header(1), header(2), header(1) do
   assert(n == 6 and (i == 1 or i == 2))
+  iterations[i] = function() return i end
 end
+assert(iterations[1]() == 1 and iterations[2]() == 2)
 
 local function resource()
   return setmetatable({}, { __close = function() n = n + 1 end })
