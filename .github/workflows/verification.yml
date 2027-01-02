@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
       # The pinned manifest includes both mold and ld.mold for Linux.
       - if: matrix.suite != 'verus'
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: mold
           fallback: none
@@ -114,7 +114,7 @@ jobs:
           cat "$RUNNER_TEMP/bounds.log" "$RUNNER_TEMP/host-proofs.log"
           exit "$status"
       - if: startsWith(matrix.suite, 'operators-') || startsWith(matrix.suite, 'opcodes-')
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest,cargo-mutants@27.1.0
           fallback: none
@@ -136,7 +136,7 @@ jobs:
           cargo build --release --locked --example soak
           /usr/bin/time -v target/release/examples/soak 100000
       - if: matrix.suite == 'coverage'
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov
           fallback: none
@@ -159,10 +159,6 @@ jobs:
           cargo build --locked --release --bins --example live_files --example inspect_code --example internal
           # Ratios differ between the CPU models of the hosted pool.
           grep -m1 'model name' /proc/cpuinfo
-          echo 'Lua 5.5.1 label compilation'
-          target/reference/lua-5.5.1/src/lua scripts/bench-labels.lua
-          echo 'Lunox label compilation'
-          target/release/lunox scripts/bench-labels.lua
           bench_pair() {
             echo "Source execution"
             python3 scripts/bench.py --samples 21 --cpu "$@"
