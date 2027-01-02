@@ -472,6 +472,8 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
                         false, sized, loaded, copied);
                 }
             }
+            #[cfg(verus_keep_ghost)]
+            proof! { raised::method_receiver_fault(start,found,g@,**obj,receiver as int,base as int); }
             (args, 2)
         }
         _ => return failure("function call expected"),

@@ -93,6 +93,14 @@ proof fn variable_value(e:Expr,g:Scope,x:Ctx,s:Store,i:int)
     assert(place_of(e,g,x,s)==Some((Ref::Slot(i),s)));
 }
 
+proof fn method_receiver_stops(e:Expr,g:Scope,x:Ctx,s:Store,err:Value,t:Store)
+    requires e is Method, eval(*e->Method_0,g,x,s).is_none(), raised(*e->Method_0,g,x,s)==Some((err,t)),
+    ensures raised(e,g,x,s)==Some((err,t)), raised_count(e,g,x,s,0)==Some((err,t)),
+{
+    assert(call_window(e,g,x,s).is_none());
+    assert(raised_window(e,g,x,s)==Some((err,t)));
+}
+
 proof fn stop_after_raised_prefix(es:Seq<Expr>,g:Scope,x:Ctx,s:Store,err:Value,t:Store)
     requires es.len()>1, evals(es.drop_last(),g,x,s).is_none(),
         raised_list(es.drop_last(),g,x,s,false)==Some((err,t)),

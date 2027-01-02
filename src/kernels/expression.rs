@@ -253,7 +253,8 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
             && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int))
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,*old(next) as int))
         && (*expr is Index || *expr is Vararg ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
-            && tail_reached(old(g)@,final(g)@,*expr,*old(next) as int,final(g)@.code.len()-1)),
+            && tail_reached(old(g)@,final(g)@,*expr,*old(next) as int,final(g)@.code.len()-1))
+        && raised::faults(old(g)@,final(g)@,*expr,out.unwrap() as int,*old(next) as int,false),
     decreases expr, 4int,
 ))]
 pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {
@@ -269,12 +270,16 @@ pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> R
                 same(g@);
                 assert(operand_slot(*expr,g@.scope)==Some(reg));
                 bare_local(g@, *expr, name@, reg as int, *next as int);
+                raised::no_retained_fault(g@,g@,*expr,reg as int,*next as int);
             }
             return Ok(reg);
         }
     }
     #[cfg(verus_keep_ghost)]
-    proof! { assert(operand_slot(*expr,g@.scope).is_none()); }
+    proof! {
+        assert(operand_slot(*expr,g@.scope).is_none());
+        if reads_local(*expr,g@.scope) { super::local_operand(*expr,g@.scope); }
+    }
     let reg = *next;
     expression(g, expr, reg)?;
     *next += 1;

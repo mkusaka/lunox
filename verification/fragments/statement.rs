@@ -1558,7 +1558,7 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
         direct ==> emitted(m3, ready, 20, base, r, k, false),
         !direct ==> extended(m3, sized) && base + 2 < sized.stack && index_load(sized, loaded, base + 2, k)
             && emitted(loaded, copied, 0, base + 1, r, 0, false) && emitted(copied, ready, 12, base, r, base + 2, false),
-    ensures grows(a,ready), looked_up(a, ready, obj, name, base),
+    ensures grows(a,ready), looked_up(a, ready, obj, name, base), grows(m1,ready),
 {
     if !direct {
         grown(loaded,copied,ready);

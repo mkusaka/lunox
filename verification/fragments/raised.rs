@@ -32,7 +32,7 @@ pub(crate) closed spec fn raised_count(e:Expr,g:Scope,x:Ctx,s:Store,count:int) -
     decreases e, 2int,
 {
     match e {
-        Expr::Call(..) => if let Some((args,ready))=call_window(e,g,x,s) {
+        Expr::Call(..) | Expr::Method(..) => if let Some((args,ready))=call_window(e,g,x,s) {
             raised_request(call_request(count),args,ready)
         } else { raised_window(e,g,x,s) },
         Expr::Paren(inner) => raised_count(*inner,g,x,s,2),
@@ -47,6 +47,15 @@ pub(crate) closed spec fn raised_window(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<
         Expr::Call(fun,args,_) => match eval(*fun,g,x,s) {
             Some((_,t))=>raised_list(args@,g,x,t,true),
             None=>raised_count(*fun,g,x,s,2),
+        },
+        Expr::Method(obj,name,args,_) => match eval(*obj,g,x,s) {
+            Some((recv,t)) => match field(recv,text(x.l,vstd::utf8::encode_utf8(name@))) {
+                Some(r) => match read_ref(x,r,t) {
+                    Some((_,u))=>raised_list(args@,g,x,u,true), None=>None,
+                },
+                None=>None,
+            },
+            None=>raised_count(*obj,g,x,s,2),
         },
         _=>None,
     }
@@ -120,7 +129,7 @@ pub(crate) open spec fn list_faults(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool)
 }
 
 pub(crate) proof fn no_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
-    requires !(e is Call || e is Paren),
+    requires !(e is Call || e is Method || e is Paren),
     ensures faults(a,b,e,r,lo,direct),
 {}
 
@@ -136,8 +145,19 @@ pub(crate) proof fn bare_fault(e:Expr,g:Scope,x:Ctx,s:Store)
     if let Expr::Paren(inner)=e { bare_fault(*inner,g,x,s); }
 }
 
+pub(crate) proof fn no_retained_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int)
+    requires !(bare(e) is Call || bare(e) is Method),
+    ensures faults(a,b,e,r,lo,false),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        implies raised(e,a.scope,x,store(b,x,c)).is_none() by {
+        bare_fault(e,a.scope,x,store(b,x,c));
+        not_paren_bare(e);
+    }
+}
+
 pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,dest:int)
-    requires faults(a,b,target,dest,dest,false), !(bare(e) is Call) || target==bare(e),
+    requires faults(a,b,target,dest,dest,false), !(bare(e) is Call || bare(e) is Method) || target==bare(e),
     ensures faults(a,b,e,dest,dest,false),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
@@ -146,7 +166,7 @@ pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,dest:int)
         let s=store(b,x,c);
         bare_fault(e,a.scope,x,s);
         not_paren_bare(e);
-        assert(bare(e) is Call);
+        assert(bare(e) is Call || bare(e) is Method);
         assert(raised(e,a.scope,x,s)==fault_meaning(target,a.scope,2)(x,s));
     }
 }
@@ -180,10 +200,10 @@ proof fn prepend_fault(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapsh
 // The shared sequential proof is parameterized by the normal prefix and
 // by the actual split supplied by the emitter.
 #[verifier::spinoff_prover]
-proof fn sequence_fault(a:Gen,m:Gen,b:Gen,left:Seq<Expr>,base:int,hi:int,first:M,second:M,out:M)
+proof fn sequence_fault(a:Gen,m:Gen,b:Gen,normal:ValuesMeaning,base:int,hi:int,first:M,second:M,out:M)
     requires grows(a,m), grows(m,b), a.top<=base<=hi,
-        computed(a,m,left,base), faulting(a,m,first,0,base,false), faulting(m,b,second,0,hi,false),
-        forall |x:Ctx,s:Store| #[trigger] out(x,s)==match evals(left,a.scope,x,s) {
+        closed_values(a.code.len() as int,m,normal,base), faulting(a,m,first,0,base,false), faulting(m,b,second,0,hi,false),
+        forall |x:Ctx,s:Store| #[trigger] out(x,s)==match normal(x,s) {
             Some((_,t))=>second(x,t), None=>first(x,s),
         },
     ensures faulting(a,b,out,0,base,false),
@@ -193,7 +213,7 @@ proof fn sequence_fault(a:Gen,m:Gen,b:Gen,left:Seq<Expr>,base:int,hi:int,first:M
         && out(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,out(x,store(b,x,c)).unwrap(),base,0,false) by {
         earlier(start,m,b,x,code,c);
         let s=store(b,x,c);
-        if let Some((vs,t))=evals(left,a.scope,x,s) {
+        if let Some((vs,t))=normal(x,s) {
             let d=choose |d:Snapshot| #[trigger] holds(x,code,c,d,vs,base,m.code.len() as int) && reflects(m,x,d,t);
             onward(start,m,b,x,code,c,d,base);
             assert(store(b,x,d)==t);
@@ -201,6 +221,11 @@ proof fn sequence_fault(a:Gen,m:Gen,b:Gen,left:Seq<Expr>,base:int,hi:int,first:M
         } else { widen_fault(a,m,b,x,code,c,out(x,s).unwrap(),base,0,false); }
     }
 }
+
+proof fn computed_as_values(a:Gen,b:Gen,left:Seq<Expr>,base:int)
+    requires computed(a,b,left,base),
+    ensures closed_values(a.code.len() as int,b,|x:Ctx,s:Store| evals(left,a.scope,x,s),base),
+{}
 
 pub(crate) proof fn list_fault_next(a:Gen,m:Gen,b:Gen,es:Seq<Expr>,i:int,base:int,count:int,tail:bool)
     requires 0<=i<es.len(), grows(a,m), grows(m,b), a.top<=base,
@@ -211,7 +236,8 @@ pub(crate) proof fn list_fault_next(a:Gen,m:Gen,b:Gen,es:Seq<Expr>,i:int,base:in
     let prefix=es.take(i);
     let all=es.take(i+1);
     assert(all.drop_last() =~= prefix && all.last()==es[i]);
-    sequence_fault(a,m,b,prefix,base,base+i,
+    computed_as_values(a,m,prefix,base);
+    sequence_fault(a,m,b,|x:Ctx,s:Store| evals(prefix,a.scope,x,s),base,base+i,
         |x:Ctx,s:Store| raised_list(prefix,a.scope,x,s,false),
         |x:Ctx,s:Store| raised_count(es[i],m.scope,x,s,count),
         |x:Ctx,s:Store| raised_list(all,a.scope,x,s,tail));
@@ -234,7 +260,8 @@ pub(crate) proof fn call_window_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int)
         if e is Call {
             computed(a,m,seq![*e->Call_0],base) && faults(a,m,*e->Call_0,base,base,false)
                 && list_faults(m,b,e->Call_1@,base+1,true)
-        } else { e is Method },
+        } else { e is Method && looked_up(a,m,*e->Method_0,e->Method_1@,base)
+            && faults(a,m,*e->Method_0,base,base,false) && list_faults(m,b,e->Method_2@,base+2,true) },
     ensures window_faults(a,b,e,base),
 {
     if e is Call {
@@ -249,7 +276,37 @@ pub(crate) proof fn call_window_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int)
             assert(seq![fun].drop_last() =~= Seq::<Expr>::empty());
             reveal_with_fuel(evals,2);
         }
-        sequence_fault(a,m,b,seq![fun],base,base+1,first,second,out);
+        computed_as_values(a,m,seq![fun],base);
+        sequence_fault(a,m,b,|x:Ctx,s:Store| evals(seq![fun],a.scope,x,s),base,base+1,first,second,out);
+    } else {
+        let obj=*e->Method_0;
+        let name=e->Method_1@;
+        let args=e->Method_2@;
+        let normal=|x:Ctx,s:Store| method_values(obj,name,Seq::empty(),a.scope,x,s);
+        let first=fault_meaning(obj,a.scope,2);
+        let second=|x:Ctx,s:Store| raised_list(args,m.scope,x,s,true);
+        let out=|x:Ctx,s:Store| raised_window(e,a.scope,x,s);
+        assert(closed_values(a.code.len() as int,m,normal,base));
+        assert forall |x:Ctx,s:Store| #[trigger] out(x,s)==match normal(x,s) {
+            Some((_,t))=>second(x,t), None=>first(x,s),
+        } by {
+            reveal_with_fuel(evals,1);
+            if eval(obj,a.scope,x,s).is_some() { raised_conservative(obj,a.scope,x,s); }
+        }
+        sequence_fault(a,m,b,normal,base,base+2,first,second,out);
+    }
+}
+
+pub(crate) proof fn method_receiver_fault(a:Gen,m:Gen,b:Gen,obj:Expr,r:int,base:int)
+    requires grows(a,m), grows(m,b), faults(a,m,obj,r,base,false),
+    ensures faults(a,b,obj,base,base,false),
+{
+    let start=a.code.len() as int;
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && raised(obj,a.scope,x,store(b,x,c)).is_some()
+        implies faulted(a,b,x,code,c,raised(obj,a.scope,x,store(b,x,c)).unwrap(),base,0,false) by {
+        earlier(start,m,b,x,code,c);
+        widen_fault(a,m,b,x,code,c,raised(obj,a.scope,x,store(b,x,c)).unwrap(),base,0,false);
     }
 }
 
@@ -310,7 +367,7 @@ pub(crate) proof fn emitted_call_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int,argc:in
         let s=store(b,x,c);
         let out=raised_count(e,a.scope,x,s,mode).unwrap();
         if let Some((args,t))=call_window(e,a.scope,x,s) {
-            assert(e is Call);
+            assert(e is Call || e is Method);
             let (err,h)=raising_reply(call_request(mode),args,store_heap(t)).unwrap();
             call_leaf_fault(a,m,b,e,base,argc,count,tail,x,code,c,t,args,err,h);
         } else { widen_fault(a,m,b,x,code,c,out,base,0,false); }
