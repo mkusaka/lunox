@@ -1326,6 +1326,13 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   `[0, 2)` window for the fetched window passed in the old `trace`
   (315/0); substituting it in `register_concat_outcome` fails the checked
   fetched-window equality (355 verified / 1 error).
+  `live_concat` additionally runs each reduction against the world left by
+  its predecessor's replies and supplies that reduction's own primitive
+  answers. It takes the narrowed window from the live caller, preserves
+  its left edge, and reports the value in the original A on completion.
+  Failure, refusal or an outstanding park stops without taking any later
+  answer. `witness_live_concat` uses A=3 and forces the second lookup of
+  the same operands to call the replacement `__concat` handler.
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
