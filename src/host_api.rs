@@ -1963,10 +1963,10 @@ impl Lua {
                     "open" => {}
                     // These edits write only slots below the current top.
                     "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"
-                    | "dbgethook" | "dbcount" | "dbmask" | "status" | "gc" | "gcparam"
-                    | "emergency" | "type" | "integer" | "truth" | "toint" | "tonum" | "rawlen"
-                    | "equal" | "isc" | "cfunc" | "rawget" | "checkstack" | "stackbytes"
-                    | "framebytes" => {}
+                    | "dbgethook" | "dbcount" | "dbmask" | "dbptr" | "status" | "gc"
+                    | "gcparam" | "emergency" | "type" | "integer" | "truth" | "toint"
+                    | "tonum" | "rawlen" | "equal" | "isc" | "cfunc" | "rawget" | "checkstack"
+                    | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }

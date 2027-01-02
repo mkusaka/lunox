@@ -187,8 +187,9 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   Pre-collection clears both windows before hook entry. The fixture
   checks source and binary closures, consecutive pops, and a caller
   slot below the protected function. Before entering the hook, it also
-  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, or `lua_tocfunction`
-  on the closure and checks that the two slots remain available.
+  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, `lua_tocfunction`,
+  or `lua_topointer` on the closure and checks that the two slots remain
+  available.
   An allocation refusal matrix compares the raw hook traces for direct
   calls, initial resumes, and calls from a C callback. It checks the
   identity of the exposed userdata, preservation of the untouched slots

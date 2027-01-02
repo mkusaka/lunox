@@ -85,7 +85,7 @@ static void prepare(lua_State *L, unsigned id, int binary) {
 }
 
 enum query {
-    NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION,
+    NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION, TO_POINTER,
     RAW_GET_HIT, RAW_GET_MISS, RAW_GETI_HIT, RAW_GETI_MISS
 };
 
@@ -145,6 +145,10 @@ static void run(int binary, int resume, int precollect, int edit, enum query que
     case TO_C_FUNCTION:
         printf(" lua_tocfunction");
         assert(lua_tocfunction(hook_thread, -1) == NULL);
+        break;
+    case TO_POINTER:
+        printf(" lua_topointer");
+        assert(lua_topointer(hook_thread, -1) != NULL);
         break;
     case RAW_GET_HIT:
     case RAW_GET_MISS:

@@ -2849,7 +2849,27 @@ A source evaluation that is undefined proves nothing about the emitted
 code beyond an unchanged prefix. This includes general floats, errors,
 constructors and closures, and a key whose result `retarget` moves after
 loading a captured table. A calling key on a captured receiver needs the
-receiver to stay stable across its effects.
+receiver to stay stable across its effects. The differential fixture
+[`captured-index-suspension.lua`](../tests/lua/captured-index-suspension.lua)
+checks the concrete ordering when a key yields and replaces the capture.
+An indexed read with a direct call key or a relocated indexed key
+reads the replacement, while an already evaluated local receiver keeps the
+original table. The selected receiver follows a table-valued `__index`
+to a yielding callback. A second relocated-key case yields in the inner
+`__index` and resumes with the key for the outer lookup, exercising the
+write to the relocated result register before the captured receiver is read.
+The fixture checks the outer callback's error identity
+in the `xpcall` handler, nested `pcall` completion, and the transformed
+error identity in the closer and the protected result. It runs in source,
+dumped, and stripped reference chunk form. These cases do not extend the
+source simulation theorem to calling keys.
+
+The next lowering obligation is a direct `Call` key that changes the
+captured receiver. `place_of` currently uses `stable_receiver` for this
+shape because `unplaced` omits a direct call. Its source interpretation
+needs the post-call upvalue read used by `captured_last`. The distinct
+relocation classification should still reserve `retarget` for instructions
+whose destination can be rewritten.
 
 [Source arithmetic selection](fragments/source_arithmetic.rs) states the
 numeric choice independently of emitted instructions: subtracting a
