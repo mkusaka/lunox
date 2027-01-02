@@ -437,6 +437,39 @@ fn directly_yielding_pairs(mut stack: Stack, native: &mut usize, saved_depth: us
     (stack, reply.ok().unwrap(), values)
 }
 
+// A native protected target yields without leaving a Lua callee above
+// the protected row. On resume, its arguments become the target's return
+// values. The protected return leaves once and forwards the whole vector.
+#[verifier::spinoff_prover]
+fn directly_yielding_protected_call(stack: Stack, native: &mut usize,
+    yielded: Values, args: Values) -> (out: (Stack, Values, Values))
+    requires *old(native) < usize::MAX, args.len() < usize::MAX,
+        stack@.len() == 2, stack@[0] is Lua,
+        stack@[1] matches Activation::Protected(_, None),
+    ensures *final(native) == *old(native) + 1,
+        out.0@ == stack@.drop_last(),
+        out.1 == yielded,
+        out.2@ == seq![Value::Bool(true)] + args@,
+{
+    let ghost stopped = stack@;
+    let (mut state, published) = publish(stack, Ok((yielded, true)));
+    let (mut resumed, action) = begin_resume(&mut state, args).unwrap();
+    let ByteExit::Return(mut values) = action else {
+        assert(false);
+        unreachable!()
+    };
+    enter_resume_level(native);
+    let floor = *native;
+    let route = return_to(kind(resumed.last()));
+    assert(route == ReturnTo::Leave);
+    let left = leave_frame(&mut resumed, native, floor);
+    assert(left == Some(stopped[1]));
+    return_success(&mut values);
+    let route = return_to(kind(resumed.last()));
+    assert(route == ReturnTo::Accept);
+    (resumed, published.ok().unwrap(), values)
+}
+
 // Nested resume saves each caller's guard count independently.
 fn nested_resume_guards(
     active: &mut Option<usize>,

@@ -244,8 +244,29 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   checks these identities before allocation and after emergency retry.
   The fixture covers default and wrapped allocators during library open
   and verifies that explicit collection before the call clears all eight
-  slots. Other fresh library opens can leave deeper scratch values from
-  table growth and library initializers.
+  slots. With incremental collection running during the first full open,
+  the string initializer leaves the same table and metatable in slots seven
+  and eight. The direct hook fixture checks both identities, their survival
+  after emergency retry, and clearing by explicit precollection. A fixed
+  Lua frame can also carry the two deepest values into
+  a C callback that calls a second Lua function. The nested fixture parks
+  a two-slot caller prefix so the hooked function exposes the string table
+  and metatable at physical slots seven and eight. It compares their
+  identities, explicit precollection, overwriting both cells, and
+  allocation retry for source and binary input. The nested comparison
+  runs the first library open with incremental GC running or stopped.
+  The root function is prepared before opening libraries, so the
+  comparison isolates the nested transfer from later loader scratch
+  writes. One automatic-GC route loads the C function through a raw
+  environment lookup and reads an existing string argument in the
+  callback. A second route registers the C function once in the plain
+  global table after opening libraries. The light C function uses the
+  first slot. A slow assignment can write the name and the global
+  table into the next two slots. The saved string table and metatable
+  are deeper in the stack. An index metamethod invalidates the saved
+  suffix because it can write above the caller's registers. Other
+  fresh library opens can leave deeper scratch values from table
+  growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native

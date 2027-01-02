@@ -97,6 +97,36 @@ impl Windows {
         }
     }
 
+    pub(super) fn discard_pending_api_suffix(&mut self, thread: usize) {
+        if self.entries.contains_key(&(thread, 0)) {
+            self.discard_api(thread, 0);
+        }
+    }
+
+    pub(super) fn inherit_api_suffix(
+        &mut self,
+        thread: usize,
+        frame: usize,
+        absolute: usize,
+        local: usize,
+        count: usize,
+    ) {
+        if !self.entries.contains_key(&(thread, 0)) || self.api.contains_key(&(thread, frame)) {
+            return;
+        }
+        let Some((start, values)) = self.api.get(&(thread, 0)) else {
+            return;
+        };
+        let Some(offset) = absolute.checked_sub(*start) else {
+            return;
+        };
+        let Some(values) = values.get(offset..offset.saturating_add(count)) else {
+            return;
+        };
+        self.api.insert((thread, frame), (local, values.to_vec()));
+        self.overwrite_api(thread, 0, absolute, count);
+    }
+
     pub(super) fn take_api(
         &mut self,
         thread: usize,

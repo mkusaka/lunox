@@ -32,6 +32,18 @@ pub(crate) enum ReturnTo {
 
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures if old(stack).len() == 0 {
+        out.is_none() && final(stack)@ == old(stack)@
+    } else {
+        out == Some(old(stack)@.last()) && final(stack)@ == old(stack)@.drop_last()
+    },
+))]
+pub(crate) fn pop_frame<T>(stack: &mut Vec<T>) -> Option<T> {
+    stack.pop()
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
         (out is Done) == (kind is Empty),
         (out is Accept) == (kind is Lua),

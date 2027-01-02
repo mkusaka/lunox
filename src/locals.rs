@@ -341,6 +341,31 @@ impl Locals {
         .then_some(a + 1)
     }
 
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn fixed_register_call(&self, owner: usize) -> Option<(usize, usize, usize)> {
+        use crate::opcode::{Instruction, Opcode};
+        let view = self.view.as_ref()?;
+        let proto = &view.function.proto;
+        if proto.flags & 3 != 0
+            || !proto.code.get(..view.pc)?.iter().all(|&word| {
+                matches!(
+                    Instruction(word).opcode(),
+                    Ok(Opcode::Move
+                        | Opcode::Loadi
+                        | Opcode::Loadk
+                        | Opcode::Getupval
+                        | Opcode::Gettabup)
+                )
+            })
+        {
+            return None;
+        }
+        let call = Instruction(*proto.code.get(view.pc)?);
+        let base = self.registered_call_base(owner)?;
+        let nargs = call.b().checked_sub(1)?;
+        Some((base, nargs, usize::from(proto.max_stack)))
+    }
+
     pub(super) fn hook_registers(&self) -> Option<Rc<Vec<Slot>>> {
         self.view.as_ref().map(|view| view.regs.clone())
     }

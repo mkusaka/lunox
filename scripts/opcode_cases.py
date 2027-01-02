@@ -175,6 +175,55 @@ def check_left_literals(cwd, tools, compilers):
     print(f"PASS {total} left literal instruction cases and register limits")
 
 
+def check_index_immediates(cwd, tools, compilers):
+    comparisons = ("<", "<=", ">", ">=", "==", "~=")
+    numbers = ("3", "(3.0)", "(1+2)", "128")
+    expressions = [
+        f"x[1]{before}{op}{after}{number}"
+        for op in comparisons
+        for number in numbers
+        for before, after in ((" ", " "), ("\n", "\n"))
+    ]
+    params = "x,y," + ",".join(f"p{i}" for i in range(198))
+    # One slot remains at register 254, which must hold the indexed operand.
+    args = "false," * 53
+    bodies = [
+        f"function({params})\n return y({args}{expr})\nend"
+        for expr in expressions
+    ]
+    source = ("return {\n" + ",\n".join(bodies) + "\n}").encode()
+    compare_listings(cwd, tools, compilers, source, expressions)
+    print(f"PASS {len(expressions)} indexed comparisons with small right literals")
+
+
+def check_index_pool(cwd, tools, compilers):
+    expressions = [
+        "x[1] == (129)", "x[1] ~= (129)", "x[1] == 'short'", "x[1] ~= 'short'",
+        "x[1] == nil", "x[1] ~= false", "x[1] == (true)", "x[1] == ('short')",
+    ]
+    params = "x,y," + ",".join(f"p{i}" for i in range(198))
+    # The short pool fits at 254. A full pool falls back to a second
+    # register, which fits at 253 but cannot fit at 254.
+    prefix = " ".join(f'y("k{i}");' for i in range(260))
+
+    def source(setup, pad):
+        args = "false," * pad
+        bodies = [
+            f"function({params})\n {setup}\n return y({args}{expr})\nend"
+            for expr in expressions
+        ]
+        return ("return {\n" + ",\n".join(bodies) + "\n}").encode()
+
+    compare_listings(cwd, tools, compilers, source("", 53), expressions)
+    compare_listings(cwd, tools, compilers, source(prefix, 52), expressions)
+    for name, exe, *flags in compilers:
+        run = invoke(cwd, exe, source(prefix, 53), *flags, timeout=60)
+        late_limit = name == "Lunox" and b"bytecode operand overflow" in run.stderr
+        if not run.returncode or (b"registers (limit is 255)" not in run.stderr and not late_limit):
+            raise ValueError(f"{name} accepted a full-pool indexed comparison without a register")
+    print(f"PASS {2 * len(expressions)} indexed equality pool cases and register limits")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
@@ -214,6 +263,8 @@ def main():
         try:
             check_binary_lines(cwd, tools, compilers)
             check_left_literals(cwd, tools, compilers)
+            check_index_immediates(cwd, tools, compilers)
+            check_index_pool(cwd, tools, compilers)
         except (OSError, subprocess.TimeoutExpired, ValueError) as err:
             raise SystemExit(f"binary opcode comparison failed ({err})") from None
 

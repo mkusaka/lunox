@@ -2640,6 +2640,23 @@ proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     settle(a, b, e, dest, 255, true);
 }
 
+proof fn indexed_primitive_load(a:Gen,b:Gen,k:Constant,dest:int)
+    requires sane(a), dest<a.stack,
+        k is Nil || k is Bool,
+        emitted(a,b,if k is Nil {8} else if k==Constant::Bool(true) {7} else {5},dest,0,0,false),
+    ensures grows(a,b), yields(a.code.len() as int,b,constant(k),dest,255,true),
+{
+    let e=if k is Nil {Expr::Nil} else {Expr::Bool(k->Bool_0)};
+    same(a);
+    simple_load(a,a,b,e,dest);
+    let source=meaning(e,a.scope);
+    assert forall |x:Ctx,s:Store| #[trigger] constant(k)(x,s).is_some()
+        implies source(x,s)==constant(k)(x,s) by {
+        assert(eval(e,a.scope,x,s)==source(x,s));
+    }
+    weaken(a.code.len() as int,b,source,constant(k),dest,255,true);
+}
+
 proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), e is Paren,
@@ -4449,10 +4466,10 @@ proof fn rebase_read(a:Gen,ready:Gen,first:Gen,read:Gen,e:Expr,r:int,lo:int,next
 }
 
 #[verifier::spinoff_prover]
-proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,r:int,l:int,scratch:int,jump:bool,w:u32)
+proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,swap:bool,r:int,l:int,scratch:int,jump:bool,w:u32)
     requires e is Binary, e->Binary_0@=="=="@ || e->Binary_0@=="~="@,
-        stands_constant(*e->Binary_1,k), grows(a,first), grows(first,read), pushed(read,b,w),
-        placed(a,first,*e->Binary_2,r,scratch,l), a.top<=scratch, 0<=l<read.stack,
+        stands_constant(if swap {*e->Binary_1} else {*e->Binary_2},k), grows(a,first), grows(first,read), pushed(read,b,w),
+        placed(a,first,if swap {*e->Binary_2} else {*e->Binary_1},r,scratch,l), a.top<=scratch, 0<=l<read.stack,
         yields(first.code.len() as int,read,constant(k),l,255,true),
         0<=r<=255, 0<=l<=255, w==branch::relation_word(e->Binary_0@,r as u8,l as u8,jump),
     ensures grows(a,b), tests(a.code.len() as int,b,meaning(e,a.scope),scratch,jump),
@@ -4460,19 +4477,23 @@ proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,r:i
     let start=a.code.len() as int;
     let op=e->Binary_0@;
     let m=meaning(e,a.scope);
-    let rhs=meaning(*e->Binary_2,a.scope);
+    let input=if swap {*e->Binary_2} else {*e->Binary_1};
+    let literal=if swap {*e->Binary_1} else {*e->Binary_2};
+    let rhs=meaning(input,a.scope);
     let lhs=constant(k);
     grown(a,first,read);
     grown(a,read,b);
     relax(first.code.len() as int,read,lhs,l,255,true,l);
     pair(start,first,read,rhs,lhs,r,l,if l==scratch {255} else {scratch},l,scratch);
     words();
-    assert(reorders(op,op,true)) by {
-        assert forall |x:i64,y:i64| #[trigger] branch::holds(op,x,y)==branch::holds(op,y,x) by {
-            reveal(branch::holds);
+    if swap {
+        assert(reorders(op,op,true)) by {
+            assert forall |x:i64,y:i64| #[trigger] branch::holds(op,x,y)==branch::holds(op,y,x) by {
+                reveal(branch::holds);
+            }
         }
     }
-    ordered_meaning(e,a.scope,op,*e->Binary_2,*e->Binary_1,true,k);
+    ordered_meaning(e,a.scope,op,input,literal,swap,k);
     branch::relation_word_fields(op,r as u8,l as u8,jump);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && m(x,store(b,x,c)).is_some() implies
@@ -5521,6 +5542,25 @@ proof fn literal_constant(e: Expr, k: Constant)
         },
     ensures stands_constant(e, k),
 {
+}
+
+proof fn indexed_literal_constant(e:Expr,k:Constant)
+    requires folds_to(e,k) || match bare(e) {
+        Expr::Nil => k is Nil,
+        Expr::Bool(value) => k==Constant::Bool(value),
+        Expr::Bytes(bytes) => k is Bytes && k->Bytes_0@==bytes@,
+        _ => false,
+    },
+    ensures stands_constant(e,k),
+{
+    if !folds_to(e,k) {
+        literal_constant(bare(e),k);
+        bare_value(e);
+        assert forall |g:Scope,x:Ctx,s:Store| #[trigger] eval(e,g,x,s).is_some()
+            implies eval(e,g,x,s)==Some((constant_value(k,x.l),s)) by {
+            assert(eval(e,g,x,s)==eval(bare(e),g,x,s));
+        }
+    }
 }
 
 proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
