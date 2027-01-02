@@ -108,6 +108,23 @@ pub(crate) open spec fn confined_stmt(name:Seq<char>,st:Stmt) -> bool
     }
 }
 
+pub(super) proof fn confined_table_fields(name:Seq<char>,e:Expr)
+    requires e is Table, confined_expr(name,e),
+    ensures forall |i:int| 0<=i<e->Table_0.len() ==> ({let f=#[trigger] e->Table_0@[i];
+        confined_expr(name,f.1) && (f.0.is_some() ==> confined_expr(name,f.0.unwrap()))
+    }),
+{
+    reveal(confined_expr);
+    reveal(optional_escape);
+    if let Expr::Table(fs)=e {
+        assert forall |i:int| 0<=i<fs.len() implies ({let f=#[trigger] fs@[i];
+            confined_expr(name,f.1) && (f.0.is_some() ==> confined_expr(name,f.0.unwrap()))
+        }) by {
+            assert(!optional_escape(name,fs@[i].0));
+        }
+    }
+}
+
 pub(super) proof fn confined_call_args(name:Seq<char>,e:Expr)
     requires e is Call, confined_expr(name,e),
     ensures confined_expr(name,*e->Call_0),

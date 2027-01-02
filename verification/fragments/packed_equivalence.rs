@@ -23,6 +23,8 @@ mod branches;
 mod writes;
 #[path = "packed_globals.rs"]
 mod globals;
+#[path = "packed_tables.rs"]
+mod tables;
 
 verus! {
 

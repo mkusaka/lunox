@@ -340,7 +340,7 @@ pub(super) proof fn emit_computed_field(a:Gen,pooled:Gen,mid:Gen,b:Gen,t:usize,k
 
 // Source behavior of a record field: key, value, then write.
 #[verifier::opaque]
-spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store) -> Option<Store>
+pub(super) open spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store) -> Option<Store>
     decreases f,0int,
 {
     if f.0.is_none() { None } else { match eval(f.0.unwrap(),g,x,s) {
@@ -485,13 +485,13 @@ pub(crate) open spec fn batch_width(dest:int) -> int {
     if free>=160 { free/5 } else if free>=80 { 10 } else { 1 }
 }
 
-struct Progress { mem:Store, stored:int, queued:Seq<Value> }
+pub(super) struct Progress { pub(super) mem:Store, pub(super) stored:int, pub(super) queued:Seq<Value> }
 
-spec fn publish_pending(id:usize,p:Progress) -> Store {
+pub(super) open spec fn publish_pending(id:usize,p:Progress) -> Store {
     Store { log:table::publish_values(p.mem.log,id,p.stored,p.queued,p.queued.len()), ..p.mem }
 }
 
-spec fn queue_field(id:usize,width:int,p:Progress,v:Value,mem:Store) -> Option<Progress> {
+pub(super) closed spec fn queue_field(id:usize,width:int,p:Progress,v:Value,mem:Store) -> Option<Progress> {
     let q = Progress { mem, queued:p.queued.push(v), ..p };
     if q.queued.len()==width {
         if q.mem.log.len()+q.queued.len()>usize::MAX { None }
@@ -499,7 +499,7 @@ spec fn queue_field(id:usize,width:int,p:Progress,v:Value,mem:Store) -> Option<P
     } else { Some(q) }
 }
 
-spec fn field_progress(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress>
+pub(super) open spec fn field_progress(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress>
     decreases f,2int,
 {
     if f.0.is_some() {
@@ -515,7 +515,7 @@ spec fn field_progress(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Exp
     }
 }
 
-spec fn source_prefix(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store) -> Option<Progress>
+pub(super) closed spec fn source_prefix(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store) -> Option<Progress>
     decreases fs,2int,i,
 {
     if i==0 { Some(Progress { mem:Store{ id:(s.id+1) as usize, ..s },stored:0,queued:Seq::empty() }) }
@@ -528,7 +528,18 @@ spec fn source_prefix(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,
     }
 }
 
-spec fn source_constructor(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+pub(super) proof fn record_progress_view(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr))
+    requires f.0.is_some(),
+    ensures field_progress(id,width,g,x,p,f)==match record_value(g,x,id,f,p.mem) {
+        Some(mem)=>Some(Progress{mem,..p}),None=>None,
+    },
+{
+    hide(record_value);
+    hide(eval);
+    reveal(field_progress);
+}
+
+pub(super) open spec fn source_constructor(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
     decreases fs,3int,
 {
     match source_prefix(fs,fs.len(),width,g,x,s) {
@@ -546,17 +557,46 @@ proof fn source_prefix_next(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,
 {
 }
 
-pub(super) closed spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+pub(super) open spec fn constructor_out(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
     decreases fs,4int,
 {
-    if s.id==usize::MAX { None }
-    else {
-        let out=if open_field(fs) {
-            match expanded_result(g,fs,width,x,s) { Some(t) => Some((Value::Table(s.id),t)), None => None }
-        } else { source_constructor(fs,width,g,x,s) };
-        out
-    }
+    if open_field(fs) {
+        match expanded_result(g,fs,width,x,s) { Some(t) => Some((Value::Table(s.id),t)), None => None }
+    } else { source_constructor(fs,width,g,x,s) }
 }
+
+pub(super) open spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+    decreases fs,5int,
+{
+    if s.id==usize::MAX { None } else { constructor_out(fs,width,g,x,s) }
+}
+
+pub(super) proof fn table_progress_view(fs:Seq<(Option<Expr>,Expr)>,n:nat,width:int,g:Scope,x:Ctx,s:Store)
+    requires n<=fs.len(),
+    ensures source_prefix(fs,n,width,g,x,s)==if n==0 {
+        Some(Progress{mem:Store{id:(s.id+1) as usize,..s},stored:0,queued:Seq::empty()})
+    } else {match source_prefix(fs,(n-1) as nat,width,g,x,s) {
+        Some(p)=>field_progress(s.id,width,g,x,p,fs[n-1]),None=>None,
+    }},
+{ hide(field_progress); reveal(source_prefix); }
+
+pub(super) proof fn table_queue_view(id:usize,width:int,p:Progress,v:Value,mem:Store)
+    ensures queue_field(id,width,p,v,mem)==({
+        let queued=p.queued.push(v);
+        if queued.len()==width {
+            if mem.log.len()+queued.len()>usize::MAX {None}
+            else {Some(Progress{
+                mem:Store{log:table::publish_values(mem.log,id,p.stored,queued,queued.len()),..mem},
+                stored:p.stored+width,queued:Seq::empty(),
+            })}
+        } else {Some(Progress{mem,queued,..p})}
+    }),
+{ reveal(queue_field); reveal(publish_pending); }
+
+pub(super) proof fn open_fields_nonempty(fs:Seq<(Option<Expr>,Expr)>)
+    requires open_field(fs),
+    ensures fs.len()>0,
+{ reveal(open_field); }
 
 pub(super) proof fn empty_table_value(g:Scope,x:Ctx,s:Store)
     requires s.id<usize::MAX, s.log.len()<=usize::MAX,
@@ -617,7 +657,7 @@ proof fn closure_list_value(e:Expr,g:Scope,x:Ctx,s:Store)
     singleton_table_child(e->Table_0@,g,x,s,v,u);
 }
 
-proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store)
+pub(super) proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store)
     ensures record_value(g,x,id,f,s)==(if f.0.is_none() { None } else { match eval(f.0.unwrap(),g,x,s) {
         Some((k,t)) => match eval(f.1,g,x,t) {
             Some((v,u)) => match field(Value::Table(id),operand_read(f.0.unwrap(),g,u,k)) {
@@ -652,7 +692,7 @@ proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr)
     }
 }
 
-proof fn array_progress_view(id:usize,width:int,g:Scope,x:Ctx,p:Progress,e:Expr)
+pub(super) proof fn array_progress_view(id:usize,width:int,g:Scope,x:Ctx,p:Progress,e:Expr)
     ensures field_progress(id,width,g,x,p,(None,e)) == (match eval(e,at_slot(e,g,0),x,p.mem) {
         Some((v,mem)) => queue_field(id,width,p,v,mem),
         None => None,
@@ -1098,7 +1138,23 @@ proof fn consume_emitted_tail(a:Gen,b:Gen,l:Layout,code:Seq<u32>,d:Snapshot,dest
     assert(open_values(l,d,base,top)==pending+reply);
 }
 
-spec fn expanded_result(g:Scope,fs:Seq<(Option<Expr>,Expr)>,width:int,x:Ctx,s:Store) -> Option<Store>
+pub(super) proof fn expanded_result_view(g:Scope,fs:Seq<(Option<Expr>,Expr)>,width:int,x:Ctx,s:Store)
+    requires open_field(fs),
+    ensures expanded_result(g,fs,width,x,s)==match source_prefix(fs,(fs.len()-1) as nat,width,g,x,s) {
+        Some(p)=>match eval_all(fs.last().1,g,x,p.mem) {
+            Some((reply,h)) if p.stored+p.queued.len()+reply.len()<=usize::MAX
+                && h.log.len()+p.queued.len()+reply.len()<=usize::MAX => Some(Store {
+                    log:table::publish_values(h.log,s.id,p.stored,p.queued+reply,p.queued.len()+reply.len()), ..h
+                }),
+            _=>None,
+        },
+        None=>None,
+    },
+{
+    reveal(expanded_result);
+}
+
+pub(super) open spec fn expanded_result(g:Scope,fs:Seq<(Option<Expr>,Expr)>,width:int,x:Ctx,s:Store) -> Option<Store>
     decreases fs,3int,
 {
     if !open_field(fs) { None } else {

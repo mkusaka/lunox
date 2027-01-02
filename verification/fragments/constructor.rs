@@ -220,6 +220,12 @@ pub(super) proof fn publish_keeps_registrations(log:Seq<Entry>,id:usize,base:int
     }
 }
 
+pub(super) proof fn publish_next(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat)
+    ensures publish_values(log,id,base,values,n+1)==publish_values(log,id,base,values,n).push(Entry::Write {
+        at:Address {table:id,key:Value::Int((base+n+1) as i64)},value:values[n as int],
+    }),
+{ reveal(publish_values); }
+
 pub(super) proof fn publish_one(log:Seq<Entry>,id:usize,value:Value)
     ensures publish_values(log,id,0,seq![value],1)==log.push(Entry::Write {
         at:Address {table:id,key:Value::Int(1)},value,
