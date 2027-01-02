@@ -1932,7 +1932,12 @@ impl Lua {
                                     windows.save_api(id, api_frame, size, popped);
                                 }
                                 Some(_) => {}
-                                None => windows.discard_api(id, api_frame),
+                                None => windows.overwrite_api(
+                                    id,
+                                    api_frame,
+                                    stack.values.len(),
+                                    size - stack.values.len(),
+                                ),
                             }
                         }
                     }
@@ -1953,10 +1958,11 @@ impl Lua {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
                     }
                     "open" => {}
-                    "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
-                    | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
-                    | "truth" | "toint" | "tonum" | "rawlen" | "equal" | "isc" | "cfunc"
-                    | "checkstack" | "stackbytes" | "framebytes" => {}
+                    // These edits write only slots below the current top.
+                    "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"
+                    | "dbgethook" | "dbcount" | "dbmask" | "status" | "gc" | "gcparam"
+                    | "emergency" | "type" | "integer" | "truth" | "toint" | "tonum" | "rawlen"
+                    | "equal" | "isc" | "cfunc" | "checkstack" | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }

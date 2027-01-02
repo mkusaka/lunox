@@ -553,15 +553,25 @@ impl Frame {
         let mut moved = false;
         let first = *a + 1;
         for (i, cell) in self.regs.iter().enumerate().skip(first).take(args.len()) {
-            if !matches!(
-                *cell.borrow(),
-                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_)
-            ) || !vm.roots.temporary(mark, i, cell)
-            {
+            let retire = match &*cell.borrow() {
+                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_) => {
+                    true
+                }
+                // These callbacks move strings into editable native cells.
+                // An overwritten string must disappear from the frame census.
+                Value::Bytes(_) => {
+                    matches!(
+                        target,
+                        Value::Native("pairs" | "ipairsaux" | "math.min" | "math.max")
+                    ) && vm.standalone_library_callbacks()
+                }
+                _ => false,
+            };
+            if !retire || !vm.roots.temporary(mark, i, cell) {
                 continue;
             }
-            // Scalar-only calls never need a second function lookup or
-            // instruction decode. Validate once, before the first write.
+            // Calls without transferable arguments skip the function
+            // lookup and instruction decode. Validate before the first write.
             if !moved && !self.direct_lua_call(vm, *a, target) {
                 return false;
             }

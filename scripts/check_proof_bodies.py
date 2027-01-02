@@ -4538,9 +4538,10 @@ impl Sweeping for Lua {
         let results = slots.call(self, method, vec![first], None, &mut args);
         self.library_dispatches -= 1;
         self.sync_dispatches -= 1;
-        slots.finish(self);
+        let keep_args = results.is_ok() && self.debug_state.return_slots();
+        slots.finish_with_prefix(self, keep_args.then_some(args.len()));
         let mut results = results?;
-        results.resize(4, Value::Nil);
+        pairs_results(&mut results);
         Ok(results)
     }"""
         pairs_entry = '"pairs" if !args.is_empty() => self.native_pairs(args, caller.copied()),'
@@ -4598,12 +4599,21 @@ impl Sweeping for Lua {
         heap_pairs_return = """                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
-                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
-                                    let index = row.0.last().unwrap().1.borrow().clone();
-                                    let frame = self.debug_state.locals.last_mut().unwrap();
-                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
-                                    values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);"""
+                                if let Some(callback) = &row.2 {
+                                    if let LibraryContinuation::Iterator { prefix } =
+                                        callback.continuation
+                                    {
+                                        let index = row.0.last().unwrap().1.borrow().clone();
+                                        let prefix = iterator_prefix(
+                                            row.0.len(),
+                                            self.debug_state.return_slots(),
+                                        )
+                                        .unwrap_or(prefix);
+                                        let frame = self.debug_state.locals.last_mut().unwrap();
+                                        Rc::make_mut(&mut frame.bindings).truncate(prefix);
+                                        values = self.iterator_result(index, super::at(&values, 0));
+                                    }
+                                    self.roots.restore(callback.mark);"""
         heap_pairs_recover = """        if coroutine_resume {
             rebase_pairs(stack, &mut self.native_depth, native_floor);
         } else {
@@ -4642,7 +4652,7 @@ impl Sweeping for Lua {
                     && native_call_full(self.native_depth, self.sync_dispatches).is_none()
                 {
                     slots.expose(self, &args);
-                    let result = self.run_iterator_callback(method, arguments);
+                    let result = self.run_unnamed_library_callback(method, arguments);
                     slots.read(&mut args);
                     result
                 } else {
@@ -4657,10 +4667,14 @@ impl Sweeping for Lua {
                     self.library_dispatches -= 1;
                     result
                 };
-                slots.finish(self);
+                let prefix = iterator_prefix(
+                    args.len(),
+                    results.is_ok() && self.debug_state.return_slots(),
+                );
+                slots.finish_with_prefix(self, prefix);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
-        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);") != 1
+        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<LibraryCallback>);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
                 or coroutine.count(heap_pairs_recover) != 1
@@ -6358,13 +6372,13 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count(".invoke_evaluated(") != 1
                 or bytevm.count(".enumerate().skip(first).take(args.len())") != 1
                 or bytevm.count("let first = *a + 1;") != 1
-                or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
+                or bytevm.count("if !retire || !vm.roots.temporary(mark, i, cell) {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
                 or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 4
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 5
                 or coroutine.count("&& caller.release_arguments(vm, &target, &args)") != 1
                 or coroutine.count("vm.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
@@ -7536,23 +7550,6 @@ pub(crate) fn binary64(
             or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
             or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
         raise ValueError("review integer binary register selection, helper consumption and result")
-    conditional_dispatch = """fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
-    let op = match name {
-        Opcode::Lt | Opcode::Lti => "<",
-        Opcode::Le | Opcode::Lei => "<=",
-        Opcode::Gti => ">",
-        Opcode::Gei => ">=",
-        _ => "==",
-    };
-    let rhs = match name {
-        Opcode::Eqk => r.constant(ins.b())?,
-        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(ins.b())?,
-        _ if ins.c() != 0 => whole_float(ins.sb()),
-        _ => Value::Int(ins.sb()),
-    };
-    let operation = vm.prepare_binary(op, r.read(ins.a())?, rhs)?;
-    finish(vm, r, operation, Destination::Test(ins.k()), None)
-}"""
     conditional_destination = """        Destination::Test(expected) if truth(&value) != expected => r.jump(1),
         Destination::Test(_) => r.next_jump(),"""
     conditional_frame = """    pub(crate) fn next_jump(&mut self) -> Result<()> {
@@ -7605,8 +7602,7 @@ pub(crate) fn binary64(
                 r.next_jump()?;
             }
         }"""
-    if (source.count(conditional_dispatch) != 1
-            or source.count(conditional_test) != 1
+    if (source.count(conditional_test) != 1
             or source.count(conditional_destination) != 1
             or source.count(conditional_frame) != 1
             or validate.count(conditional_validation) != 1

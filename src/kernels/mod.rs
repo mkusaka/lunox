@@ -29,6 +29,7 @@ pub(crate) mod edges;
 pub(crate) mod emitter;
 pub(crate) mod environment;
 pub(crate) mod expression;
+pub(crate) mod extreme_scan;
 pub(crate) mod fallback;
 pub(crate) mod fetch;
 pub(crate) mod finalization;
