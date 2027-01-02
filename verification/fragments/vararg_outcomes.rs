@@ -163,4 +163,96 @@ proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,coun
         }
     }
 }
+
+// The preceding fixed CALL adjusts results in scratch slots, not in the
+// live local prefix. Its reply still edits any registered captured cell.
+closed spec fn call_before_vararg(a:Gen,b:Gen,x:Ctx,c:Snapshot,code:Seq<u32>,dest:int,count:int,h:Heap) -> bool {
+    let w=code[c.3];
+    let s=store(a,x,c);
+    &&& reflects(a,x,c,s) && 0<=c.3 && c.3+1==a.code.len()<code.len() && tag(code[0])==83
+    &&& tag(w)==68 && a.top<=a_of(w) && 0<b_of(w) && 0<c_of(w)
+    &&& a_of(w)+b_of(w)<=x.l.regs.len() && a_of(w)+c_of(w)-1<=x.l.regs.len()
+    &&& ({let reply=ask(Request::Call(c_of(w)-1),c.0.subrange(a_of(w),a_of(w)+b_of(w)),store_heap(s));
+        reply.is_some() && reply.unwrap().1==h})
+    &&& emitted(a,b,80,dest,a.scope.fixed,count,a.scope.flags==2)
+    &&& a.top<=dest<x.l.regs.len() && code[a.code.len() as int]==b.code.last()
+}
+
+proof fn reached_vararg_reply(a:Gen,b:Gen,x:Ctx,c:Snapshot,code:Seq<u32>,dest:int,count:int,h:Heap,vs:Seq<Value>)
+    requires call_before_vararg(a,b,x,c,code,dest,count,h),
+        extra_values(a.scope,x.l,reply_store(store(a,x,c),h))==Some(vs),
+    ensures ({let d=answered(x.l,c,code); let s=reply_store(store(a,x,c),h);
+        &&& reaches(x.l,code,c,d) && d.3==a.code.len() && store(a,x,d)==s
+        &&& 0<=a.top<=x.l.regs.len()<=d.0.len()
+        &&& (hidden_args(a.scope,x.l) || (a.scope.flags==2 && !x.l.hidden && a.scope.fixed==x.l.fixed
+            && 0<=a.scope.fixed<a.top && a.scope.fixed<x.l.regs.len() && d.0[a.scope.fixed] is Table))
+    }),
+{
+    let w=code[c.3];
+    let s=store(a,x,c);
+    let args=c.0.subrange(a_of(w),a_of(w)+b_of(w));
+    reveal(reflects); reveal(store); reveal(super::super::capture::open_below);
+    let results=ask(Request::Call(c_of(w)-1),args,store_heap(s)).unwrap().0;
+    fixed_answer_agrees(x.l,c,code,s,args,results,h);
+    let d=answered(x.l,c,code);
+    assert(x.l.regs.len()<=d.0.len()) by { reveal(answered); reveal(place_reply); }
+    let t=reply_store(s,h);
+    reveal(reply_store);
+    assert(store(a,x,d)==t);
+    reveal(extra_values);
+    if !hidden_args(a.scope,x.l) {
+        super::super::variadic::packed_receiver(&x.l,t.log,t.locals[a.scope.fixed]);
+        assert(t.locals[a.scope.fixed]==d.0[a.scope.fixed]);
+    }
+}
+
+// E-Vararg.one: use the refreshed caller, including an open cell that a
+// preceding reply edited, and then write the first result (or nil).
+proof fn vararg_one_after_reply(a:Gen,b:Gen,x:Ctx,c:Snapshot,code:Seq<u32>,dest:int,h:Heap,vs:Seq<Value>)
+    requires call_before_vararg(a,b,x,c,code,dest,2,h),
+        extra_values(a.scope,x.l,reply_store(store(a,x,c),h))==Some(vs),
+    ensures ({let d=answered(x.l,c,code); let s=reply_store(store(a,x,c),h); let v=first_result(vs);
+        let e=(d.0.update(dest,v),d.1,d.2,d.3+1);
+        eval(Expr::Vararg,a.scope,x,s)==Some((v,s)) && reaches(x.l,code,c,e) && store(a,x,e)==s
+    }),
+{
+    reached_vararg_reply(a,b,x,c,code,dest,2,h,vs);
+    reveal(call_before_vararg);
+    reveal(invalid_named_count_raises);
+    let d=answered(x.l,c,code);
+    let w=code[d.3];
+    classify_word(a,b,x,d,dest,2,0);
+    fetched_vararg(a,b,x,d,code,dest,2,0,0,None);
+    reveal(first_result);
+    if vs.len()>0 { assert(vs.take(1)[0]==vs[0]); }
+    let e=(d.0.update(dest,first_result(vs)),d.1,d.2,d.3+1);
+    join(x.l,code,c,d,e);
+    reveal(store);
+    assert(e.0.take(a.top) =~= d.0.take(a.top));
+    assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
+}
+
+// E-Vararg.open: the refreshed store determines both the elements and n.
+// The open window is observable to the next consumer, not yet closed.
+proof fn vararg_open_after_reply(a:Gen,b:Gen,x:Ctx,c:Snapshot,code:Seq<u32>,dest:int,h:Heap,vs:Seq<Value>,live:usize,limit:usize)
+    requires call_before_vararg(a,b,x,c,code,dest,0,h), live+vs.len()<=limit,
+        extra_values(a.scope,x.l,reply_store(store(a,x,c),h))==Some(vs),
+    ensures ({let d=answered(x.l,c,code); let s=reply_store(store(a,x,c),h);
+        &&& eval_all(Expr::Vararg,a.scope,x,s)==Some((vs,s)) && reaches(x.l,code,c,d)
+        &&& open_step(x.l,d,code,None).is_some()
+        &&& { let (e,top)=open_step(x.l,d,code,None).unwrap();
+            open_values(x.l,e,dest,top)==vs && e.3==d.3+1 && store(a,x,e)==s
+        }
+    }),
+{
+    reached_vararg_reply(a,b,x,c,code,dest,0,h,vs);
+    reveal(call_before_vararg);
+    reveal(invalid_named_count_raises);
+    let d=answered(x.l,c,code);
+    classify_word(a,b,x,d,dest,0,limit as int-live);
+    fetched_vararg(a,b,x,d,code,dest,0,live,limit,None);
+    let (e,top)=open_step(x.l,d,code,None).unwrap();
+    reveal(open_step); reveal(store); reveal(emitted); reveal(word);
+    assert(e.0.take(a.top) =~= d.0.take(a.top));
+}
 }

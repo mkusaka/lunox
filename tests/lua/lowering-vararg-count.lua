@@ -27,6 +27,34 @@ assert(a == nil and b == 'kept' and c == nil)
 assert(select('#', packed_all(3, 'deleted', 'kept')) == 3)
 assert(select('#', packed_all(0, 'discarded')) == 0)
 
+local function fixed_after_call(...args)
+    local seen = 0
+    local function change()
+        seen = 1
+        args[1], args.n = 'updated', 1
+    end
+    change()
+    local first = ...
+    return seen, first
+end
+local seen, first = fixed_after_call('old', 'dropped')
+assert(seen == 1 and first == 'updated')
+
+local read_seen
+local function open_after_call(...args)
+    local n = 0
+    read_seen = function() return n end
+    local function change()
+        n = 1
+        args[1], args.n = 'updated', 3
+    end
+    change()
+    return ...
+end
+local refreshed = table.pack(open_after_call('old', 'second'))
+assert(read_seen() == 1 and refreshed.n == 3)
+assert(refreshed[1] == 'updated' and refreshed[2] == 'second' and refreshed[3] == nil)
+
 -- The open window extends beyond the fixed register frame.
 local positional = table.pack(all('first', table.unpack({[260] = 'last'}, 1, 260)))
 assert(positional.n == 261 and positional[1] == 'first' and positional[260] == nil and positional[261] == 'last')

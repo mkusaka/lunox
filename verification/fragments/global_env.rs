@@ -53,6 +53,37 @@ proof fn global_env_read(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Seq<u32>,c:
     word_global(a,b,name,dest,x,code,c);
 }
 
+// The lexical receiver is taken before the reply. Its result is adjusted
+// to one value after refreshing every open current-frame cell.
+proof fn global_env_current_frame(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,
+    values:Seq<Value>,h:Heap)
+    requires expression_emitted(a,b,Expr::Var(name),dest), a.top<=dest,
+        starts(a.code.len() as int,b,x,code,c), lookup(a.scope.locals,name@,a.scope.locals.len()).is_none(),
+        find(x.cap,name@).is_none(), binding("_ENV"@,a.scope.locals,x,store(b,x,c))==Some(env),
+        ({let s=store(b,x,c); let t=deref(env,s); let k=text(x.l,vstd::utf8::encode_utf8(name@));
+            &&& (t is Table ==> needs_field(Request::Index,Address {table:t->Table_0,key:k},store_heap(s)))
+            &&& ask(Request::Index,seq![t,k],store_heap(s))==Some((values,h))
+        }),
+    ensures ({let s=store(b,x,c); let out=(first_result(values),reply_store(s,h));
+        &&& eval(Expr::Var(name),a.scope,x,s)==Some(out)
+        &&& exists |d:Snapshot| #[trigger] lands(b,x,code,c,out,d,dest,dest,false)
+            && d.0.take(b.top)==out.1.locals && d.0.skip(x.l.regs.len() as int)==h.outside
+            && d.1==h.log && d.2==h.id
+            && forall |i:int| 0<=i<b.top && h.open.dom().contains(i) ==> #[trigger] d.0[i]==h.open[i]
+    }),
+{
+    let s=store(b,x,c);
+    let out=(first_result(values),reply_store(s,h));
+    reveal(field); reveal(read_ref); reveal(request_value); reveal(value_reply);
+    global_env_read(a,b,name,dest,x,code,c,env,out);
+    let d=choose |d:Snapshot| #[trigger] lands(b,x,code,c,out,d,dest,dest,false);
+    reveal(lands); reveal(reflects); reveal(store);
+    assert forall |i:int| 0<=i<b.top && h.open.dom().contains(i) implies #[trigger] d.0[i]==h.open[i] by {
+        assert(d.0.take(b.top)[i]==d.0[i]);
+        reply_local(s,h,i);
+    }
+}
+
 // A handler may write an open current-frame slot before returning the lookup value.
 proof fn global_env_attached(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,
     slot:int,value:Value,edited:Value,h:Heap)

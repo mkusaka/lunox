@@ -19,6 +19,11 @@ pub(super) closed spec fn packed(l:&Layout, log:Seq<Entry>, table:Value) -> Opti
     } else { None }
 }
 
+pub(super) proof fn packed_receiver(l:&Layout,log:Seq<Entry>,value:Value)
+    requires packed(l,log,value).is_some(),
+    ensures value is Table,
+{ reveal(packed); }
+
 pub(super) proof fn packed_count(l:&Layout,log:Seq<Entry>,id:usize)
     ensures match raw(log,Address {table:id,key:Value::Text(l.n_token,1)}) {
         Value::Int(n) if 0<=n<=1073741823 => packed(l,log,Value::Table(id)).is_some()

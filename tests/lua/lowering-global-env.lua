@@ -33,6 +33,23 @@ end
 local value, n = read_live()
 assert(value == 42 and n == 1)
 
+local function captured_live()
+    local install = setmetatable
+    local proxy = {}
+    local _ENV = proxy
+    return function()
+        local n = 0
+        install(proxy, {__index = function()
+            n = 17
+            return 42, 99
+        end})
+        local value = answer
+        return value, n
+    end
+end
+local captured_answer, edited = captured_live()()
+assert(captured_answer == 42 and edited == 17)
+
 local userdata = io.stdout
 assert(type(userdata) == 'userdata')
 local saved = debug.getmetatable(userdata)
