@@ -1407,7 +1407,8 @@ pub(crate) fn statement(
         && final(layout)@.right == final(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (!declares_label(body@) ==>
-            steps(old(g)@, final(g)@, upto(body@, old(g)@.scope, body@.len() as int))),
+            layout_image(final(layout)@,old(g)@)==final(g)@
+            && steps(old(g)@, final(g)@, upto(body@, old(g)@.scope, body@.len() as int))),
     decreases body, 1int,
 ))]
 pub(crate) fn statements(
@@ -1603,6 +1604,7 @@ pub(crate) fn statements(
             assert(ran_stack.len()==ran_depth);
             record_close(*body,layout@,ran_stack,stack@,ran.code.len() as int);
             group_image(body@,sites,groups,first,ran);
+            assert(!declares_label(body@) ==> layout_image(layout@,first)==g@);
             child_block_history(layout@,first,ran);
             layout_finish(*body,layout@);
         }
@@ -1684,6 +1686,12 @@ pub(crate) fn scope(
         assert(g@.scope.locals =~= start.scope.locals);
         left_block(start, inner, closed, g@, *body);
         left_block_departures(start,g@,*body);
+        if !declares_label(body@) {
+            assert(layout_image(layout@,start)==inner);
+            assert(inner==closed || grows(inner,closed));
+            assert(inner.exits==g@.exits && prefix(inner.code,g@.code));
+            left_block_raw_entry(start,inner,g@);
+        }
         label_stack_extends(stack@,inner.code.len() as int,g@.code.len() as int);
         assert(first_child == old(g).proto.protos.len() && children == g.proto.protos@);
         assert(scope_boundary(start,inner,g@,first_child,children));

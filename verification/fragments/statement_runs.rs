@@ -653,6 +653,9 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
         &&& l.sites[i].blocks[0].image.is_some() && !l.sites[i].blocks[0].image.unwrap().repeat
         &&& c.3==e.pc==l.sites[i].blocks[0].left
         &&& l.sites[i].blocks[0].image.unwrap().entry==l.runs[group_index(l.runs,i)].pre
+        &&& !declares_label(e.body@)
+        &&& halts(l.sites[i].blocks[0].image.unwrap().entry,
+            layout_image(l.sites[i].blocks[0],l.sites[i].blocks[0].image.unwrap().entry),x,code,c,to)
         &&& e.store.locals.len()==l.sites[i].blocks[0].image.unwrap().entry.top
     }),
 {
@@ -664,8 +667,11 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
     do_group_layout(ast,l,i);
     let child=ast@[i]->Do_0;
     linear_agrees(child,g,x,s);
+    assert(!declares_label(child@)) by { reveal(linear_block_run); reveal_with_fuel(run_block,1); }
     let image=l.sites[i].blocks[0];
     layout_emitted(child,image);
+    let start=image.image.unwrap().entry;
+    assert(halts(start,layout_image(image,start),x,code,c,to)) by { reveal(scope_raw_entry); }
     let e=emitted_scope_departure(child,image,x,code,c,to,name,live,t);
     assert(e.scope==g && e.store==s && e.store.locals.len()<=o.top);
     assert(c.3==image.image.unwrap().entry.code.len());

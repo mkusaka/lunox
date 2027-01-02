@@ -5580,6 +5580,33 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
     }
 }
 
+pub(crate) closed spec fn scope_raw_entry(a:Gen,raw:Gen,b:Gen) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
+        ==> halts(a,raw,x,code,c,to)
+}
+
+// Appending the fallthrough CLOSE and restoring the compiler's locals
+// do not change how a raw, unpatched scope starts.
+#[verifier::spinoff_prover]
+proof fn left_block_raw_entry(a:Gen,raw:Gen,b:Gen)
+    requires housed(a,raw), b.top==a.top, raw.stack<=b.stack, raw.scope.flags==b.scope.flags,
+        prefix(raw.constants,b.constants), prefix(raw.captured,b.captured), raw.outer==b.outer,
+        raw.exits==b.exits, prefix(raw.code,b.code),
+    ensures scope_raw_entry(a,raw,b),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
+        implies halts(a,raw,x,code,c,to) by {
+        let (ar,ab)=(aim(a,raw,code),aim(a,b,code));
+        served(x,ar,ab);
+        assert(raw.top<=x.l.regs.len()) by { housed_top(a,raw,x.l.regs.len() as int); }
+        assert forall |i:int| a.code.len()<=i<ar.code.len() implies #[trigger] code[i]==ar.code[i] by {
+            assert(stopped(a,b,i)==stopped(a,raw,i));
+            assert(code[i]==ab.code[i] && raw.code[i]==b.code[i]);
+        }
+        assert(halts(a,raw,x,code,c,to)) by { reveal(halts); reveal(begins); reveal(starts); reveal(wired); }
+    }
+}
+
 pub(crate) closed spec fn scope_departures(a:Gen,b:Gen,body:Block) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to) ==> ({
         if let Some((Outcome::Goto(name,live),t))=linear_block_run(body,a.scope,x,store(a,x,c)) {
