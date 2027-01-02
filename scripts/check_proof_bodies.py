@@ -1,7981 +1,5658 @@
-"""Check that Verus executable kernels agree with ordinary Rust.
-
-Methods use four spaces of indentation. Signatures may span multiple lines.
-Verus counterparts may prefix proof statements, followed by the complete
-executable body. Compare the latter verbatim after removing outer indentation.
-No mutation test reads this file or the Verus sources.
-"""
-from pathlib import Path
-import re
-from textwrap import dedent, indent
-
-ROOT = Path(__file__).resolve().parents[1]
-KERNELS = [
-    ("debug", "debug_indices", "debug_integer"),
-    ("bytevm", "fragments/debug_join", "direct_captures"),
-    ("bytevm", "joined", "live_upvalues"),
-    ("coroutine", "host_status", "host_lua_status"),
-    ("coroutine", "host_switch", "test_count"),
-    ("coroutine", "host_switch", "has_thread"),
-    ("coroutine", "host_switch", "is_yieldable"),
-    ("coroutine", "host_switch", "enter"),
-    ("coroutine", "host_switch", "leave"),
-    ("coroutine", "host_switch", "switch"),
-    ("ops", "fragments/registration", "truth"),
-    ("vm", "fragments/registration", "needs_close"),
-    ("vm", "fragments/lookup", "close_metamethod"),
-    ("diagnostics", "fragments/retry", "protected_error"),
-    ("gc", "fragments/handler_roots", "slot"),
-    ("debug", "hook_count", "set_host_hook"),
-    ("opcode", "fragments/abc", "abc_bits"),
-    ("bytevm", "fragments/continuation", "pause_hook"),
-    ("bytevm", "fragments/continuation", "take_destination"),
-    ("kernels/dispatch", "fragments/continuation", "complete"),
-    ("host_api", "queue", "identity"),
-    ("coroutine", "host_stack", "resumed_prefix"),
-    ("host_api", "host_stack", "reserve_stack"),
-    ("gc", "concat", "charge"),
-    ("kernels/stack", "open_results", "truncate"),
-    ("compiler", "prototype", "register_overflow"),
-    ("coroutine", "bitmap", "forget_wrapper"),
-    ("gc", "generations", "finish_mark"),
-    ("gc", "string_batch", "threshold"),
-    ("gc", "string_batch", "due"),
-    ("gc", "string_batch", "charges_until_due"),
-    ("gc", "frame", "mark"),
-    ("gc", "frame", "frame"),
-    ("gc", "frame", "restore"),
-    ("gc", "fragments/table_roots", "value"),
-    ("table", "fragments/table_roots", "sequence_read"),
-    ("table", "fragments/table_roots", "sequence_write"),
-    ("table", "fragments/table_roots", "copy_index"),
-    ("table", "fragments/table_scans", "sort_get"),
-    ("table", "fragments/table_scans", "sort_swap"),
-    ("table", "fragments/table_scans", "partition"),
-    ("table", "fragments/table_scans", "sort_range"),
-    ("register_loop", "batch", "batch"),
-    ("ops", "register", "shift"),
-    ("ops", "floor", "floor_pair"),
-]
-
-# Verus reads these from src/kernels. Only their call sites are pinned.
-SHARED = [
-    ("debug", "fragments/retry", "overflow_site"),
-    ("diagnostics", "fragments/retry", "next_handler_depth"),
-    ("vm", "handler_frames", "native_call_full"),
-    ("vm", "handler_frames", "leave_library_heap"),
-    ("bytevm", "fragments/live_close", "rebind_closers"),
-    ("vm", "fragments/ordinary", "begin_close_error"),
-    ("vm", "fragments/ordinary", "record_close_success"),
-    ("bytevm", "fragments/pending", "advance_close"),
-    ("bytevm", "fragments/pending", "commit_return"),
-    ("gc", "fragments/bootstrap", "linked_bootstrap"),
-    ("vm", "fragments/bootstrap", "stream_binding"),
-    ("bytevm", "fragments/continuation", "error_argument"),
-    ("chunk", "fragments/constants", "string_field"),
-    ("codegen", "fragments/constants", "constant_words"),
-    ("codegen", "fragments/constants", "can_emit_self"),
-    ("bytevm", "fragments/upvalues", "bind_slots"),
-    ("bytevm", "fragments/arguments", "snapshot_holes"),
-    ("gc", "frame", "parked_suffix"),
-    ("gc", "frame", "slot_prefix"),
-    ("gc", "frame", "root_slots"),
-    ("gc", "queue", "pop_mark"),
-    ("gc", "queue", "defer_value"),
-    ("bytevm", "concat", "concat_window"),
-    ("compiler", "prototype", "list_field"),
-    ("compiler", "prototype", "binding_space"),
-    ("compiler", "prototype", "parser_advance"),
-    ("validate", "prototype", "vararg_adjustment"),
-    ("validate", "prototype", "vararg_register"),
-    ("vm", "border", "sparse_border"),
-    ("validate", "flow", "instruction_width"),
-    ("validate", "flow", "target"),
-    ("lexer", "hexadecimal", "exponent_digits"),
-    ("lexer", "loops", "decimal_integer"),
-    ("stdlib", "radix", "radix_integer"),
-    ("stdlib", "loops", "ldexp_step"),
-    ("stdlib", "loops", "numeric_span"),
-    ("validate", "frame", "register_span"),
-    ("host_api", "host_load", "load_splits"),
-    ("host_api", "host_threads", "continuation_boundary"),
-    ("coroutine", "host_threads", "resume_count"),
-    ("debug", "host_entries", "short_span"),
-    ("source_labels", "host_entries", "label_row"),
-    ("host_api", "host_entries", "object_reply"),
-    ("host_api", "host_entries", "resize_token"),
-    ("host_api", "host_entries", "native_handle"),
-    ("host_libraries", "host_entries", "search_thread"),
-    ("host_api", "host_stack", "worker_room"),
-    ("vm", "host_stack", "library_worker_limit"),
-    ("host_api", "host_stack", "thread_baseline"),
-    ("host_api", "host_stack", "replace_stack"),
-    ("host_api", "host_stack", "replace_thread"),
-    ("host_api", "host_stack", "stack_target"),
-    ("host_api", "host_stack", "call_prefix"),
-    ("host_api", "host_stack", "transfer_prefix"),
-    ("host_api", "host_stack", "thread_prefix"),
-    ("host_api", "host_stack", "caller_slots"),
-    ("host_api", "host_stack", "callback_target"),
-    ("host_api", "host_stack", "frame_target"),
-    ("storage", "deferred", "argument_hint"),
-    ("storage", "deferred", "fast_placement"),
-    ("storage", "deferred", "compact_sparse"),
-    ("storage", "deferred", "field_candidate"),
-    ("debug", "debug_indices", "upvalue_replacement"),
-    ("locals", "debug_indices", "temporary"),
-    ("locals", "debug_indices", "hidden_offset"),
-    ("debug", "hook_count", "hook_top"),
-    ("debug", "hook_count", "take_named"),
-    ("debug", "hook_count", "transfer_status"),
-    ("storage", "bitmap", "traversal_charge"),
-    ("gc", "bitmap", "start_host_cycle"),
-    ("gc", "bitmap", "prototype_charge"),
-    ("gc", "bitmap", "advance_work"),
-    ("gc", "bitmap", "step_credit"),
-    ("gc_edges", "bitmap", "weak_mode"),
-    ("gc_edges", "bitmap", "slot"),
-    ("gc", "guest_layout", "cell_cost"),
-    ("gc", "guest_layout", "prototype_bytes"),
-    ("gc", "guest_layout", "string_bytes"),
-    ("host_lifetime", "guest_layout", "external_bytes"),
-    ("gc", "string_batch", "step_quota"),
-    ("stdlib", "string_batch", "repeat_overflow"),
-    ("storage", "migration", "migration_slot"),
-    ("debug", "frame_lookup", "frame_index"),
-    ("host_debug", "frame_lookup", "frame_level"),
-    ("host_debug", "frame_lookup", "exposed_local"),
-    ("traceback", "frame_lookup", "trace_row"),
-    ("debug", "info_options", "info_extent"),
-    ("host_lines", "line_fields", "line_fields"),
-    ("debug", "host_upvalues", "next_upvalue"),
-    ("pattern", "pattern_capture", "retry_level"),
-    ("pattern", "pattern_capture", "backreference"),
-    ("pattern", "pattern_capture", "capture_at"),
-    ("gmatch", "pattern_capture", "unchanged_subject_slot"),
-    ("vm", "selection", "select_offset"),
-    ("locals", "selection", "extra_index"),
-    ("vm", "selection", "vararg_count"),
-    ("vm", "selection", "selector_prefix"),
-    ("diagnostics", "redirect", "next_redirect"),
-    ("symbols", "writer", "writes_register"),
-    ("table", "unpack", "unpack_offset"),
-    ("bytevm", "fragments/metamethod_site", "concat_pair"),
-    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
-    ("lexer", "lexer", "identifier_len"),
-    ("lexer", "lexer", "literal_run"),
-]
-
-
-def check(module, model, name):
-    shared = (module, model, name) in SHARED
-    rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
-    verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
-    if name == "unchanged_subject_slot":
-        projection = """        if let Some(index) = unchanged_subject_slot(discarded) {
-            // Lua returns its current first slot when no match changed.
-            values[0].clone_from(&slots[index]);
-        }
-        Ok(values)
-"""
-        if rust.count(projection) != 1:
-            raise ValueError("review current subject slot selection after unchanged substitution")
-    if name == "retry_level":
-        blocks = (
-            """        let mut stack: Vec<Choice> = Vec::new();
-        // Lua counts active calls to match(), including the initial
-        // call and capture boundaries. Tail transitions cost no depth.
-        let mut depth = 1;
-        'scan: loop {
-            debug_assert!(stack.len() < depth);
-            if depth > MAX_MATCH_DEPTH {
-                return Err("pattern too complex".into());
-            }
-""",
-            """                    match p.get(end) {
-                        Some(b'-') => {
-                            if self.accepts(at, i, end)? {
-                                depth += 1;
-                                stack.push(Choice {
-                                    retry_depth: depth,
-                                    at,
-                                    resume: end + 1,
-                                    retry: Retry::Longer { atom: i, end },
-                                    captures: captures.clone(),
-                                });
-                            }
-                            i = end + 1;
-                        }
-                        Some(quantifier @ (b'+' | b'*' | b'?')) => {
-                            let begin = at;
-                            while self.accepts(at, i, end)? {
-                                at += 1;
-                                if *quantifier == b'?' {
-                                    break;
-                                }
-                            }
-                            let min = begin + usize::from(*quantifier == b'+');
-                            if at >= min {
-                                if at > begin {
-                                    // Even an exact single '+' match calls
-                                    // the suffix with one more active level.
-                                    depth += 1;
-                                }
-                                if at > min {
-                                    stack.push(Choice {
-                                        // '?' retries the empty alternative
-                                        // by a tail transition in its caller.
-                                        retry_depth: retry_level(depth, *quantifier == b'?'),
-                                        at,
-                                        resume: end + 1,
-                                        retry: Retry::Shorter { min },
-                                        captures: captures.clone(),
-                                    });
-                                }
-                                i = end + 1;
-                            }
-                        }
-""",
-            """            while let Some(frame) = stack.last_mut() {
-                let possible = match frame.retry {
-                    Retry::Shorter { min } if frame.at > min => {
-                        frame.at -= 1;
-                        true
-                    }
-                    Retry::Longer { atom, end } if self.accepts(frame.at, atom, end)? => {
-                        frame.at += 1;
-                        true
-                    }
-                    _ => false,
-                };
-                if possible {
-                    at = frame.at;
-                    i = frame.resume;
-                    captures.clone_from(&frame.captures);
-                    depth = frame.retry_depth;
-                    if matches!(frame.retry, Retry::Shorter { min } if at == min) {
-                        stack.pop();
-                    }
-                    debug_assert!(stack.len() < depth);
-                    continue 'scan;
-                }
-                stack.pop();
-            }
-""",
-        )
-        if (any(rust.count(block) != 1 for block in blocks)
-                or rust.count("stack.push(Choice {") != 2
-                or rust.count("const MAX_MATCH_DEPTH: usize = 200;") != 1):
-            raise ValueError("review quantifier depth and choice restoration")
-    if name == "backreference":
-        dispatch = """                    match backreference(&captures, number) {
-                        Backref::Compare(a, z) => {
-                            self.spend(z - a)?;
-                            if s[at..].starts_with(&s[a..z]) {
-                                at += z - a;
-                                i += 2;
-                                continue;
-                            }
-                        }
-                        // A position is a finished capture, but no string
-                        // can match it. Retry an earlier choice as usual.
-                        Backref::Retry => {}
-                        Backref::Invalid => {
-                            return Err(format!("invalid capture index %{number}"));
-                        }
-                    }"""
-        if rust.count(dispatch) != 1:
-            raise ValueError("review position capture retry and span comparison")
-    if name == "capture_at":
-        projection = """    fn capture(&self, index: usize) -> Result<Capture> {
-        capture_at(self, index).ok_or_else(|| format!("invalid capture index %{index}"))
-    }
-
-    fn results_with_prefix(
-        &self,
-        s: &[u8],
-        find: bool,
-        result: &mut Vec<Value>,
-        first_only: bool,
-    ) -> Result<Vec<Value>> {
-        if find {
-            result.push(Int(pattern_position(self.start)));
-            result.push(Int(self.end as i64));
-        }
-        let mut remaining = MAX_OUTPUT;
-        // A replacement table uses just the first capture as its key.
-        // Any unfinished capture after it must stay unobserved.
-        let count = capture_count(self.captures.len(), find, first_only);
-        for i in 1..=count {
-            result.push(match self.capture(i)? {
-                Capture::Position(at) => Int(pattern_position(at)),
-                Capture::Span(a, b) => {
-                    remaining =
-                        capture_remaining(remaining, a, b).ok_or("pattern result too large")?;
-                    Value::bytes(s[a..b].to_vec())
-                }
-                Capture::Open(_) => return Err("unfinished capture".into()),
-            });
-        }
-        Ok(std::mem::take(result))
-    }
-
-"""
-        if rust.count(projection) != 1:
-            raise ValueError("review pattern capture publication order and prefix errors")
-    if name in ("identifier_len", "literal_run"):
-        scan = """        let n = identifier_len(self.rest());
-        if n != 0 {
-            if !self.input.reserve_lexeme(n) {
-                return Err("cannot grow lexer buffer");
-            }
-            self.advance(n);
-            if I::STREAMING {
-                while self
-                    .peek()
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    if !self.input.reserve_lexeme(self.pos - self.token + 1) {
-                        return Err("cannot grow lexer buffer");
-                    }
-                    self.advance(1);
-                }
-            }
-            let word = str::from_utf8(self.spelling()).map_err(|_| "invalid identifier")?;"""
-        if rust.count(scan) != 1:
-            raise ValueError("review the identifier prefix and suffix")
-    if name == "unpack_offset":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        tick = """    fn tick(&mut self) -> Result<()> {
-        self.check_exit()?;
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() && !self.host_poll_hooks()? {
-            return Err("not enough memory".into());
-        }
-        if self.command_diagnostics && crate::interrupt_pending() {
-            return Err("interrupted!".into());
-        }
-        if !charge_step(&mut self.budget) {
-            return Err("execution budget exceeded".into());
-        }
-        Ok(())
-    }"""
-        fill = """fn unpack_holes(
-    values: &mut Values,
-    count: usize,
-    mut interrupted: impl FnMut() -> bool,
-) -> Result<()> {
-    for _ in 0..count {
-        if interrupted() {
-            return Err("interrupted!".into());
-        }
-        values.push(Value::Nil);
-    }
-    Ok(())
-}"""
-        buffer = """    fn unpack_buffer(&mut self, count: usize) -> Result<Values> {
-        debug_assert!(count > 0 && self.budget.is_none());
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(count)
-            .map_err(|_| "not enough memory")?;
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() {
-            // A peer can observe each tick and can itself request exit.
-            for _ in 0..count {
-                self.tick()?;
-                values.push(Value::Nil);
-            }
-            return Ok(values);
-        }
-        // With no peer, budget or guest callback only an interrupt can
-        // change the outcome of a tick while this buffer is being filled.
-        self.check_exit()?;
-        if self.command_diagnostics {
-            unpack_holes(&mut values, count, crate::interrupt_pending)?;
-        } else {
-            values.resize_with(count, || Value::Nil);
-        }
-        Ok(values)
-    }"""
-        branch = """            if let Value::Table(id) = row.get(self, 0)
-                && self.budget.is_none()
-                && let Some(tables) = self.sparse_unpack_chain(id, count, &mut chain)
-            {
-                let mut values = self.unpack_buffer(count)?;"""
-        if vm.count(tick) != 1 or any(rust.count(part) != 1 for part in (fill, buffer, branch)):
-            raise ValueError("review sparse unpack interrupt and exit checks")
-    if name == "stream_binding":
-        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        streams = """const STREAMS: [(usize, usize); 2] = [
-    (Builtin::Stdout.id(), Builtin::FileMeta.id()),
-    (Builtin::Stderr.id(), Builtin::FileMeta.id()),
-];"""
-        read = """        match std::cell::LazyCell::get(&self.metatables) {
-            Some(map) => map.get(&id).copied(),
-            None => stream_binding(id, STREAMS),
-        }"""
-        attach = """        if std::cell::LazyCell::get(&self.metatables).is_some()
-            || super::stream_binding(id, super::STREAMS) != Some(mt)
-        {
-            self.metatables.insert(id, mt);
-        }"""
-        init = "metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),"
-        registration = """        const OUT: usize = super::STREAMS[0].0;
-        const ERR: usize = super::STREAMS[1].0;
-        const LOW: u64 = (1u64 << OUT) | (1u64 << ERR);
-        const { assert!(OUT != ERR) };
-        Self {
-            order: Cow::Borrowed(&[OUT, ERR]),
-            low: LOW,
-            ..Self::default()
-        }"""
-        shutdown = """        if self.quiet_stream_shutdown(&self.finalizers.order) {
-            return (self.take_output(), None);
-        }
-        self.shutdown()"""
-        dispatch = """        self.exit_request = None;
-        let pending = std::mem::take(&mut self.finalizers.order);
-        self.finalize(pending.into_owned());
-        // Closing drains the queue even after an emergency collection.
-        while std::mem::take(&mut self.finalizers.interrupted) {
-            self.finalize(Vec::new());
-        }
-        (self.take_output(), self.take_exit_request())"""
-        if (gc.count(registration) != 1
-                or gc.count("self.finalizers.order.to_mut().push(id);") != 1
-                or gc.count(shutdown) != 1
-                or gc.count(dispatch) != 1
-                or rust.count("finalizers: gc::Finalizers::standard_streams(),") != 1):
-            raise ValueError("review initial stream finalizer order and membership")
-        if (rust.count(streams) != 1 or rust.count(init) != 1 or rust.count(read) != 1
-                or gc.count(attach) != 1):
-            raise ValueError("review initial metatable projection and first mutation")
-    if name == "linked_bootstrap":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        layout, = re.findall(r"^pub\(crate\) enum Builtin \{(.*?)^\}", vm, re.M | re.S)
-        model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
-        if ("=" in layout or not layout.strip().startswith("Global,")
-                or re.findall(r"\w+", layout) != re.findall(r"\w+", model_slots)
-                or "lua.install_boot_slots(command);" not in vm
-                or "factories[0] = globals.factory();" not in vm
-                or "primitive_metatables[meta::STRING_PRIMITIVE] = Some(Builtin::StringMeta.id());" not in vm
-                or "readers.file_metatable = Some(Builtin::FileMeta.id());" not in vm
-                or "readers.stderr_id = Some(Builtin::Stderr.id());" not in vm
-                or "registry: Builtin::Registry.id()," not in vm
-                or "stdout_id: Builtin::Stdout.id()," not in vm
-                or "let mut factories: TableFactories = [Table::new; Builtin::Os.id() + 1];" not in vm
-                or "self.tables.push(TableSlot::new(factory));" not in vm
-                or re.findall(r"^ +install!\((\w+)", vm, re.M) != re.findall(r"\w+", model_slots)
-                or "if command {\n            install!(Os);\n        }" not in vm
-                or "Self::open_package(&mut factories, command);" not in vm
-                or "Self::install_command_defaults(&mut factories);" not in vm
-                or "install!(Global, Self::COMMAND_FACTORIES[0]);" not in vm
-                or "install!(Loaded, Self::COMMAND_FACTORIES[1]);" not in vm):
-            raise ValueError("review reserved arena layout and command-only OS slot")
-        storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
-        fields, = re.findall(r"^const GLOBAL_FIELDS: .*?^\];", storage, re.S | re.M)
-        excerpt = "".join(f"// {line}\n" for line in fields.splitlines())
-        if verus.count("// BEGIN GLOBAL FIELDS\n" + excerpt + "// END GLOBAL FIELDS") != 1:
-            raise ValueError("review deferred global field identities and outgoing edges")
-        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        arithmetic, = re.findall(r"const STRING_ARITHMETIC: .*?= \[(.*?)\];", meta, re.S)
-        events = re.findall(r'\("([^"]+)",', arithmetic)
-        if len(set(events)) != 8 or set(events) & {"__index", "__tostring", "__close"}:
-            raise ValueError("review disjoint string metatable events")
-        # Require review when a linked initializer gains or loses an edge.
-        for module_name, method in (("meta", "init_string_metatable"), ("io", "open_io"),
-                                    ("package", "open_package"), ("debug", "open_registry"),
-                                    ("reader", "create_file_metatable"),
-                                    ("meta", "set_raw_metatable"), ("meta", "metamethod")):
-            source = (ROOT / f"src/{module_name}.rs").read_text(encoding="utf8")
-            visibility = "crate" if method == "metamethod" else "super"
-            body, = re.findall(rf"^    pub\({visibility}\) (?:const )?fn {method}\(.*?^    \}}", source, re.M | re.S)
-            projection = [line.strip() for line in body.splitlines()
-                          if "Builtin::" in line or "Value::" in line or "TableSlot::" in line
-                          or "factories[" in line or "|| loaded(" in line]
-            if method in ("set_raw_metatable", "metamethod"):
-                projection = [line.strip() for line in body.splitlines()]
-            start = f"// BEGIN {method}\n"
-            end = f"// END {method}"
-            if verus.count(start + "".join(f"// {line}\n" for line in projection) + end) != 1:
-                raise ValueError(f"review deferred references in {method}")
-        reader = (ROOT / "src/reader.rs").read_text(encoding="utf8")
-        unopened = """    pub(super) fn unopened_file_metatable(&self, mt: usize) -> bool {
-        mt == super::Builtin::FileMeta.id()
-            && self.readers.file_metatable == Some(mt)
-            && super::TableSlot::get(&self.tables[mt]).is_none()
-    }"""
-        if (reader.count(unopened) != 1 or reader.count("if !self.unopened_file_metatable(mt)") != 1
-                or rust.count("if (self.unopened_file_metatable(mt)") != 1):
-            raise ValueError("review lazy file handler registration and shutdown")
-    if name == "repeat_overflow":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        marker = """                    if let Some(_buffered) =
-                        crate::stdlib::repeat_overflow(text.len(), separator, count)
-                    {
-                        let message = "resulting string too large";
-                        #[cfg(all(feature = "c-host", target_os = "linux"))]
-                        if self.peer.is_some() {
-                            if _buffered {
-                                args.push(self.host_buffer_marker()?);
-                            }
-                            return self.host_located_error(args, message.as_bytes().to_vec());
-                        }
-                        return Err(self.caller_location(message.into()));
-                    }"""
-        if vm.count(marker) != 1:
-            raise ValueError("review repeat overflow and auxiliary error marker")
-    if name == "resume_count":
-        result = """        let (status, values) = match outcome {
-            Ok(out) => (self.host_status(id), out),
-            Err(err) => {
-                let status = self.host_status(id);
-                slots.clear();
-                let mut frame = self.threads.test_slots.remove(&id).unwrap_or_default();
-                frame.push(err);
-                if let Some(State::Failed(_, saved, kind @ Failure::Runtime)) =
-                    self.threads.states.get_mut(&id)
-                {
-                    *saved = Value::Nil;
-                    *kind = Failure::Exposed;
-                }
-                (status, frame)
-            }
-        };
-        let yielded = values.len();
-        if status == 1 {
-            self.threads.peer_prefix.entry(id).or_default();
-            self.threads.expose_peer_slots(id, slots);
-        } else if status == 0
-            && let Some(prefix) = self.threads.peer_prefix.remove(&id)
-        {
-            *slots = prefix;
-        }
-        slots.extend(values);
-        let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
-        Ok((status, n.to_le_bytes().to_vec()))"""
-        if rust.count(result) != 1:
-            raise ValueError("review final error result, visible stack and count")
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        wire = """            let mut error_status = 0;
-            if let Err(e) = &result {
-                let error = self.pending_error.take().unwrap_or_else(|| {
-                    // A self-close unwinds past this request. Its private
-                    // signal must never allocate a guest diagnostic.
-                    if self.threads.closing_self() {
-                        bytes(e)
-                    } else {
-                        self.generated_diagnostic(e)
-                    }
-                });
-                if self.host_allocation_error(&error) {
-                    error_status = 4;
-                }
-                stack.values.push(error);
-            }"""
-        send_error = "Err(e) => send(Reply::Error, error_status, e.as_bytes())?,"
-        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
-        diagnostic = """        if (status==LX_ERROR) {
-            while (format_depth) {
-                ReadBox *box=active_format(L,format_ids,format_depth,format_ids[format_depth-1]);
-                --format_depth;
-                drop_read(L,box);
-            }
-            /* The VM already put the error object on the Lua stack.
-             * Drain the diagnostic without allocating. Roll back handles
-             * the VM did not accept before unwinding to the caller. */
-            drain_payload(L,(size_t)n,0);
-            if (!strcmp(op,"external")) dispose_handle(L,-a);
-            if (!strcmp(op,"ud") || !strcmp(op,"tablecommit")) {
-                int64_t id;
-                if (len!=sizeof(id)) abort();
-                memcpy(&id,data,sizeof(id));
-                if (op[0]=='u') dispose_handle(L,id);
-                else release_identity(L,identity_slot(L,id));
-            }
-            /* A temporary memory error belongs to the request. A direct
-             * lua_error can throw the same interned string as a real slot. */
-            if (value==LUA_ERRMEM && L->handler) longjmp(*L->handler,4);
-            return lua_error(L);
-        }"""
-        jump = """        case 1: cancel_continuations(L,checkpoint); break;
-        case 4: cancel_continuations(L,checkpoint); result=-5; break;"""
-        direct = """int lua_error(lua_State *L) {
-    if(L->handler) longjmp(*L->handler,1);"""
-        default = "volatile int result = -1;"
-        if (host.count(wire) != 1 or host.count(send_error) != 1 or host.index(wire) >= host.index(send_error)
-                or client.count(diagnostic) != 1 or client.count(jump) != 1
-                or client.count(direct) != 1 or client.count(default) != 1
-                or client.index(default) >= client.index(jump)):
-            raise ValueError("review temporary memory error transport and jump result")
-        owned = """    if (frame && (result>=0 || result==-1 || result==-5)) {
-        int64_t has_record=1;
-        memcpy(header+24,&has_record,8);
-    }"""
-        confirm = """        if (status == LX_RETAIN_FRAME || status == LX_RELEASE_FRAME) {
-            lua_State *t=try_thread_state(L,value);
-            if (!t) abort();
-            int ok=status==LX_RETAIN_FRAME ? retain_record(t->frames) : release_record(t->frames);
-            if (!ok) abort();
-            continue;
-        }"""
-        reset_frames = """    #[cfg(target_os = "linux")]
-    pub(super) fn host_reset_frames(&self) -> Result<()> {
-        let id = self.threads.current;
-        if let Some(peer) = &self.peer
-            && peer.thread_handles.contains(&id)
-        {
-            let tid = i64::try_from(id).map_err(|_| "invalid reset thread")?;
-            send(Reply::ResetFrames, tid, &[])?;
-        }
-        Ok(())
-    }"""
-        release_frames = """        if (status == LX_RESET_FRAMES) {
-            lua_State *t=try_thread_state(L,value);
-            if (!t) abort();
-            cancel_continuations(t,0);
-            reset_records(t->frames);
-            continue;
-        }"""
-        cancel_owner = """    pub(super) fn host_cancel_frame(&self, handle: i64) -> Result<()> {
-        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid callback thread")?;
-        send(Reply::CancelFrame, handle, &tid.to_le_bytes())
-    }"""
-        cancel_dispatch = """        if (status == LX_CANCEL_FRAME) {
-            int64_t tid;
-            if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
-            lua_State *t=try_thread_state(L,tid);
-            if (!t) abort();
-            (void)take_k(t,value,unpark_frame(t->frames,value));
-            continue;
-        }"""
-        if host.count(cancel_owner) != 1 or client.count(cancel_dispatch) != 1:
-            raise ValueError("review abandoned C continuation release")
-        if host.count(reset_frames) != 1 or client.count(release_frames) != 1:
-            raise ValueError("review call record reset before implicit cleanup")
-        if (client.count(owned) != 1 or client.count(confirm) != 1
-                or host.count("self.host_finish(s, a, closing, b == 1)") != 1
-                or host.count("self.host_finish(s, -1, closing, false)") != 1):
-            raise ValueError("review deferred native record ownership")
-        bare = """                let continuation = if a == -6 {
-                    send(Reply::RetainFrame, self.threads.current as i64, &[])?;
-                    super::test_api::ApiContinuation::bare_yield(slots, closing)
-                } else {
-                    super::test_api::ApiContinuation::peer(slots, closing, handle)
-                };"""
-        api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
-        resume = """        if let Some((Some(_), next)) = &mut lua.threads.api_request
-            && next.returning.is_some()
-        {
-            next.resume_with = Self::return_held;
-            next.held = true;
-            // A C return parks the whole frame until the last closer.
-            // Keep only the result count outside the shared cells.
-            if let Some(index) = lua.debug_state.locals.len().checked_sub(1)
-                && lua
-                    .debug_state
-                    .stack
-                    .get(index)
-                    .is_some_and(|f| matches!(f, Function(id) if lua.callbacks.contains_key(id)))
-            {
-                let name: Rc<str> = Rc::from("(C temporary)");
-                let cells: super::locals::Bindings = Rc::new(
-                    next.slots
-                        .values
-                        .iter_mut()
-                        .map(|value| {
-                            let value = std::mem::replace(value, Nil);
-                            (name.clone(), Rc::new(RefCell::new(value)))
-                        })
-                        .collect(),
-                );
-                let frame = &mut lua.debug_state.locals[index];
-                let shown = frame.bindings.len();
-                frame.bindings = cells.clone();
-                next.prefix = Some(ParkedPeerPrefix {
-                    index,
-                    cells,
-                    shown,
-                });
-                if let Some(results) = &mut next.returning {
-                    results.fill(Nil);
-                }
-                for (_, value) in &mut next.close {
-                    *value = Nil;
-                }
-            }
-        } else {
-            lua.host_release_frame()?;
-        }"""
-        hold_return = """        let returning = has_record && results >= 0;
-        if returning {
-            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
-        }"""
-        finish_return = """        let result = if results >= 0
-            && (self.threads.yield_depth != Some(self.depth) || self.debug_state.busy)
-        {
-            // A synchronous return copies its result suffix after __close.
-            let start = s.values.len() - results as usize;
-            self.host_close_slots(s, closing)
-                .map(|()| s.values.split_off(start))
-        } else {
-            let values = closing
-                .into_iter()
-                .map(|slot| (slot as i64, s.get(slot as i64)))
-                .collect();
-            self.finish_api(s, values, outcome)
-        };
-        self.roots.restore(mark);
-        if returning {
-            super::test_api::ApiContinuation::finish_held(self)?;
-        }"""
-        abandon = """        #[cfg(feature = "c-host")]
-        if !self.direct
-            && !self.protected
-            && let Some(handle) = self.peer
-        {
-            lua.host_cancel_frame(handle)?;
-        }"""
-        if api.count(abandon) != 1 or api.index(abandon) >= api.index("let held = self.held;"):
-            raise ValueError("review cancellation before unwinding an interrupted call")
-        if (client.count("int64_t value = result==-2 && frame ? -6 : result;") != 1
-                or host.count(hold_return) != 1
-                or host.count(finish_return) != 1 or host.index(hold_return) >= host.index(finish_return)
-                or api.count("Self::finish_held(lua)?;") != 1
-                or host.count(bare) != 1 or api.count(resume) != 1
-                or rust.count(".unwind(vm, Err(message))") != 1
-                or api.count("lua.host_release_frame()?;") != 2
-                or host.count("send(Reply::ReleaseFrame, self.threads.current as i64, &[])") != 1):
-            raise ValueError("review resumed callback errors and implicit close ownership")
-        resume_error = """                if (frame) frame->handler=L->handler;
-                recover_frames(L,resuming);
-                result=k.resume(L,resuming,k.ctx);"""
-        call_error = """    int status=call_client(L,nargs,results,err,ctx,k,"pcallk");
-    recover_frames(L,status);
-    return status;"""
-        if (client.count(resume_error) != 1 or client.count(call_error) != 1
-                or client.count("recover_frames(") != 2
-                or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1):
-            raise ValueError("review protected recovery shrink order")
-        publish = """            let mut markers = vec![];
-            let mut borrowed = false;
-            let mut saved_close = None;
-            // A call on another Lua thread can enter a native callback,
-            // which can use the original lua_State again before we return.
-            // Publish the caller's live stack, including its close markers,
-            // and exchange it back after any reentrant writes.
-            if !current {
-                std::mem::swap(self.host_slots(caller), &mut s.values);
-                let peer = self.peer.as_mut().unwrap();
-                saved_close = peer.closing.insert(caller, std::mem::take(&mut closing));
-                peer.parked.insert(
-                    caller,
-                    (
-                        std::mem::take(&mut s.status),
-                        std::mem::take(&mut s.upvalues),
-                    ),
-                );
-                if let Some((status, cells)) = peer.parked.remove(&id) {
-                    borrowed = true;
-                    other.status = status;
-                    other.upvalues = cells;
-                }
-            }
-            let (stack, close) = if current {
-                (&mut *s, &mut closing)
-            } else {
-                other.registry = Table(self.registry);
-                other.values = std::mem::take(self.host_slots(id));
-                self.roots.host_stack(&other);
-                if let Some(v) = self.peer.as_mut().unwrap().closing.remove(&id) {
-                    markers = v
-                }
-                (&mut other, &mut markers)
-            };
-"""
-        restore = """            if !current {
-                *self.host_slots(id) = std::mem::take(&mut other.values);
-                std::mem::swap(self.host_slots(caller), &mut s.values);
-                self.roots.update_host_stack(s);
-                let peer = self.peer.as_mut().unwrap();
-                peer.closing.insert(id, markers);
-                closing = peer.closing.remove(&caller).unwrap_or_default();
-                if let Some(saved) = saved_close {
-                    peer.closing.insert(caller, saved);
-                }
-                (s.status, s.upvalues) =
-                    peer.parked.remove(&caller).ok_or("missing caller frame")?;
-                if borrowed {
-                    peer.parked.insert(
-                        id,
-                        (
-                            std::mem::take(&mut other.status),
-                            std::mem::take(&mut other.upvalues),
-                        ),
-                    );
-                }
-            }
-"""
-        if host.count(publish) != 1 or host.count(restore) != 1 or host.index(publish) >= host.index(restore):
-            raise ValueError("direct thread handoff changed")
-    if name == "writes_register":
-        opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
-        names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
-        model, = re.findall(r"enum Opcode \{([^}]+)\}", verus)
-        if len(names) != 85 or names != re.findall(r"\w+", model):
-            raise ValueError("review register writer opcode list")
-        if rust.count("let writes = writes_register(op, ins.a(), ins.b(), reg);") != 1:
-            raise ValueError("review register writer operands")
-    if name == "list_field":
-        compact = "".join(rust.split())
-        for site in (
-            "letfree=constructor_room(base,scope.hidden_registers,&self.bindings[scope.base..])",
-            "letbatch=constructor_batch(free);letmutpending=0;",
-            "letnext=base+pending;",
-            "letlist=key.is_none();letvalue=self.with_expression_slots(next,|p|p.expr(0))?;",
-            "iflist{pending=list_field(free,batch,pending)",
-        ):
-            if compact.count(site) != 1:
-                raise ValueError("review constructor prefix or SETLIST batch accounting")
-        emit = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
-        if emit.count("letbatch=constructor_batch(255-(dest+1));") != 1:
-            raise ValueError("review emitter constructor batch capacity")
-    if name == "parser_advance":
-        compact = "".join(rust.split())
-        for site in (
-            "letSome(next)=parser_advance(depth,extra)else{",
-            "letdepth=self.parser_depth;whileself.peek()==&Token::Sym(\"..\"){self.parser_enter(1)?;self.take();",
-            "self.parser_enter(1)?;whileself.eat(\";\"){}",
-            "letdepth=self.parser_enter(names.len())?;",
-            "next=self.prefix(true)?;let_=self.parser_enter(1)?;",
-            "letdepth=self.parser_enter(1)?;letfirst=self.position;",
-            "letdepth=self.parser_enter(1)?;letmutbody=Vec::new();",
-        ):
-            if compact.count(site) != 1:
-                raise ValueError("review projected Lua parser call depth")
-        if compact.count("self.parser_depth=depth;") != 6:
-            raise ValueError("review parser call-depth restoration")
-        vm = "".join((ROOT / "src/vm.rs").read_text().split())
-        if (vm.count("constNATIVE_LIMIT:usize=200;") != 1 or
-                vm.count("crate::compiler::parse_runtime(data,Some(label.clone()),"
-                         "self.depth<10,self.test_heap.is_some(),"
-                         "Some(self.native_depth+self.sync_dispatches),)") != 1):
-            raise ValueError("review protected parser native entry depth")
-    if name == "native_call_full":
-        if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or rust.count("const NATIVE_LIMIT: usize = 200;") != 1):
-            raise ValueError("review native admission threshold")
-    if name == "binding_space":
-        compact = "".join(rust.split())
-        if compact.count("self.register_exprs(0,None)?") != 5:
-            raise ValueError("review return, initializer, assignment and iterator register lists")
-        for site in (
-            "letlive=&self.bindings[scope.base..];binding_space(limit,scope.hidden_registers,slots,live)",
-            "hidden_registers:usize::from(vararg.as_deref()==Some(\"\")),",
-            ".push(Binding::Local(name.clone(),LocalKind::Vararg));",
-            "ifself.has_registers(200,extra){",
-            "letscope=self.scopes.last().unwrap_or(&self.main_scope);letlive=&self.bindings[scope.base..];",
-            "letlive=self.expression_slots+preceding;",
-            "letvalue=self.with_expression_slots(live,|p|p.expr(precedence))?;",
-            "parts.push(self.concat_operand(left,parts.len())?);",
-            "letlive=self.expression_slots+usize::from(self.operand_temporary(&lhs));",
-            "letrhs=self.with_expression_slots(live,|p|p.expr(right))?;",
-            "ifself.register_overflow(slots){",
-            "letprefix=self.expression_slots+prefix;",
-            "self.with_expression_slots(prefix,|p|p.expr(0))?",
-            "self.with_expression_slots(slots,|p|p.expr(0))?",
-            "self.expression_slots=0;",
-            "(self.loops,self.vararg,self.expression_slots)=old;",
-            "self.register_exprs(prefix,Some(line))",
-            "letto=self.with_expression_slots(1,|p|p.expr(0))?;",
-            "self.with_expression_slots(2,|p|p.expr(0))?",
-        ):
-            if compact.count(site) != 1:
-                raise ValueError("review declaration slots, hidden arguments and binding-space limits")
-    if name == "vararg_adjustment":
-        emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
-        kernel = "".join((ROOT / "src/kernels/statement.rs").read_text().split())
-        check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
-        if ("".join(rust.split()).count(check) != 1
-                or emitter.count("constPF_VAHID:u8=1;") != 1
-                or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("child.emit_implicit_return(child.return_adjustment())?;") != 1
-                or emitter.count("generator.emit_implicit_return(generator.return_adjustment())?;") != 1
-                or kernel.count("letadjustment=g.return_adjustment();") != 2
-                or kernel.count("emit_call(g,&exprs[0],base,argc,adjustment,true)") != 1):
-            raise ValueError("review return and tail-call frame adjustment")
-    if name == "vararg_register":
-        uses = """        Vararg => {
-            span(a, c.saturating_sub(1))?;
-            vararg_register(p.flags, p.num_params, b, Some(ins.k()))?;
-        }
-        Getvarg => {
-            reg(a)?;
-            reg(b)?;
-            reg(c)?;
-            vararg_register(p.flags, p.num_params, b, None)?;
-        }"""
-        if (rust.count(uses) != 1):
-            raise ValueError("review vararg descriptor flags and operand validation order")
-    if name == "instruction_width":
-        scan = """    let mut pc = 0;
-    let mut open = None;
-    while pc < p.code.len() {
-        let word = Instruction(p.code[pc]);
-        open = advance_top(open, word).map_err(|err| {
-            if err == "invalid opcode" {
-                err.to_owned()
-            } else {
-                format!("instruction {pc}: {err}")
-            }
-        })?;
-        check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
-        verify_edges(&p.code, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
-        let width = instruction_width(&p.code, pc)
-            .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
-        if needs_successor(word.0) && pc + width >= p.code.len() {
-            return Err(format!("instruction {pc}: missing fallthrough instruction"));
-        }
-        pc += width;
-    }
-"""
-        if rust.count(scan) != 1:
-            raise ValueError("review validator PC advance and open-list scan")
-    if name == "load_splits":
-        parts = """                    let (label, flags) = load_splits(data.len(), a, b)?;
-                    let mode = if b < 0 {
-                        Nil
-                    } else {
-                        Value::bytes(data.split_off(flags))
-                    };
-                    let name = (a >= 0).then(|| Value::bytes(data.split_off(label)));
-                    let source = Value::bytes(data);
-                    let name = name.unwrap_or_else(|| source.clone());
-                    (source, name, mode)
-                };"""
-        if rust.count(parts) != 1:
-            raise ValueError("review loadbuffer mode, name and source ownership")
-    if name == "extra_index":
-        regs = "".join(((ROOT / "src/bytevm.rs").read_text() + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).split())
-        compact = "".join(rust.split())
-        for code, expression in (
-            (regs, "Ok(extra_field(r.varargs.as_ref(),Key::new(r.read(c)?)))"),
-            (regs, "Opcode::Getvarg=>r.write(a,vm.hidden_argument(r,c)?)?,"),
-            (compact, "extra_index(i,values.len()).map_or(Value::Nil,|offset|values[offset].clone())"),
-            (compact, "Some(Key::Bytes(name))ifextra_count_key(name.as_slice())=>"),
-        ):
-            if code.count(expression) != 1:
-                raise ValueError("review normalized key and live extra lookup")
-    if name == "vararg_count":
-        compact = "".join(rust.split())
-        uses = (
-            'letid=table_id(value)?;letcount=matchself.get_literal(id,b"n"){'
-            'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
-            'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
-        )
-        regs = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
-        if (any(compact.count(edge) != 1 for edge in uses)
-                or regs.count("vm.expand_varargs(table,c.checked_sub(1),r.size())") != 1):
-            raise ValueError("review live named vararg count and raw reads")
-    if name == "selector_prefix":
-        split = """                let Some(start) = selector_prefix(i, args.len()) else {
-                    return self.base_failure(name, args, 1, None, "index out of range");
-                };
-                return Ok(args.split_off(start));"""
-        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if rust.count(split) != 1 or debug.count("super::selector_prefix(i, n).unwrap_or(0)") != 1:
-            raise ValueError("review select result split and return-hook offset")
-    if name == "select_offset":
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        tail = """    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
-        if self.debug_state.hook_enabled
-            || self.budget.is_some()
-            || self.test_heap.is_some()
-            || self.depth >= 16
-        {
-            return None;
-        }
-        match index {
-            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) => pick_tail(*i, len, tail),
-            _ => None,
-        }
-    }"""
-        spill = """        Ok(stack::select_open(
-            &mut self.spill,
-            vm,
-            &index,
-            end - a - 2,
-            end - width,
-        ))"""
-        dispatch = """    if name == Opcode::Call && b == 0 && vm.is_select(&callee) {
-        if let Some(values) = r.select_open(vm, a, end)? {
-            r.clip_spill(end);
-            r.store_owned(a, c, values)?;
-            r.refresh(vm);
-            return Ok(None);
-        }
-    }"""
-        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        if (rust.count(tail) != 1 or bytevm.count(spill) != 1 or kernel.count(dispatch) != 1):
-            raise ValueError("review open select guards, projection and expanded retry")
-    if name == "concat_window":
-        save = """    pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
-        self.concat = Some(concat_window(start, end).ok_or("invalid concat window")?);
-        Ok(())
-    }"""
-        if rust.count(save) != 1 or rust.count("concat: Option<(u16, u16)>,") != 1:
-            raise ValueError("review pending concat bounds and storage")
-    if name == "metamethod_site":
-        evaluate = """pub(crate) fn finish(
-    vm: &mut Lua,
-    r: &mut Frame,
-    operation: Operation,
-    dest: Destination,
-    pair: Option<usize>,
-) -> Result<Option<Step>> {
-    match operation {
-        Operation::Ready(value) => {
-            complete(r, dest, value)?;
-            Ok(None)
-        }
-        Operation::Call(f, args, event) => {
-            let (pc, limit) = metamethod_site(r.pc, r.size(), pair);
-            vm.expose(r, pc, limit);
-            r.suspension.waiting = Some(dest);
-            Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
-        }
-    }
-}"""
-        registers = "".join(rust.split())
-        dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        if (dispatch.count(evaluate) != 1
-                or "".join(dispatch.split()).count("finish(vm,r,") != 7):
-            raise ValueError("review register visibility before a metamethod call")
-    if name == "concat_pair":
-        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        scan = """    pub(super) fn concat_run(
-        &mut self,
-        base: usize,
-        end: usize,
-        read: impl Fn(usize) -> Result<Value>,
-    ) -> Result<Option<(usize, Value)>> {
-        if end - base < 3 {
-            return Ok(None);
-        }
-        let mut start = end;
-        let mut len = 0usize;
-        let mut numbers = Vec::new();
-        while start > base {
-            let text = match read(start - 1)? {
-                Value::Bytes(text) => text,
-                n @ (Value::Int(_) | Value::Float(_)) => {
-                    let text = std::rc::Rc::new(render(&n));
-                    numbers.push((start - 1, text.clone()));
-                    text
-                }
-                _ => break,
-            };
-            if start >= end - 1 && text.is_empty() {
-                #[cfg(feature = "c-host")]
-                let external = self.peer.as_ref().is_some_and(|p| p.is_external(&text));
-                #[cfg(not(feature = "c-host"))]
-                let external = false;
-                if !external {
-                    return Ok(None);
-                }
-            }
-            len = len
-                .checked_add(text.len())
-                .ok_or("string length overflow")?;
-            start -= 1;
-        }
-        if end - start < 3 {
-            return Ok(None);
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        for (_, text) in &numbers {
-            self.host_concat_operand(&Value::Bytes(text.clone()))?;
-        }
-        let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
-        for i in start..end {
-            let text = if let Some((_, text)) = numbers.pop_if(|(at, _)| *at == i) {
-                text
-            } else if let Value::Bytes(text) = read(i)? {
-                text
-            } else {
-                return Err("invalid concat operand".into());
-            };
-            out.extend_from_slice(&text);
-        }
-        let value = Value::bytes(out);
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_concat_result(&value)?;
-        Ok(Some((start, value)))
-    }"""
-        registers = """pub(crate) fn concat_step(
-    vm: &mut Lua,
-    r: &mut Frame,
-    start: usize,
-    end: usize,
-) -> Result<Option<Step>> {
-    let run = if end - start > 2 {
-        vm.concat_registers(r, start, end)?
-    } else {
-        None
-    };
-    if let Some((first, value)) = run {
-        vm.charge_text(&value);
-        r.write(first, value)?;
-        if first > start {
-            r.save_concat(start, first + 1)?;
-        }
-        return Ok(None);
-    }
-    let (left, right, more) = concat_pair(start, end);
-    if more {
-        r.save_concat(start, right)?;
-    }
-    let lhs = r.read(left)?;
-    let bad = match lhs {
-        Value::Int(_) | Value::Float(_) | Value::Bytes(_) => right,
-        _ => left,
-    };
-    match vm.prepare_binary("..", lhs, r.read(right)?) {
-        Ok(operation) => {
-            // Temporary strings must advance incremental GC even if
-            // this loop creates no tables or closures.
-            if let Operation::Ready(value) = &operation {
-                vm.charge_text(value);
-            }
-            finish(vm, r, operation, Destination::Register(left), Some(left))
-        }
-        Err(err) => Err(vm.concat_error(r, bad, err)),
-    }
-}"""
-        opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
-        validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
-        table = (ROOT / "src/table.rs").read_text(encoding="utf8")
-        names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
-        if len(names) != 85 or names[53] != "Concat":
-            raise ValueError("review CONCAT wire tag")
-        concat = (ROOT / "verification/concat.rs").read_text(encoding="utf8")
-        for field, shift in (("a", 7), ("b", 16)):
-            expression = f"((self.0 >> {shift}) & 255) as usize"
-            if (f"pub const fn {field}(self) -> usize {{\n        {expression}\n    }}" not in opcode
-                    or concat.count(expression) != 1):
-                raise ValueError("review CONCAT operand decoding")
-        admit = """        Concat => {
-            if b < 2 {
-                return Err("concatenation needs at least two values".into());
-            }
-            span(a, b)?;
-        }"""
-        install = """        Opcode::Concat => {
-            if b < 2 {
-                return Err(vm.unsupported(name));
-            }
-            r.save_concat(a, a + b)?;
-        }"""
-        read_write = """    fn reg(&self, n: usize) -> Result<&Slot> {
-        self.regs.get(n).ok_or_else(|| "invalid register".into())
-    }
-
-    pub(crate) fn read(&self, n: usize) -> Result<Value> {
-        Ok(self.reg(n)?.borrow().clone())
-    }
-
-    pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Some(window) = &self.inactive {
-            window.overwrite(n, 1);
-        }
-        self.reg(n)?.replace(v);
-        Ok(())
-    }"""
-        pair = """    pub(crate) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
-        let route = binary_route(self, op, &a, &b);
-        if route == BinaryRoute::Join {
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            let (b, a) = if self.peer.is_some() {
-                let mut convert = |v: Value| -> Result<Value> {
-                    if !number(&v) {
-                        return Ok(v);
-                    }
-                    let text = Value::bytes(render(&v));
-                    self.host_concat_operand(&text)?;
-                    Ok(text)
-                };
-                (convert(b)?, convert(a)?)
-            } else {
-                (b, a)
-            };
-            // A short empty string preserves the other operand, including
-            // an external string's owner. External empties are long strings.
-            #[cfg(feature = "c-host")]
-            if let (Value::Bytes(x), Value::Bytes(y), Some(peer)) = (&a, &b, &self.peer) {
-                if y.is_empty() && !peer.is_external(y) {
-                    return Ok(Operation::Ready(a));
-                }
-                if x.is_empty() && !peer.is_external(x) {
-                    return Ok(Operation::Ready(b));
-                }
-            }
-            let left = super::table::as_string(&a)?;
-            let right = super::table::as_string(&b)?;
-            let len = left
-                .len()
-                .checked_add(right.len())
-                .ok_or("string length overflow")?;
-            let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
-            out.extend_from_slice(&left);
-            out.extend_from_slice(&right);
-            let value = Value::bytes(out);
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            self.host_concat_result(&value)?;
-            return Ok(Operation::Ready(value));
-        }"""
-        fetch = """            let ins = r.fetch()?;
-            let name = ins.opcode()?;
-            let (a, b, c) = (ins.a(), ins.b(), ins.c());"""
-        ready = """        Operation::Ready(value) => {
-            complete(r, dest, value)?;
-            Ok(None)
-        }"""
-        dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        binary = (ROOT / "src/kernels/binary_fallback.rs").read_text(encoding="utf8")
-        join = """    if op == ".."
-        && matches!(a, Value::Int(_) | Value::Float(_) | Value::Bytes(_))
-        && matches!(b, Value::Int(_) | Value::Float(_) | Value::Bytes(_))
-    {
-        return BinaryRoute::Join;
-    }"""
-        if (validate.count(admit) != 1 or "if !register_span(base, len, top) {" not in validate
-                or binary.count(join) != 1
-                or dispatch.count(registers) != 1
-                or any(block not in rust for block in (read_write, fetch,
-                    "fetch_word(&self.function.proto.code, &mut self.pc)",
-                    ))
-                or install not in dispatch or ready not in dispatch
-                or "Destination::Register(reg) => r.write(reg, value)," not in dispatch
-                or meta.count(pair) != 1
-                or "Value::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes))," not in table):
-            raise ValueError("review CONCAT validation, fetch and ready register write")
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        host_prepare = """    #[cfg(target_os = "linux")]
-    fn host_concat_convert(&mut self, slot: &mut Value) -> Result<bool> {
-        match slot {
-            Bytes(_) => Ok(true),
-            Int(_) | Float(_) => {
-                let converted = Value::bytes(render(slot));
-                self.host_concat_operand(&converted)?;
-                *slot = converted;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn host_concat_prepare(&mut self, values: &mut [Value], base: usize) -> Result<()> {
-        let end = values.len();
-        let left = end - 2;
-        let right = end - 1;
-        // A non-stringlike left operand reaches __concat with both
-        // original values. Otherwise convert the right operand first.
-        if !matches!(values[left], Bytes(_) | Int(_) | Float(_))
-            || !self.host_concat_convert(&mut values[right])?
-        {
-            return Ok(());
-        }
-        let empty = |value: &Value| {
-            matches!(value, Bytes(text)
-                if text.is_empty() && !self.peer.as_ref().unwrap().is_external(text))
-        };
-        let start = if empty(&values[left]) || empty(&values[right]) {
-            left
-        } else {
-            base
-        };
-        for slot in values[start..right].iter_mut().rev() {
-            if !self.host_concat_convert(slot)? {
-                break;
-            }
-        }
-        Ok(())
-    }"""
-        host_callback = """    fn host_finish_operator(
-        &mut self,
-        s: &mut ApiStack,
-        operation: super::meta::Operation,
-    ) -> Result<Value> {
-        if let super::meta::Operation::Ready(value) = operation {
-            return Ok(value);
-        }
-        self.with_host_caller_slots(s, |vm| operation.finish(vm))
-    }
-
-    #[inline(never)]
-    fn with_host_caller_slots<T>(
-        &mut self,
-        s: &mut ApiStack,
-        run: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.with_host_slot_view(s, |vm, _| run(vm))
-    }
-
-    fn with_host_slot_view<T>(
-        &mut self,
-        s: &mut ApiStack,
-        run: impl FnOnce(&mut Self, Option<&super::locals::Bindings>) -> Result<T>,
-    ) -> Result<T> {
-        let Some(index) = self
-            .debug_state
-            .locals
-            .len()
-            .checked_sub(1)
-            .filter(|&index| {
-                s.status != "HOOK"
-                    && self
-                        .debug_state
-                        .stack
-                        .get(index)
-                        .is_some_and(|f| self.native_target(f))
-            })
-        else {
-            // The C main frame has no visible caller. A hook may run on
-            // a Lua frame whose registers already have their own view.
-            // Root just the remaining row after moving the operands.
-            self.roots.update_host_stack(s);
-            return run(self, None);
-        };
-        let mark = self.roots.mark();
-        let name = Rc::<str>::from("(C temporary)");
-        let slots: super::locals::Bindings = Rc::new(
-            s.values
-                .iter_mut()
-                .map(|value| {
-                    let slot = Rc::new(RefCell::new(std::mem::replace(value, Nil)));
-                    self.roots.slot(&slot);
-                    (name.clone(), slot)
-                })
-                .collect(),
-        );
-        let previous =
-            std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
-        self.roots.clear_host_stack(s);
-        // The collector can now read the caller directly from the
-        // debug view instead of the saved direct-call projection.
-        if let Some(peer) = &mut self.peer {
-            for (thread, depth, value) in &mut peer.call_roots {
-                if *thread == self.threads.current && *depth == index + 1 {
-                    *value = Nil;
-                }
-            }
-        }
-        let result = run(self, Some(&slots));
-        for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
-            *value = slot.borrow().clone();
-        }
-        if let Some(frame) = self.debug_state.locals.get_mut(index) {
-            frame.bindings = previous;
-        }
-        self.roots.restore(mark);
-        self.roots.update_host_stack(s);
-        result
-    }
-
-    // Keep pending close targets live. A later slot can change the value
-    // of an earlier one through lua_setlocal before its turn to close.
-    fn host_close_slots(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<()> {
-        let targets: Vec<_> = closing
-            .into_iter()
-            .map(|i| (i - 1, s.get(i as i64)))
-            .collect();
-        // luaF_close runs each method through one more native call.
-        self.with_native_call(|vm| {
-            vm.with_host_slot_view(s, |vm, slots| {
-                if let Some(slots) = slots {
-                    let cells = targets
-                        .into_iter()
-                        .map(|(i, _)| slots[i].1.clone())
-                        .collect();
-                    vm.unwind(cells, Ok(()))
-                } else {
-                    vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
-                }
-            })
-        })
-    }"""
-        host_stack = """    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
-        let base = s.values.len().checked_sub(count).ok_or("missing values")?;
-        if count == 0 {
-            let value = bytes("");
-            #[cfg(target_os = "linux")]
-            self.host_string_result(&value)?;
-            s.values.push(value);
-        }
-        while s.values.len() - base > 1 {
-            #[cfg(target_os = "linux")]
-            self.host_concat_prepare(&mut s.values, base)?;
-            if let Some((start, value)) =
-                self.concat_run(base, s.values.len(), |i| Ok(s.values[i].clone()))?
-            {
-                s.values.truncate(start);
-                s.values.push(value);
-            } else {
-                let operation = self.prepare_binary("..", s.get(-2), s.get(-1))?;
-                let value = match operation {
-                    super::meta::Operation::Ready(value) => value,
-                    operation => self.host_finish_operator(s, operation)?,
-                };
-                s.values.truncate(s.values.len() - 2);
-                s.values.push(value);
-            }
-        }
-        Ok(())
-    }"""
-        host_length = """            "len" => {
-                let operation = self.prepare_unary("#", x)?;
-                let value = self.host_finish_operator(s, operation)?;
-                s.values.push(value);
-            }"""
-        host_index = """            "get" | "rawget" | "set" | "rawset" | "setfield" | "geti" | "rawgeti" | "seti"
-            | "rawseti" => {
-                // A failed lua_resume exposes the operands in their
-                // original order. Integer keys never occupy a stack slot.
-                let set = matches!(op, "set" | "rawset" | "setfield" | "seti" | "rawseti");
-                let integer_key = op.ends_with('i');
-                let consumed = usize::from(set) + usize::from(!integer_key);
-                let base = s
-                    .values
-                    .len()
-                    .checked_sub(consumed)
-                    .ok_or("stack underflow")?;
-                let key = if integer_key {
-                    Int(b)
-                } else if op == "setfield" {
-                    s.get(-1)
-                } else {
-                    s.values[base].clone()
-                };
-                let table = if a == 0 { self.host_globals() } else { x };
-                if set {
-                    let value = s.get(if op == "setfield" { -2 } else { -1 });
-                    if op.starts_with("raw") {
-                        self.raw_set(table_id(table)?, Key::writable(key)?, value, integer_key)?
-                    } else {
-                        let operation = self.assign_op(table.clone(), key, value);
-                        if operation.is_err()
-                            && let Some(anchor) = self.slow_set_anchor(&table)
-                        {
-                            s.values.push(anchor);
-                        }
-                        self.host_finish_operator(s, operation?)?;
-                    }
-                    s.values.truncate(base);
-                } else {
-                    let v = if op.starts_with("raw") {
-                        self.get(table_id(table)?, key)
-                    } else {
-                        let operation = self.lookup_op(table, key)?;
-                        self.host_finish_operator(s, operation)?
-                    };
-                    n = kind(&v);
-                    s.values.truncate(base);
-                    s.values.push(v);
-                }
-            }"""
-        host_compare = """            "eq" | "lt" | "le" => {
-                if s.valid(a) && s.valid(b) {
-                    let operation = self.prepare_binary(
-                        match op {
-                            "eq" => "==",
-                            "lt" => "<",
-                            _ => "<=",
-                        },
-                        x,
-                        s.get(b),
-                    )?;
-                    n = i64::from(truth(&self.host_finish_operator(s, operation)?));
-                }
-            }"""
-        host_arithmetic = """            "arith" => {
-                let op = *[
-                    "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>", "-", "~",
-                ]
-                .get(a as usize)
-                .ok_or("invalid operator")?;
-                if a >= 12 {
-                    // lua_arith duplicates the unary operand before dispatch.
-                    s.values.push(s.get(-1));
-                }
-                let base = s.values.len().checked_sub(2).ok_or("stack underflow")?;
-                let operation = if a >= 12 {
-                    self.prepare_unary(op, s.get(-1))?
-                } else {
-                    self.prepare_binary(op, s.get(-2), s.get(-1))?
-                };
-                let v = self.host_finish_operator(s, operation)?;
-                s.values.truncate(base);
-                s.values.push(v);
-            }"""
-        if host.count(host_stack) != 1 or host.count(host_prepare) != 1:
-            raise ValueError("review C stack concatenation and empty result")
-        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        host_root_rows = """    // Root an API row until the request ends or a callback needs to
-    // edit it. Only the shared cells are roots during that callback.
-    #[cfg(feature = "c-host")]
-    pub(super) fn host_stack(&mut self, stack: &super::test_stack::ApiStack) {
-        self.host_stacks.push(HostStackRoots {
-            stack: std::ptr::from_ref(stack),
-            objects: stack.values.iter().filter_map(Object::from_value).collect(),
-        });
-    }
-
-    #[cfg(feature = "c-host")]
-    pub(super) fn clear_host_stack(&mut self, stack: &super::test_stack::ApiStack) {
-        let identity = std::ptr::from_ref(stack);
-        for roots in self
-            .host_stacks
-            .iter_mut()
-            .filter(|roots| roots.stack == identity)
-        {
-            roots.objects.clear();
-        }
-    }
-
-    #[cfg(feature = "c-host")]
-    pub(super) fn update_host_stack(&mut self, stack: &super::test_stack::ApiStack) {
-        let identity = std::ptr::from_ref(stack);
-        for roots in self
-            .host_stacks
-            .iter_mut()
-            .filter(|roots| roots.stack == identity)
-        {
-            roots.objects.clear();
-            roots
-                .objects
-                .extend(stack.values.iter().filter_map(Object::from_value));
-        }
-    }"""
-        if (gc.count(host_root_rows) != 1
-                or gc.count("self.host_stacks.truncate(mark.host_stacks);") != 2
-                or gc.count("host_stacks: self.host_stacks.len(),") != 1
-                or host.count("self.roots.host_stack(s);") != 2
-                or host.count("self.roots.host_stack(&other);") != 1):
-            raise ValueError("review host root registrations, update and scope rollback")
-        locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        finish = """    pub(super) fn finish(self, vm: &mut Lua) -> Result<Value> {
-        match self {
-            Self::Ready(v) => Ok(v),
-            Self::Call(f, args, event) => {
-                Ok(at(&vm.call_named(f, args, Some((event, "metamethod")))?, 0))
-            }
-        }
-    }"""
-        if (any(host.count(block) != 1 for block in (host_callback, host_length, host_arithmetic, host_compare, host_index))
-                or meta.count(finish) != 1
-                or gc.count("self.slots.push(slot.clone());") != 1
-                or gc.count("for slot in &self.slots {\n            visit(&slot.borrow());") != 1
-                or gc.count("self.slots.truncate(mark.slots);") != 1
-                or locals_rs.count("let Some((name, slot)) = frame.bindings.get(index) else {") != 1
-                or locals_rs.count("""        let value = if let Some(v) = replacement {
-            slot.replace(v);
-            None
-        } else {
-            Some(slot.borrow().clone())
-        };""") != 1):
-            raise ValueError("review C operator shared bindings, GC roots and writeback")
-        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
-        ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
-        if (client.count('int lua_compare(lua_State *L,int a,int b,int op) { return R(op==LUA_OPEQ?"eq":op==LUA_OPLT?"lt":"le",a,b); }') != 1
-                or ops.count("pub fn truth(v: &Value) -> bool {\n    !matches!(v, Nil | Bool(false))\n}") != 1
-                or host.count("let x = s.get(a);\n        let mut n = 0;\n        let mut payload = vec![];") != 1):
-            raise ValueError("review comparison selection, false default and truth conversion")
-        client_index = """int lua_getglobal(lua_State *L,const char *k) { push_field_key(L,k); return R("get",0,0); }
-void lua_setglobal(lua_State *L,const char *k) { push_field_key(L,k);R("setfield",0,0); }
-int lua_gettable(lua_State *L,int i) { return R("get",i,0); }
-int lua_rawget(lua_State *L,int i) { return R("rawget",i,0); }
-void lua_settable(lua_State *L,int i) { R("set",i,0); }
-void lua_rawset(lua_State *L,int i) { R("rawset",i,0); }
-int lua_getfield(lua_State *L,int i,const char *k) {
-    i=lua_absindex(L,i);push_field_key(L,k);return lua_gettable(L,i);
-}
-void lua_setfield(lua_State *L,int i,const char *k) {
-    i=lua_absindex(L,i);push_field_key(L,k);R("setfield",i,0);
-}
-int lua_geti(lua_State *L,int i,lua_Integer k) {
-    return R("geti",i,k);
-}
-int lua_rawgeti(lua_State *L,int i,lua_Integer k) {
-    return R("rawgeti",i,k);
-}
-void lua_seti(lua_State *L,int i,lua_Integer k) {
-    R("seti",i,k);
-}
-void lua_rawseti(lua_State *L,int i,lua_Integer k) {
-    R("rawseti",i,k);
-}"""
-        if client.count(client_index) != 1:
-            raise ValueError("review ABI field slot and integer wire key layout")
-        close_commands = """                if op == "toclose" {
-                    if closing.last().is_some_and(|&last| last >= slot) {
-                        return Err("invalid closing order".into());
-                    }
-                    let mut registered = vec![];
-                    self.register_close(&mut registered, "(C temporary)", x)?;
-                    if !registered.is_empty() {
-                        closing.push(slot)
-                    }
-                } else {
-                    if closing.last() != Some(&slot) {
-                        return Err("invalid closing slot".into());
-                    }
-                    closing.pop();
-                    self.host_close_slots(s, vec![slot])?;
-                    s.put(a, Nil)?
-                }
-            }
-            "resize" => {
-                let size = count(if a < 0 { s.top() + 1 + a } else { a })?;
-                if closing.last().is_some_and(|&last| last > size) {
-                    let start = closing.partition_point(|&slot| slot <= size);
-                    self.host_close_slots(s, closing.split_off(start))?;
-                }
-                s.values.resize(size, Nil)
-            }"""
-        close_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        if (host.count(close_commands) != 1
-                or close_vm.count("let value = target.current();") != 1
-                or close_vm.count("fn current(self) -> Value {\n        self.borrow().clone()") != 1
-                or close_vm.count("C::detach(rest.as_mut_slice());") != 1):
-            raise ValueError("review C close order and current shared target")
-        sync_call = """        let mut n = 0;
-        let handler = s.pop()?;
-        let index = s
-            .values
-            .len()
-            .checked_sub(count(a)? + 1)
-            .ok_or("missing function")?;
-        let mut args = s.values.split_off(index);
-        let handler_index = if data.is_empty() || s.status == "HOOK" {
-            None
-        } else {
-            let ordinal = i64::from_le_bytes(data.try_into().map_err(|_| "invalid handler index")?);
-            usize::try_from(ordinal)
-                .ok()
-                .and_then(|ordinal| ordinal.checked_sub(1))
-                .filter(|&slot| slot < index)
-        };
-        let f = if handler == Nil {
-            "pcall"
-        } else {
-            args.insert(1, handler);
-            "xpcall"
-        };
-        let outer = std::mem::take(&mut self.handler_exhausted);
-        // lua_call adds no recovery point. A failure ends the coroutine
-        // with the callee's frames in place.
-        let open = op == "call" && self.unrecoverable();
-        #[cfg(target_os = "linux")]
-        let native_caller = self.debug_state.locals.len().checked_sub(1).filter(|&row| {
-            open && s.status != "HOOK" && self.native_target(&self.debug_state.stack[row])
-        });
-        #[cfg(target_os = "linux")]
-        if let Some(row) = native_caller
-            && let Some(Function(owner)) = args.first()
-        {
-            self.prepare_call_window(*owner, index + 1, count(a)?, &[]);
-            self.debug_state.locals[row].direct_call = Some((*owner, index + 1));
-        }
-        // The prefix is the caller's only visible part of this request.
-        // Select the handler by its absolute slot, even if two slots
-        // initially hold the same function.
-        let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
-            if open {
-                return vm.native_protected("call", args, None, None);
-            }
-            let slot = handler_index.and_then(|i| slots?.get(i).map(|(_, slot)| slot.clone()));
-            if slot.is_some() {
-                vm.native_protected(f, args, None, slot)
-            } else {
-                vm.native(f, args)
-            }
-        };
-        let result = if s.values.is_empty() {
-            // All request operands have moved into the protected call.
-            self.roots.clear_host_stack(s);
-            call(self, None)
-        } else {
-            self.with_host_slot_view(s, call)
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(caller) = native_caller.and_then(|row| self.debug_state.locals.get_mut(row)) {
-            caller.direct_call = None;
-        }
-        let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
-        let mut r = result?.into_iter();
-        if r.next() == Some(Bool(true)) {
-            if b == -1 {
-                s.values.extend(r)
-            } else {
-                let len = count(b)?;
-                s.values.extend(r.take(len));
-                s.values.resize(index + len, Nil)
-            }
-        } else {
-            let error = r.next().unwrap_or(Nil);
-            n = self.host_error_status(&error, f == "xpcall" && exhausted);
-            s.values.push(error)
-        }
-        Ok((n, vec![]))
-    }"""
-        call_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        sync_call_client = """    int64_t errslot=err ? lua_absindex(L,err) : 0;
-    R("callhandler",errslot,0);
-    if (!k || !L->handler || !lua_isyieldable(L)) {
-        const char *command=op[0]=='c' ? "call" : "pcall";
-        if (!errslot) return R(command,nargs,results);
-        return request(L,command,nargs,results,(const char *)&errslot,sizeof(errslot));
-    }"""
-        if (host.count(sync_call) != 1 or client.count(sync_call_client) != 1
-                or call_vm.count("if let Some(slot) = handler_slot {\n                active.slot = Some(slot);") != 1
-                or call_vm.count('if name == "xpcall" && caller.is_some() {\n            self.debug_state.retain_native(args.iter().take(2).cloned());') != 1
-                or call_vm.count("let mut active = self.active_handler(function, caller.is_some());") != 1
-                or call_vm.count("let success = if caller.is_some() && !self.debug_state.hook_enabled {\n                    self.debug_state.pop_success(name)") != 1):
-            raise ValueError("review synchronous C prefix and Lua protected call slots")
-        invoke = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        direct_retain = """        let mark = self.roots.mark();
-        self.roots.value(&f);
-        // A direct C callback takes ownership of its arguments once its
-        // editable API stack is installed. Keep the function itself live.
-        #[cfg(feature = "c-host")]
-        let callback = {
-            let peer = |id| matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h >= 0);
-            match &f {
-                Value::Function(id) if peer(id) => Some(self.roots.mark()),
-                Value::Native(_) | Value::Function(_) => None,
-                // A callable receiver becomes argument one. The resolved
-                // callback occupies the function slot.
-                _ if self.peer.is_some()
-                    && matches!(self.check_call_chain(&f), Ok(Value::Function(id)) if peer(&id)) =>
-                {
-                    Some(mark)
-                }
-                _ => None,
-            }
-        };
-        self.roots.values(&args);
-        let retained = self.roots.mark();
-        #[cfg(feature = "c-host")]
-        let retained = callback.unwrap_or(retained);
-        // An editable caller row owns its live operands separately.
-        let retained = if transfer { mark } else { retained };"""
-        direct_setup = """        s.values = args;
-        s.registry = Table(self.registry);
-        s.upvalues = self.callback_slots[&id].clone();
-        let [levels, peak] = self.host_call_levels();
-        let mut entry = [0; 24];
-        for (field, value) in
-            entry
-                .as_chunks_mut::<8>()
-                .0
-                .iter_mut()
-                .zip([self.threads.current, levels, peak])
-        {
-            field.copy_from_slice(&(value as i64).to_le_bytes());
-        }
-        send(Reply::Call, handle, &entry)?;"""
-        direct_handoff = """        // Each request now traces the current row, including any edits.
-        self.roots.restore(caller);
-        self.roots.value(&Function(id));
-        self.host_callback_session(&mut s, vec![])"""
-        request_root = """            let mark = self.roots.mark();
-            // Hold the request target across reentrant calls and GC.
-            // Between calls the client must root the thread in Lua.
-            self.roots.value(&Thread(id));
-            let caller = self.threads.current;
-            let current = id == caller;
-            if current {
-                self.roots.host_stack(s);
-            } else {
-                // The parked thread traces its own editable row below.
-                // A snapshot would retain values replaced by reentry.
-                self.roots.value(&Thread(caller));
-                self.roots.clear_host_stack(s);
-            }
-            for cell in &s.upvalues {
-                self.roots.slot(cell)
-            }"""
-        direct_entry = """    pub(super) fn host_callback(
-        &mut self,
-        handle: i64,
-        id: usize,
-        args: Values,
-        caller: super::gc::Mark,
-    ) -> Result<Values> {
-        if handle < 0 {"""
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        if (threads.count("if let Some(values) = threads.test_slots.get(&id) {\n                    values.iter().for_each(visit);") != 1
-                or gc.count(".trace(id, |v| queue_object(Object::from_value(v), queue));") != 1):
-            raise ValueError("review parked caller row collection roots")
-        resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
-                    args.insert(0, f);
-                    f = target;"""
-        if (invoke.count(direct_retain) != 1
-                or host.count(direct_setup) != 1
-                or host.count(direct_handoff) != 1
-                or host.count(request_root) != 1
-                or host.index(direct_setup) >= host.index(direct_handoff)
-                or invoke.count(resolve_receiver) != 1
-                or host.count(direct_entry) != 1
-                or host.index(direct_entry) >= host.index(direct_setup)):
-            raise ValueError("review direct callback request root handoff")
-        if meta.count(scan) != 1 or (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").count(registers) != 1:
-            raise ValueError("review grouped concatenation selection, publication and continuation")
-    if name == "step_quota":
-        gc_step = """    fn gc_step(&mut self, size: i64) -> bool {
-        #[cfg(feature = "c-host")]
-        {
-            self.collector.after_atomic = None;
-            self.collector.cycle = HostCycle::default();
-        }
-        if self.collector.mode == Mode::Incremental
-            && (self.collector.stepsize == 0 || self.collector.stepmul == 0)
-        {
-            self.collect_live();
-            return true;
-        }
-        self.collector.debt = 0;
-        if self.collector.work.is_empty() {
-            self.mark_live(false);
-        }
-        let work = step_quota(size, self.collector.stepsize, self.collector.stepmul);
-        self.sweep(work);
-        self.collector.work.is_empty()
-    }"""
-        if rust.count(gc_step) != 1:
-            raise ValueError("review ordinary step dispatch and sweep budget")
-    if name == "traversal_charge":
-        method = """    pub(super) fn traversal_work(&self) -> usize {
-        traversal_charge(self.array.capacity(), self.sparse.capacity())
-    }"""
-        if (rust.count(method) != 1 or rust.count("type Entry = (Key, Value);") != 1
-                or rust.count("    array: Vec<Value>,") != 1
-                or rust.count("    sparse: Vec<Entry>,") != 1):
-            raise ValueError("review table traversal charge and element width assumptions")
-    if name == "start_host_cycle":
-        dispatch = """                if self.peer.is_some() {
-                    // The C entry already supplied its stack. A Lua call to
-                    // collectgarbage reaches this point without that entry.
-                    self.plan_host_step(args);
-                    return Ok(Value::Bool(self.host_gc_step(size)));
-                }"""
-        api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        preplan = """            "gc" => {
-                let peer = self.peer.as_mut().unwrap();
-                let prefix = thread_prefix(&peer.call_bases, self.threads.current);
-                let previous = peer.gc_top.replace((prefix + 1 + s.values.len(), true));
-                if a == 5 {
-                    self.plan_host_step(&s.values);
-                }
-                let result = if matches!(a, 2 | 5) && !self.finalizing() {
-                    self.with_host_caller_slots(s, |vm| vm.host_control(op, a, b, data))
-                } else {
-                    self.host_control(op, a, b, data)
-                };
-                self.peer.as_mut().unwrap().gc_top = previous;
-                n = result?;
-            }"""
-        control = (ROOT / "src/host_control.rs").read_text(encoding="utf8")
-        actions = """            let actions = [
-                "stop",
-                "restart",
-                "collect",
-                "count",
-                "count",
-                "step","""
-        if control.count(actions) != 1 or control.count("if self.finalizing() {\n            return Ok(-1);") != 1:
-            raise ValueError("review C collect and step selectors and finalization gate")
-        if rust.count(dispatch) != 1 or api.count(preplan) != 1:
-            raise ValueError("review Lua and C step entry planning")
-    if name == "prototype_charge":
-        compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        for source, step in (
-            (compiler, 'let mut parser = Parser::<STREAM> {\n        #[cfg(feature = "c-host")]\n        functions: 1,'),
-            (compiler, """    fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
-        #[cfg(feature = "c-host")]
-        {
-            self.functions += 1;
-        }"""),
-            (compiler, 'parser.identifiers,\n        ),\n        #[cfg(feature = "c-host")]\n        parser.functions,'),
-            (vm, """        if !allow_fixed && self.peer.is_some() {
-            self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
-        }
-        self.parse_input(args, mode, allow_fixed, slots, None, None)"""),
-            (vm, """            if self.peer.is_some()
-                && let Ok((_, _, count)) = &parsed
-            {
-                self.collector.parser_tables = self
-                    .collector
-                    .parser_tables
-                    .saturating_add(count - usize::from(materialized_cache));
-            }"""),
-            (rust, "self.collector.parser_tables = 0;"),
-        ):
-            if source.count(step) != 1:
-                raise ValueError("review scanner anchors and parser cache accounting")
-        discover = """    fn discover_prototype(&mut self, key: ProtoKey) {
-        if let Some((charge, children)) = self.prototypes.get_mut(&key).and_then(|p| p.gray.take())
-        {
-            self.pending.push(HostGray::Prototype(charge, children));
-        }
-    }"""
-        queue = """fn queue_prototype(function: &super::bytevm::ByteFn, cycle: &mut HostCycle) {
-    let mut todo = vec![(&function.proto, &function.origin)];
-    while let Some((proto, origin)) = todo.pop() {
-        let std::collections::btree_map::Entry::Vacant(entry) =
-            cycle.prototypes.entry(Rc::as_ptr(&origin.key))
-        else {
-            continue;
-        };
-        let charge = prototype_charge(
-            proto.constants.len(),
-            proto.upvalues.len(),
-            proto.protos.len(),
-            proto.debug.locals.len(),
-        );
-        let children = origin
-            .children()
-            .iter()
-            .map(|child| Rc::as_ptr(&child.key))
-            .collect();
-        entry.insert(HostPrototype {
-            _owner: Rc::downgrade(&origin.key),
-            gray: Some((charge, children)),
-        });
-        let strings = &mut cycle.strings;
-        for item in &proto.constants {
-            if let crate::chunk::Constant::Bytes(bytes) = item {
-                strings.record(super::ByteKey::Shared(bytes.clone()));
-            }
-        }
-        let mut owners = origin.names.iter();
-        for name in crate::codegen::Origin::names(proto) {
-            if name.len() > crate::chunk::MAX_SHORT_STRING
-                && let Some(owner) = owners.next()
-            {
-                strings.record(super::ByteKey::Shared(owner.clone()));
-            } else {
-                strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
-            }
-        }
-        todo.extend(proto.protos.iter().zip(origin.children().iter()));
-    }
-    cycle.discover_prototype(Rc::as_ptr(&function.origin.key));
-}"""
-        if rust.count(queue) != 1 or rust.count(discover) != 1:
-            raise ValueError("review shared prototype discovery, charges and marked names")
-        codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        for source, edge in (
-            (codegen, "key: info.statements.clone(),"),
-            (codegen, """    pub(crate) fn names(proto: &Proto) -> impl Iterator<Item = &Vec<u8>> {
-        proto
-            .source
-            .iter()
-            .chain(proto.debug.upvalue_names.iter().flatten())
-            .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
-    }
-
-    pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
-        Self {
-            key: Default::default(),
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            parser_child_index: None,
-            names: if owners.is_empty() {
-                Vec::new()
-            } else {
-                Self::names(proto)
-                    .filter_map(|name| owners.get(&name.as_ptr()).cloned())
-                    .collect()
-            },"""),
-            (codegen, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
-            (compiler, """    fn name(&mut self) -> Parsed<String> {
-        if !matches!(self.peek(), Token::Name(_)) {
-            return Err(self.error("<name> expected"));
-        }
-        match self.take() {
-            Token::Name(s) => {
-                if s.len() > crate::chunk::MAX_SHORT_STRING {
-                    let owner = self.literals.intern(s.as_bytes().to_vec());
-                    Rc::make_mut(self.identifiers.get_or_insert_with(Rc::default)).insert(owner);
-                }
-                Ok(s)
-            }
-            _ => unreachable!("name token"),
-        }
-    }"""),
-            (vm, "let (proto, origin) = lowered.into_source(lines, identifiers);"),
-            (vm, "Ok(bytevm::ByteFn::with_origin(proto, env, origin))"),
-            (codegen, """    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
-            if name.len() > MAX_SHORT_STRING {
-                self.names.push(
-                    ids.get(name)
-                        .cloned()
-                        .unwrap_or_else(|| std::rc::Rc::new(name.clone())),
-                );
-            }
-        }
-        if let Some(children) = &mut self.children {
-            for (child, body) in std::rc::Rc::make_mut(children)
-                .iter_mut()
-                .zip(&proto.protos)
-            {
-                child.bind_debug_identifiers(body, ids);
-            }
-        }
-    }"""),
-            ((ROOT / "src/chunk.rs").read_text(), """    fn string(&mut self) -> WireResult<Option<Vec<u8>>> {
-        let track = self.owners.is_some();
-        let Some(entry) = self.wire_string()? else {
-            return Ok(None);
-        };
-        let bytes = entry.raw.to_vec();
-        if track && bytes.len() > MAX_SHORT_STRING {
-            let owner = entry
-                .shared
-                .get_or_insert_with(|| Rc::new(bytes.clone()))
-                .clone();
-            if let Some(owners) = &mut self.owners {
-                owners.insert(bytes.as_ptr(), owner);
-            }
-        }
-        Ok(Some(bytes))
-    }"""),
-            (codegen, "Origin::source(info, lowered.children)"),
-            (codegen, "children: Self::share(children),"),
-            (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
-            (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
-            (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.install_child(lowered.proto, dest, info.last)"),
-            ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
-            (codegen, "let mut origin = Origin::source(info, self.children);"),
-            (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
-            (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
-            (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
-            (bytevm, "let origin = f.origin.children()[index].clone();"),
-            (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => vm.new_closure(r, a, ins.bx())?,"),
-        ):
-            if source.count(edge) != 1:
-                raise ValueError("review lexical and decoded prototype identities")
-    if name == "sparse_border":
-        def prefix_model(unit, name):
-            text = (ROOT / f"verification/{unit}.rs").read_text()
-            start = text.index(f"    spec fn {name}(")
-            return text[start:text.index("\n    }", start) + 6]
-
-        for spec in ("prefix_occupied", "probe_gap", "probe_border"):
-            if prefix_model("border", spec) != prefix_model("deferred", spec):
-                raise ValueError(f"table trace and search disagree on {spec}")
-        dispatch = """    fn len(&self, id: usize) -> i64 {
-        let table: &Table = &self.tables[id];
-        if let Some(n) = table.contiguous_len() {
-            table.remember_length(n);
-            return n;
-        }
-        let n = table.array_border();
-        table.remember_length(n);
-        let n = table.extend_border(n);
-        if n >= 0
-            && (n == 0 || table.contains_key(&Key::Int(n)))
-            && (n == i64::MAX || !table.contains_key(&Key::Int(n + 1)))
-        {
-            return n;
-        }
-        sparse_border(table)
-    }"""
-        storage = (ROOT / "src/storage.rs").read_text()
-        remember = """    pub(super) fn remember_length(&self, n: i64) {
-        self.length_hint.set(n as u32);
-    }"""
-        if rust.count(dispatch) != 1 or storage.count(remember) != 1:
-            raise ValueError("review table length fast path and border call")
-    if name == "advance_work":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        recent = """    fn allocate_guest_slot(&mut self) -> Result<usize> {
-        if self.free_tables.is_empty() {
-            self.tables
-                .try_reserve(1)
-                .map_err(|_| "not enough memory")?;
-        }
-        if let Some(count) = &mut self.table_budget {
-            *count = count
-                .checked_sub(1)
-                .ok_or("table allocation budget exceeded")?;
-        }
-        self.collector.charge(64);
-        let id = self.alloc();
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() {
-            self.collector.recent_slots.push(id);
-        }
-        Ok(id)
-    }"""
-        if vm.count(recent) != 1:
-            raise ValueError("review successful host allocation logging before atomic")
-        locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        host_slots = """    pub(super) fn visit_host_slots(&self, function: &Value, mut visit: impl FnMut(&Value)) {
-        // Hidden varargs leave the original function and cleared fixed
-        // arguments below the extras, then copy the function and params.
-        if let Some(fixed) = self.hidden_fixed {
-            if let Some(slots) = &self.original {
-                slots[1..].iter().for_each(&mut visit);
-            } else {
-                for _ in 0..fixed {
-                    visit(&Value::Nil);
-                }
-            }
-            if let Some(extra) = &self.extra
-                && let Ok(values) = extra.try_borrow()
-            {
-                values.iter().for_each(&mut visit);
-            }
-            visit(function);
-        }
-        if let Some(view) = &self.view {
-            for slot in view.regs.iter().take(view.limit) {
-                if let Ok(value) = slot.try_borrow() {
-                    visit(&value);
-                }
-            }
-        } else {
-            for (_, slot) in self.bindings.iter() {
-                if let Ok(value) = slot.try_borrow() {
-                    visit(&value);
-                }
-            }
-        }
-    }"""
-        register_hidden = """        self.hidden_fixed = (function.proto.flags & 1 != 0).then_some(function.proto.num_params);
-        self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"""
-        if any(locals_source.count(part) != 1 for part in (host_slots, register_hidden)):
-            raise ValueError("review active register limits and readable lexical bindings")
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        saved_values = """    #[cfg(feature = "c-host")]
-    pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
-        if let Some(prefix) = &self.prefix {
-            let ParkedPeerPrefix {
-                index: _,
-                cells,
-                shown: _,
-            } = prefix;
-            for (_, cell) in cells.iter() {
-                visit(&cell.borrow());
-            }
-            cells.len()
-        } else {
-            self.slots.values.iter().for_each(visit);
-            self.slots.values.len()
-        }
-    }"""
-        api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
-        park_prefix = """    pub(super) fn peer_call(
-        lua: &mut Lua,
-        mut slots: ApiStack,
-        prefix: Option<(usize, super::locals::Bindings)>,
-        closing: Vec<usize>,
-        handle: i64,
-        count: i64,
-        protected: bool,
-    ) -> Self {
-        let prefix = prefix.and_then(|(index, cells)| {
-            let frame = lua.debug_state.locals.get_mut(index)?;
-            let shown = frame.bindings.len();
-            frame.bindings = cells.clone();
-            // The cells own the values while parked. Retain only the
-            // slot positions needed to rebuild the continuation stack.
-            slots.values.fill(Nil);
-            Some(ParkedPeerPrefix {
-                index,
-                cells,
-                shown,
-            })
-        });
-        Self {
-            direct: false,
-            protected,
-            count,
-            prefix,
-            ..Self::peer(slots, closing, Some(handle))
-        }
-    }"""
-        activate_prefix = """    pub(super) fn activate(&self, roots: &mut super::gc::Roots) {
-        #[cfg(feature = "c-host")]
-        if let Some(prefix) = &self.prefix {
-            for (_, cell) in prefix.cells.iter() {
-                roots.slot(cell);
-            }
-        } else if self.peer.is_some() {
-            roots.host_stack(&self.slots);
-        } else {
-            roots.values(&self.slots.values);
-        }
-        #[cfg(not(feature = "c-host"))]
-        roots.values(&self.slots.values);
-        self.trace_contents(|value| roots.value(value));
-    }
-
-    // A resumed C continuation now owns both rows on its editable API
-    // stack. The suspended row must stop rooting the old values.
-    pub(super) fn prepare_resume(&self, roots: &mut super::gc::Roots, values: &[Value]) {
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() {
-            roots.clear_host_stack(&self.slots);
-            return;
-        }
-        roots.values(values);
-    }"""
-        restore_prefix = """    fn into_active(self, _lua: &mut Lua) -> Self {
-        #[cfg(feature = "c-host")]
-        if _lua.peer.is_some() {
-            let mut frame = self;
-            if let Some(prefix) = frame.prefix.take() {
-                for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
-                    *value = std::mem::replace(&mut *cell.borrow_mut(), Nil);
-                }
-                if let Some(results) = &mut frame.returning {
-                    let start = frame.slots.values.len() - results.len();
-                    results.clone_from_slice(&frame.slots.values[start..]);
-                }
-                if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
-                    && Rc::ptr_eq(&debug.bindings, &prefix.cells)
-                {
-                    // The frame shows its current stack, not the values
-                    // from before the suspension. The collector no longer
-                    // saw those, and a setlocal may have replaced them.
-                    debug.bindings = Rc::new(
-                        prefix
-                            .cells
-                            .iter()
-                            .zip(&frame.slots.values)
-                            .take(prefix.shown)
-                            .map(|((name, _), value)| {
-                                (name.clone(), Rc::new(RefCell::new(value.clone())))
-                            })
-                            .collect(),
-                    );
-                }
-            }
-            for (index, value) in &mut frame.close {
-                *value = frame.slots.get(*index);
-            }
-            return frame;
-        }
-        self
-    }
-
-    pub(super) fn close(self, lua: &mut Lua, result: Result<()>) -> Result<()> {
-        self.into_active(lua)
-            .finish(lua, result.map(|()| vec![]))
-            .map(|_| ())
-    }"""
-        shared_debug_row = """                if frame.shares_peer_prefix() {
-                    // The debug frame owns the same cells during
-                    // suspension and active execution of the callee.
-                    None
-                } else {
-                    Some(frame.peer_values())
-                }"""
-        held_return = """        if let Some(returning) = self.returning.take() {
-            // A closer's own return list is discarded, even after a yield.
-            return lua.finish_api(&mut self.slots, self.close, Ok(returning));
-        }"""
-        bare_resume_return = """        if target == ResumeTarget::Return {
-            // A bare lua_yield returns the next resume arguments. They
-            // follow the saved prefix while implicit closers inspect it.
-            #[cfg(feature = "c-host")]
-            if self.held && !self.close.is_empty() {
-                self.slots.values.extend_from_slice(&values);
-            }
-            return lua.finish_api(&mut self.slots, self.close, Ok(values));
-        }"""
-        pending_return = """                let next = ApiContinuation {
-                    resume_with: ApiContinuation::resume_inner,
-                    #[cfg(feature = "c-host")]
-                    peer: None,
-                    #[cfg(feature = "c-host")]
-                    held: false,
-                    #[cfg(feature = "c-host")]
-                    prefix: None,
-                    slots,
-                    close,
-                    returning: Some(result?),
-                    context: None,
-                    protected: false,
-                    count: 0,
-                    suspended: false,
-                    direct: false,
-                    #[cfg(feature = "c-host")]
-                    debug_index: None,
-                };"""
-        resume_transfer = """        // Keep the prefix with the thread across yields and collections.
-        // A self-close can discard it before returning to this request.
-        match self.threads.peer_prefix.entry(id) {
-            std::collections::hash_map::Entry::Occupied(_) => {
-                self.threads.swap_peer_slots(id, slots);
-                slots.clear();
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if !slots.is_empty() {
-                    entry.insert(std::mem::take(slots));
-                }
-            }
-        }
-        // A self-close can consume the base markers before resume returns.
-        let parked = !closing.is_empty();
-        if parked {
-            self.peer
-                .as_mut()
-                .unwrap()
-                .closing
-                .insert(id, std::mem::take(closing));
-        }
-        // The thread now owns the prefix and the continuing frame.
-        // Keeping the exposed row would pin replaced continuation slots.
-        self.roots.clear_host_stack(stack);
-        let outcome = self.resume_target(id, args, main);
-        let slots = &mut stack.values;"""
-        resumed_host_row = """        s.values.extend(args);
-        send(
-            dispatch,
-            handle,
-            &(self.threads.current as i64).to_le_bytes(),
-        )?;
-        self.host_callback_session(s, closing)
-    }"""
-        guard_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        resume_guard = """    fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.depth >= limit {
-            return Err("C stack overflow".into());
-        }
-        self.depth += 1;
-        let result = f(self);
-        self.depth -= 1;
-        result
-    }"""
-        if (any(api.count(piece) != 1 for piece in (saved_values, park_prefix, activate_prefix, restore_prefix))
-                or coroutine.count(shared_debug_row) != 1 or api.count(held_return) != 1
-                or coroutine.count("Api(Box<super::test_api::ApiContinuation>),") != 1
-                or coroutine.count(resume_transfer) != 1
-                or guard_vm.count(resume_guard) != 1
-                or (ROOT / "src/host_api.rs").read_text(encoding="utf8").count(resumed_host_row) != 1
-                or api.count(bare_resume_return) != 1 or api.count(pending_return) != 1):
-            raise ValueError("review suspended C caller stack projection")
-        parent_depth = """        let depth = self.threads.yield_depth.replace(self.depth + 1);
-        self.native_depth += usize::from(open);
-        let action = ByteExit::TailCall(target, args);
-        let result = self.run_protected_stack(&mut frames, action);
-        self.native_depth -= usize::from(open);
-        self.threads.yield_depth = depth;
-        match result {
-            Ok(Stop::Yield(values)) => {
-                // The temporary boundary only services the original
-                // synchronous request. After a yield, only pcallk catches.
-                if !protected {
-                    frames[0] = Activation::Call(original);
-                }
-                self.threads.peer_callee = frames;
-                Ok((true, values))
-            }"""
-        parent_append = """        continuation.activate(&mut self.roots);
-        #[cfg(feature = "c-host")]
-        let peer_callee = {
-            let mut frames = std::mem::take(&mut self.threads.peer_callee);
-            if !frames.is_empty() {
-                self.activate_stack(&mut frames);
-                self.debug_state.add_guards(protected_count(&frames));
-            }
-            frames
-        };"""
-        parent_slots = """        let args = s.values.split_off(base + 1);
-        let target = s.pop()?;
-        let handler = (handler != Nil).then_some(handler);
-        let previous = std::mem::take(&mut self.handler_exhausted);
-        let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
-            let prefix = slots.map(|slots| (vm.debug_state.locals.len() - 1, slots.clone()));
-            let handler_slot = count(errslot)
-                .ok()
-                .and_then(|ordinal| ordinal.checked_sub(1))
-                .and_then(|index| slots?.get(index))
-                .map(|(_, cell)| cell.clone());
-            let result = vm.host_nested_call(target, args, handler, handler_slot, protected)?;
-            Ok((result, prefix))
-        };
-        let result = if s.values.is_empty() {
-            // All request operands have moved into the protected call.
-            self.roots.clear_host_stack(s);
-            call(self, None)
-        } else {
-            self.with_host_slot_view(s, call)
-        };
-        let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
-        let ((paused, mut values), prefix) = result?;
-        if paused {
-            let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
-            let frame = super::test_api::ApiContinuation::peer_call(
-                self,
-                slots,
-                prefix,
-                std::mem::take(closing),
-                handle,
-                results,
-                protected,
-            );
-            self.threads.api_request = Some((None, Box::new(frame)));
-            self.debug_state.native_yield = true;
-            return Ok((1, values));
-        }"""
-        host_calls = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        if (coroutine.count(parent_depth) != 1 or coroutine.count(parent_append) != 1
-                or host_calls.count(parent_slots) != 1):
-            raise ValueError("review parked C slots, protection depth and nested callee order")
-        thread_row = """    pub(super) fn host_step_row(
-        &self,
-        id: usize,
-        mut visit: impl FnMut(&Value),
-    ) -> (usize, usize, usize) {
-        let prefix = self.host_prefix(id);
-        prefix.iter().for_each(&mut visit);
-        let mut active = 0;
-        match self.states.get(&id) {
-            Some(State::New(value)) if !matches!(value, Value::Nil) => {
-                visit(value);
-                active = 1;
-            }
-            Some(State::Suspended(stack)) if self.visible_yield_slots(id) => {
-                if let Some(debug) = self.debug.get(&id) {
-                    // Each nested host call parks its caller immediately
-                    // before a call boundary tagged by debug depth.
-                    let mut parents = stack
-                        .windows(2)
-                        .filter_map(|pair| match pair {
-                            [
-                                Activation::Api(frame),
-                                Activation::Protected(_, Some(depth)) | Activation::Call(depth),
-                            ] => Some((*depth, frame)),
-                            _ => None,
-                        })
-                        .peekable();
-                    for (i, function) in debug.stack.iter().enumerate() {
-                        active += 1;
-                        // Only the innermost callback exposes its slots
-                        // in the editable API row below.
-                        if i + 1 == debug.stack.len() {
-                            visit(function);
-                            break;
-                        }
-                        if let Some((_, frame)) = parents.next_if(|(depth, _)| *depth == i + 1) {
-                            visit(function);
-                            active += frame.visit_peer_values(&mut visit);
-                        } else if let Some(frame) = debug.locals.get(i) {
-                            visit(frame.original_function(function));
-                            frame.visit_host_slots(function, |value| {
-                                visit(value);
-                                active += 1;
-                            });
-                        } else {
-                            visit(function);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
-        row.iter().for_each(visit);
-        (prefix.len(), active, row.len())
-    }"""
-        resume_row = """    pub(super) fn host_prefix(&self, id: usize) -> &[Value] {
-        self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
-    }"""
-        yield_slots = """    // coroutine.yield exposes its results without an API continuation.
-    // They can be read or replaced through the debugger, but they own
-    // no saved callback close markers.
-    #[cfg(feature = "c-host")]
-    pub(super) fn visible_yield_slots(&self, id: usize) -> bool {
-        self.visible_callback(id)
-            || (matches!(self.states.get(&id), Some(State::Suspended(_)))
-                && self.peer_prefix.contains_key(&id)
-                && matches!(
-                    self.debug.get(&id).and_then(|debug| debug.stack.last()),
-                    Some(Value::Native("coroutine.yield"))
-                ))
-    }"""
-        if coroutine.count(yield_slots) != 1:
-            raise ValueError("review native yield slot visibility")
-        visible_row = """    pub(super) fn visible_callback(&self, id: usize) -> bool {
-        let stack = match self.states.get(&id) {
-            Some(State::Suspended(stack)) if self.peer_prefix.contains_key(&id) => stack,
-            Some(State::Failed(stack, ..)) => stack,
-            _ => return false,
-        };
-        matches!(stack.last(), Some(Activation::Api(frame)) if frame.direct)
-    }"""
-        if any(coroutine.count(part) != 1 for part in (thread_row, resume_row, visible_row)):
-            raise ValueError("review dormant body and API row propagation")
-        sweep_keys = r"""struct HostStrings {
-    content: BTreeSet<super::ByteKey>,
-    objects: BTreeMap<*const Vec<u8>, std::rc::Weak<Vec<u8>>>,
-}
-
-fn fixed_host_string(bytes: &[u8]) -> bool {
-    static FIXED: std::sync::OnceLock<BTreeSet<&'static [u8]>> = std::sync::OnceLock::new();
-    if bytes.len() > 40 {
-        return false;
-    }
-    FIXED
-        .get_or_init(|| {
-            let mut names = BTreeSet::from([b"not enough memory".as_slice()]);
-            for line in include_str!("../c-host/fixed.inc").lines() {
-                let name = line
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix("\","))
-                    .expect("fixed string literal");
-                names.insert(name.as_bytes());
-            }
-            names
-        })
-        .contains(bytes)
-}
-
-#[cfg(feature = "c-host")]
-impl HostStrings {
-    fn record(&mut self, key: super::ByteKey) {
-        // The host's initial strings live on Lua's fixed list. They
-        // never consume an ordinary sweep slot, even as table keys.
-        if fixed_host_string(key.as_slice()) {
-            return;
-        }
-        if let super::ByteKey::Shared(bytes) = &key
-            && bytes.len() > 40
-        {
-            self.objects
-                .entry(Rc::as_ptr(bytes))
-                .or_insert_with(|| Rc::downgrade(bytes));
-        } else {
-            self.content.insert(key);
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.content.len().saturating_add(self.objects.len())
-    }
-}"""
-        if rust.count(sweep_keys) != 1 or rust.count("    strings: HostStrings,") != 1:
-            raise ValueError("review sweep content and owner identity counts")
-        propagation = """    pub(super) fn plan_host_step(&mut self, stack: &[Value]) {
-        if !start_host_cycle(
-            self.collector.mode == Mode::Incremental,
-            self.collector.after_atomic.is_some(),
-            !self.collector.work.is_empty(),
-            !self.collector.cycle.costs.is_empty(),
-        ) {
-            return;
-        }
-        let cycle = &mut self.collector.cycle;
-        // Lua restarts with the main thread and registry both gray.
-        // Primitive metatables are then pushed in Lua tag order.
-        // Light userdata is stored last in our primitive array.
-        cycle.costs.push(1);
-        cycle.visited.insert(Object::Table(self.registry));
-        cycle
-            .pending
-            .push(HostGray::Arena(Object::Table(self.registry)));
-        for tag in [0, 1, 6, 2, 3, 4, 5] {
-            if let Some(id) = self.primitive_metatables[tag]
-                && cycle.visited.insert(Object::Table(id))
-            {
-                cycle.pending.push(HostGray::Arena(Object::Table(id)));
-            }
-        }
-        let remember = |cycle: &mut HostCycle, value: &Value| {
-            if let Some(root) = Object::from_value(value) {
-                cycle.stack_objects.push(root);
-            } else if let Value::Bytes(bytes) = value {
-                cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
-            }
-        };
-        // Direct C calls and the debug stack share function positions.
-        // Preserve all remaining caller slots below the projected roots.
-        let prefix = self.peer.as_ref().map_or(0, |peer| {
-            peer.gc_prefix(self.threads.current, self.debug_state.stack.len())
-        });
-        let resume = self.threads.host_prefix(self.threads.current);
-        for value in resume {
-            remember(cycle, value);
-        }
-        let mut callers = self
-            .peer
-            .iter()
-            .flat_map(|peer| &peer.call_roots)
-            .filter(|root| root.0 == self.threads.current)
-            .peekable();
-        let mut active = 0usize;
-        for (i, function) in self.debug_state.stack.iter().enumerate() {
-            while callers.peek().is_some_and(|root| root.1 <= i) {
-                remember(cycle, &callers.next().unwrap().2);
-            }
-            let frame = self.debug_state.locals.get(i);
-            remember(
-                cycle,
-                frame.map_or(function, |f| f.original_function(function)),
-            );
-            active += 1;
-            if let Some(frame) = frame {
-                frame.visit_host_slots(function, |value| {
-                    remember(cycle, value);
-                    active += 1;
-                });
-            }
-        }
-        for (_, _, value) in callers {
-            remember(cycle, value);
-        }
-        for value in stack {
-            remember(cycle, value);
-        }
-        let charge = host_thread_charge(prefix, resume.len(), active, stack.len());
-        if self.threads.current == 0 {
-            cycle.thread_work = Some(charge);
-        } else {
-            // The main stack is parked while the child is running. The
-            // active stack becomes gray only when its thread is reached.
-            cycle.running = Some((
-                self.threads.current,
-                charge,
-                std::mem::take(&mut cycle.stack_objects),
-            ));
-            let (base, frames, api) = self
-                .threads
-                .host_step_row(0, |value| remember(cycle, value));
-            cycle.thread_work = Some(host_thread_charge(0, base, frames, api));
-        }
-    }
-
-    // Process at most one gray object per indivisible propagation charge.
-    // Add edges at discovery, so aliases and cycles cost only one visit.
-    #[cfg(feature = "c-host")]
-    fn propagate_host_objects(&mut self, mut left: usize) -> bool {
-        let cycle = &mut self.collector.cycle;
-        if cycle.entered {
-            return left != 0;
-        }
-        let slots = |id: usize| self.peer.as_ref()?.objects.get(&id).map(|object| object.2);
-        let discover =
-            |next: Object, visited: &mut BTreeSet<Object>, pending: &mut Vec<HostGray>| {
-                match next {
-                    // Light C functions have no separately swept object.
-                    Object::Function(id)
-                        if self.callback_slots.get(&id).is_none_or(Vec::is_empty)
-                            && !self.byte_functions.contains_key(&id) =>
-                    {
-                        return;
-                    }
-                    Object::Thread(0) => return,
-                    _ => {}
-                }
-                if !visited.insert(next) {
-                    return;
-                }
-                // Without user values Lua marks the metatable immediately.
-                // The userdata is swept but never enters the gray queue.
-                if let Object::Table(id) = next
-                    && slots(id) == Some(0)
-                {
-                    if let Some(&mt) = self.metatables.get(&id)
-                        && visited.insert(Object::Table(mt))
-                    {
-                        pending.push(HostGray::Arena(Object::Table(mt)));
-                    }
-                } else {
-                    pending.push(HostGray::Arena(next));
-                }
-            };
-        while left != 0 {
-            let Some(object) = cycle.pending.pop() else {
-                if let Some(charge) = cycle.thread_work.take() {
-                    left = left.saturating_sub(charge);
-                    for root in cycle.stack_objects.drain(..) {
-                        discover(root, &mut cycle.visited, &mut cycle.pending);
-                    }
-                    continue;
-                }
-                cycle.entered = true;
-                return left > 1;
-            };
-            let object = match object {
-                HostGray::Prototype(charge, children) => {
-                    left = left.saturating_sub(charge);
-                    for child in children {
-                        cycle.discover_prototype(child);
-                    }
-                    continue;
-                }
-                HostGray::Arena(object) => object,
-            };
-            let mut enqueue = |next: Object| discover(next, &mut cycle.visited, &mut cycle.pending);
-            let id = match object {
-                Object::Table(id) => id,
-                Object::Function(id) => {
-                    let captures = if let Some(captures) = self.callback_slots.get(&id) {
-                        captures
-                    } else {
-                        let Some(function) = self.byte_functions.get(&id) else {
-                            continue;
-                        };
-                        queue_prototype(function, cycle);
-                        for cell in &function.upvalues {
-                            cycle
-                                .cells
-                                .entry(Rc::as_ptr(cell))
-                                .or_insert_with(|| Rc::downgrade(cell));
-                        }
-                        &function.upvalues
-                    };
-                    left = left.saturating_sub(1 + captures.len());
-                    for slot in captures {
-                        let Ok(value) = slot.try_borrow() else {
-                            continue;
-                        };
-                        if let Value::Bytes(bytes) = &*value {
-                            cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
-                        } else if let Some(child) = Object::from_value(&value) {
-                            discover(child, &mut cycle.visited, &mut cycle.pending);
-                        }
-                    }
-                    continue;
-                }
-                Object::Thread(id) => {
-                    if let Some((_, charge, roots)) =
-                        cycle.running.take_if(|(thread, _, _)| *thread == id)
-                    {
-                        left = left.saturating_sub(charge);
-                        for root in roots {
-                            enqueue(root);
-                        }
-                        continue;
-                    }
-                    let (base, frames, api) = self.threads.host_step_row(id, |value| {
-                        if let Value::Bytes(bytes) = value {
-                            cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
-                        } else if let Some(child) = Object::from_value(value) {
-                            enqueue(child);
-                        }
-                    });
-                    left = left.saturating_sub(host_thread_charge(0, base, frames, api));
-                    continue;
-                }
-            };
-            let table = &self.tables[id];
-            let user_slots = slots(id);
-            let work = user_slots.map_or_else(|| table.traversal_work(), |n| 1 + n);
-            left = left.saturating_sub(work);
-            let mut weak = (false, false);
-            if let Some(&mt) = self.metatables.get(&id) {
-                enqueue(Object::Table(mt));
-                if user_slots.is_none()
-                    && let Some(Value::Bytes(mode)) = self.tables[mt].get(&Key::literal(b"__mode"))
-                {
-                    weak = edges::weak_mode(&mode);
-                }
-            }
-            if table.is_range() {
-                continue;
-            }
-            for (key, value) in table.stored_entries() {
-                // String objects are swept but never queued as gray.
-                if let Key::Bytes(bytes) = &key {
-                    cycle.strings.record(bytes.clone());
-                }
-                if let Value::Bytes(bytes) = value {
-                    cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
-                }
-                let weak_key = weak.0 && Object::from_key(&key).is_some();
-                if !weak.0
-                    && let Some(k) = Object::from_key(&key)
-                {
-                    enqueue(k);
-                }
-                if !weak.1
-                    && !weak_key
-                    && let Some(v) = Object::from_value(value)
-                {
-                    enqueue(v);
-                }
-            }
-        }
-        false
-    }"""
-        if rust.count(propagation) != 1:
-            raise ValueError("review initial costs, table discovery and entry to atomic")
-    if name == "step_credit":
-        host = """    pub(super) fn host_gc_step(&mut self, size: i64) -> bool {
-        if self.collector.mode == Mode::Generational {
-            self.gc_step(0);
-            return false;
-        }
-        let c = &mut self.collector;
-        if let Some(credit) = c.after_atomic {
-            let left = step_credit(credit, c.debt as u64, size);
-            c.debt = 0;
-            if left > 0 {
-                c.after_atomic = Some(left);
-                return false;
-            }
-        }
-        let work = (c.stepsize / 8).saturating_mul(c.stepmul) / 100;
-        if work == 0 {
-            self.collect_live();
-            return true;
-        }
-        c.debt = 0;
-        if !c.cycle.costs.is_empty() || (c.after_atomic.is_none() && c.work.is_empty()) {
-            c.after_atomic = Some(c.stepsize as u64);
-            let (next, left) = advance_work(&c.cycle.costs, c.cycle.cursor, work);
-            c.cycle.cursor = next;
-            if !self.propagate_host_objects(left) {
-                return false;
-            }
-            // Each sweep list costs at least one batch and a transition.
-            // Finish the sweep before reporting a pause, even if there
-            // are no unreachable objects in the Rust arena.
-            // The first surviving allgc entry is paid during atomic.
-            // The main thread balances that subtraction.
-            let ordinary = self
-                .collector
-                .cycle
-                .visited
-                .len()
-                .saturating_add(std::mem::take(&mut self.collector.parser_tables))
-                .saturating_add(self.collector.cycle.prototypes.len())
-                .saturating_add(self.collector.cycle.cells.len())
-                .saturating_add(self.collector.cycle.strings.count());
-            // Registered objects live on finobj, not allgc. Unreachable
-            // ones move to tobefnz during atomic before any callback.
-            let separate = self
-                .finalizers
-                .order
-                .iter()
-                .chain(&self.finalizers.deferred)
-                .filter(|&&id| self.collector.cycle.visited.contains(&Object::Table(id)))
-                .count();
-            self.collector.cycle = HostCycle {
-                defer_callbacks: true,
-                ..HostCycle::default()
-            };
-            let recent = std::mem::take(&mut self.collector.recent_slots);
-            self.mark_live(false);
-            self.collector.cycle.defer_callbacks = false;
-            // entersweep skips the dead head of allgc to reach a stable
-            // live cursor. The candidate vector is in arena order, not
-            // allocation order. Move just the known dead suffix to its end.
-            let work = &mut self.collector.work;
-            let dead: BTreeSet<_> = work.iter().copied().collect();
-            let leading: BTreeSet<_> = recent
-                .into_iter()
-                .rev()
-                .map(Object::Table)
-                .take_while(|x| dead.contains(x))
-                .collect();
-            if !leading.is_empty() {
-                work.retain(|x| !leading.contains(x));
-                work.extend(leading.iter().copied());
-                self.sweep_objects(leading.len(), false);
-            }
-            self.collector.cycle.sweep_steps = all_sweeps(
-                ordinary,
-                separate,
-                self.collector.work.len(),
-                self.finalizers.order.len(),
-                self.finalizers.deferred.len(),
-            );
-            return false;
-        }
-        let (next, available, budget) = sweep_batches(work, c.cycle.sweep_steps);
-        c.cycle.sweep_steps = next;
-        // Sweep counts objects, not their fields. The marking pass
-        // already paid for scanning the live table entries.
-        self.sweep_objects(budget, false);
-        // Each indivisible finalizer costs ten units. A call consuming
-        // the last unit leaves the transition to pause for the next step.
-        let pending = self.finalizers.deferred.len();
-        let count = callback_starts(available, pending);
-        let mut charged = count;
-        if count != 0 {
-            let mut later = std::mem::take(&mut self.finalizers.deferred);
-            let ready = later.split_off(pending - count);
-            self.finalize(ready);
-            // A failed minimum-stack reservation returns the whole batch
-            // to the queue and enters pause without running a callback.
-            if !self.finalizers.deferred.is_empty() {
-                charged = 0;
-            }
-            later.append(&mut self.finalizers.deferred);
-            self.finalizers.deferred = later;
-        }
-        let done = sweep_pause(available, charged) && self.collector.work.is_empty();
-        self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
-        done
-    }"""
-        if rust.count(host) != 1:
-            raise ValueError("review host credit and sweep quota against host_to_pause")
-    if name == "pop_mark":
-        readers = (ROOT / "src/reader.rs").read_text(encoding="utf8")
-        reader_roots = """    pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
-        [
-            self.file_metatable,
-            self.stdin_id,
-            self.stderr_id,
-            self.input,
-            self.output,
-        ]
-        .into_iter()
-        .flatten()
-    }"""
-        remove_reader = """    pub(super) fn remove(&mut self, id: usize) {
-        #[cfg(feature = "c-host")]
-        self.host_streams.remove(&id);
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.c_files.remove(&id);
-        // The in-memory output stream may have been replaced by io.output
-        // without an explicit close. Publish any pending bytes on collection.
-        if let Some(handle) = self.handles.remove(&id)
-            && self.virtual_sinks
-            && let Some(cursor) = handle.borrow_mut().as_mut()
-        {
-            let _ = cursor.flush(self.writer.as_ref());
-        }
-        if self.stdin_id == Some(id) {
-            self.stdin_id = None;
-        }
-    }"""
-        if readers.count(remove_reader) != 1:
-            raise ValueError("review reader binding removal, flush and stdin reset")
-        if readers.count(reader_roots) != 1:
-            raise ValueError("review optional reader roots and flattening order")
-        # Scan order, before/after marking and the pending-map update
-        # are part of the bridge to the runtime trace in mark.rs.
-        wiring = """impl Collectable for Trace<'_> {
-    #[inline]
-    fn lane(&self, lane: Lane, queue: &mut Vec<Object>) {
-        let lua = &*self.lua;
-        match lane {
-            Lane::Exported => {
-                admit_cells(&mut Items(lua.exported.iter().copied().map(Some)), queue)
-            }
-            Lane::Values => admit_cells(
-                &mut Items(lua.roots.objects.iter().copied().map(Some)),
-                queue,
-            ),
-            Lane::HostStacks =>
-            {
-                #[cfg(feature = "c-host")]
-                for stack in &lua.roots.host_stacks {
-                    admit_cells(&mut Items(stack.objects.iter().copied().map(Some)), queue);
-                }
-            }
-            Lane::Varargs => {
-                for extra in &lua.roots.extras {
-                    let extra = extra.borrow();
-                    admit_cells(&mut Items(extra.iter().map(Object::from_value)), queue);
-                }
-            }
-            Lane::Cells => admit_cells(&mut Items(lua.roots.slots.iter().map(held)), queue),
-            Lane::PendingError => admit_cells(
-                &mut Items(lua.pending_error.iter().map(Object::from_value)),
-                queue,
-            ),
-            Lane::Debug => lua
-                .debug_state
-                .trace(|value| queue_object(Object::from_value(value), queue)),
-            Lane::Globals => queue_object(Some(Object::Table(0)), queue),
-            Lane::Primitives => admit_cells(
-                &mut Items(
-                    lua.primitive_metatables
-                        .iter()
-                        .map(|mt| mt.map(Object::Table)),
-                ),
-                queue,
-            ),
-            Lane::MainThread => queue_object(Some(Object::Thread(0)), queue),
-            Lane::Streams => {
-                queue_object(Some(Object::Table(lua.stdout_id)), queue);
-                let readers = lua.readers.roots().map(|id| Some(Object::Table(id)));
-                admit_cells(&mut Items(readers), queue);
-            }
-            Lane::Registry => queue_object(Some(Object::Table(lua.registry)), queue),
-            Lane::Modules => {
-                let modules = lua.modules.into_iter().map(|id| Some(Object::Table(id)));
-                admit_cells(&mut Items(modules), queue);
-            }
-            Lane::Deferred => {
-                let deferred = lua.finalizers.deferred.iter();
-                admit_cells(
-                    &mut Items(deferred.map(|&id| Some(Object::Table(id)))),
-                    queue,
-                );
-            }
-            Lane::Tenured => {
-                if self.minor {
-                    queue.reserve(lua.collector.old.len());
-                    admit_cells(
-                        &mut Items(lua.collector.old.iter().copied().map(Some)),
-                        queue,
-                    );
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn scan(
-        &mut self,
-        object: Object,
-        marked: &BTreeSet<Object>,
-        queue: &mut Vec<Object>,
-        pending: &mut BTreeMap<Object, Vec<Object>>,
-    ) {
-        let lua = &mut *self.lua;
-        match object {
-            Object::Table(id) => {
-                let mut weak = (false, false);
-                let metatable = lua.metatables.get(&id).copied();
-                if let Some(mt) = metatable
-                    && let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key)
-                {
-                    weak = edges::weak_mode(&mode);
-                }
-                let table = TableSlot::get(&lua.tables[id]);
-                if table.is_some() && (weak.0 || weak.1) {
-                    self.weak_tables.push((id, weak.1));
-                }
-                let rows = table.map(|table| TableRows(table.stored_entries()));
-                scan_table(metatable, weak, rows, marked, queue, pending);
-            }
-            Object::Thread(id) => {
-                #[cfg(feature = "c-host")]
-                if !self.stop_before_atomic
-                    && let Some(frame) = lua.threads.failed_lua(id)
-                {
-                    frame.clear_error_tail();
-                }
-                lua.threads
-                    .trace(id, |v| queue_object(Object::from_value(v), queue));
-            }
-            Object::Function(id) => {
-                let captures = lua.callback_slots.get(&id).into_iter().flatten();
-                let upvalues = lua.byte_functions.get(&id).into_iter();
-                let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
-                admit_function(lua.threads.wrapper(id), &mut Items(cells.map(held)), queue);
-            }
-        }
-    }"""
-        code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
-        if code.count(wiring) != 1:
-            raise ValueError("collector root, pop or object edge dispatch changed")
-        adapters = ("""    fn tenure(&mut self, marked: &BTreeSet<Object>) {
-        let lua = &mut *self.lua;
-        lua.collector
-            .finish_mark(self.full, self.minor, marked.len());
-        let generational = lua.collector.mode == Mode::Generational;
-        age_marks(&mut lua.collector.old, marked, self.full, generational);
-    }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
-        let order = &mut self.lua.finalizers.order;
-        let unchanged = matches!(
-            order,
-            Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
-        );
-        (!unchanged).then(|| std::mem::take(order.to_mut()))
-    }
-
-    fn restore_registrations(&mut self, ids: Vec<usize>) {
-        self.lua.finalizers.order = Cow::Owned(ids);
-    }""", """    fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>) {
-        self.lua.tables[table]
-            .retain(|_, v| edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o)));
-    }""")
-        if any(code.count(body) != 1 for body in adapters):
-            raise ValueError("tenure, registration handover or weak value drop changed")
-        entry = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
-        for slot in linked_bootstrap() {
-            TableSlot::force(&self.tables[slot.id()]);
-        }
-        let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
-        let mut heap = Trace {
-            lua: self,
-            full,
-            minor,
-            stop_before_atomic,
-            weak_tables: Vec::new(),
-            mode_key: Key::literal(b"__mode"),
-        };
-        if stop_before_atomic {
-            let mut queue = Vec::new();
-            let mut marked = BTreeSet::new();
-            seed(&heap, &mut queue);
-            propagate(&mut heap, &mut queue, &mut marked, &mut BTreeMap::new());
-            if let Some(obs) = &mut self.collector.observations {
-                obs.pause_before_atomic(marked)
-            }
-            return;
-        }
-        let Some((marked, finalizing)) = collect(&mut heap) else {
-            return;
-        };
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Some(peer) = &mut heap.lua.peer {
-            peer.windows.clear();
-        }
-        let weak_tables = heap.weak_tables;"""
-        if code.count(entry) != 1:
-            raise ValueError("collector entry to the marking kernels changed")
-        complement = """        for (id, _) in weak_tables {
-            if self.tables[id].is_range() {
-                continue;
-            }
-            self.tables[id].retain(|key, value| {
-                survives(Object::from_key(key), Object::from_value(value), &marked)
-            });
-        }
-        #[cfg(feature = "c-host")]
-        self.collector.recent_slots.clear();
-        self.threads
-            .retain(|id| marked.contains(&Object::Thread(id)));"""
-        if code.count(complement) != 1:
-            raise ValueError("weak endpoint retention, thread filtering changed")
-        sweep = """    fn sweep(&mut self, remaining: usize) {
-        self.sweep_objects(remaining, true);
-    }
-
-    fn sweep_objects(&mut self, remaining: usize, charge_fields: bool) {
-        sweep_slice(self, remaining, charge_fields);
-        #[cfg(feature = "c-host")]
-        if let Some(peer) = &mut self.peer {
-            peer.record_sweep();
-        }
-    }
-}
-
-impl Sweeping for Lua {
-    #[inline]
-    fn next_victim(&mut self) -> Option<Object> {
-        self.collector.work.pop()
-    }
-
-    #[inline]
-    fn release(&mut self, obj: Object) -> usize {
-        #[cfg(feature = "c-host")]
-        if let Some(peer) = &mut self.peer {
-            peer.forget_identity(obj);
-        }
-        match obj {
-            Object::Table(id) => {
-                let fields = self.tables[id].len();
-                self.tables[id].clear();
-                self.metatables.remove(&id);
-                if let Some(test) = &mut self.test_heap {
-                    test.forget(id);
-                }
-                #[cfg(feature = "c-host")]
-                if let Some(peer) = &mut self.peer
-                    && let Some((handle, _, _)) = peer.objects.remove(&id)
-                {
-                    peer.disposed
-                        .push(handle.wire(super::host_lifetime::Kind::Userdata));
-                }
-                self.readers.remove(id);
-                self.free_tables.push(id);
-                fields
-            }
-            Object::Function(id) => {
-                self.callbacks.remove(&id);
-                self.callback_slots.remove(&id);
-                self.api_closures.remove(&id);
-                self.threads.forget_wrapper(id);
-                self.byte_functions.remove(&id);
-                self.upvalue_ids.joined.remove(&id);
-                self.free_functions.push(id);
-                0
-            }
-            Object::Thread(_) => 0, // detached atomically during marking
-        }
-    }
-}"""
-        collect = """        self.sweep(usize::MAX);
-        self.collector.debt = 0;
-        self.mark_live(true);
-        self.sweep(usize::MAX);"""
-        if code.count(collect) != 1:
-            raise ValueError("review full collection mark and sweep ordering")
-        if code.count(sweep) != 1:
-            raise ValueError("sweep budget, cleanup or free-list transfer changed")
-        storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
-        reset = """    pub(super) fn clear(&mut self) {
-        *self = Self::new();
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.live
-    }"""
-        empty = """    pub(super) fn new() -> Self {
-        Self::default()
-    }"""
-        if (storage.count(reset) != 1 or storage.count(empty) != 1
-                or "#[derive(Default)]\npub(crate) struct Table {" not in storage
-                or "    live: usize," not in storage):
-            raise ValueError("review sweep length and empty table projection")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        table_alloc = """    fn alloc(&mut self) -> usize {
-        let (id, reused) = allocate_slot(&mut self.free_tables, &mut self.tables);
-        if reused && id <= Builtin::Os.id() {
-            self.original_libraries = false;
-        }
-        id
-    }"""
-        function_alloc = """    fn alloc_function(&mut self) -> usize {
-        allocate_slot(&mut self.free_functions, &mut self.functions).0
-    }"""
-        if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
-            raise ValueError("table or function arena reuse changed")
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        # kernels/reachability.rs proves that every part is read. The reader
-        # of each part is checked as text.
-        trace = """    pub(super) fn trace(&self, id: usize, visit: impl FnMut(&Value)) {
-        scan_thread(&mut Parts {
-            threads: self,
-            id,
-            visit,
-        });
-    }"""
-        parts = """impl<F: FnMut(&Value)> ThreadParts for Parts<'_, F> {
-    #[inline]
-    fn part(&mut self, part: ThreadPart) {
-        let (threads, id, visit) = (self.threads, self.id, &mut self.visit);
-        match part {
-            ThreadPart::Prefix =>
-            {
-                #[cfg(feature = "c-host")]
-                if let Some(values) = threads.peer_prefix.get(&id) {
-                    values.iter().for_each(visit);
-                }
-            }
-            ThreadPart::Unwound => {
-                if id == threads.current {
-                    for entry in &threads.unwound {
-                        entry.trace(visit);
-                    }
-                }
-            }
-            ThreadPart::Slots => {
-                if let Some(values) = threads.test_slots.get(&id) {
-                    values.iter().for_each(visit);
-                }
-            }
-            ThreadPart::Debug => {
-                if let Some(debug) = threads.debug.get(&id) {
-                    debug.trace(visit);
-                }
-            }
-            ThreadPart::State => {
-                let stack = match threads.states.get(&id) {
-                    Some(State::New(f)) => return visit(f),
-                    Some(State::Failed(stack, e, _)) => {
-                        visit(e);
-                        stack
-                    }
-                    Some(State::Suspended(stack)) => stack,
-                    _ => return,
-                };
-                for activation in stack {
-                    activation.trace(visit);
-                }
-            }
-        }
-    }
-}"""
-        code = re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine)
-        if code.count(trace) != 1 or code.count(parts) != 1:
-            raise ValueError("thread slot or activation trace changed")
-        thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
-        self.states.retain(|id, _| live(*id));
-        self.debug.retain(|id, _| live(*id));
-        self.test_slots.retain(|id, _| live(*id));
-        #[cfg(feature = "c-host")]
-        self.peer_prefix.retain(|id, _| live(*id));
-    }
-
-    pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
-        self.wrappers.get(&id).copied()
-    }"""
-        next_id = 'self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;'
-        if (coroutine.count(thread_filter) != 1 or coroutine.count(next_id) != 2
-                or coroutine.count("self.threads.next =") != 2
-                or coroutine.count("let id = self.threads.next;") != 2):
-            raise ValueError("thread map retention, wrapper resolution or monotonic IDs changed")
-        frame = without_fields((ROOT / "src/bytevm.rs").read_text(encoding="utf8"))
-        if frame.count("""    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
-        if let Some(id) = self.owner {
-            visit(&Value::Function(id));
-        }
-        for cell in self.regs.iter().chain(self.direct_captures()) {
-            visit(&cell.borrow());
-        }
-        if let Some(extra) = &self.varargs {
-            extra.borrow().iter().for_each(&mut *visit);
-        }
-        for cell in &self.closers.values {
-            visit(&cell.borrow());
-        }
-    }""") != 1:
-            raise ValueError("review bytevm roots against trace_frame")
-        frame = without_fields((ROOT / "src/test_api.rs").read_text(encoding="utf8"))
-        if frame.count("""    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
-        #[cfg(feature = "c-host")]
-        self.visit_peer_values(&mut visit);
-        #[cfg(not(feature = "c-host"))]
-        self.slots.values.iter().for_each(&mut visit);
-        self.trace_contents(visit);
-    }
-
-    pub(super) fn activate(&self, roots: &mut super::gc::Roots) {
-        #[cfg(feature = "c-host")]
-        if let Some(prefix) = &self.prefix {
-            for (_, cell) in prefix.cells.iter() {
-                roots.slot(cell);
-            }
-        } else if self.peer.is_some() {
-            roots.host_stack(&self.slots);
-        } else {
-            roots.values(&self.slots.values);
-        }
-        #[cfg(not(feature = "c-host"))]
-        roots.values(&self.slots.values);
-        self.trace_contents(|value| roots.value(value));
-    }
-
-    // A resumed C continuation now owns both rows on its editable API
-    // stack. The suspended row must stop rooting the old values.
-    pub(super) fn prepare_resume(&self, roots: &mut super::gc::Roots, values: &[Value]) {
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() {
-            roots.clear_host_stack(&self.slots);
-            return;
-        }
-        roots.values(values);
-    }
-
-    fn trace_contents(&self, mut visit: impl FnMut(&Value)) {
-        for slot in &self.slots.upvalues {
-            visit(&slot.borrow());
-        }
-        if let Some(values) = &self.returning {
-            values.iter().for_each(&mut visit);
-        }
-        self.close.iter().for_each(|(_, v)| visit(v));
-    }""") != 1:
-            raise ValueError("review test_api roots against trace_frame")
-    if name == "bind_slots":
-        call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;"
-        if rust.count(call) != 1:
-            raise ValueError("closure binding inputs changed")
-    if name == "hidden_offset":
-        hidden = """    pub(super) fn enter_hidden(&mut self, count: usize) {
-        self.hidden_fixed = u8::try_from(count).ok();
-    }"""
-        original = """    #[cfg(feature = "c-host")]
-    pub(super) fn original_function<'a>(&'a self, function: &'a Value) -> &'a Value {
-        self.original.as_ref().map_or(function, |slots| &slots[0])
-    }
-
-    fn relocated(
-        &mut self,
-        function: &Value,
-        index: usize,
-        live: usize,
-        label: &str,
-        replacement: Option<Value>,
-    ) -> Option<Values> {
-        let fixed = self.hidden_fixed?;
-        let (prefix, offset) = hidden_offset(index, live, fixed)?;
-        if prefix {
-            // Ordinary calls need no allocation. The first debugger write
-            // makes the discarded prefix observable until this call ends.
-            if self.original.is_none() && replacement.is_none() {
-                let value = if offset == 0 {
-                    function.clone()
-                } else {
-                    Value::Nil
-                };
-                return Some(vec![bytes(label), value]);
-            }
-            let slots = self.original.get_or_insert_with(|| {
-                let mut slots = vec![Value::Nil; usize::from(fixed) + 1];
-                slots[0] = function.clone();
-                slots.into_boxed_slice()
-            });
-            return Some(edit_local(
-                bytes(label),
-                slots.get_mut(offset)?,
-                replacement,
-            ));
-        }
-        let mut values = self.extra.as_ref()?.borrow_mut();
-        Some(edit_local(
-            bytes(label),
-            values.get_mut(offset)?,
-            replacement,
-        ))
-    }"""
-        debugger = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if (rust.count(hidden) != 1 or rust.count(original) != 1
-                or debugger.count("let saved_extra = hidden_arguments.then(|| {\n            frame.enter_hidden(count);") != 1):
-            raise ValueError("review relocated vararg slot aliases and roots")
-    if name == "temporary":
-        host = (ROOT / "src/host_debug.rs").read_text(encoding="utf8")
-        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if (host.count("vm.debug_local(write, &args, false)?") != 1
-                or debug.count('self.debug_local(name == "debug.setlocal", args, true)') != 1
-                or rust.count("if library && level == 0 && thread.is_none_or(|id| id == self.threads.current)") != 1
-                or rust.count("if !temporary(index, raw.len(), write, thread.is_some())") != 1):
-            raise ValueError("review level-zero debug-library argument selection")
-    if name == "line_fields":
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        if (host.count("const MAX: usize = 1_000_000;") != 1
-                or verus.count("const MAX:usize=1_000_000;") != 1
-                or rust.count("let raw = integer(&n.borrow()).unwrap_or(0) as i32;") != 1
-                or rust.count("let count = line_fields(raw)") != 1
-                or rust.count("!self.line_stack(1, count)? || (count > 0 && !self.line_stack(count + 1, count + 20)?)") != 1
-                or rust.count("let prefix = thread_prefix(&peer.call_bases, id);") != 1
-                or rust.count("let Some(target) = frame_target(prefix, values, extra, capacity)") != 1
-                or rust.count("args.extend(formats.iter().take(count).map(|v| v.borrow().clone()));") != 1
-                or rust.count("args.resize(count + 1, Nil);") != 1):
-            raise ValueError("review line generator stack limit and field padding")
-    if name == "search_thread":
-        package = (ROOT / "src/package.rs").read_text(encoding="utf8")
-        if (rust.count("search_thread(self.threads.current).ok_or(") != 2
-                or rust.count("send(Reply::SearchPath, tid, &[])?;") != 1
-                or rust.count("send(Reply::Search, tid, &[])?;") != 1
-                or package.count("let token = self.host_search_start()?;") != 1
-                or package.count("let result = self.find_loader(name, &mut frame);") != 1
-                or package.count("Self::host_search_end()?;") != 1
-                or package.count("let data = self.require_slot(at(&found, 1));") != 1
-                or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
-            raise ValueError("review require's live slots and scoped buffer exchange")
-    if name == "short_span":
-        render = r"""pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
-    let (start, end, dots) = short_span(source);
-    let text = &source[start..end];
-    let mut result = if start != 0 {
-        if dots {
-            [b"...", text].concat()
-        } else {
-            text.to_vec()
-        }
-    } else {
-        let mut result = b"[string \"".to_vec();
-        result.extend_from_slice(text);
-        if dots {
-            result.extend_from_slice(b"...");
-        }
-        result.extend_from_slice(b"\"]");
-        result
-    };
-    // A dumped prototype carries an explicit byte length. An embedded
-    // zero ends the C result, after selecting the path suffix or line.
-    result.truncate(crate::stdlib::option_name(&result).len());
-    result
-}"""
-        if rust.count(render) != 1:
-            raise ValueError("review chunk identifier scan, suffix and C truncation")
-    if name == "label_row":
-        debug = (ROOT / "src/debug.rs").read_text()
-        api = (ROOT / "src/host_debug.rs").read_text()
-        if (debug.count("self.debug_query(name, args, true)") != 1
-                or debug.count("""        let source_field = |label: std::rc::Rc<Vec<u8>>| {
-            if publish && label.len() > crate::chunk::MAX_SHORT_STRING && opts.contains(&b'S') {
-                Value::bytes((*label).clone())
-            } else {
-                Value::Bytes(label)
-            }
-        };""") != 1
-                or debug.count("Some(label) => source_field(label.clone()),") != 1
-                or debug.count("""            let text = short_source(label);
-            let short = if publish {
-                Value::Bytes(self.source_labels.short_src(text))
-            } else {
-                Value::bytes(text)
-            };
-            self.set(id, Key::literal(b"short_src"), short);""") != 1
-                or api.count("""            let values = vm.debug_query(
-                "debug.getinfo",
-                &[Thread(thread), target, Value::bytes(flags)],
-                false,
-            )?;""") != 1):
-            raise ValueError("review full source publication and temporary C debug fields")
-        owner = """    fn frame_identifier(
-        &self,
-        target: &Value,
-        label: &std::rc::Rc<Vec<u8>>,
-        field: bool,
-    ) -> Option<std::rc::Rc<Vec<u8>>> {
-        let Value::Function(id) = target else {
-            return None;
-        };
-        let f = self.byte_functions.get(id)?;
-        if field {
-            return f.proto.constants.iter().find_map(|c| match c {
-                crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
-                _ => None,
-            });
-        }
-        let source = f
-            .proto
-            .source
-            .as_ref()
-            .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
-        f.origin
-            .names
-            .iter()
-            .skip(usize::from(source))
-            .find(|s| *s == label)
-            .cloned()
-    }"""
-        parent = """                    let text = std::rc::Rc::new(label.to_vec());
-                    if publish
-                        && label.len() > crate::chunk::MAX_SHORT_STRING
-                        && let Some(parent) = index.checked_sub(1)
-                    {
-                        let field = matches!(kind, "global" | "method" | "field");
-                        name_owner = self.frame_identifier(&state.stack[parent], &text, field);
-                    }
-                    name = Value::Bytes(text);"""
-        publish = """        if let Some(owner) = name_owner {
-            name = Value::Bytes(self.source_labels.intern(&owner));
-        }"""
-        if (debug.count(owner) != 1 or debug.count(parent) != 1 or debug.count(publish) != 1
-                or debug.index(publish) < debug.index("self.source_labels.short_src(text)")):
-            raise ValueError("review caller name ownership and publication order")
-        cache = """impl Labels {
-    pub(super) fn intern(&mut self, name: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {
-        let visible = crate::stdlib::option_name(name);
-        if visible.len() <= crate::chunk::MAX_SHORT_STRING {
-            // The short-string census already compares by content.
-            return if visible.len() == name.len() {
-                name.clone()
-            } else {
-                Rc::new(visible.to_vec())
-            };
-        }
-        self.long(visible, name.as_ptr().addr() as u32)
-    }
-
-    // lua_pushstring sees a short_src buffer in the current lua_Debug.
-    // Only the low address bits select a row. They are implementation
-    // dependent, including across different call depths.
-    #[inline(never)]
-    pub(super) fn short_src(&mut self, text: Vec<u8>) -> Rc<Vec<u8>> {
-        if text.len() <= crate::chunk::MAX_SHORT_STRING {
-            return Rc::new(text);
-        }
-        let mut buffer = [0u8; 60];
-        buffer[..text.len()].copy_from_slice(&text);
-        self.long(&buffer[..text.len()], buffer.as_ptr().addr() as u32)
-    }
-
-    fn long(&mut self, visible: &[u8], address: u32) -> Rc<Vec<u8>> {
-        let rows = self
-            .0
-            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| Row::default())));
-        let row = &mut rows[label_row(address)];
-        for entry in row.iter() {
-            if let Some(cached) = entry.upgrade()
-                && cached.as_slice() == visible
-            {
-                return cached;
-            }
-        }
-        // luaS_newlstr owns the source separately from load's argument.
-        let source = Rc::new(visible.to_vec());
-        row[1] = std::mem::replace(&mut row[0], Rc::downgrade(&source));
-        source
-    }
-}"""
-        if (rust.count(cache) != 1 or rust.count("const ROWS: usize = 53;") != 1
-                or rust.count("type Row = [Weak<Vec<u8>>; 2];") != 1):
-            raise ValueError("review source labels, weak hits and row replacement")
-    if name == "object_reply":
-        client = (ROOT / "c-host/client.c").read_text()
-        if (rust.count('object_reply(wire, accepted, op == "objectready", data.is_empty())') != 1
-                or client.count("int64_t id=accepted ? value : 0;") != 1
-                or client.count('unsigned char reply[40]="objectready";') != 2
-                or client.count("memcpy(reply+16,&id,sizeof(id));") < 1):
-            raise ValueError("review object allocation replies")
-    if name == "resize_token":
-        checked = (ROOT / "c-host/reply_frame.h").read_text()
-        client = (ROOT / "c-host/client.c").read_text()
-        if (rust.count("resize_token(wire, result.is_ok())") != 1
-                or rust.count("Reply::EndResize,") != 1
-                or checked.count("pending > 0 && status == LX_END_RESIZE && !n &&") != 1
-                or checked.count("(value == pending || value == -pending)") != 1
-                or client.count("finish_resize(L,&pending,value>0);") != 1):
-            raise ValueError("review C resize reply validation and commit selection")
-    if name == "native_handle":
-        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
-        library = (ROOT / "src/host_libraries.rs").read_text(encoding="utf8")
-        if (client.count('_Static_assert(sizeof(natives)/sizeof(*natives)==256,') != 1
-                or client.count("uint64_t index=pointer_index(h);") < 1
-                or rust.count("native_handle(index).ok_or_else") != 1
-                or rust.count("let handle = self.native_id(name)?;") != 1
-                or rust.count(".get(count(!handle)?)") != 1
-                or library.count("const SEARCHERS: [&str; 4]") != 1
-                or library.count("self.capture_native(function, name, Table(table))?;") != 1
-                or library.count("self.package_function(name, table)?;") != 1
-                or library.count('self.package_function("require", table)?;') != 1):
-            raise ValueError("review native trampoline extent and closure registration")
-        package = (ROOT / "src/package.rs").read_text(encoding="utf8")
-        capture = """        let table = || cell.borrow().clone();
-        let result = match name {
-            "require" => {
-                let argument = self.require_argument(&module, args);
-                let loaded = self.lookup(Table(self.registry), bytes("_LOADED"))?;
-                self.require_from(table, loaded, module, argument)?
-            }"""
-        cache = "let cached = self.lookup(loaded.clone(), name.clone());"
-        miss = """        let cached = cached?;
-        if truth(&cached) {
-            return Ok(vec![cached]);
-        }
-        // A registry or cache __index may have redirected require's
-        // upvalue. Resolve it only after the cache miss, like findloader.
-        let searchers = self.lookup(package(), bytes("searchers"))?;"""
-        if (library.count(capture) != 1 or package.count(miss) != 1
-                or package.count(cache) != 1 or package.index(cache) > package.index(miss)
-                or package.count("self.lookup(package(),") != 1
-                or rust.count("self.call_package(name, &cell, &args)") != 1
-                or rust.count("self.call_package(name, cell, &s.values)?") != 1):
-            raise ValueError("review require's mutable cell and post-cache lookup")
-        lines = (ROOT / "src/host_lines.rs").read_text(encoding="utf8")
-        eof = """        if truth(&auto.borrow()) {
-            // A stdio callback can redirect the iterator during the read.
-            let file = owner.borrow().clone();
-            self.read_io("reader.close", &[file])?;
-        }"""
-        if (lines.count("let [owner, n, auto, formats @ ..] = slots") != 1
-                or lines.count(eof) != 1 or lines.index(eof) < lines.index("self.read_io_inner(")):
-            raise ValueError("review line iterator EOF capture reads")
-    if name == "next_upvalue":
-        catalog = """        let key = std::rc::Rc::downgrade(slot);
-        self.entries.retain(|(s, _)| s.strong_count() > 0);
-        if let Some((_, id)) = self.entries.iter().find(|(s, _)| s.ptr_eq(&key)) {
-            return Ok(Value::UpvalueId(*id));
-        }
-        self.next = next_upvalue(self.next).ok_or("upvalue identity limit")?;
-        self.entries.push((key, self.next));
-        Ok(Value::UpvalueId(self.next))"""
-        if rust.count(catalog) != 1:
-            raise ValueError("review upvalue ID liveness filter and token reuse")
-    if name == "live_upvalues":
-        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        publish = "self.upvalue_ids.joined.insert(dest.function, slots);"
-        updates = (
-            "std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;",
-            "let slots = f.upvalues.clone();",
-            publish,
-        )
-        join = debug.split('"debug.upvaluejoin" => {', 1)[-1].split("return Ok(vec![]);", 1)[0]
-        if (verus.count(publish) != 1 or debug.count(publish) != 1
-                or any(join.count(line) != 1 for line in updates)
-                or [join.index(line) for line in updates] != sorted(join.index(line) for line in updates)):
-            raise ValueError("review joined row publication")
-        accesses = (
-            "Ok(self.live_upvalue(r, index)?.borrow().clone())",
-            "self.live_upvalue(r, index)?.replace(value);",
-            "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,",
-            "Opcode::Setupval => vm.set_upvalue(r, b, r.read(a)?)?,",
-            "if name == Opcode::Gettabup {\n        vm.upvalue(r, b)?",
-            "if name == Opcode::Settabup {\n        vm.upvalue(r, a)?",
-            'self.live_upvalues(frame)\n            .get(index)\n            .ok_or_else(|| "invalid upvalue".into())',
-        )
-        if any((rust + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count(site) != 1 for site in accesses):
-            raise ValueError("review joined closure access paths")
-        methods = re.findall(r"^    fn live_upvalues<'a>\(.*?^    \}$", rust, re.M | re.S)
-        if len(methods) != 1:
-            raise ValueError("expected a single live upvalue lookup")
-        rust = dedent(methods[0])
-    if name == "direct_captures":
-        # failed_slots.rs models the zips and the representation comparison.
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        debug = (ROOT / "src/host_debug.rs").read_text(encoding="utf8")
-        load = """        let count = self.regs.len().min(slots.len());
-        for (cell, value) in self.regs.iter().zip(&mut slots[..count]) {
-            *value = cell.borrow().clone();
-        }
-        slots[..count].to_vec()"""
-        sync = """        for (i, (cell, value)) in self.regs.iter().zip(slots).enumerate() {
-            let next = std::mem::replace(value, Value::Nil);
-            if loaded
-                .get(i)
-                .is_none_or(|old| !super::host_api::unchanged(old, &next))
-            {
-                cell.replace(next);
-            }
-        }"""
-        same = """    match (left, right) {
-        (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
-        (Bytes(a), Bytes(b)) => Rc::ptr_eq(a, b),
-        _ => left == right,
-    }"""
-        expose = """            let loaded = if (!current || self.depth == 0)
-                && let Some(frame) = self.threads.failed_lua(id)
-            {
-                frame.load_error_slots(&mut stack.values)
-            } else {
-                vec![]
-            };"""
-        restore = """            if (!current || self.depth == 0)
-                && let Some(frame) = self.threads.failed_lua(id)
-            {
-                frame.sync_error_slots(&mut stack.values, &loaded);
-            }"""
-        trim = """        if let Some(top) = &self.exposed_error {
-            for cell in self.regs.iter().skip(top.get()) {
-                cell.replace(Value::Nil);
-            }
-        }"""
-        if (rust.count(trim) != 1 or rust.count("top.set(slots.len());") != 1
-                or rust.count("self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));") != 1):
-            raise ValueError("review dead API register suffix during atomic marking")
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        handoff = """                frame.push(err);
-                if let Some(State::Failed(_, saved, kind @ Failure::Runtime)) =
-                    self.threads.states.get_mut(&id)
-                {
-                    *saved = Value::Nil;
-                    *kind = Failure::Exposed;
-                }"""
-        select = """            Some(State::Failed(_, Value::Bytes(s), Failure::Memory)) => Some(s.clone()),
-            Some(State::Failed(_, error, Failure::Runtime | Failure::Exposed)) => {
-                // luaD_seterrorobj reads top - 1 for LUA_ERRRUN. If the
-                // caller popped every slot, that is the failed function.
-                let top = slots.last().or_else(|| {
-                    if id == self.threads.current {
-                        self.debug_state.stack.last()
-                    } else {
-                        self.threads
-                            .debug
-                            .get(&id)
-                            .and_then(|state| state.stack.last())
-                    }
-                });
-                if let Some(value) = top {
-                    *error = value.clone();
-                }"""
-        replay = """        if self.peer.is_some() && id != self.threads.current {
-            if self.threads.host_lua_status(id) == "normal" {
-                return Err("cannot close a normal coroutine".into());
-            }
-            let exposed = matches!(
-                self.threads.states.get(&id),
-                Some(State::Failed(_, _, Failure::Exposed))
-            );
-            if (exposed || self.threads.visible_callback(id))
-                && let Some(mut slots) = self.threads.test_slots.remove(&id)
-            {
-                if exposed {
-                    if let Some(frame) = self.threads.failed_lua(id) {
-                        let _ = frame.load_error_slots(&mut slots);
-                    }
-                    let _ = self.close_error(id, &slots);
-                }
-                self.threads.swap_peer_slots(id, &mut slots);
-            }
-            let result = self.close_target(id, id == 0, false)?;
-            #[cfg(target_os = "linux")]
-            self.host_reset_stack(id)?;
-            self.threads.test_slots.remove(&id);
-            return Ok(result);
-        }
-        self.close_target(id, false, false)"""
-        if (threads.count(handoff) != 1 or threads.count(select) != 1
-                or threads.count(replay) != 1 or threads.count("self.close_error(id, slots)") != 1):
-            raise ValueError("review C resume error transfer and close-time top selection")
-        if (rust.count(load) != 1 or rust.count(sync) != 1 or debug.count(same) != 1
-                or host.count(expose) != 1 or host.count(restore) != 1
-                or host.index(expose) > host.index(restore)):
-            raise ValueError("review failed register stack and open cell reconciliation")
-        refresh = """        self.mark = Some(
-            vm.roots
-                .frame(self.mark, &self.regs, self.direct_captures()),
-        );
-        if let Some(id) = self.owner {
-            vm.roots.value(&Value::Function(id));
-        }"""
-        if rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 2:
-            raise ValueError("review capture binding identity or owner roots")
-        methods = re.findall(r"^    fn direct_captures\(.*?^    \}$", rust, re.M | re.S)
-        if len(methods) != 1:
-            raise ValueError("expected a single direct captures method")
-        rust = dedent(methods[0])
-    if name == "metamethod_site":
-        registers = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
-        if (registers.count("finish(vm,r,operation,Destination::Register(") != 5
-                or registers.count("let(pc,limit)=metamethod_site(r.pc,r.size(),pair);") != 1
-                or registers.count("finish(vm,r,operation,Destination::Discard,None)") != 1):
-            raise ValueError("review register metamethod destinations")
-    if name == "upvalue_replacement":
-        access = """            "debug.getupvalue" | "debug.setupvalue" => {
-                let replacement = if name == "debug.setupvalue" {
-                    Some(
-                        upvalue_replacement(args.len())
-                            .ok_or_else(|| self.argument_error(name, 3, "value expected"))?,
-                    )
-                } else {
-                    None
-                };
-                let Some(up) = self.debug_upvalue(name, args, 0)? else {
-                    return Ok(vec![]);
-                };
-                if let Some(index) = replacement {
-                    up.slot.replace(args[index].clone());
-                    up.label
-                } else {
-                    return Ok(vec![up.label, up.slot.borrow().clone()]);
-                }
-            }"""
-        if rust.count(access) != 1:
-            raise ValueError("review upvalue lookup and topmost assignment")
-    if name == "debug_integer":
-        locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        chunks = (ROOT / "src/chunk.rs").read_text()
-        bytevm = (ROOT / "src/bytevm.rs").read_text()
-        symbols = (ROOT / "src/symbols.rs").read_text()
-        active = """    pub(crate) fn active_locals(&self, pc: u32) -> impl Iterator<Item = &Local> {
-        self.locals
-            .iter()
-            .take_while(move |v| v.start_pc <= pc)
-            .filter(move |v| pc < v.end_pc)
-    }"""
-        if (chunks.count(active) != 1 or bytevm.count(".active_locals(pc)") != 2
-                or symbols.count(".active_locals(pc as u32)") != 1
-                or locals_rs.count(".active_locals(0)\n                        .nth(index)") != 1):
-            raise ValueError("review declaration start cutoff and inactive local rank")
-        register_name = """    pub(super) fn register_name<'a>(
-        &'a self,
-        functions: &'a super::DeferredMap<usize, super::Rc<super::bytevm::ByteFn>>,
-        level: usize,
-        index: usize,
-    ) -> Option<&'a [u8]> {
-        let site = self.sites.iter().rev().nth(level)?;
-        if let Position::Byte(function, pc) = &site.position {
-            return function
-                .proto
-                .debug
-                .active_locals(*pc as u32)
-                .nth(index)?
-                .name
-                .as_deref();
-        }
-        // A call hook temporarily replaces the bytecode position with
-        // the entry line and exposes the incoming parameter transfer.
-        let (base, count) = self.locals.iter().rev().nth(level)?.transfer;
-        let offset = index.checked_sub(base.checked_sub(1)?)?;
-        if offset > count {
-            return None;
-        }
-        let Value::Function(id) = self.stack.iter().rev().nth(level)? else {
-            return None;
-        };
-        let proto = &functions.get(id)?.proto;
-        if offset == count && proto.flags & 3 == 0 {
-            return None;
-        }
-        proto.debug.locals.get(offset)?.name.as_deref()
-    }"""
-        display = r"""        let label = if name.contains('\u{fffd}') {
-            let text = name.clone();
-            match state.register_name(&self.byte_functions, level, index) {
-                Some(raw) if String::from_utf8_lossy(raw) == text.as_ref() => {
-                    Value::bytes(raw.to_vec())
-                }
-                _ => bytes(&text),
-            }
-        } else {
-            bytes(name)
-        };
-        Ok(match value {
-            Some(value) => vec![label, value],
-            None => vec![label],
-        })"""
-        if rust.count(register_name) != 1 or locals_rs.count(display) != 1:
-            raise ValueError("review original register name and call parameter rank")
-        bindings = """        let active = proto.debug.active_locals(pc as u32);
-        for (local, slot) in active.zip(regs.iter()) {
-            let label = local.name.as_deref().unwrap_or(b"(temporary)");
-            bindings.push((
-                Rc::from(String::from_utf8_lossy(label).as_ref()),
-                slot.clone(),
-            ));
-        }
-        let visible = limit.min(regs.len());
-        if visible > bindings.len() {
-            let label: Rc<str> = Rc::from("(temporary)");
-            bindings.extend(
-                regs[bindings.len()..visible]
-                    .iter()
-                    .map(|slot| (label.clone(), slot.clone())),
-            );
-        }"""
-        address = """        frame.materialize();
-        if n < 0 {
-            let Some(extra) = &frame.extra else {
-                return Ok(vec![Value::Nil]);
-            };
-            let mut values = extra.borrow_mut();
-            let Some(slot) = values.get_mut((n.unsigned_abs() - 1) as usize) else {
-                return Ok(vec![Value::Nil]);
-            };
-            return Ok(edit_local(bytes("(vararg)"), slot, replacement));
-        }
-        let Some((name, slot)) = frame.bindings.get(index) else {
-            let live = frame.bindings.len();
-            if n > 0
-                && let Some(window) = &mut state.hook_window
-                && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)
-            {
-                let mut cells = window.cells.borrow_mut();
-                if let Some(slot) = cells.get_mut(cell) {
-                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
-                }
-            }
-            if n > 0 && level > 0 {
-                let native = match state.stack.iter().rev().nth(level) {
-                    Some(Value::Native(_)) => true,
-                    Some(Value::Function(id)) => self.callbacks.contains_key(id),
-                    _ => false,
-                };
-                let label = if native {
-                    "(C temporary)"
-                } else {
-                    "(temporary)"
-                };
-                if let Some(function) = state.stack.iter().rev().nth(level - 1)
-                    && let Some(child) = state.locals.iter_mut().rev().nth(level - 1)
-                    && let Some(values) = child.relocated(function, index, live, label, replacement)
-                {
-                    return Ok(values);
-                }
-            }
-            return Ok(vec![Value::Nil]);
-        };
-        let value = if let Some(v) = replacement {
-            slot.replace(v);"""
-        if locals_rs.count(bindings) != 1 or locals_rs.count(address) != 1:
-            raise ValueError("review debugger binding materialization and slot access")
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        select_state = """        if id == self.current {
-            current
-        } else {
-            self.debug.entry(id).or_default()
-        }"""
-        frame = """        let state = if let Some(thread) = thread {
-            self.threads.debug_for(thread, &mut self.debug_state)
-        } else {
-            &mut self.debug_state
-        };
-        let Some(frame) = state.locals.iter_mut().rev().nth(level) else {
-            return Err(self.argument_error(function, first, "level out of range"));
-        };
-        if frame.transfer.0 == 0
-            && n > 0
-            && frame.bindings.len() == index
-            && matches!(
-                (state.stack.iter().rev().nth(level), index),
-                (Some(Value::Native("pcall")), 0) | (Some(Value::Native("xpcall")), 2)
-            )
-        {
-            Rc::make_mut(&mut frame.bindings).push((
-                Rc::from("(C temporary)"),
-                Rc::new(RefCell::new(Value::Bool(true))),
-            ));
-        }
-        frame.materialize();"""
-        varargs = "self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"
-        if (coroutine.count(select_state) != 1 or locals_rs.count(frame) != 1
-                or locals_rs.count(varargs) != 1):
-            raise ValueError("review register frame and vararg visibility")
-        narrowing = "(#[verifier::truncate] (n as i32)) as i64"
-        if verus.count(narrowing) != 1:
-            raise ValueError("review 32-bit debug argument truncation")
-        verus = verus.replace(narrowing, "n as i32 as i64")
-        checks = """        let early = if write { Some(number(0)?) } else { None };
-        let n = number(1)?;
-        let target = at(args, 0);
-        let index = usize::try_from(n.wrapping_sub(1)).unwrap_or(usize::MAX);
-        if !write {
-            if let Value::Function(id) = target {"""
-        depth = """        let level = match early {
-            Some(level) => level,
-            None => number(0)?,
-        };
-        let level = usize::try_from(level)
-            .map_err(|_| self.argument_error(function, first, "level out of range"))?;
-        // lua_getstack precedes luaL_checkany for the replacement.
-        if write && args.len() < 3 {
-            let depth = match thread {
-                Some(id) if id != self.threads.current => {
-                    self.threads.saved_debug(id).map_or(0, |s| s.locals.len())
-                }
-                _ => self.debug_state.locals.len(),
-            };
-            if level >= depth {
-                return Err(self.argument_error(function, first, "level out of range"));
-            }
-            return Err(self.argument_error(function, first + 2, "value expected"));
-        }
-        let replacement = write.then(|| args[2].clone());"""
-        if (locals_rs.count("self.debug_position(function, first + i, args.get(i))") != 1
-                or rust.count("integer(value).map(debug_integer)") != 1
-                or locals_rs.count(checks) != 1 or locals_rs.count(depth) != 1
-                or locals_rs.count("let first = 1 + usize::from(thread.is_some());") != 1
-                or rust.count("let offset = usize::from(thread.is_some());") != 1
-                or rust.count("let f = match args.get(offset) {") != 1
-                or rust.count(".debug_position(function, offset + 1, target)") != 1
-                or rust.count("frame_index(state.stack.len(), level)") != 1
-                or rust.count("self.debug_position(name, base + 2, args.get(base + 1))?") != 1
-                or rust.count("self.debug_upvalue(name, args, 0)?") != 2
-                or rust.count("let dest = self\n                    .debug_upvalue(name, args, 0)?") != 1
-                or rust.count("let src = self\n                    .debug_upvalue(name, args, 2)?") != 1
-                or rust.count('let write = name == "debug.setuservalue";') != 1
-                or rust.count("let position = if write { 3 } else { 2 };") != 1
-                or rust.count("let index = match args.get(position - 1) {") != 1
-                or rust.count(".debug_position(name, position, arg)") != 1):
-            raise ValueError("review debug-library index conversions")
-    if name == "rebind_closers":
-        allocate = """fn slot(v: Value) -> Slot {
-    Rc::new(RefCell::new(v))
-}"""
-        detach = """    pub(crate) fn start_close(&mut self, r: &mut Frame, a: usize) -> Result<()> {
-        rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)
-            .ok_or("invalid close register")?;
-        r.closing = Some((a, None));
-        r.refresh(self);
-        Ok(())
-    }"""
-        dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        cells = """    fn detach(&mut self, n: usize) {
-        let cell = &mut Rc::make_mut(self)[n];
-        let value = cell.borrow().clone();
-        *cell = Rc::new(RefCell::new(value));
-    }"""
-        arm = """        Opcode::Close => {
-            detach_from(r, a);
-            // Debugger writes now address the new register cells, as do
-            // later closes.
-            vm.start_close(r, a)?;
-        }"""
-        cells_rs = (ROOT / "src/cells.rs").read_text(encoding="utf8")
-        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or cells_rs.count(cells) != 1
-                or dispatch.count(arm) != 1):
-            raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
-        for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
-                     "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
-                     "CloseAction::Call(cell) => {\n                    let value = cell.borrow().clone();",
-                     "for cell in &self.closers.values {\n            vm.roots.slot(cell);"):
-            if rust.count(call) != 1:
-                raise ValueError("close cell selection or roots changed")
-    if name == "commit_return":
-        read = """pub(crate) fn live_result(cell: &Slot) -> Value {
-    cell.borrow().clone()
-}"""
-        if rust.count(read) != 1:
-            raise ValueError("review live return slot read")
-        if (rust.count("let start = Instruction(p.code[r.pc - 1]).a();") != 1 or
-                rust.count("commit_return(start, &r.regs, &mut values)") != 1):
-            raise ValueError("review final return start or live register bank")
-    if name == "advance_close":
-        for call in ("match advance_close(&mut r.closers, &mut r.closing)",
-                     "type PendingClose = Option<(usize, Option<usize>)>;",
-                     "pending_count(begin, end, self.regs.len(), self.spill.len())",
-                     "r.closing = Some((0, Some(count)));",
-                     "let mut values = vec![Value::Nil; count];",
-                     ".frame(self.mark, &self.regs, self.direct_captures()),",
-                     "for cell in self.regs.iter().chain(self.direct_captures()) {"):
-            if rust.count(call) != 1:
-                raise ValueError("pending return dispatch or roots changed")
-        if "r.closing.take()" in rust:
-            raise ValueError("pending return moved outside verified close transition")
-    if name == "begin_close_error":
-        context = """match begin_close_error(
-            &mut self.close_handler,
-            self.threads.current,
-            self.native_depth,
-            finalizing,
-            self.exit_request.is_some(),
-            self.threads.closing_self(),
-        )"""
-        if rust.count(context) != 1:
-            raise ValueError("ordinary close handler context changed")
-    if name == "record_close_success":
-        signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
-        rust = rust.replace(signature + " {", signature + " -> () {")
-    if model == "fragments/registration" and name == "needs_close":
-        compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        levels = "self.labels.push(collect_labels(body, self.top, repeat)?);"
-        jump = """let level = self.labels[scope][name].level;
-        let pc = self.reserve_goto(level)?;"""
-        kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
-        close = """if level < self.top {
-            self.emit(Op::Close, level, 0, 0)?;
-        }"""
-        if compiler.count(levels) != 1 or compiler.count(jump) != 1 or kernel.count(close) != 1:
-            raise ValueError("review nonterminal label level and CLOSE emission")
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        if bytevm.count('return Err("out of order to-be-closed register".into());') != 1:
-            raise ValueError("review close registration diagnostic for register order")
-    if model == "fragments/registration":
-        if name == "truth":
-            rust = rust.replace("pub fn truth(", "fn truth(")
-        else:
-            methods = re.findall(rf"^    fn {name}\(.*?^    \}}$", rust, re.M | re.S)
-            if len(methods) != 1:
-                raise ValueError(f"expected one close registration method {name}")
-            rust = dedent(methods[0])
-            diagnostic = """format!("variable '{name}' got a non-closable value")"""
-            if rust.count(diagnostic) != 1:
-                raise ValueError(f"review close registration diagnostic in {name}")
-            rust = rust.replace(diagnostic, "Reason::NotClosable")
-    if name == "close_metamethod":
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        if (coroutine.count('let method = vm.metamethod(&value, "__close");') != 1
-                # linked_bootstrap also checks the entire method and excludes
-                # __close from the initial string metatable's event set.
-                or meta.count('let mt = self.raw_metatable(v)?;') != 1
-                or meta.count('self.tables[mt].get_name(field.as_bytes())') != 1):
-            raise ValueError("review protected close raw metatable lookup")
-    if name == "error_argument":
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        direct = """        if matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall))
-            && let Some(arg) =
-                error_argument(&self.suspension.waiting, ins.a(), ins.b(), self.regs.len())
-            && matches!(*self.regs[arg - 1].borrow(), Value::Native("error"))
-        {
-            self.regs[arg].replace(Value::Nil);
-        }"""
-        raised = """                        if result.is_err()
-                            && matches!(target, Value::Native("error"))
-                            && self.pending_error.is_some()
-                            && let Some(Activation::Lua(frame)) = stack.last()
-                        {
-                            frame.release_error_argument();
-                        }"""
-        if rust.count(direct) != 1 or coroutine.count(raised) != 1:
-            raise ValueError("review failed error argument transfer")
-    if name == "frame_index":
-        if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
-                or rust.count("let f = &state.stack[index];") != 1):
-            raise ValueError("review lua_getinfo level selection")
-    if name == "exposed_local":
-        access = """        "dbgetlocal" | "dbsetlocal" => {
-            let write = op == "dbsetlocal";
-            let target = if a == 0 {
-                s.get(-1)
-            } else {
-                Int(level(vm, thread, a)?)
-            };
-            if a == 0 && !matches!(target, Function(_)) {
-                return Ok((0, out));
-            }
-            let failed = if target == Int(0) && b > 0 {
-                vm.threads
-                    .failed_lua(thread)
-                    .map(|frame| frame.host_local((b - 1) as usize).0)
-            } else {
-                None
-            };
-            if (thread == vm.threads.current
-                || vm.threads.visible_yield_slots(thread)
-                || failed.is_some())
-                && target == Int(0)
-                && s.status != "HOOK"
-            {
-                // Exposed top frames read and write the actual API stack.
-                let Some(index) = exposed_local(s.values.len(), b) else {
-                    return Ok((0, out));
-                };
-                if write {
-                    let replacement = s.pop()?;
-                    if index < s.values.len() {
-                        s.values[index] = replacement;
-                    }
-                } else {
-                    s.values.push(s.values[index].clone());
-                }
-                return Ok((1, failed.unwrap_or_else(|| b"(C temporary)".to_vec())));
-            }
-"""
-        if rust.count(access) != 1:
-            raise ValueError("review temporary slot access and consuming writes")
-    if name == "frame_level":
-        blocks = re.findall(r"^// BEGIN HookSlots\n(.*?)^// END HookSlots$", verus, re.M | re.S)
-        if len(blocks) != 1:
-            raise ValueError("expected one host hook slot projection")
-        excerpt = "\n".join(line[2:].removeprefix(" ") for line in blocks[0].splitlines())
-        peer = (ROOT / "src/host_api.rs").read_text()
-        capture = "let mut hook = host_debug::HookSlots::capture(self, s);"
-        sync = "if let Some(hook) = &mut hook {\n                hook.sync(s);"
-        if (rust.count(excerpt) != 1 or peer.count(capture) != 1 or peer.count(sync) != 1
-                or peer.index(capture) >= peer.index(sync)):
-            raise ValueError("review C hook slots and API writeback")
-        if (rust.count("let level = frame_level(depth(vm, thread), id).ok_or(") != 1
-                or rust.count("let Some(index) = super::super::debug::frame_index(depth(vm, thread), a)") != 1
-                or rust.count("(index + 1) as i64") != 1
-                or rust.count("Int(level(vm, thread, a)?)") != 2):
-            raise ValueError("review host debug frame token resolution")
-    if name == "trace_row":
-        steps = r"""        let count = (host + failed.len() + debug.stack.len()).saturating_sub(level);
-        let mut n = 0;
-        while n < count {
-            text.extend_from_slice(b"\n\t");
-            match trace_row(count, n, host, start, failed.len()) {
-                TraceRow::Gap(skip) => {
-                    text.extend_from_slice(format!("...\t(skipping {skip} levels)").as_bytes());
-                    n += skip;
-                }
-                TraceRow::Host => text.extend_from_slice(b"[C]: in ?"),
-                TraceRow::Failed(i) => text.extend_from_slice(&failed[i].text),
-                TraceRow::Live(i) => self.describe_frame(debug, i, &mut text),
-            }
-            n += 1;
-        }"""
-        if rust.count(steps) != 1:
-            raise ValueError("review traceback projection and skip count")
-    if name == "info_extent":
-        order = [
-            "match args.get(offset + 1) {",
-            "if options.first() == Some(&b'>') {",
-            "let extent = info_extent(options);",
-            "let opts = &options[..extent.unwrap_or_default()];",
-            "let f = match args.get(offset) {",
-            ".debug_position(function, offset + 1, target)",
-            "frame_index(state.stack.len(), level)",
-            "if extent.is_none() {",
-        ]
-        body = rust[rust.index("    fn info(&mut self,"):rust.index("    pub(super) fn debug_library(")]
-        if any(body.count(x) != 1 for x in order) or sorted(order, key=body.index) != order:
-            raise ValueError("review debug option and stack-level validation order")
-    if name == "transfer_status":
-        order = (
-            "let success = self.debug_state.pop_success(name);",
-            "saved_status = transfer_status(status, success);",
-            "if let Some(success) = saved_status {",
-            "append(success);",
-            "append(at(values, 1));",
-            "frame.transfer = (base + 1, count);",
-        )
-        body = rust.split("fn transfer_values(", 1)[1].split("fn peer_entry(", 1)[0]
-        if any(body.count(step) != 1 for step in order) or tuple(sorted(order, key=body.index)) != order:
-            raise ValueError("review protected status and error prefix")
-    if name == "take_named":
-        consume = "take_named(&mut self.hook_vararg, self.stack.len())"
-        store = "self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"
-        if rust.count(consume) != 1 or rust.count(store) != 1:
-            raise ValueError("review hook vararg table ownership")
-        code = (ROOT / "src/bytevm.rs").read_text()
-        if code.count("self.debug_state.take_hook_vararg()") != 1:
-            raise ValueError("review named vararg handoff to execution")
-        pending = """        if let Some((_, value)) = hook_vararg {
-            visit(value);
-        }"""
-        publish = """            let value = slot.borrow().clone();
-            self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"""
-        bytevm = (ROOT / "src/bytevm.rs").read_text()
-        retirement = """        if let Some(args) = self.varargs.take() {
-            *args.borrow_mut() = Vec::new();
-        }"""
-        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        dispatch = kernel.split("fn vararg_prep(", 1)[1]
-        if (rust.count(pending) != 1 or rust.count(publish) != 1
-                or bytevm.count(retirement) != 1 or dispatch.count("r.write(r.fixed(), value)?;") != 1
-                or dispatch.index("r.drop_varargs();") < dispatch.index("r.write(r.fixed(), value)?;")):
-            raise ValueError("review pending table root and named argument retirement")
-    if name == "hook_top":
-        order = (
-            "let return_base = if returning && lua {",
-            "frame.return_base()",
-            "let retained = slots.len();",
-            "let base = return_base.unwrap_or(slots.len());",
-            "frame.transfer = (base + 1, count);",
-            "if let Some((_, slot)) = slots.get(base + i) {",
-            "slot.replace(value);",
-            "let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);",
-            "for i in slots.len()..limit {",
-            "if (!lua || register_top.is_some())",
-            "slots.push((Rc::from(temporary), Rc::new(RefCell::new(table))));",
-            "let result = self.hook(event);",
-            "for (value, (_, slot)) in values.iter_mut().take(count).zip(slots.iter().skip(base)) {",
-            "slots.truncate(retained);",
-        )
-        transfer = rust.split("fn transfer_values(", 1)[1].split("fn peer_entry(", 1)[0]
-        if (any(transfer.count(step) != 1 for step in order)
-                or tuple(sorted(order, key=transfer.index)) != order):
-            raise ValueError("review register protection and hook writeback")
-        extra = """            if let Some(saved) = saved_extra
-                && let Some(extra) = frame.replace_extra(saved)
-            {
-                for (value, edit) in values.iter_mut().skip(count).zip(extra.borrow().iter()) {
-                    value.clone_from(edit);
-                }
-            }"""
-        if transfer.count(extra) != 1 or transfer.index(extra) < transfer.index(order[-1]):
-            raise ValueError("review separate negative-index writeback")
-    if name == "parked_suffix":
-        use = """        let first = parked_suffix(&self.parked, thread, depth);
-        for frame in self.parked[first..].iter_mut().rev() {
-            if let Some(cells) = self.slots.get_mut(frame.slots.clone()) {
-                <Slot as super::CloseTarget>::detach(cells);
-                frame.detached = true;
-            }
-        }"""
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        capture = """        let start = self.slots.len();
-        self.slots.extend_from_slice(targets);
-        self.parked.push(Parked {
-            slots: start..self.slots.len(),
-            thread,
-            depth,
-            detached: false,
-        });"""
-        detach = """        for target in targets {
-            let value = target.borrow().clone();
-            *target = Rc::new(RefCell::new(value));
-        }"""
-        replay = """        if let Some(frame) = self.parked.pop()
-            && failed
-            && frame.detached
-            && let Some(cells) = self.slots.get(frame.slots)
-            && let Some(dst) = targets.get_mut(..cells.len())
-        {
-            dst.clone_from_slice(cells);
-        }"""
-        if (rust.count(use) != 1 or rust.count(capture) != 1
-                or vm.count(detach) != 1 or rust.count(replay) != 1):
-            raise ValueError("review marker boundary, active root detachment and prefix restoration")
-    if name == "abc_bits":
-        call = """        let op = mnemonic(name).ok_or("unknown opcode")?;
-        Ok(Self::abc_op(op, a, b, c, k))"""
-        typed = """    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
-        Self(abc_bits(op as u8, a, b, c, k))
-    }"""
-        emit = "Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0"
-        emitter = (ROOT / "src/kernels/emitter.rs").read_text(encoding="utf8")
-        if rust.count(call) != 1 or rust.count(typed) != 1 or emitter.count(emit) != 1:
-            raise ValueError("ABC mnemonic lookup or encoder changed")
-    if name == "caller_slots":
-        method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
-        let prefix = thread_prefix(&self.call_bases, thread);
-        caller_slots(&self.call_bases, thread, prefix, frames)
-    }"""
-        begin = """            let saved_roots = if direct {
-                // The wire includes the error handler after the arguments.
-                // The callee begins above the caller's function slot.
-                let base = call_prefix(prefix, stack.values.len(), count(a)?);
-                let peer = self.peer.as_mut().unwrap();
-                let saved = peer.call_roots.len();
-                let keep = base.saturating_sub(prefix).saturating_sub(1);
-                for value in stack.values.iter().take(keep) {
-                    if matches!(
-                        value,
-                        Table(_) | Userdata(_) | Function(_) | Thread(_) | Bytes(_)
-                    ) {
-                        peer.call_roots
-                            .push((id, self.debug_state.stack.len(), value.clone()));
-                    }
-                }
-                peer.call_bases.push((id, base));
-                Some(saved)
-            } else {
-                None
-            };"""
-        end = """            if let Some(saved) = saved_roots {
-                let peer = self.peer.as_mut().unwrap();
-                peer.call_bases.pop();
-                peer.call_roots.truncate(saved);
-            }"""
-        if any(rust.count(part) != 1 for part in (method, begin, end)):
-            raise ValueError("review direct host call overlap with active frames")
-    if name == "continuation_boundary":
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        child = """                    let outer = std::mem::take(&mut self.threads.peer_recovered);
-                    let call = self.host_callk(stack, close, protected, a, b, (handle, errslot));
-                    let recovered = std::mem::replace(&mut self.threads.peer_recovered, outer);
-                    call.map(|(status, values)| {
-                        if continuation_boundary(status, protected, recovered) {
-                            paused = Some((status, handle, values));
-                            (1, vec![])
-                        } else {
-                            (status, vec![])
-                        }
-                    })"""
-        handoff = """                if status == 1 {
-                    return Ok(values);
-                }
-                // The C caller has unwound. A successful child recovered
-                // below this frame, so unroll the parent with LUA_YIELD.
-                self.threads.peer_recovered = true;
-                self.native_depth = self.threads.peer_resume_depth;
-                let dispatch = if status == 0 {
-                    Reply::ResumeYield
-                } else {
-                    Self::host_error_dispatch(status)
-                };
-                send(dispatch, handle, &(id as i64).to_le_bytes())?;"""
-        if (rust.count(child) != 1 or rust.count(handoff) != 1
-                or coroutine.count("(self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;") != 1
-                or coroutine.count("std::mem::replace(&mut self.threads.peer_resume_depth, self.native_depth)") != 1):
-            raise ValueError("review continuation recovery and nested resume scopes")
-    if model == "host_stack" and name == "worker_room":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        adapter = (ROOT / "c-host/alloc.inc").read_text(encoding="utf8")
-        dispatch_limit = """    #[inline]
-    fn dispatch_limit(&self, target: &Value, here: &gc::Mark) -> usize {
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if self.depth >= 64 {
-            return self
-                .host_worker_call_limit(target, std::ptr::from_ref(here).addr())
-                .unwrap_or(64);
-        }
-        let _ = (target, here);
-        64
-    }"""
-        conversion = """        let charged = vm.debug_state.locals.last().is_some();
-        if charged && let Some(error) = super::native_call_full(vm.native_depth, vm.sync_dispatches)
-        {
-            return Err(error.into());
-        }
-        vm.native_depth += usize::from(charged);
-        let outcome = self.call(vm, method, vec![value], None, args);
-        vm.native_depth -= usize::from(charged);"""
-        if (vm.count(dispatch_limit) != 1 or
-                (ROOT / "src/meta.rs").read_text(encoding="utf8").count(conversion) != 1):
-            raise ValueError("review mixed worker guard and conversion charge")
-        library_transfer = """    fn native_library_transfer(
-        &mut self,
-        target: Value,
-        args: Values,
-        transfer: bool,
-    ) -> Result<Values> {
-        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err(error.into());
-        }
-        self.library_dispatches += 1;
-        self.sync_dispatches += 1;
-        let result = if transfer {
-            self.native_subcall_transfer(target, args, true)
-        } else {
-            self.native_subcall(target, args)
-        };
-        self.sync_dispatches -= 1;
-        self.library_dispatches -= 1;
-        // Run the handler before the library drops the callback's
-        // editable slots. Nested transfers reuse a transformed error.
-        if let Err(message) = &result {
-            self.failed_normal_close(message);
-        }
-        result
-    }"""
-        library_metamethod = """    fn library_metamethod(
-        &mut self,
-        target: Value,
-        args: Values,
-        event: &'static str,
-        transfer: bool,
-    ) -> Result<Value> {
-        // Named dispatch charges the native call. Track the live library
-        // frame separately so it can use the mixed worker stack budget.
-        self.library_dispatches += 1;
-        let result =
-            self.invoke_named_with_transfer(target, args, Some((event, "metamethod")), transfer);
-        self.library_dispatches -= 1;
-        Ok(result?.into_iter().next().unwrap_or(Value::Nil))
-    }"""
-        gmatch = (ROOT / "src/gmatch.rs").read_text(encoding="utf8")
-        table = (ROOT / "src/table.rs").read_text(encoding="utf8")
-        if (vm.count(library_transfer) != 1
-                or vm.count(library_metamethod) != 1
-                or vm.count("self.native_library_transfer(target, operands, live.is_some())") != 1
-                or gmatch.count("vm.native_library_transfer(target, captures, true)?") != 1
-                or gmatch.count("vm.library_metamethod(function, args, event, true)") != 1
-                or table.count("self.native_library_transfer(cmp.clone(), vec![a.clone(), b.clone()], true)?") != 1
-                or table.count("self.native_library_transfer(cmp, vec![left, right], true)") != 1
-                or table.count("self.library_metamethod(function, args, event, true)") != 1
-                or table.count("self.library_metamethod(function, arguments, event, false)") != 1):
-            raise ValueError("review native library callback charge and repayment")
-        pairs = """    fn native_pairs(&mut self, mut args: Values, caller: Option<gc::Mark>) -> Result<Values> {
-        let first = args[0].clone();
-        let Some(method) = self.metamethod(&first, "__pairs") else {
-            return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
-        };
-        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err(error.into());
-        }
-        let mut slots = meta::NativeCallbackSlots::new(caller);
-        self.sync_dispatches += 1;
-        self.library_dispatches += 1;
-        let results = slots.call(self, method, vec![first], None, &mut args);
-        self.library_dispatches -= 1;
-        self.sync_dispatches -= 1;
-        slots.finish(self);
-        let mut results = results?;
-        results.resize(4, Value::Nil);
-        Ok(results)
-    }"""
-        pairs_entry = '"pairs" if !args.is_empty() => self.native_pairs(args, caller.copied()),'
-        if vm.count(pairs) != 1 or vm.count(pairs_entry) != 1:
-            raise ValueError("review pairs callback charge, repayment and result selection")
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        heap_pairs_enter = """                ByteExit::TailCall(target @ Value::Native("pairs"), mut args)
-                    if !args.is_empty() =>
-                {
-                    let visible = self.trace_heap_entry(stack, traced);
-                    if visible {
-                        self.debug_state.push(target.clone());
-                        self.transfer_hook("call", &mut args)?;
-                    }
-                    if !tail
-                        && redirects == 0
-                        && let Some(Activation::Lua(caller)) = stack.last()
-                    {
-                        caller.release_arguments(self, &target, &args);
-                    }
-                    let value = args[0].clone();
-                    let method = self.metamethod(&value, "__pairs");
-                    let bindings = if visible {
-                        self.debug_state.retain_native(args.into_iter());
-                        self.debug_state.locals.last().unwrap().bindings.clone()
-                    } else {
-                        Rc::new(
-                            args.into_iter()
-                                .map(|value| (Rc::from("(C temporary)"), Slot::new(value.into())))
-                                .collect(),
-                        )
-                    };
-                    for (_, slot) in bindings.iter() {
-                        self.roots.slot(slot);
-                    }
-                    let charged = method.is_some();
-                    if charged
-                        && let Some(error) =
-                            super::native_call_full(self.native_depth, self.sync_dispatches)
-                    {
-                        return Err(error.into());
-                    }
-                    enter_pairs(
-                        stack,
-                        &mut self.native_depth,
-                        PairsSlots(bindings, charged, None),
-                    );
-                    action = if let Some(method) = method {
-                        ByteExit::TailCall(method, vec![value])
-                    } else {
-                        ByteExit::Return(vec![Value::Native("next"), value, Value::Nil, Value::Nil])
-                    };
-                    continue;
-                }"""
-        heap_pairs_return = """                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
-                        {
-                            Some(Activation::Pairs(row)) => {
-                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
-                                    let index = row.0.last().unwrap().1.borrow().clone();
-                                    let prefix = iterator_prefix(
-                                        row.0.len(),
-                                        self.debug_state.return_slots(),
-                                    )
-                                    .unwrap_or(prefix);
-                                    let frame = self.debug_state.locals.last_mut().unwrap();
-                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
-                                    values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);"""
-        heap_pairs_recover = """        if coroutine_resume {
-            rebase_pairs(stack, &mut self.native_depth, native_floor);
-        } else {
-            repay_region(
-                stack,
-                index + 1,
-                &mut self.native_depth,
-                native_floor,
-                &mut self.sync_dispatches,
-            );
-        }"""
-        heap_pairs_park = """        rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);"""
-        library_heap_route = """            if self.depth >= 20
-                && self.byte_functions.contains_key(&id)
-                && let Some(outer) = enter_library_heap(
-                    &mut self.library_heap_active,
-                    self.library_dispatches,
-                    self.protected_library_depth,
-                )
-            {
-                let result = self.run_deep_call(f, args);
-                return leave_library_heap(&mut self.library_heap_active, outer, result);
-            }"""
-        library_yield_guard = """                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args)
-                    if self.threads.yield_depth == Some(self.depth + 1) =>
-                {
-                    self.roots.values(&args);
-                    self.debug_state.push(Value::Native("coroutine.yield"));
-                    self.transfer_hook("call", &mut args)?;
-                    return Ok(Stop::Yield(args));
-                }"""
-        ipairs_scope = """            Ok(meta::Operation::Call(method, arguments, event)) => {
-                args.push(index);
-                let mut slots = meta::NativeCallbackSlots::new(caller);
-                let results = if self.standalone_library_callbacks()
-                    && native_call_full(self.native_depth, self.sync_dispatches).is_none()
-                {
-                    slots.expose(self, &args);
-                    let result = self.run_iterator_callback(method, arguments);
-                    slots.read(&mut args);
-                    result
-                } else {
-                    self.library_dispatches += 1;
-                    let result = slots.call(
-                        self,
-                        method,
-                        arguments,
-                        Some((event, "metamethod")),
-                        &mut args,
-                    );
-                    self.library_dispatches -= 1;
-                    result
-                };
-                let prefix = iterator_prefix(
-                    args.len(),
-                    results.is_ok() && self.debug_state.return_slots(),
-                );
-                slots.finish_with_prefix(self, prefix);
-                (args.pop().unwrap(), at(&results?, 0))
-            }"""
-        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);") != 1
-                or coroutine.count(heap_pairs_enter) != 1
-                or coroutine.count(heap_pairs_return) != 1
-                or coroutine.count(heap_pairs_recover) != 1
-                or coroutine.count(heap_pairs_park) != 1):
-            raise ValueError("review heap pairs charge, return, recovery and parking")
-        if (vm.count(library_heap_route) != 1
-                or vm.count("            protected_library_depth: 0,") != 1
-                or vm.count(ipairs_scope) != 1
-                or coroutine.count(library_yield_guard) != 1):
-            raise ValueError("review library callback scope, heap dispatch routing and yield guard")
-        deeper = """        let limit = self.dispatch_limit(&f, &mark);
-        let result = self.guarded_to(limit, |vm| {
-            vm.debug_call(f, args, name, retain_failure, retained, mark)
-        });"""
-        worker_limit = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    #[cold]
-    fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
-        self.peer.as_ref()?;
-        if !host_api::worker_has_room(here) {
-            return None;
-        }
-        if self.sync_dispatches > 0 || self.library_dispatches > 0 {
-            // A Lua callback can hold both a library activation and an
-            // extra guest frame while reentering the C host.
-            return Some(library_worker_limit(self.library_dispatches));
-        }
-        // A callable receiver can redirect to the same C callback as a
-        // direct call. Classify it without executing hooks or charging a
-        // native level for the redirect itself.
-        let resolved;
-        let id = match target {
-            Value::Function(id) => id,
-            // Library callbacks such as readers, loaders and __tostring run
-            // through lua_call, so mixed reentry consumes native depth too.
-            Value::Native(_) if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT => {
-                return Some(NATIVE_LIMIT * 2 + 64);
-            }
-            Value::Native(_) => return None,
-            _ => {
-                resolved = self.check_call_chain(target).ok()?;
-                let Value::Function(id) = &resolved else {
-                    return None;
-                };
-                id
-            }
-        };
-        let lua_closure = |id: &usize| self.byte_functions.contains_key(id);
-        let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
-        // Negative handles are library functions exposed to the C host.
-        let library = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h < 0);
-        let mixed = self.host_call_reentered()
-            && (library
-                || lua_closure(id)
-                || callback
-                    && self.depth >= NATIVE_LIMIT
-                    && self
-                        .debug_state
-                        .stack
-                        .iter()
-                        .rev()
-                        .any(|frame| matches!(frame, Value::Function(id) if lua_closure(id))));
-        if mixed && self.native_depth < NATIVE_LIMIT {
-            // A C API call is charged once by its protected boundary,
-            // even when both a heap Lua frame and a C callback follow.
-            // Bound that extra VM nesting separately from native_depth.
-            Some(NATIVE_LIMIT * 2 + 64)
-        } else if callback {
-            Some(NATIVE_LIMIT)
-        } else {
-            None
-        }
-    }"""
-        reentry = """    pub(super) fn host_call_reentered(&self) -> bool {
-        self.peer.as_ref().is_some_and(|peer| {
-            peer.call_bases.len() > 1
-                && peer
-                    .call_bases
-                    .last()
-                    .is_some_and(|(id, _)| *id == self.threads.current)
-        })
-    }"""
-        depth_guard = """    fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.depth >= limit {
-            return Err("C stack overflow".into());
-        }
-        self.depth += 1;
-        let result = f(self);
-        self.depth -= 1;
-        result
-    }"""
-        bounds = """        if (!pthread_attr_getstack(&attr,&base,&size)
-                && worker_interval((uintptr_t)base,size,here)) {
-            low=(uintptr_t)base;
-            high=low+size;
-        }"""
-        native_cutoff = """        let overflow = protected_native_error(self.native_depth, 0);
-        if let Some(error) = overflow
-            && reject_protected_overflow(self.native_depth, handler.is_some())
-        {
-            return Ok(vec![Value::Bool(false), bytes(error)]);
-        }
-        let previous_trace = self.debug_state.failed.take();
-        self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
-        self.native_depth += 1;"""
-        direct_steps = (
-            native_cutoff,
-            """        let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
-            if let Some(error) = overflow {
-                Err(error.into())
-            } else if let Some(caller) = caller {""",
-            """                let handled = if let Some(f) = finish_close_error(handler) {
-                    self.retry_handler(f, slot, &msg)
-                } else {
-                    self.take_protected_error(&msg)
-                };""",
-        )
-        if (any(vm.count(step) != 1 for step in direct_steps)
-                or [vm.index(step) for step in direct_steps]
-                != sorted(vm.index(step) for step in direct_steps)):
-            raise ValueError("review direct protection charge and handler-only overflow order")
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        nested_cutoff = """        if let Some(error) = super::native_call_full(self.native_depth, self.sync_dispatches) {
-            return Ok((false, vec![Value::Bool(false), bytes(error)]));
-        }
-        let original = self.debug_state.stack.len();"""
-        raw_redirect = """    pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
-        let next = self
-            .metamethod(value, "__call")
-            .ok_or_else(|| self.typed_message(b"attempt to call a ", value, b" value"))?;
-        *redirects = next_redirect(*redirects).ok_or("'__call' chain too long")?;
-        Ok(next)
-    }"""
-        checked_chain = """    pub(super) fn check_call_chain(&self, value: &Value) -> Result<Value, String> {
-        let mut redirects = 0;
-        let mut receiver = self.call_redirect(value, &mut redirects)?;
-        while !matches!(receiver, Value::Function(_) | Value::Native(_)) {
-            receiver = self.call_redirect(&receiver, &mut redirects)?;
-        }
-        Ok(receiver)
-    }"""
-        diagnostics = (ROOT / "src/diagnostics.rs").read_text(encoding="utf8")
-        if any(diagnostics.count(block) != 1 for block in (raw_redirect, checked_chain)):
-            raise ValueError("review bounded raw __call classification for worker admission")
-        if (vm.count(deeper) != 1 or vm.count(depth_guard) != 1 or vm.count(worker_limit) != 1
-                or coroutine.count(nested_cutoff) != 1
-                or vm.count("const NATIVE_LIMIT: usize = 200;") != 1 or rust.count(reentry) != 1
-                or adapter.count(bounds) != 1
-                or adapter.count("run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state,low,high);") != 1
-                or rust.count("cell.get().is_some_and(|p| worker_room(p.low, p.high, here))") != 1):
-            raise ValueError("review worker stack interval and deep callback admission")
-    if model == "host_stack" and name == "resumed_prefix":
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        scope = """        if !resumed || thread_prefix(&peer.call_bases, id) != 0 {
-            return self.host_run(s, closing, None);
-        }
-        peer.call_bases.push((id, self.threads.resumed_prefix(id)));
-        let outcome = self.host_run(s, closing, None);
-        self.peer.as_mut().unwrap().call_bases.pop();
-        outcome"""
-        if (host.count(scope) != 1 or host.count("self.host_callback_session(") != 2):
-            raise ValueError("review resumed callback prefix publication")
-        rust = rust.replace("pub(super) fn resumed_prefix(", "fn resumed_prefix(")
-        # This method is one scope deeper inside the stack model.
-        verus = re.sub(r"^    ", "", verus, flags=re.M)
-    if model == "host_stack" and name != "resumed_prefix":
-        limits = rust
-        if name == "library_worker_limit":
-            limits = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-            for source in (rust, verus):
-                if source.count("const NATIVE_LIMIT: usize = 200;") != 1:
-                    raise ValueError("library worker native threshold changed")
-        for source in (limits, verus):
-            if source.count("const MAX: usize = 1_000_000;") != 1:
-                raise ValueError("host stack maximum changed")
-    if name == "load_splits":
-        chunk = (ROOT / "src/chunk.rs").read_text(encoding="utf8")
-        dump = (ROOT / "src/dump.rs").read_text(encoding="utf8")
-        blocks = (
-            "const MAX_BYTES: usize = 64 * 1024 * 1024;",
-            """    fn end(&mut self, literal: bool) {
-        if FRAMED {
-            let mark = u32::from(literal) << 31;
-            self.ends.push(self.data.len() as u32 | mark);
-        }
-    }""",
-            """    fn string(&mut self, value: Option<&'a [u8]>) -> WireResult<()> {
-        let Some(s) = value else {
-            self.byte(0);
-            self.byte(0);
-            return Ok(());
-        };
-        self.remaining_bytes =
-            string_budget(self.remaining_bytes, s.len()).ok_or("string budget exceeded")?;
-        if let Some(id) = self.strings.remember(s) {
-            self.byte(0);
-            self.var(id);
-        } else {
-            self.var(string_field(s.len()));
-            if s.len() > self.data.capacity() {
-                // A large literal dominates this growth. Reserve its
-                // terminator and some trailing metadata in the same step.
-                self.data.reserve(s.len().saturating_add(64));
-            }
-            self.data.extend_from_slice(s);
-            self.data.push(0);
-            self.end(true);
-        }
-        Ok(())
-    }""",
-            """    writer.proto(proto, 0)?;
-    if writer.data.len() > MAX_BYTES {
-        return Err("chunk too large".into());
-    }
-    Ok(writer)
-}""",
-            """pub(crate) fn dump_indexed(
-    proto: &Proto,
-    strip: bool,
-    mut remember: impl FnMut(&[u8], i64) -> Result<()>,
-) -> Result<Vec<u8>> {
-    let writer = encode_writer::<true>(proto, strip, u8::MAX)?;
-    let mut start = 0;
-    let mut saved = 0;
-    for word in writer.ends {
-        let end = (word & 0x7fff_ffff) as usize;
-        if word >> 31 != 0 {
-            let literal = writer
-                .data
-                .get(start..end)
-                .and_then(|v| v.strip_suffix(&[0]))
-                .ok_or("invalid literal block")?;
-            saved += 1;
-            remember(literal, saved)?;
-        }
-        start = end;
-    }
-    Ok(writer.data)
-}""",
-        )
-        constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
-        if constants.count("fn reserved_literal_write(") != 1 or constants.count("proof fn literal_end_payload(") != 1:
-            raise ValueError("review literal reservation byte and end projection")
-        call = """        let encoded = crate::chunk::dump_indexed(&function.proto, strip, |literal, index| {
-            self.checked_set(
-                table,
-                super::Key::bytes(literal.to_vec()),
-                Value::Int(index),
-            )
-        });"""
-        if any(chunk.count(block) != 1 for block in blocks) or dump.count(call) != 1:
-            raise ValueError("review writer literal tags, callback order and directory bounds")
-    if name == "constant_words":
-        emitter = "".join(rust.split())
-        chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
-        table = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
-        if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or table.count("letindex=immediate_key(source)?;") != 1
-                or table.count("Some((Op::Seti,usize::from(index)))") != 1
-                or table.count("self.constructor_field(dest,field,next)?;") != 1
-                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
-                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
-                or emitter.count("read(self,temp,check)?;") != 1):
-            raise ValueError("review long names and global declarations")
-    if name == "callback_target":
-        resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        direct = """            let thread = self.threads.current;
-            let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
-            if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
-                self.host_forget_frames();
-                self.host_quota_error()?;
-            }"""
-        fresh = """        if needs_body
-            && let Some(Value::Function(function)) = slots.last()
-            && matches!(self.callbacks.get(function), Some(super::Callback::Peer(h)) if *h > 0)
-            && !self.callback_space(id, slots.len(), nargs)?
-        {
-            let memory = bytes("not enough memory");
-            self.begin_refusal_reset(id, memory.clone());
-            slots.extend(args);
-            slots.push(memory);
-            let n = resume_count(true, false, slots.len(), 0).ok_or("stack overflow")?;
-            return Ok((4, n.to_le_bytes().to_vec()));
-        }
-        if needs_body && let Some(body) = slots.pop() {"""
-        if (rust.count(direct) != 1 or resume.count(fresh) != 1
-                or rust.count("let target = callback_target(prefix, values, capacity)") != 1
-                or rust.count("self.grow_host_stack(id, target)") != 1):
-            raise ValueError("review C entry frame reservation and refusal")
-    if name == "thread_baseline":
-        stacks = """    pub(super) fn thread_cost(&self, threads: &super::coroutine::Threads) -> u128 {
-        let mut total = thread_baseline(threads.test_count() - 1);
-        for (&id, &(bytes, frames)) in &self.stack_bytes {
-            if threads.has_thread(id) {
-                total = replace_thread(total, bytes, frames);
-            }
-        }
-        total
-    }"""
-        if rust.count(stacks) != 1:
-            raise ValueError("review thread inventory and override filtering")
-    if name == "prototype_bytes":
-        chunk = (ROOT / "src/chunk.rs").read_text(encoding="utf8")
-        walk = """    fn guest_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
-        let mut seen = BTreeSet::<ProtoKey>::new();
-        let mut bytes = 0;
-        for function in self.byte_functions.values() {
-            let mut pending = vec![(&function.proto, &function.origin)];
-            while let Some((proto, origin)) = pending.pop() {
-                if !seen.insert(Rc::as_ptr(&origin.key)) {
-                    continue;
-                }
-                bytes += prototype_bytes(
-                    [
-                        proto.protos.len(),
-                        proto.constants.len(),
-                        proto.debug.locals.len(),
-                        proto.upvalues.len(),
-                        proto.code.len(),
-                        proto.debug.line_deltas.len(),
-                        proto.debug.absolute_lines.len(),
-                    ],
-                    proto.flags & crate::chunk::PF_FIXED != 0,
-                );
-                for item in &proto.constants {
-                    if let crate::chunk::Constant::Bytes(text) = item
-                        && !fixed_host_string(text)
-                    {
-                        bytes += strings.charge(super::ByteKey::Shared(text.clone()));
-                    }
-                }
-                let mut owners = origin.names.iter();
-                for name in crate::codegen::Origin::names(proto) {
-                    if name.len() > crate::chunk::MAX_SHORT_STRING {
-                        if let Some(owner) = owners.next() {
-                            bytes += strings.charge(super::ByteKey::Shared(owner.clone()));
-                        } else {
-                            bytes += string_bytes(name.len(), true);
-                        }
-                    } else if !fixed_host_string(name) {
-                        bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
-                    }
-                }
-                pending.extend(proto.protos.iter().zip(origin.children().iter()));
-            }
-        }
-        bytes
-    }"""
-        if (rust.count(walk) != 1 or chunk.count("pub(crate) const PF_FIXED: u8 = 4;") != 1
-                or chunk.count("pub(crate) const MAX_SHORT_STRING: usize = 40;") != 1):
-            raise ValueError("review prototype identities, vector ownership and text charging")
-    if name == "external_bytes":
-        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        exports = """                    bytes += 1624 + 128 * 8 + peer.thread_cost(&self.threads);
-                    bytes += u128::from(peer.extra_string_kib) * 1024;
-                    bytes += strings.charge(super::ByteKey::Borrowed(b"not enough memory"));
-                    for (length, key) in peer.string_exports() {
-                        bytes += match key {
-                            Some(key) => strings.charge(key),
-                            None => string_bytes(length, true),
-                        };
-                    }
-                    for (ptr, owned) in peer.external_layout() {
-                        strings.external.insert(ptr);
-                        bytes += super::host_lifetime::external_bytes(owned);
-                    }
-                }
-                if let Some(memory) = &self.test_heap {
-                    for text in &memory.fixed_strings {
-                        if text.strong_count() != 0 && strings.external.insert(text.as_ptr()) {
-                            bytes += 32; // Borrowed TString header, not the fixed payload.
-                        }
-                    }
-                }
-                bytes += self.guest_prototype_bytes(&mut strings);"""
-        if gc.count(exports) != 1:
-            raise ValueError("review export and external string census order")
-    if name == "cell_cost":
-        closures = """                let mut seen = BTreeSet::new();
-                let mut charge = |slot: &Slot| cell_cost(seen.insert(Rc::as_ptr(slot)));
-                for function in self.byte_functions.values() {
-                    bytes += closure_bytes(false, function.upvalues.len());
-                    bytes += function.upvalues.iter().map(&mut charge).sum::<u128>();
-                }
-                for slots in self.callback_slots.values() {
-                    bytes += closure_bytes(true, slots.len());
-                }"""
-        if rust.count(closures) != 1:
-            raise ValueError("review shared upvalue identity and closure census order")
-    if name == "string_bytes":
-        rust = rust.replace("pub(super) fn string_bytes(", "fn string_bytes(")
-        charge = """impl StringCensus {
-    fn charge(&mut self, key: super::ByteKey) -> u128 {
-        if let super::ByteKey::Shared(bytes) = &key
-            && self.external.contains(&Rc::as_ptr(bytes))
-        {
-            return 0;
-        }
-        let len = key.as_slice().len();
-        let fresh = if len <= 40 {
-            self.short.insert(key)
-        } else {
-            self.long.insert(key.as_slice().as_ptr())
-        };
-        string_bytes(len, fresh)
-    }
-}"""
-        if rust.count(charge) != 1:
-            raise ValueError("review external owner exclusion and string identity projection")
-    if name == "string_field":
-        if rust.count("small: [&'a [u8]; 12],") != 1:
-            raise ValueError("chunk inline string capacity changed")
-    if name == "overflow_site":
-        transition = """        if self.native_depth == super::NATIVE_LIMIT - 1 {
-            let previous = self.debug_state.overflow_site.take();
-            let location = if result.is_err() && previous.is_none() {
-                self.error_location(0).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            self.debug_state.overflow_site = overflow_site(previous, result.is_ok(), location);
-        }"""
-        if rust.count(transition) != 1:
-            raise ValueError("review native overflow source propagation")
-    if name == "next_handler_depth":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        for source in (vm, verus):
-            if source.count("const NATIVE_LIMIT: usize = 200;") != 1:
-                raise ValueError("review handler overflow and reserve depth")
-        diagnostic = """    pub(super) fn generated_diagnostic(&mut self, message: &str) -> Value {
-        self.diagnostic_value(super::bytes(message))
-    }
-
-    pub(super) fn diagnostic_value(&mut self, value: Value) -> Value {
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Err(reason) = self.host_string_result(&value) {
-            return self
-                .pending_error
-                .take()
-                .unwrap_or_else(|| super::bytes(&reason));
-        }
-        value
-    }
-
-    pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
-        self.debug_state.stack_error_top = None;
-        match self.pending_error.take() {
-            Some(Value::Nil) => self.generated_diagnostic("<no error object>"),
-            Some(value) => value,
-            None => self.generated_diagnostic(message),
-        }
-    }"""
-        entry = """        let previous = self.threads.overflow_handler;
-        let overflow_top = self.debug_state.stack_error_top.take();
-        if overflow_top.is_some() && super::coroutine::is_stack_overflow(message) {
-            self.threads.overflow_handler = Some(self.threads.current);
-        }
-        let mut error = self
-            .pending_error
-            .take()
-            .unwrap_or_else(|| self.generated_diagnostic(message));
-        #[cfg(feature = "c-host")]
-        if self.host_allocation_error(&error) {
-            self.threads.overflow_handler = previous;
-            return error;
-        }
-"""
-        marker = """    pub(super) fn host_allocation_error(&self, error: &Value) -> bool {
-        matches!(error, Bytes(s) if self.peer.as_ref().is_some_and(|peer| {
-            peer.allocation_error.as_ptr() == Rc::as_ptr(s)
-        }))
-    }"""
-        api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        if rust.count(diagnostic) != 1 or api.count(marker) != 1:
-            raise ValueError("review generated diagnostics, nil substitution and allocation identity")
-        loop = """        let memory_message = |value: &Value| matches!(value, Value::Bytes(s) if s.as_slice() == b"not enough memory");
-        let portable = self.standalone_library_callbacks();
-        // Ordinary portable byte strings have Lua's short-string identity.
-        if memory_message(&error) && (portable || self.test_heap.is_some()) {
-            if let Some(heap) = &mut self.test_heap {
-                heap.handler_outcome = None;
-            }
-            self.threads.overflow_handler = previous;
-            return error;
-        }
-        let initial = self.native_depth;
-        let previous_slot = self.debug_state.stack_func;
-        if let Some(top) = overflow_top {
-            self.debug_state.stack_func = top;
-        }
-        let mut exhausted = true;
-        let mut result = super::bytes("error in error handling");
-        let mark = self.roots.mark();
-        let base = self.debug_state.stack.len();
-        self.restore_handler_frames();
-        // A suspended protected call already has its original frames live.
-        // It still needs somewhere to collect failures during retries.
-        let temporary = self.debug_state.failed.is_none();
-        if temporary {
-            self.debug_state.failed = Some(Vec::new());
-        }
-        self.roots.value(&handler);
-        if let Some(cell) = &slot {
-            self.roots.slot(cell);
-        }
-        let mut current = initial;
-        while let Some((depth, overflow)) = next_handler_depth(current) {
-            current = depth;
-            self.native_depth = depth;
-            if overflow {
-                let mut text = self.debug_state.overflow_site.take().unwrap_or_default();
-                text.extend_from_slice(b"C stack overflow");
-                error = Value::bytes(text);
-            } else if depth == NATIVE_LIMIT - 1 {
-                self.debug_state.overflow_site = None;
-            }
-            let before = self.debug_state.stack.len();
-            let retry = self.debug_state.retry_depth.replace(depth);
-            let target = match &slot {
-                Some(cell) => cell.borrow().clone(),
-                None => handler.clone(),
-            };
-            let attempt = self.invoke_scoped(target, vec![error], None, true);
-            self.debug_state.retry_depth = retry;
-            match attempt {
-                Ok(results) => {
-                    exhausted = false;
-                    result = Self::protected_error(super::at(&results, 0));
-                    break;
-                }
-                // The callers go on to the reset. Nobody handles this error.
-                Err(_) if self.threads.closing_self() => break,
-                Err(msg)
-                    if portable
-                        && self
-                            .pending_error
-                            .as_ref()
-                            .map_or(msg == "not enough memory", memory_message) =>
-                {
-                    result = self.take_protected_error(&msg);
-                    exhausted = false;
-                    break;
-                }
-                Err(msg)
-                    if self.threads.overflow_handler == Some(self.threads.current)
-                        && msg.ends_with("error in error handling")
-                        && self.pending_error.is_none() =>
-                {
-                    break;
-                }
-                Err(msg) => {
-                    // Root the live cells, not the original argument. The
-                    // handler may have overwritten its parameter before failing.
-                    if self.debug_state.stack.len() > before
-                        && let Some(frame) = self.debug_state.locals.last_mut()
-                    {
-                        frame.materialize();
-                        frame.root_for_hook(&mut self.roots);
-                    }
-                    // The handler stays live. Restore children above it
-                    // before the next attempt observes the stack.
-                    self.restore_handler_frames();
-                    error = self
-                        .pending_error
-                        .take()
-                        .unwrap_or_else(|| super::bytes(&msg))
-                }
-            }
-        }
-        #[cfg(feature = "c-host")]
-        {
-            self.handler_exhausted = exhausted;
-        }
-        if let Some(heap) = &mut self.test_heap {
-            heap.handler_outcome = Some(exhausted);
-        }
-        while self.debug_state.stack.len() > base {
-            self.debug_state.pop();
-        }
-        if temporary {
-            self.debug_state.failed = None;
-        }
-        self.roots.restore(mark);
-        self.roots.value(&result);
-        self.native_depth = initial;
-        self.debug_state.stack_func = previous_slot;
-        self.threads.overflow_handler = previous;
-        result"""
-        if rust.count(entry + loop) != 1:
-            raise ValueError("review retry, roots, first result and depth restoration")
-        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if debug.count("if result.is_err()\n            && (retain_failure") != 1:
-            raise ValueError("review failed handler retention")
-        if vm.count("vm.debug_call(f, args, name, retain_failure, retained, mark)") != 1:
-            raise ValueError("review handler call forwarding")
-    if name == "slot" and module == "gc":
-        locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        bindings = """        for (_, slot) in self.bindings.iter() {
-            roots.slot(slot);
-        }
-        if let Some(values) = &self.extra {
-            roots.extra(values);
-        }"""
-        if locals_source.count(bindings) != 1:
-            raise ValueError("review retained local and vararg projections")
-        signature = "pub(super) fn slot(&mut self, slot: &Slot)"
-        rust = rust.replace(signature + " {", signature + " -> () {")
-        methods = re.findall(r"^    pub\(super\) fn slot\(.*?^    \}$", rust, re.M | re.S)
-        if len(methods) != 1:
-            raise ValueError("expected one GC root slot method")
-        rust = dedent(methods[0])
-    if name == "can_emit_self":
-        constant = "const MAX_SHORT_STRING: usize = 40;"
-        if constant not in (ROOT / "src/chunk.rs").read_text() or constant not in verus:
-            raise ValueError("review SELF key length limit")
-        choice = 'if can_emit_self(k, name.len()) {\n                g.emit(Op::SelfOp, base, receiver, k)?;'
-        if choice not in (ROOT / "src/kernels/statement.rs").read_text():
-            raise ValueError("review SELF lowering and method classification")
-    if name == "transfer_prefix":
-        wire = (ROOT / "c-host/threads.inc").read_text(encoding="utf8")
-        host_move = """    fn host_move(&mut self, from: usize, src: &mut Values, to: usize, n: usize) -> Result<()> {
-        if from == to || n == 0 {
-            return Ok(());
-        }
-        let start = transfer_prefix(src.len(), n).ok_or("stack underflow")?;
-        if !self.threads.has_thread(to) {
-            return Err("invalid thread".into());
-        }
-        let dst = self.host_slots(to);
-        dst.try_reserve(n).map_err(|_| "not enough memory")?;
-        let mut row = std::mem::take(dst);
-        let loaded = if (to != self.threads.current || self.depth == 0)
-            && let Some(frame) = self.threads.failed_lua(to)
-        {
-            Some((frame, frame.load_error_slots(&mut row)))
-        } else {
-            None
-        };
-        row.extend(src.drain(start..));
-        if let Some((frame, before)) = loaded {
-            frame.sync_error_slots(&mut row, &before);
-        }
-        *self.host_slots(to) = row;
-        Ok(())
-    }"""
-        request = """void lua_xmove(lua_State *from,lua_State *to,int n) {
-    if (from==to || !n) return;
-    if (owner(from)!=owner(to) || n<0) abort();
-    request(from,"xmove",n,to->tid,NULL,0);
-}"""
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        entry = """    pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
-        let slots = self.threads.test_slots.entry(id).or_default();
-        // coroutine.create puts its function on the new thread. Transfer
-        // the dormant value to the editable C stack on first exposure.
-        if let Some(State::New(body)) = self.threads.states.get_mut(&id)
-            && !matches!(body, Value::Nil)
-        {
-            slots.insert(0, std::mem::replace(body, Value::Nil));
-        }
-        slots
-    }"""
-        if threads.count(entry) != 1:
-            raise ValueError("review dormant body placement before stack reservation")
-        if (wire.count(request) != 1 or rust.count(host_move) != 1
-                or rust.count(".host_move(id, &mut stack.values, count(b)?, count(a)?)") != 1):
-            raise ValueError("review xmove suffix, caller parking and failed frame ownership")
-        for count in ("results", "b"):
-            if rust.count(f"transfer_prefix(s.values.len(), count({count})?)") != 1:
-                raise ValueError("review host result and yield transfer boundaries")
-        prefix = (
-            'slots.extend( s.values[..start] .iter() .map(|value| '
-            '(temporary.clone(), Rc::new(RefCell::new(value.clone())))), );'
-        )
-        if prefix not in " ".join(rust.split()) or rust.count('s.values.split_off(start)') < 2:
-            raise ValueError("review hook stack prefix")
-        debug = (ROOT / "src/debug.rs").read_text()
-        if debug.count("frame.transfer = (base + 1, count);") != 1:
-            raise ValueError("review one-based transfer indexes")
-    if name == "next_redirect":
-        debug = (ROOT / "src/debug.rs").read_text()
-        for label, source, signature in (
-            ("REDIRECT", rust, "pub(super) fn call_redirect"),
-            ("PREFLIGHT", rust, "pub(super) fn check_call_chain"),
-            ("SEARCHER", rust, "pub(super) fn rejected_searcher"),
-            ("PEER", debug, "fn peer_entry"),
-        ):
-            block = rf"^    // BEGIN {label}\n(.*?)^    // END {label}$"
-            method = rf"^    {re.escape(signature)}\(.*?^    \}}"
-            blocks = re.findall(block, verus, re.M | re.S)
-            methods = re.findall(method, source, re.M | re.S)
-            if len(blocks) != 1 or len(methods) != 1:
-                raise ValueError(f"expected one {signature} and one model excerpt")
-            excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())
-            if dedent(methods[0]) != excerpt:
-                raise ValueError(f"review {signature} lookup, ordering and error precedence")
-        order = (
-            "self.peer_entry(f, &mut args)?",
-            'let exposed = self.entry_hook(&f, &mut args)?;',
-            "self.dispatch(f, args, !exposed, redirects, caller)",
-        )
-        if debug.count('let exposed = self.transfer_values("call", args)?;') != 1:
-            raise ValueError("review the call hook of a transfer")
-        if any(debug.count(step) != 1 for step in order) or sorted(order, key=debug.index) != list(order):
-            raise ValueError("review callback resolution before transfer hooks")
-        vm = (ROOT / "src/vm.rs").read_text()
-        for dispatch, invoke in (("bytevm::ByteExit", "call"),):
-            if not re.search(
-                rf"{dispatch}::TailCall\(target, values\)\s+if self\.tail_keeps_caller\(&target\) =>\s*"
-                r"\{\s*return self\." + invoke + r"\(target, values\);\s*\}",
-                vm,
-            ):
-                raise ValueError(f"review {dispatch} native caller retention")
-        for file, receiver, target, dispatch in (
-            ("vm", "f", "target", "f = target;"),
-            ("coroutine", "target", "method", "action = ByteExit::TailCall(method, args);"),
-        ):
-            path = (ROOT / f"src/{file}.rs").read_text()
-            lookup = f"let {target} = self.call_redirect(&{receiver}, &mut redirects)?;\n"
-            if file == "coroutine":
-                lookup = """let method = self.call_redirect(&target, &mut redirects);
-#[cfg(feature = "c-host")]
-if let Err(message) = &method
-    && stack.is_empty()
-    && self.debug_state.stack.is_empty()
-    && self.peer.is_some()
-    && self.debug_state.guards.is_some()
-{
-    // No call frame was entered. Keep the entire base,
-    // including receivers inserted by earlier redirects.
-    let id = self.threads.current;
-    let mut slots = self.threads.peer_prefix.remove(&id).unwrap_or_default();
-    // A missing handler inserts nothing. An overlong
-    // chain already inserted the final raw handler.
-    slots.extend(self.metamethod(&target, "__call"));
-    slots.push(target);
-    slots.extend(args);
-    // No debug_call ran to restore a binary __name.
-    let error = if let Some(raw) = self.debug_state.operand_bytes(message) {
-        self.diagnostic_value(Value::bytes(raw.into_vec()))
-    } else {
-        self.generated_diagnostic(message)
-    };
-    if !self.host_allocation_error(&error) {
-        slots.push(error.clone());
-    }
-    self.pending_error = Some(error);
-    self.threads.test_slots.insert(id, slots);
-    return Err(message.clone());
-}
-let method = method?;
-"""
-                restore = """        let mut slots = if stack.is_empty() {
-            self.threads.test_slots.remove(&id).unwrap_or_default()
-        } else {
-            Vec::new()
-        };"""
-                if path.count(restore) != 1:
-                    raise ValueError("review direct resume failure slot restoration")
-            transfer = lookup + f"args.insert(0, {receiver});\n{dispatch}\ncontinue;"
-            if path.count(indent(transfer, " " * 20)) != 1:
-                raise ValueError(f"review {file} receiver insertion and redirect order")
-    if name == "fast_placement":
-        constant = "pub(crate) const MAX_SHORT_STRING: usize = 40;"
-        if constant not in (ROOT / "src/chunk.rs").read_text() or constant not in verus:
-            raise ValueError("review short-string fast placement boundary")
-        if "fresh.newindex_unknown = self.newindex_unknown;" not in rust:
-            raise ValueError("rehash must preserve the negative newindex cache")
-    if name == "argument_hint":
-        arguments = """    pub(super) fn install_argument(&mut self, position: i64, value: Value) {
-        let key = Key::Int(position);
-        if self.array.capacity() == 0 && self.unindexed() {
-            if self.sparse.is_empty() && position != 1 {
-                self.sparse.reserve(1);
-            }
-            let n = self.sparse.len();
-            let index = self.index.get().map(HashMap::capacity);
-            if let Some(hint) = argument_hint(n, self.sparse.capacity(), index) {
-                debug_assert!(self.sparse_slot(&key).is_none());
-                self.index_hint = hint;
-                self.newindex_unknown = true;
-                self.sparse.push((key, value));
-                self.live += 1;
-                return;
-            }
-        }
-        self.insert(key, value);
-    }"""
-        if rust.count(arguments) != 1:
-            raise ValueError("review argument index reservation and sequential insertion")
-    if name == "field_candidate":
-        vm = (ROOT / "src/vm.rs").read_text()
-        memory = (ROOT / "src/test_memory.rs").read_text()
-        api = (ROOT / "src/host_api.rs").read_text()
-        isolate = """    pub(super) fn isolate_globals(&mut self, catalog: usize) {
-        TableSlot::force(&self.tables[0]);
-        TableSlot::force(&self.tables[catalog]);
-        self.tables.swap(0, catalog);
-    }"""
-        if (memory.count(isolate) != 1 or memory.count("self.isolate_globals(catalog);") != 1
-                or api.count("vm.isolate_globals(saved);") != 1):
-            raise ValueError("review the identity of the unforced global initializer after isolation")
-        # The prefix, installation order and slot reuse guard tie an
-        # unopened native field to the ordinary sparse lookup model.
-        definition, = re.findall(r"^const fn library\(.*?^\}", vm, re.M | re.S)
-        modules = re.findall(r"library!\(\s*(\w+),([^)]*)\);", definition)
-        slots = ["Math", "Debug", "StringLib", "Coroutine", "TableLib", "Utf8", "Io", "Os"]
-        io = (ROOT / "src/io.rs").read_text(encoding="utf8")
-        os_module = (ROOT / "src/os.rs").read_text(encoding="utf8")
-        if (io.count("const IO_LIBRARY: &super::Library = super::library(super::Builtin::Io.id()).unwrap();") != 1
-                or io.count("table.install_natives(IO_LIBRARY.name.len() + 1, IO_LIBRARY.fields);") != 1
-                or os_module.count("const OS_NAMES: &[&str] = super::library(super::Builtin::Os.id()).unwrap().fields;") != 1
-                or os_module.count('table.install_natives("os.".len(), OS_NAMES);') != 1):
-            raise ValueError("review IO and OS native initializers against their directories")
-        if ([slot for slot, _ in modules] != slots
-                or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
-                or vm.count("original_libraries: true,") != 1
-                or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
-                or vm.count("allocate_slot(&mut self.free_tables, ") != 1):
-            raise ValueError("review deferred module initialization and slot reuse")
-        for slot, group in modules:
-            _, *fields = re.findall(r'"([^"]+)"', group)
-            constants = {"Math": {"pi", "huge", "maxinteger", "mininteger"},
-                         "Utf8": {"charpattern"}, "Io": {"stderr", "stdout"}}.get(slot, set())
-            if not fields or len(set(fields)) != len(fields) or set(fields) & constants:
-                raise ValueError(f"duplicate native field in {slot}")
-        if "type Key = KeyRef<'static>;" not in vm:
-            raise ValueError("stored table keys must own or borrow static bytes")
-        actual = re.findall(r"^pub\(crate\) enum KeyRef<'a> \{(.*?)^\}", vm, re.M | re.S)
-        model = re.findall(r"^    enum Key \{(.*?)^    \}", verus, re.M | re.S)
-        if len(actual) != 1 or len(model) != 1:
-            raise ValueError("expected one runtime and one modeled key enum")
-        schema = actual[0].replace("Bytes(byte_key::ByteKey<'a>)", "Bytes(Seq<u8>)")
-        schema = schema.replace("Native(&'static str)", "Native(Seq<u8>)")
-        if dedent(schema) != dedent(model[0]):
-            raise ValueError("review deferred lookup and normalized key domains")
-        meta = (ROOT / "src/meta.rs").read_text()
-        byte_key = (ROOT / "src/byte_key.rs").read_text()
-        host = (ROOT / "src/host_api.rs").read_text()
-        for label, source, pattern in (
-            ("ITERATE", rust, r"^    pub\(super\) fn next\(.*?^    \}"),
-            ("SUFFIX", rust, r"^    fn entries_from\(.*?^    \}"),
-            ("STORED", rust, r"^    pub\(super\) fn stored_entries\(.*?^    \}"),
-            ("RANGE", rust, r"^    pub\(super\) fn integer_range\(.*?^    \}"),
-            ("RANGE STEPS", (ROOT / "src/table.rs").read_text(), r"^                let mut steps = Vec::new\(\);.*?^                steps\.dedup\(\);.*?^                \}"),
-            ("LUA RAWSET", vm, r'^            "rawset" => \{.*?^            \}'),
-            ("LUA IPAIRSAUX", vm, r"^    fn native_ipairs_next\(.*?^    \}\n\n    fn iterator_result\(.*?^    \}"),
-            ("PRIMITIVE FAILURE", vm, r'^    fn primitive_failure\(.*?^    \}'),
-            ("RAW NEXT", vm, r'^    fn raw_next\(.*?^    \}'),
-            ("LUA NEXT", vm, r'^            "next" => \{.*?^            \}'),
-            ("C NEXT", host, r'^            "next" => \{.*?^            \}'),
-            ("BYTE VIEW", byte_key, r"^    (?:pub\(super\) )?fn as_slice\(.*?^    \}"),
-            ("BYTE EQUALITY", byte_key, r"^    (?:pub\(super\) )?fn eq\(.*?^    \}"),
-            ("BYTE HASH", byte_key, r"^    (?:pub\(super\) )?fn hash<H: Hasher>\(.*?^    \}"),
-            ("RETAIN", rust, r"^    (?:pub\((?:super|crate)\) )?fn retain\(.*?^    \}"),
-            ("LOOKUP", meta, r"^    (?:pub\((?:super|crate)\) )?fn lookup_op\(.*?^    \}"),
-            ("LOOKUP TEXT", meta, r"^    (?:pub\((?:super|crate)\) )?fn lookup_text\(.*?^    \}"),
-            ("REGISTER FIELD", (ROOT / "src/kernels/dispatch.rs").read_text(),
-             r"^fn read_index\(.*?^\}"),
-            ("FIELD CONSTANT", (ROOT / "src/bytevm.rs").read_text(),
-             r"^    pub\(crate\) fn lookup_constant\(.*?^    \}"),
-            ("LOOKUP CHAIN", meta, r"^    (?:pub\((?:super|crate)\) )?fn lookup_chain\(.*?^    \}"),
-            ("LOOKUP WALK", (ROOT / "src/kernels/index_chain.rs").read_text(),
-             r"^pub\(crate\) fn lookup_chain\(.*?^\}"),
-            ("LOOKUP ERRORS", meta, r"^    pub\(crate\) fn index_error\(.*?^    \}\n\n    pub\(crate\) fn index_chain_error\(.*?^    \}"),
-            ("ASSIGN", meta, r"^    (?:pub\((?:super|crate)\) )?fn assign_op\(.*?^    \}"),
-            ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),
-            ("ASSIGN SLOT", meta, r"^    fn assign_slot\(.*?^    pub\(crate\) fn assignment_chain_error\(.*?^    \}"),
-            ("GLOBAL READ", rust, r"^    pub\(super\) fn lookup\(self, target:.*?^    \}"),
-            ("GLOBAL VALUE", rust, r"^    fn value\(name: .*?^    \}"),
-            ("GLOBAL ARGS", vm, r"^    pub fn set_arg_strings\(.*?^    \}"),
-            ("NATIVE CANDIDATE", vm, r"^    fn lookup\(&self, key: &\[u8\]\) -> Option<&\x27static str> \{.*?^    \}"),
-            ("NATIVE BUCKET", vm, r"^const fn native_bucket\(.*?^\}"),
-            ("NATIVE INDEX", vm, r"^const fn native_directory\(.*?^\}"),
-            ("GLOBAL DIRECTORY", rust, r"^static GLOBAL_HINTS: .*?^\};"),
-            ("MATH CONSTANTS", vm, r"^fn math_fields\(.*?^\}"),
-            ("MATH INSTALL", vm, r"^        fn math_constants\(.*?^        \}"),
-            ("NATIVE READ", vm, r"^    fn lookup_field\(.*?^    \}"),
-            ("RAW READ", vm, r"^    fn get\(&self, id: usize, key: Value\).*?^    \}"),
-            ("RECYCLE", vm, r"^    fn alloc\(.*?^    \}"),
-            ("IDENTIFIER", vm, r"^    (?:pub\((?:super|crate)\) )?fn lookup_identifier\(.*?^    \}"),
-            ("FAST VACANCY", rust, r"^    (?:pub\((?:super|crate)\) )?fn fast_vacancy\(.*?^    \}"),
-            ("CONTIGUOUS", rust, r"^    pub\(super\) fn contiguous_len\(.*?^    \}"),
-            ("SPARSE SLOT", rust, r"^    fn sparse_slot<'a>\(.*?^    \}"),
-            ("BORDER", vm, r"^    fn len\(&self, id: usize\).*?^    \}"),
-            ("BORROWED QUERY", rust, r"^    pub\(super\) fn get_name\(.*?^    \}"),
-            ("ARRAY PADDING", rust, r"^    fn pad_array\(.*?^    \}"),
-            ("DENSE INSERT", rust, r"^    pub\(super\) fn insert\(.*?(?=^        self.ensure_index\(\);)"),
-            ("REMOVE", rust, r"^    pub\(super\) fn remove\(.*?^    \}"),
-        ):
-            marker = rf"^    // BEGIN {label}\n(.*?)^    // END {label}$"
-            blocks = re.findall(marker, verus, re.M | re.S)
-            methods = re.findall(pattern, source, re.M | re.S)
-            if len(blocks) != 1 or len(methods) != 1:
-                raise ValueError(f"{label} needs one runtime body and one model excerpt")
-            excerpt = "\n".join(line.removeprefix("    // ") if line != "    //" else ""
-                                for line in blocks[0].splitlines())
-            if dedent(methods[0]).rstrip() != excerpt:
-                raise ValueError(f"review {label} against the mixed key model")
-    if name == "compact_sparse":
-        marker = r"^    // BEGIN SPARSE INSERT\n(.*?)^    // END SPARSE INSERT$"
-        blocks = re.findall(marker, verus, re.M | re.S)
-        methods = re.findall(r"^    pub\(super\) fn insert\(.*?^    \}", rust, re.M | re.S)
-        if len(blocks) != 1 or len(methods) != 1:
-            raise ValueError("expected one sparse insertion and one model excerpt")
-        excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
-        if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
-            raise ValueError("review sparse compaction, insertion and revival against the model")
-    if name == "radix_integer":
-        if (rust.count("return radix_integer(&bytes[lo..hi], radix, negative).map(Int);") != 1
-                or rust.count("if !(2..=36).contains(&radix)") != 1):
-            raise ValueError("review explicit-base routing and digit recurrence")
-    if name == "ldexp_step":
-        schedule = """    let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
-    while n != 0 {
-        let step = ldexp_step(n);
-        x *= f64::from_bits(scale_bits(step));
-        n -= step;
-    }
-    x"""
-        if rust.count(schedule) != 1:
-            raise ValueError("review the ldexp exponent schedule and scale_bits")
-    if name == "numeric_span":
-        if rust.count("let (lo, hi, negative) = numeric_span(bytes);") != 1 or rust.count("str::from_utf8(&bytes[lo..hi]).ok()?") != 1:
-            raise ValueError("numeric string conversion must consume the verified range")
-    if name == "exponent_digits":
-        # Kani checks the machine operations on each side of the
-        # arbitrary-length prefix and midpoint arguments.
-        for part in (
-            """fn binary_exponent(text: &str) -> Option<i64> {
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    exponent_digits(digits.as_bytes(), text.starts_with('-'))
-}""",
-            """fn hex_mantissa_step(
-    value: u64,
-    scale: i64,
-    sticky: bool,
-    point: bool,
-    byte: u8,
-) -> Option<(u64, i64, bool)> {
-    let n = u64::from(digit(byte)?);
-    let scale = if point {
-        scale.saturating_sub(4)
-    } else {
-        scale
-    };
-    if value >> 60 == 0 {
-        Some(((value << 4) | n, scale, sticky))
-    } else {
-        Some((value, scale.saturating_add(4), sticky || n != 0))
-    }
-}""",
-            """    let (mantissa, mut scale) = match raw.split_once(['p', 'P']) {
-        Some((m, e)) => (m, binary_exponent(e)?),
-        None => (raw, 0),
-    };
-    let mut point = false;
-    let mut seen = false;
-    let mut significand = 0_u64;
-    let mut sticky = false;
-    for byte in mantissa.bytes() {
-        if byte == b'.' && !point {
-            point = true;
-            continue;
-        }
-        (significand, scale, sticky) = hex_mantissa_step(significand, scale, sticky, point, byte)?;
-        seen = true;
-    }
-    seen.then(|| Token::Float(hex_float(significand, scale, sticky)))""",
-            """fn digit(byte: u8) -> Option<u32> {
-    char::from(byte).to_digit(16)
-}""",
-            """    if raw.is_empty() {
-        return None;
-    }
-    if !raw.contains(['.', 'p', 'P']) {""",
-            "let n = raw.bytes().try_fold(0_i64, hex_integer_step)?;",
-            "Some(value.wrapping_mul(16).wrapping_add(i64::from(digit(byte)?)))",
-            "let exponent = scale.saturating_add(i64::from(63 - zeros));",
-            "let spacing = (exponent - 52).max(-1074);",
-            "let shift = spacing - i128::from(scale);",
-            "let increment = down > up || (down == up && (sticky || lower % 2 == 1));",
-            "fn hexadecimal_digit_paths_match_widened_accumulation()",
-            "fn hexadecimal_rounding_selects_the_nearest_binary64()",
-        ):
-            if rust.count(part) != 1:
-                raise ValueError("review hexadecimal accumulation and rounding correspondence")
-    if name == "decimal_integer":
-        numeric = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-        route = """        let raw = self.spelling();
-        // The integer parser already validates every byte as ASCII.
-        if !hex && let Some(n) = decimal_integer(raw, false) {
-            return Ok(Token::Int(n));
-        }
-        let raw = str::from_utf8(raw).map_err(|_| "malformed number")?;
-        if hex {
-            hex_number(&raw[2..]).ok_or("malformed number")
-        } else {
-            raw.parse()
-                .map(Token::Float)
-                .map_err(|_| "malformed number")
-        }"""
-        if (rust.count(route) != 1
-                or numeric.count("decimal_integer(unsigned.as_bytes(), negative)") != 1):
-            raise ValueError("decimal integer conversion routing changed")
-    if name == "migration_slot":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-        byte_key = (ROOT / "src/byte_key.rs").read_text(encoding="utf8")
-        actual_keys = re.findall(
-            r"^#\[derive\(Clone, Eq, PartialEq, Ord, PartialOrd, Hash\)\]\npub\(crate\) enum KeyRef<'a> \{(.*?)^\}",
-            vm, re.M | re.S,
-        )
-        projected_keys = re.findall(r"^enum NormalizedKey \{(.*?)^\}", verus, re.M | re.S)
-        if len(actual_keys) != 1 or len(projected_keys) != 1:
-            raise ValueError("expected matching concrete and projected migration key variants")
-        schema = actual_keys[0].replace("Bytes(byte_key::ByteKey<'a>)", "Bytes(Seq<u8>)")
-        schema = schema.replace("Native(&'static str)", "Native(Seq<u8>)")
-        if schema != projected_keys[0]:
-            raise ValueError("review migration key namespace and payload projection")
-        normalize = """    fn new(v: Value) -> Option<Self> {
-        Some(match v {
-            Value::Nil => return None,
-            Value::Float(x) if x.is_nan() => return None,
-            Value::Float(x) => match crate::stdlib::exact_int(x) {
-                Some(i) => Self::Int(i),
-                None => Self::Float(x.to_bits()),
-            },
-            Value::Bool(x) => Self::Bool(x),
-            Value::Int(x) => Self::Int(x),
-            Value::Bytes(x) => Self::shared(x),
-            Value::Table(x) => Self::Table(x),
-            Value::Userdata(x) => Self::Userdata(x),
-            Value::Function(x) => Self::Function(x),
-            Value::Thread(x) => Self::Thread(x),
-            Value::Native(x) => Self::Native(x),
-            Value::UpvalueId(x) => Self::UpvalueId(x),
-        })
-    }"""
-        exact_key_integer = """pub(crate) fn exact_int(n: f64) -> Option<i64> {
-    ((i64::MIN as f64..-(i64::MIN as f64)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
-}"""
-        byte_equality = """impl PartialEq for ByteKey<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}"""
-        if (vm.count(normalize) != 1 or stdlib.count(exact_key_integer) != 1
-                or byte_key.count(byte_equality) != 1):
-            raise ValueError("review normalized numeric keys and borrowed/shared byte equality")
-        key_harnesses = (ROOT / "src/key_proofs.rs").read_text(encoding="utf8")
-        harness_offset = """    #[cfg(kani)]
-    pub(super) fn key_proof_offset(key: &Key) -> Option<usize> {
-        Self::offset(key)
-    }"""
-        harness_route = """    let offset = Key::new(Value::Float(f64::from_bits(bits)))
-        .as_ref()
-        .and_then(Table::key_proof_offset);
-    assert_eq!(offset, expected);"""
-        if (rust.count(harness_offset) != 1
-                or key_harnesses.count("fn normalized_numeric_keys_select_their_physical_offset()") != 1
-                or key_harnesses.count(harness_route) != 1):
-            raise ValueError("review the Kani normalization-to-array offset bridge")
-        checked_total = '        let total = self.live.checked_add(1).ok_or("table overflow")?;'
-        if rust.count("\n" + checked_total + "\n") != 1:
-            raise ValueError("review the representable live total for table migration")
-        histogram = """        let mut counts = [0usize; usize::BITS as usize];
-        let mut record = |k: &Key| {
-            if let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT) {
-                record_bucket(&mut counts, growth::bucket(i));
-            }
-        };
-        record(key);
-        for (k, v) in &self.sparse {
-            if *v != Value::Nil {
-                record(k);
-            }
-        }
-        let mut capacity = self.array.capacity();
-        let mut sparse = self.sparse.len() - self.holes + 1;
-        if counts.iter().any(|&n| n != 0) {
-            for (i, v) in self.array.iter().enumerate() {
-                if *v != Value::Nil && i < growth::MAX_HINT {
-                    record_bucket(&mut counts, growth::bucket(i));
-                }
-            }
-            (capacity, sparse) = growth::select_prefix(&counts, total);
-        }
-"""
-        if rust.count(histogram) != 1:
-            raise ValueError("review sparse, pending and array histogram inputs")
-        migrate_route = """        sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
-        let plan = if capacity == self.array.capacity()
-            && self.holes == 0
-            && sparse >= self.sparse.len()
-        {
-            Plan::Index
-        } else {
-            Plan::Migrate(Self::reserve)
-        };
-        self.change(plan, capacity, sparse, approve)"""
-        if rust.count(migrate_route) != 1:
-            raise ValueError("review rounded growth hints and the physical migration route")
-        reservation = """        fresh.newindex_unknown = self.newindex_unknown;
-        let index = fresh.index.get_mut().expect("reserved index");
-        debug_assert!(fresh.array.capacity() >= capacity);
-        debug_assert!(fresh.sparse.capacity() >= sparse);
-        debug_assert!(index.capacity() >= sparse);
-        self.materialize();
-        for (k, v) in self
-            .array
-            .drain(..)
-            .enumerate()
-            .map(|(i, v)| (Key::Int(growth::slot_key(i)), v))
-            .chain(self.sparse.drain(..))
-"""
-        if rust.count(reservation) != 1:
-            raise ValueError("review physical capacity and drain order in retained_reservation")
-        lookup = """    pub(super) fn get(&self, key: &Key) -> Option<Value> {
-        if self.is_range() {
-            return self.contains_key(key).then(|| key.value());
-        }
-        self.stored(key).cloned()
-    }
-
-    fn stored(&self, key: &Key) -> Option<&Value> {
-        let entry = Self::offset(key)
-            .and_then(|i| self.array.get(i))
-            .or_else(|| self.sparse_slot(key).map(|i| &self.sparse[i].1))?;
-        (*entry != Value::Nil).then_some(entry)
-    }"""
-        if rust.count(lookup) != 1:
-            raise ValueError("review original and migrated array-first lookup")
-        padding = """    fn pad_array(&mut self, size: usize) {
-        while self.array.len() < size {
-            let key = Key::Int(growth::slot_key(self.array.len()));
-            let v = if let Some(slot) = self.sparse_slot(&key) {
-                let v = std::mem::replace(&mut self.sparse[slot].1, Value::Nil);
-                self.holes += usize::from(v != Value::Nil);
-                v
-            } else {
-                Value::Nil
-            };
-            self.array.push(v);
-        }
-    }"""
-        index_update = """        if compact_sparse(self.holes, self.sparse.len()) && !index.contains_key(&key) {
-            index.clear();
-            self.sparse.retain(|(_, v)| *v != Value::Nil);
-            index.extend(
-                self.sparse
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (k, _))| (k.clone(), i)),
-            );
-            self.holes = 0;
-        }
-        let i = *index.entry(key.clone()).or_insert(self.sparse.len());
-        if i == self.sparse.len() {
-            self.newindex_unknown = true;
-            self.sparse.push((key, value));
-            self.live += 1;
-        } else {
-            if self.sparse[i].1 == Value::Nil {
-                self.newindex_unknown = true;
-                self.live += 1;
-                self.holes -= 1;
-            }
-            self.sparse[i].1 = value;
-        }"""
-        if any(rust.count(block) != 1 for block in (padding, index_update)):
-            raise ValueError("review sparse insertion, compaction and promotion invariants")
-        ensure_index = """    fn ensure_index(&mut self) {
-        self.index_mut();
-        let index = self.index.get_mut().expect("initialized index");
-        if !self.sparse.is_empty() && index.is_empty() {
-            index.extend(
-                self.sparse
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (key, _))| (key.clone(), i)),
-            );
-            debug_assert_eq!(index.len(), self.sparse.len());
-        }
-    }"""
-        retain = """    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Key, &Value) -> bool) {
-        self.materialize();
-        for (i, value) in self.array.iter_mut().enumerate() {
-            if *value != Value::Nil && !keep(&Key::Int(growth::slot_key(i)), value) {
-                self.live -= 1;
-                *value = Value::Nil;
-            }
-        }
-        for (key, value) in &mut self.sparse {
-            if *value != Value::Nil && !keep(key, value) {
-                self.holes += 1;
-                self.live -= 1;
-                *value = Value::Nil;
-            }
-        }
-    }"""
-        if any(rust.count(block) != 1 for block in (ensure_index, retain)):
-            raise ValueError("review bootstrap indexing and retain invariants")
-        range_condition = """    pub(super) fn is_range(&self) -> bool {
-        self.live != 0 && self.array.is_empty() && self.sparse.is_empty()
-    }"""
-        materialize = """    fn materialize(&mut self) {
-        if self.is_range() {
-            debug_assert!(self.live <= self.array.capacity());
-            self.array.extend((1..=self.live as i64).map(Value::Int));
-        }
-    }"""
-        offset_and_contains = """    fn offset(key: &Key) -> Option<usize> {
-        let Key::Int(n) = key else { return None };
-        growth::array_offset(*n)
-    }
-
-    pub(crate) fn contains_key(&self, key: &Key) -> bool {
-        if self.live == 0 {
-            return false;
-        }
-        if self.is_range() {
-            return Self::offset(key).is_some_and(|i| i < self.live);
-        }
-        self.stored(key).is_some()
-    }"""
-        if any(rust.count(block) != 1 for block in (
-            range_condition, materialize, offset_and_contains
-        )):
-            raise ValueError("review range lookup and materialization before table migration")
-        signature = "fn record_bucket(counts: &mut [usize], slot: usize)"
-        start = rust.index(signature)
-        body = rust[start:].split("\n}", 1)[0].split("{\n", 1)[1]
-        update = "// BEGIN BUCKET\n" + indent(body, "    ") + "\n        // END BUCKET"
-        if rust.count(signature) != 1 or verus.count(signature) != 1 or verus.count(update) != 1:
-            raise ValueError("record_bucket mismatch between storage and migration")
-        marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
-        blocks = re.findall(marker, verus, re.M | re.S)
-        methods = re.findall(r"^    fn adopt\(.*?^    \}", rust, re.M | re.S)
-        if len(blocks) != 1 or len(methods) != 1:
-            raise ValueError("expected one migration loop and one model excerpt")
-        excerpt = "".join(line.removeprefix("// ") for line in blocks[0].splitlines(True))
-        if methods[0].count(indent(excerpt, " " * 12)) != 1:
-            raise ValueError("review table layout model against migration loop")
-        publication = """        debug_assert_eq!(fresh.live, self.live);
-        *self = fresh;
-    }"""
-        if methods[0].count(publication) != 1:
-            raise ValueError("review publication of migrated table")
-    if name == "weak_mode":
-        objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        for kind in ("Key", "Value"):
-            variant = rf"^(?:pub(?:\(crate\))? )?enum {kind} \{{\n(.*?)^\}}$"
-            concrete = variant
-            if kind == "Key":
-                # Lookups may borrow a shorter-lived key. The map and GC
-                # keep the static specialization with the same variants.
-                if vm.count("type Key = KeyRef<'static>;") != 1:
-                    raise ValueError("expected owned or static stored keys")
-                concrete = variant.replace("enum Key ", "enum KeyRef<'a> ")
-            actual = re.findall(concrete, vm, re.M | re.S)
-            if len(actual) != 1:
-                raise ValueError(f"expected one {kind} definition")
-            scalar = r"^    (Bool|Int|Float|Bytes|Native|UpvalueId)\(.*\),$"
-            erased = re.sub(scalar, r"    \1,", actual[0], flags=re.M)
-            if [erased] != re.findall(variant, verus, re.M | re.S):
-                raise ValueError(f"review managed endpoints in {kind}")
-            namepart = kind.lower()
-            method = rf"^    fn from_{namepart}\({namepart}: &{kind}\) -> "
-            rust_fn = method + r"Option<Self> \{\n(.*?)^    \}$"
-            proof_fn = method + r"\(out:Option<Self>\)\n        ensures [^\n]+\n    \{\n(.*?)^    \}$"
-            bodies = re.findall(rust_fn, objects, re.M | re.S)
-            if len(bodies) != 1 or bodies != re.findall(proof_fn, verus, re.M | re.S):
-                raise ValueError(f"object projection mismatch for {kind}")
-    if name == "batch":
-        enum = r"^enum Update \{\n.*?^\}$"
-        definitions = re.findall(enum, rust, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
-            raise ValueError("Update variants mismatch")
-        update_slot = """fn update_integer(slot: &Slot, update: impl FnOnce(i64) -> i64) -> Option<()> {
-    let mut slot = slot.borrow_mut();
-    let Int(value) = &mut *slot else {
-        return None;
-    };
-    *value = update(*value);
-    Some(())
-}
-
-fn publish_integer(cell: &Slot, value: i64) {
-    let mut slot = cell.borrow_mut();
-    if let Int(current) = &mut *slot {
-        *current = value;
-    } else {
-        drop(slot);
-        cell.replace(Int(value));
-    }
-}"""
-        read_controls = """    let counter = r.reg(a)?;
-    let index = r.reg(a + 2)?;
-    let (Some(rem), Some(step), Some(mut x)) =
-        (integer(counter), integer(r.reg(a + 1)?), integer(index))
-    else {
-        return Ok(());
-    };"""
-        updates = """            Plan::Write(dst, op, effect) => {
-                let slot = r.reg(*dst)?;
-                update_integer(slot, |value| op.batch(value, x, step, n))
-                    .ok_or("invalid loop accumulator")?;
-                if let Some((slot, delta)) = effect {
-                    update_integer(slot, |value| value.wrapping_add(n.wrapping_mul(*delta)))
-                        .ok_or("invalid loop upvalue")?;
-                }
-            }"""
-        publish_controls = """        x = x.wrapping_add(step.wrapping_mul(n));
-        count -= n as u64;
-        publish_integer(counter, count as i64);
-        publish_integer(index, x);
-        if matches!(plan, Plan::Text(..)) && !vm.gc_paused && vm.collector.due() {"""
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        if (any(rust.count(block) != 1 for block in
-                (update_slot, read_controls, updates, publish_controls))
-                or bytevm.count('self.regs.get(n).ok_or_else(|| "invalid register".into())') != 1
-                or bytevm.count("self.reg(n)?.replace(v);") != 1
-                or not rust.index(read_controls) < rust.index(updates) < rust.index(publish_controls)):
-            raise ValueError("review in-place register updates and failure ordering")
-    if name == "pause_hook":
-        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        for record in ("enum Destination", "enum Pause", "struct Suspension", "enum Step",
-                       "enum ByteExit", "enum Operation"):
-            source = meta if record == "enum Operation" else rust
-            pattern = rf"^(?:pub\((?:super|crate)\) )?({record} \{{\n.*?^\}})$"
-            definitions = [found.replace("    pub(crate) ", "    ")
-                           for found in re.findall(pattern, source, re.M | re.S)]
-            if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
-                raise ValueError(f"continuation {record} mismatch")
-    if name == "set_host_hook":
-        signature = "fn set_host_hook(&mut self, token: i64, mask: u8, count: i32)"
-        rust = rust.replace("pub(super) " + signature + " {", signature + " -> () {")
-    if name == "finish_mark":
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        records = """    pub(super) fn has_thread_records(&self) -> bool {
-        !self.states.is_empty()
-    }"""
-        if threads.count(records) != 1:
-            raise ValueError("review string loop exclusion for recorded threads")
-        stable = """    pub(super) fn string_loop_checkpoint(&mut self, stable: bool) -> bool {
-        if !stable {
-            let c = &self.collector;
-            let may_finalize =
-                self.finalizers.order.iter().any(|&id| {
-                    id != self.stdout_id && !self.readers.roots().any(|root| root == id)
-                });
-            if self.finalizers.busy
-                || !self.finalizers.deferred.is_empty()
-                || may_finalize
-                || c.observations.is_some()
-                || !c.work.is_empty()
-                || c.mode != Mode::Generational
-                || !c.major
-                || !self.callbacks.is_empty()
-                || self.threads.has_thread_records()
-            {
-                return false;
-            }
-            let mode = Key::literal(b"__mode");
-            if self.metatables.values().any(|&id| {
-                matches!(self.tables[id].get(&mode), Some(Value::Bytes(v))
-                    if v.contains(&b'k') || v.contains(&b'v'))
-            }) {
-                return false;
-            }
-            self.gc_step(0);
-            return self.collector.work.is_empty();
-        }
-        let c = &mut self.collector;
-        c.debt = 0;
-        c.finish_mark(false, !c.major, c.old.len());
-        true
-    }"""
-        # Spell out the two read-only arguments before borrowing c mutably.
-        body = """        // START RUST
-        c.debt = 0;
-        let minor = !c.major;
-        let live = c.old.len();
-        c.finish_mark(false, minor, live);
-        true
-        // END RUST"""
-        code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
-        caller = (ROOT / "src/register_loop.rs").read_text(encoding="utf8")
-        decision = """            if !vm.string_loop_checkpoint(stable) {
-                break;
-            }
-            stable = true;"""
-        if (code.count(stable) != 1 or verus.count(body) != 1 or caller.count(decision) != 1
-                or re.findall(r"\bstable\s*=\s*([^;]+);", caller) != ["false", "true"]):
-            raise ValueError("stable string-loop checkpoint changed")
-        signature = "fn finish_mark(&mut self, full: bool, minor: bool, live: usize)"
-        rust = rust.replace(signature + " {", signature + " -> () {")
-    if name == "charge":
-        # The other charge method belongs to the string accounting helper.
-        signature = "pub(super) fn charge(&mut self, bytes: usize) {"
-        if rust.count(signature) != 1 or signature not in rust.split("impl Collector {", 1)[-1]:
-            raise ValueError("review collector debt method")
-        start = rust.index(signature)
-        rust = dedent(rust[start - 4:rust.index("\n    }", start) + 6])
-        rust = rust.replace(signature, "fn charge(&mut self, bytes: usize) -> () {")
-    if name == "identity":
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        registration = """                if self.peer.is_some() {
-                    self.host_register_thread(id)?;
-                }
-                if let Value::Function(f) = result {
-                    self.register_wrapper(f, id)?;
-                }
-                store_state(&mut self.threads.states, id, State::New(target));"""
-        accepted = """        if accepted == 0 {
-            let message = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&message);
-            return self.raise(Bytes(message)).map(|_| ());
-        }
-        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        if !accepted {
-            peer.identities.remove(&object);
-            return self.host_quota_error();
-        }"""
-        cleanup = """            let handles = &mut peer.thread_handles;
-            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-            for id in dead {
-                peer.closing.remove(&id);
-                peer.stack_bytes.remove(&id);
-                send(Reply::ReleaseThread, id as i64, &[])?;
-            }"""
-        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
-                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
-            raise ValueError("review wrapper constructor order, refusal and child handle drain")
-        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
-        bounds = (ROOT / "c-host/bounds.h").read_text(encoding="utf8")
-        slot = """static Identity **identity_slot(lua_State *L, int64_t id) {
-    if (id < 3) abort();
-    Identity **slot=&shared(L)->identities[id % HOST_BUCKETS];
-    while (*slot && (*slot)->id != id && (*slot)->id != -id) slot=&(*slot)->next;
-    return slot;
-}"""
-        release = """static void release_identity(lua_State *L, Identity **slot) {
-    Identity *node=*slot;
-    if (!node) return;  /* client allocation was rejected */
-    *slot=node->next;"""
-        delivery = """        for id in peer.released_identities.drain(..) {
-            send(Reply::ReleaseIdentity, id, &[])?;
-        }"""
-        receipt = """        if (status == LX_RELEASE_IDENTITY && !n) {
-            release_identity(L,identity_slot(L,value));
-            continue;
-        }"""
-        refused = """        if !accepted {
-            peer.identities.remove(&object);
-            return self.host_quota_error();
-        }"""
-        if rust.count(refused) != 1:
-            raise ValueError("review refused constructor identity withdrawal")
-        if (bounds.count("enum { HOST_BUCKETS=8 };") != 1 or client.count(slot) != 1
-                or client.count(release) != 1 or client.count(receipt) != 1
-                or rust.count(delivery) != 1 or verus.count("if wire%8==current%8 {") != 1):
-            raise ValueError("review signed identity lookup, unlink or release delivery")
-        forget = """    pub(super) fn forget_identity(&mut self, object: super::gc::Object) {
-        if let super::gc::Object::Table(id) = object
-            && let Some(hidden) = self.templates.get_mut(id)
-        {
-            *hidden = false;
-        }
-        if let Some(id) = self.identities.remove(&object) {
-            self.released_identities.push(id);
-        }
-    }"""
-        retire = forget[forget.index("        if let Some(id) = self.identities.remove"):]
-        fields = ("identities: std::collections::BTreeMap<super::gc::Object, i64>,",
-                  "next_identity: i64,", "released_identities: Vec<i64>,",
-                  "(super::gc::Object::Table(vm.registry), 3),",
-                  "(super::gc::Object::Table(0), 4),", "next_identity: 4,")
-        if (rust.count(forget) != 1 or verus.count(retire) != 1
-                or any(rust.count(field) != 1 for field in fields)):
-            raise ValueError("review C identity publication, initial numbering and release queue")
-        rust = rust.replace("fn identity(&mut self, object: super::gc::Object)",
-                            "fn identity(&mut self, object: K)")
-    if name == "forget_wrapper":
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        wrapper = """        self.host_register_object(super::gc::Object::Function(function), [1, 1], None)?;
-        self.callbacks.insert(function, Callback::Peer(handle));
-        self.callback_slots
-            .insert(function, vec![Rc::new(RefCell::new(state))]);"""
-        enter = """        let slot = cells.first().ok_or("missing wrapped coroutine")?;
-        let Thread(id) = slot.borrow().clone() else {
-            return Err("thread expected".into());
-        };
-        if let Some(caller) = caller {
-            self.transfer_resume(id, caller);
-        }
-        self.resume_wrapped_from(id, args, Some(cells))"""
-        active = """        self.roots.value(&Value::Thread(id));
-        self.activate_stack(&mut stack);
-        let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));"""
-        if (host.count("self.capture_native(function, WRAP_ENTRY, Thread(thread))") != 1
-                or host.count("self.call_host_wrapper(&slots, args, Some(caller))") != 1
-                or host.count("self.call_host_wrapper(&s.upvalues, s.values.clone(), None)?") != 1
-                or host.count(wrapper) != 1 or host.count(enter) != 1 or rust.count(active) != 1
-                or rust.count("return self.host_wrapper(function, thread);") != 1):
-            raise ValueError("review native wrapper registration and active thread roots")
-        rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
-                            "fn forget_wrapper(&mut self, id: usize) -> () {")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: DeferredMap<usize, Callback>,",
-                  "callback_slots: DeferredMap<usize, Vec<Slot>>,", "api_closures: DeferredMap<usize, bool>,",
-                  "byte_functions: DeferredMap<usize, Rc<bytevm::ByteFn>>,")
-        if ("wrappers: DeferredMap<usize, usize>," not in rust
-                or any(vm.count(field) != 1 for field in fields)):
-            raise ValueError("review sweep metadata projection")
-        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        header = "let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;"
-        replace_header = """                for (id, table) in self.tables.iter().enumerate() {
-                    // Private library templates belong to the adapter.
-                    // Sweeping a slot clears its flag before arena reuse.
-                    #[cfg(feature = "c-host")]
-                    if let Some(peer) = &self.peer
-                        && peer.templates.get(id) == Some(&true)
-                    {
-                        bytes -= 48;
-                        continue;
-                    }
-                    if let Some(payload) = self.test_userdata_len(id) {
-                        let slots = self.test_user_slots(id).unwrap_or(0);
-                        // Replace the placeholder table header and exclude
-                        // its storage, but still visit strings in user values.
-                        bytes = bytes - 48 + userdata_bytes(payload, slots);
-                    } else {
-                        bytes += table.guest_storage_bytes();
-                    }"""
-        storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
-        capacity = "guest_storage(self.array.capacity(), self.sparse.capacity())"
-        strings = """                    for (key, value) in table.stored_entries() {
-                        if let Key::Bytes(s) = key {
-                            bytes += strings.charge(s);
-                        }
-                        if let Value::Bytes(s) = value {
-                            bytes += strings.charge(super::ByteKey::Shared(s.clone()));
-                        }
-                    }
-                }"""
-        control = (ROOT / "src/host_control.rs").read_text(encoding="utf8")
-        reply = "Float(v) => super::super::gc::count_result(v, a == 4),"
-        visitor = """    // Both the C string lifetime pass and the guest census need
-    // the current contents of cells, including parked activations.
-    pub(super) fn visit_frame_values(&self, mut visit: impl FnMut(&Value)) {
-        self.roots.visit_values(&mut visit);
-        self.threads.visit_values(&mut visit);
-        for f in self.byte_functions.values() {
-            for slot in &f.upvalues {
-                visit(&slot.borrow());
-            }
-        }
-        for slot in self.callback_slots.values().flatten() {
-            visit(&slot.borrow());
-        }
-        if let Some(error) = &self.pending_error {
-            visit(error);
-        }
-    }"""
-        occurrence = """                self.visit_frame_values(|value| {
-                    if let Value::Bytes(text) = value
-                        && !fixed_host_string(text)
-                    {
-                        bytes += strings.charge(super::ByteKey::Shared(text.clone()));
-                    }
-                });"""
-        lifetime_scan = (ROOT / "src/host_strings.rs").read_text(encoding="utf8")
-        if (gc.count(visitor) != 1 or gc.count(occurrence) != 1
-                or lifetime_scan.count("vm.visit_frame_values(value);") != 1):
-            raise ValueError("review shared frame and captured string scan")
-        if (gc.count(strings) != 1 or gc.count("return Ok(Value::Float(guest_kib(bytes)));") != 1
-                or control.count(reply) != 1):
-            raise ValueError("review table string occurrences and count conversion")
-        if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
-            raise ValueError("review template and userdata table header deductions")
-        sweep = gc.split("    fn release(&mut self, obj: Object)", 1)[1].split("\n    }", 1)[0]
-        detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
-        pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
-                   r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|joined|threads|readers)"
-                   r"\.(?:remove|forget_wrapper)\(&?id\);)$")
-        clear = """                forget_template(&mut self.templates,id);
-                self.metatables.remove(&id);
-                self.users.forget(id);
-                self.readers.remove(id);"""
-        peer = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        initial = """            templates: (0..vm.tables.len())
-                .map(|id| id != 0 && id != vm.registry)
-                .collect(),"""
-        memory = (ROOT / "src/test_memory.rs").read_text(encoding="utf8")
-        lifetime = (ROOT / "src/host_lifetime.rs").read_text(encoding="utf8")
-        layout = """    pub(super) fn test_userdata_len(&self, id: usize) -> Option<usize> {
-        #[cfg(feature = "c-host")]
-        if let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id)) {
-            return Some(obj.1);
-        }
-        Some(self.test_heap.as_ref()?.userdata.get(&id)?.0.len())
-    }
-
-    pub(super) fn test_user_slots(&self, id: usize) -> Option<usize> {
-        #[cfg(feature = "c-host")]
-        if let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id)) {
-            return Some(obj.2);
-        }
-        Some(self.test_heap.as_ref()?.userdata.get(&id)?.1)
-    }"""
-        if (memory.count(layout) != 1 or memory.count("self.userdata.remove(&id);") != 1
-                or lifetime.count("Kind::Userdata => self.0,") != 1
-                or peer.count("objects: std::collections::HashMap<usize, (Handle, usize, usize)>,") != 1):
-            raise ValueError("review userdata priority, removal or wire projection")
-        if (detach.count(clear) != 1 or peer.count(initial) != 1
-                or peer.count("templates: Vec<bool>,") != 1):
-            raise ValueError("review initial template visibility or clearing order")
-        sweep = sweep.replace("self.upvalue_ids.joined.remove(&id);", "self.joined.remove(&id);")
-        actual = re.findall(pattern, sweep)
-        if len(actual) != 10 or actual != re.findall(pattern, detach):
-            raise ValueError("review metadata detach dispatch and order")
-        release = verus.split("fn release_payload<K,C,S,F>", 1)[1].split("\n}", 1)[0]
-        table = """            sizes.set(id,0);
-            metadata.detach(obj);
-            tables.push(id);"""
-        function = """            closures.set(id,None);
-            metadata.detach(obj);
-            functions.push(id);"""
-        if release.count(table) != 1 or release.count(function) != 1:
-            raise ValueError("review cleanup before free list publication")
-    if model == "host_switch" and name in ("test_count", "has_thread"):
-        rust = rust.replace(f"pub(super) fn {name}(", f"fn {name}(")
-    if name == "is_yieldable":
-        observe = "Value::Bool(self.threads.is_yieldable(id, self.depth))"
-        if rust.count(observe) != 1:
-            raise ValueError("review thread ID and native yield depth")
-    if model == "host_switch" and name in ("switch", "enter"):
-        # The verifier's exchange uses a checked swap and returns the
-        # displaced value. Do not change other calls to mem::replace.
-        for site in ("&mut self.current, id", "state, next",
-                     "&mut state.parked_nonyieldable, blocked"):
-            if rust.count(f"std::mem::replace({site})") != 1:
-                raise ValueError("review debug state replacement")
-            rust = rust.replace(f"std::mem::replace({site})", f"exchange({site})")
-    if name == "switch":
-        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        default = "self.debug.remove(&id).unwrap_or_default()"
-        projection = "self.debug.remove(&id).unwrap_or(DebugState{payload:0,parked_nonyieldable:false})"
-        if (debug.count("#[derive(Default)]\npub(super) struct DebugState {") != 1
-                or debug.count("pub(super) parked_nonyieldable: bool,") != 1
-                or rust.count(default) != 1):
-            raise ValueError("review default debug state and parked yield boundary")
-        rust = rust.replace(default, projection)
-    if name == "leave":
-        # Verus binds the tuple after the contracts.
-        signature = "fn leave(&mut self, (id, previous): (usize, bool), state: &mut super::debug::DebugState) {"
-        lowered = "fn leave(&mut self, saved: (usize, bool), state: &mut super::debug::DebugState) -> () {"
-        if rust.count(signature) != 1 or verus.count("let (id,previous)=saved;\n        // START RUST") != 1:
-            raise ValueError("review saved caller identity and flag destructuring")
-        rust = rust.replace(signature, lowered)
-    if name == "truncate":
-        # The kernel's own one-line proof hints are not part of the body.
-        rust = re.sub(r"\n +#\[cfg\(verus_keep_ghost\)\]\n +proof! \{ assert\([^\n]*\); \}", "", rust)
-        rust = rust.replace("fn truncate(&mut self, len: usize) {",
-                            "fn truncate(&mut self, len: usize) -> () {")
-    if model == "frame" and name in ("mark", "frame", "restore"):
-        # The projection models the c-host-enabled branch.
-        field = r'^([ ]*)#\[cfg\(feature = "c-host"\)\]\n(?=\1(?:self\.)?host_stacks)'
-        rust = re.sub(field, "", rust, flags=re.M)
-    if name == "restore":
-        rust = rust.replace("fn restore(&mut self, mark: Mark) {",
-                            "fn restore(&mut self, mark: Mark) -> () {")
-    if name == "value":
-        # Inputs are retained through evaluation and the entry hook.
-        # Only a caller-owned register copy may become a dead temporary.
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        temporary = """    pub(super) fn temporary(&self, mark: Mark, index: usize, cell: &Slot) -> bool {
-        Rc::strong_count(cell) == 2
-            && mark
-                .slots
-                .checked_add(index)
-                .and_then(|i| self.slots.get(i))
-                .is_some_and(|root| Rc::ptr_eq(root, cell))
-    }"""
-        transfer = """        let caller = self.roots.mark();
-        self.roots.value(&callee);
-        self.roots.values(&args);
-        let result = self.invoke_evaluated(callee, args, None, caller);
-        self.roots.restore(caller);
-        result"""
-        if (rust.count(temporary) != 1 or bytevm.count(transfer) != 1
-                or bytevm.count(".invoke_evaluated(") != 1
-                or bytevm.count(".enumerate().skip(first).take(args.len())") != 1
-                or bytevm.count("let first = *a + 1;") != 1
-                or bytevm.count("if !retire || !vm.roots.temporary(mark, i, cell) {\n                continue;") != 1
-                or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
-                or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
-                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
-                or bytevm.count("self.invoke_transferred(callee, args)") != 1
-                or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 4
-                or coroutine.count("&& caller.release_arguments(vm, &target, &args)") != 1
-                or coroutine.count("vm.invoke_transferred(target.clone(), args)") != 1
-                or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
-            raise ValueError("review direct callee argument handoff and private register ownership")
-        # Host calls and protected handlers still need invoke_scoped.
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        protected_library_scope = """        let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
-            if let Some(error) = overflow {
-                Err(error.into())
-            } else if let Some(caller) = caller {
-                vm.roots.restore(*caller);
-                // A Lua protection boundary can move deeper guest calls onto
-                // the heap. A new library callback must still stay synchronous.
-                let outer = vm.protected_library_depth;
-                vm.protected_library_depth = vm.library_dispatches;
-                let result = vm.invoke_transferred(first, arguments);
-                vm.protected_library_depth = outer;
-                result
-            } else {
-                vm.call(first, arguments)
-            }
-        });
-        self.debug_state.stack_func = protected_slot;
-        let handler = handler.flatten();"""
-        if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
-                or vm.count("            library_heap_active: false,") != 1
-                or vm.count(protected_library_scope) != 1
-                or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
-                or vm.count("self.transfer_resume(") != 2
-                or vm.count("self.native_at(name, args, Some(&caller))") != 1):
-            raise ValueError("review protected argument handoff and xpcall slots")
-        if (vm.count("mark = caller;") != 1
-                or vm.count("self.roots.restore(mark);\n                match self.run_proto(proto, args, Some(id))? {") != 1
-                or vm.count("let limit = self.dispatch_limit(&f, &caller);") != 1
-                or vm.count("vm.debug_call(f, args, name, false, caller, caller)") != 1):
-            raise ValueError("review evaluated call operand root coverage")
-        rust = rust.replace("fn value(&mut self, value: &Value) {",
-                            "fn value(&mut self, value: &Value) -> () {")
-    if name in ("partition", "sort_range"):
-        # Keep the loops and all executable statements. Only proof
-        # annotations and the source of the fresh pivot seed differ.
-        verus, loops = re.subn(
-            r"(?m)(loop|while lo < hi)\n +invariant [^\n]+\n +decreases [^\n]+\n +\{",
-            r"\1 {", verus)
-        if loops != 4:
-            raise ValueError("review table.sort loop invariants")
-        verus = verus.replace("            let ghost previous = i;\n", "")
-        if name == "sort_range":
-            rust = rust.replace("        use std::hash::{BuildHasher, RandomState};\n", "")
-            rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
-                                "seed = self.next_seed();")
-    if name == "sequence_write":
-        host = """        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if self.peer.is_some() {
-            // lua_seti keeps the source slot live. A slow table insertion
-            // also anchors the final destination, after any redirects.
-            // Separate dispatch so a throwing __newindex callback keeps
-            // its own frame instead of acquiring these temporary slots.
-            let operation = self.assign_op(dst.clone(), Value::Int(to), value.clone());
-            if operation.is_err()
-                && let Some(anchor) = self.slow_set_anchor(dst)
-            {
-                self.host_error_frame(|| {
-                    let mut slots = _args.to_vec();
-                    if _copied {
-                        slots.push(value);
-                    }
-                    slots.push(anchor);
-                    slots
-                })?;
-            }
-            return operation?.finish(self).map(drop);
-        }
-"""
-        anchor = """    pub(super) fn slow_set_anchor(&self, dst: &Value) -> Option<Value> {
-        let mut target = dst.clone();
-        for _ in 0..2000 {
-            match self.metamethod(&target, "__newindex") {
-                Some(Value::Native(_) | Value::Function(_)) => return None,
-                Some(next) => target = next,
-                None => return matches!(target, Value::Table(_)).then_some(target),
-            }
-        }
-        None
-    }"""
-        direct = """                        let operation = self.assign_op(table.clone(), key, value);
-                        if operation.is_err()
-                            && let Some(anchor) = self.slow_set_anchor(&table)
-                        {
-                            s.values.push(anchor);
-                        }
-                        self.host_finish_operator(s, operation?)?;
-                    }"""
-        api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:
-            raise ValueError("review failed sequence write anchors and retained operands")
-        rust = rust.replace(host, "")
-    if name == "slot_prefix":
-        kernel = (ROOT / "src/kernels/frame.rs").read_text(encoding="utf8")
-        if kernel.count("use std::rc::Rc;") != 1:
-            raise ValueError("root cell identity must use std::rc::Rc")
-    if name == "complete":
-        # The kernel is a free function. The continuation model keeps it as a method.
-        free = "pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {"
-        found = re.findall(rf"^{re.escape(free)}\n.*?^\}}$", rust, re.M | re.S)
-        if len(found) != 1:
-            raise ValueError("expected one complete kernel")
-        method = found[0].replace(free, "fn complete(&mut self, dest: Destination, value: Value) -> Result<()> {")
-        rust = indent(re.sub(r"\br\.", "self.", method), "    ") + "\n"
-    if shared:
-        print(f"{name} call sites match")
-        return
-    if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
-                "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
-                "value", "sequence_read", "sequence_write", "copy_index",
-                "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pause_hook", "take_destination",
-                "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete"):
-        methods = re.findall(rf"^    (?:pub\((?:super|crate)\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
-        if len(methods) != 1:
-            raise ValueError(f"expected exactly one {name} method")
-        rust = dedent(methods[0])
-    # The last return arrow on the signature line belongs to the kernel.
-    # A callback parameter such as FnOnce(Object) -> bool also has one.
-    signature_name = re.escape(name + ("<K: Copy + Ord>" if name in ("pop_mark", "defer_value") else ""))
-    if name == "leave_library_heap":
-        signature_name += "<T>"
-    if name == "live_upvalues":
-        signature_name += "<'a>"
-    signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {signature_name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
-    if len(signatures) != 1:
-        raise ValueError(f"{name} expected exactly one Rust function")
-    head, ty, body = signatures[0]
-    head = indent(re.sub(r"^pub\(\w+\) ", "", head), "    ")[4:]
-    pattern = (
-        rf"^    (?:pub\(\w+\) )?{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
-        r"(?:(?!^    \}).)*?^        // START RUST\n"
-        r"(.*?)^        // END RUST\n    \}$"
-    )
-    matches = re.findall(pattern, verus, re.S | re.M)
-    if len(matches) != 1 or dedent(matches[0]) != dedent(body):
-        raise ValueError(f"{name} mismatch between src/{module}.rs and verification/{model}.rs")
-    print(f"{name} matches")
-
-
-def check_kernels():
-    """Require every shared kernel to be reached and checked by a Verus unit."""
-    units = "".join(p.read_text(encoding="utf8") for p in (ROOT / "verification").rglob("*.rs"))
-    for path in sorted((ROOT / "src/kernels").glob("*.rs")):
-        text = path.read_text(encoding="utf8")
-        if path.name != "mod.rs" and f'src/kernels/{path.name}"]' not in units:
-            raise ValueError(f"no Verus unit includes {path.name}")
-        # Verus ignores a function that lacks the attribute.
-        # A closure's contract names a typed result and belongs to no fn.
-        contracts = len(re.findall(r"#\[cfg_attr\(verus_keep_ghost, verus_spec\((?!\w+: )", text))
-        loops = len(re.findall(r"^ +(?:'\w+: )?(?:while|loop|for)\b", text, re.M))
-        functions = len(re.findall(r"^ *(?:pub(?:\(\w+\))? )?(?:const )?fn ", text, re.M))
-        if contracts != functions + loops:
-            raise ValueError(f"{path.name} has a function or loop without a contract")
-        code = re.sub(r"//.*", "", text)
-        if re.search(r"\b(?:external(?:_body|_\w+specification)?|assume\w*|admit)\b", code):
-            raise ValueError(f"{path.name} contains an unchecked assumption")
-    print("shared kernels carry contracts")
-
-
-def check_calendar():
-    rust = (ROOT / "src/os.rs").read_text(encoding="utf8")
-    model = (ROOT / "verification/calendar.smt2").read_text(encoding="utf8")
-    for name in ("DAY", "january", "month_lengths", "display_year", "from_time",
-                 "week", "field_limits", "checked_field", "constructor",
-                 "week_fields", "century"):
-        quoted = re.findall(rf"^; BEGIN {name}\n(.*?)^; END {name}$", model, re.M | re.S)
-        if len(quoted) != 1 or not quoted[0].strip():
-            raise ValueError(f"expected one calendar arithmetic excerpt for {name}")
-        lines = quoted[0].splitlines()
-        if any(line != ";" and not line.startswith("; ") for line in lines):
-            raise ValueError(f"unexpected SMT command in calendar excerpt for {name}")
-        excerpt = "\n".join(line[2:] for line in lines)
-        if rust.count(f"\n{excerpt}\n") != 1:
-            raise ValueError(f"review the calendar arithmetic projection for {name}")
-    print("Gregorian and ISO week arithmetic excerpts match")
-
-
-def check_decimal_roundtrip():
-    # These are the calls at which the numerical contract assumes a
-    # nearest decimal result and a nearest binary64 parser, respectively.
-    source = (ROOT / "src/format.rs").read_text(encoding="utf8")
-    stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-    for text, snippet in (
-        (source, """    let general = matches!(kind, b'g' | b'G');
-    let places = if general {
-        precision.saturating_sub(1)
-    } else {
-        precision
-    };"""),
-        (source, 'let exp = format!("{n:.places$e}");'),
-        (source, """        if general && (-4..=places as i32).contains(&power) {
-            let count = (places as i32 - power) as usize;
-            format!("{n:.count$}")"""),
-        (source, 'for form in [b"%.16e".as_slice(), b"%#.17g"]'),
-        (source, 'for form in [b"%.15e".as_slice(), b"%#.16g"]'),
-        (stdlib, 'Token::Float(unsigned.parse().ok()?)'),
-    ):
-        if text.count(snippet) != 1:
-            raise ValueError("review decimal round-trip assumptions")
-
-
-def check_hex_format():
-    source = (ROOT / "src/format.rs").read_text(encoding="utf8")
-    model = (ROOT / "verification/hex_format.smt2").read_text(encoding="utf8")
-    for name, pad in (("float", "    "), ("hex_float", "")):
-        code = re.findall(rf"^{pad}fn {name}\(.*?^{pad}\}}$", source, re.M | re.S)
-        block = re.findall(rf"^; BEGIN {name}\n(.*?)^; END {name}$", model, re.M | re.S)
-        if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
-            raise ValueError(f"review hexadecimal formatting correspondence for {name}")
-    quoted = """        Value::Float(f) => {
-            let sign = if f.is_sign_negative() { "-" } else { "" };
-            let s = if f.is_nan() {
-                "(0/0)".to_owned()
-            } else if f.is_infinite() {
-                format!("{sign}1e9999")
-            } else {
-                format!("{sign}0x{}", hex_float(f.abs(), None, false))
-            };
-            Ok(s.into_bytes())
-        }"""
-    if source.count(quoted) != 1:
-        raise ValueError("review quoted numeric literals and hexadecimal formatting")
-    lexer = (ROOT / "src/lexer.rs").read_text(encoding="utf8")
-    for name in ("hex_float", "hex_mantissa_step"):
-        code = re.findall(rf"^fn {name}\(.*?^\}}$", lexer, re.M | re.S)
-        block = re.findall(rf"^; BEGIN lexer::{name}\n(.*?)^; END lexer::{name}$", model, re.M | re.S)
-        if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
-            raise ValueError(f"review canonical hexadecimal parser correspondence for {name}")
-    if (model.count("(check-sat)") != 16
-            or model.count("(assert (canonical sig e))") != 1
-            or model.count("(assert (not (and scan-prefix zero-step)))") != 1):
-        raise ValueError("review canonical hexadecimal parser coverage")
-    queries = re.findall(r"^\(push\).*", model, re.M)
-    if queries != [
-        f"(push) (assert (not (agrees (_ bv{p} 64)))) (check-sat) (pop)"
-        for p in range(14)
-    ] + ["(push)", "(push)"]:
-        raise ValueError("review precision coverage for hexadecimal formatting")
-
-
-def check_mixed_order(sources, model):
-    """Bind the integer model to reviewed comparison paths and Kani partitions."""
-    for module, name in (
-        ("meta", "numeric_primitive"),
-        ("ops", "equal"),
-        ("stdlib", "less"),
-        ("stdlib", "exact_int"),
-        ("stdlib", "integer_float_order"),
-        ("stdlib", "binary64_rank"),
-    ):
-        key = f"{module}::{name}"
-        code = re.findall(
-            rf"^(?:pub\(\w+\) )?fn {name}\(.*?^\}}$", sources[module], re.M | re.S
-        )
-        block = re.findall(rf"^; BEGIN {key}\n(.*?)^; END {key}$", model, re.M | re.S)
-        if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
-            raise ValueError(f"review mixed ordering correspondence for {key}")
-
-    binary = (ROOT / "src/kernels/binary_fallback.rs").read_text(encoding="utf8")
-    bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-    sources = {**sources, "binary_fallback": binary, "bytevm": bytevm}
-    for module, route in (
-        ("vm", '"math.min" | "math.max" => self.math_extreme(name, args, caller.copied()),'),
-        ("meta", """        if route == BinaryRoute::Primitive {
-            return binary(op, a, b).map(Operation::Ready);
-        }"""),
-        ("binary_fallback", """    if numeric_primitive(op, a, b)
-        || ((op == "<" || op == "<=" || op == ">" || op == ">=")
-            && matches!((a, b), (Value::Bytes(_), Value::Bytes(_))))
-        || (!matches!((a, b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
-            && !vm.has_metatable(a)
-            && !vm.has_metatable(b))
-    {
-        BinaryRoute::Primitive
-    } else {
-        BinaryRoute::Fallback
-    }"""),
-        ("bytevm", "self.raw_metatable(value).is_some()"),
-        ("ops", '"==" => return Ok(Bool(equal(&a, &b))),'),
-        ("ops", '"~=" => return Ok(Bool(!equal(&a, &b))),'),
-        ("ops", '"<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),'),
-        ("ops", '">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),'),
-    ):
-        if sources[module].count(route) != 1:
-            raise ValueError(f"review comparison dispatch in {module}")
-
-    fraction_bits = 52
-    cutoff = 1023 + fraction_bits
-    overflow = 1023 + 64
-    for name, op in (("small", "<"), ("large", ">=")):
-        expected = f"""#[cfg(kani)]
-#[kani::proof]
-fn mixed_{name}_binary64() {{
-    let raw = kani::any::<u64>();
-    let i = kani::any::<i64>();
-    kani::assume(((raw >> {fraction_bits}) & 0x7ff) {op} {cutoff});
-    assert!(integer_float_order(i, f64::from_bits(raw)) == binary64_rank(i, raw));
-}}"""
-        if sources["stdlib"].count(expected) != 1:
-            raise ValueError(f"review {name} binary64 exponent partition")
-
-    smt = re.sub(r";[^\n]*", "", model)
-    units = [str(1 << power) for power in range(63 - fraction_bits)]
-    if (re.findall(r"\(= u (\d+)\)", smt) != units
-            or re.findall(r"\(valid a (\d+)\)", smt) != units):
-        raise ValueError("review signed integer rounding interval coverage")
-    for term in (
-        f"(define-fun m () Int {1 << fraction_bits})",
-        "(define-fun h () Int (* 2 m))",
-        f"(define-fun limit () Int (* {units[-1]} h))",
-        f"(< exponent {cutoff})",
-        f"(ite (= exponent 0) {cutoff - 1} (- {cutoff} exponent))",
-        "(ite (= exponent 0) 0 m)",
-        "(= (mod q 2) 1)",
-        f"(< exponent {overflow})",
-        f"(<= {overflow} exponent)",
-        "(<= 1 s 2048)",
-        "(>= s 4096)",
-        "(< exponent 2047)",
-    ):
-        if smt.count(term) != 1:
-            raise ValueError(f"review binary64 arithmetic model for {term}")
-    for term in (
-        "(ite (>= z (* limit s)) (- 1)",
-        "(and (<= (- (* limit s)) z) (< z (* limit s)) (= r 0))",
-        "(or (= r 0) (< x h))",
-        "(distinct runtime oracle)",
-        "(distinct runtime (cmp (* a s) z))",
-        "(distinct (- runtime) (cmp z (* a s)))",
-        "(distinct equal (= runtime 0))",
-        "(distinct (not equal) (distinct runtime 0))",
-        "(distinct (or (= runtime (- 1)) equal) (<= runtime 0))",
-        "(distinct (or (= runtime 1) equal) (>= runtime 0))",
-    ):
-        if smt.count(term) != 1:
-            raise ValueError(f"review finite comparison composition for {term}")
-    if smt.count("(check-sat)") != 17:
-        raise ValueError("review mixed ordering proof obligations")
-
-    bits = (ROOT / "verification/mixed_bits.smt2").read_text(encoding="utf8")
-    bits = re.sub(r";[^\n]*", "", bits)
-    for term in (
-        f"(bvlshr raw (_ bv{fraction_bits} 64))",
-        f"(bvsub (_ bv{cutoff} 64) exp)",
-        f"(bvsub exp (_ bv{cutoff} 64))",
-        f"(bvult exp (_ bv{overflow} 64))",
-        f"(bvugt k (_ bv{fraction_bits} 64))",
-        f"(bvugt j (_ bv{overflow - cutoff - 1} 64))",
-        f"((_ zero_extend {fraction_bits}) x)",
-    ):
-        if bits.count(term) != 1:
-            raise ValueError(f"review binary64 bit model for {term}")
-    if bits.count("(check-sat)") != 5:
-        raise ValueError("review mixed ordering bit obligations")
-
-    ieee = (ROOT / "verification/mixed_float.smt2").read_text(encoding="utf8")
-    ieee = re.sub(r";[^\n]*", "", ieee)
-    for term in (
-        f"(define-sort F () (_ FloatingPoint 11 {fraction_bits + 1}))",
-        f"(bvsub (_ bv{cutoff} 64) e)",
-        f"(bvuge e (_ bv{overflow - 1} 64))",
-        "(and (fp.geq x lower) (fp.lt x upper))",
-        "(fp.isZero (fp.sub RNE x (fp.roundToIntegral RTZ x)))",
-        "((_ fp.to_sbv 64) RTZ x)",
-        "inside\n            (fp.eq y x)",
-    ):
-        if ieee.count(term) != 1:
-            raise ValueError(f"review IEEE conversion model for {term}")
-    if ieee.count("(check-sat-using ") != 6:
-        raise ValueError("review mixed IEEE conversion obligations")
-
-    cast = (ROOT / "verification/mixed_cast.smt2").read_text(encoding="utf8")
-    cast = re.sub(r";[^\n]*", "", cast)
-    last = 63 - (fraction_bits + 1)
-    if re.findall(r"\(bin \(_ bv(\d+) 64\)\)", cast) != [str(n) for n in range(1, last + 1)]:
-        raise ValueError("review integer cast binade coverage")
-    for term in (
-        f"((_ to_fp 11 {fraction_bits + 1}) RNE i)",
-        f"(bvshl (bvadd (_ bv{cutoff} 64) k) (_ bv{fraction_bits} 64))",
-        f"(and (bvuge k (_ bv1 64)) (bvule k (_ bv{last} 64)))",
-        "(assert (failure k))",
-        "(assert (bvule mag h))",
-        "(distinct i ((_ fp.to_sbv 64) RTZ y))",
-    ):
-        if cast.count(term) != 1:
-            raise ValueError(f"review signed integer cast model for {term}")
-    if cast.count("(check-sat-using ") != 3:
-        raise ValueError("review mixed cast obligations")
-
-    for path, expressions in (
-        ("src/host_api.rs", (
-            "as_float(&x).map(super::host_number::encode)",
-            "5 => Float(super::host_number::decode(b)),",
-        )),
-        ("c-host/client.c", (
-            'int64_t bits=R("tonum",i,0);',
-            "double n; restore_number(&n,bits); return n;",
-            'R("push",5,number_bits(&n));',
-        )),
-    ):
-        code = (ROOT / path).read_text(encoding="utf8")
-        if any(code.count(expr) != 1 for expr in expressions):
-            raise ValueError(f"review C number representation route in {path}")
-
-
-def check_math_order():
-    rust = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-    model = (ROOT / "verification/math_order.rs").read_text(encoding="utf8")
-    code = re.findall(r"^    fn math_extreme\(.*?^    \}$", rust, re.M | re.S)
-    block = re.findall(r"^// BEGIN math_extreme\n(.*?)^// END math_extreme$", model, re.M | re.S)
-    if len(code) != 1 or len(block) != 1:
-        raise ValueError("expected one ordering primitive and one reviewed excerpt")
-    excerpt = "\n".join(line.removeprefix("// ") for line in block[0].splitlines())
-    if dedent(code[0]) != excerpt:
-        raise ValueError("review operand order, slot lifetime and winner selection")
-    sources = {
-        module: (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
-        for module in ("ops", "meta", "stdlib")
-    }
-    sources["vm"] = rust
-    check_mixed_order(sources, (ROOT / "verification/mixed_order.smt2").read_text(encoding="utf8"))
-    print("ordering primitive matches")
-
-
-def check_load_reader_boundary():
-    source = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-    dispatcher = re.findall(r"^    fn run_stack\(.*?^    \}$", source, re.M | re.S)
-    # Keep the entire interval through restoration so an early result
-    # propagation or a conditional restore also invalidates the check.
-    boundary = """// A reader catches errors locally. Synchronous library
-// callbacks must also expose edited native slots to
-// the nearest handler before the callback unwinds.
-let reader = matches!(target, Value::Native("load"))
-    && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
-let library = matches!(
-    target,
-    Value::Native(
-        "ipairsaux"
-            | "math.min"
-            | "math.max"
-            | "tostring"
-            | "table.concat"
-            | "table.insert"
-            | "table.move"
-            | "table.remove"
-            | "table.sort"
-            | "table.unpack"
-            | "string.gsub"
-    )
-);
-let active = if reader || library {
-    protected_dispatch_floor(stack, self.sync_dispatches).and_then(
-        |(index, floor)| {
-            let Activation::Protected(handler, base) = &stack[index] else {
-                return None;
-            };
-            let lua = base.is_none()
-                && (synchronous_library
-                    || self.threads.yield_depth == Some(self.depth + 1));
-            let active = handler.as_ref().map(|handler| {
-                let (value, slot) = handler.resolve();
-                let mut active = self.active_handler(value, lua);
-                // Recovery of a yieldable protection runs on the
-                // resume loop after the native callback has unwound.
-                active.defer_closers = library
-                    && !synchronous_library
-                    && self.standalone_library_callbacks()
-                    && self.threads.yield_depth == Some(self.depth + 1)
-                    && base.is_none();
-                if slot.is_some() {
-                    active.slot = slot;
-                }
-                active
-            });
-            Some((active, floor))
-        },
-    )
-} else {
-    None
-};
-let trace_library = library
-    && active
-        .as_ref()
-        .is_some_and(|(handler, _)| handler.is_some())
-    && self.debug_state.failed.is_none();
-let rows = self.debug_state.stack.len();
-let (result, installed) = scoped(self, active, |vm: &mut Self| {
-    if trace_library {
-        vm.debug_state.failed = Some(Vec::new());
-    }
-    // Every frame has a debug slot. Count the storage of the activations.
-    let previous_usage = if let Some(memory) = &mut vm.test_heap
-        && vm.threads.yield_depth != Some(vm.depth + 1)
-    {
-        let active = memory.frames.active;
-        memory.frames.active += stack.capacity();
-        Some(active)
-    } else {
-        None
-    };
-    let outcome = if !tail
-        && redirects == 0
-        && name.is_none()
-        && matches!(
-            target,
-            Value::Native(
-                "coroutine.resume"
-                    | "string.gsub"
-                    | "string.format"
-                    | "print"
-                    | "tostring"
-                    | "ipairsaux"
-                    | "math.min"
-                    | "math.max"
-                    | "table.concat"
-            ) | Value::Function(_)
-        )
-        && let Some(Activation::Lua(caller)) = stack.last()
-        && caller.release_arguments(vm, &target, &args)
-    {
-        vm.invoke_transferred(target.clone(), args)
-    } else {
-        let label = name
-            .take()
-            .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-        // A protected activation has no caller argument registers
-        // to move. concat replaces these roots with its editable row.
-        vm.invoke_scoped_with_transfer(
-            target.clone(),
-            args,
-            label,
-            false,
-            target == Value::Native("table.concat"),
-        )
-    };
-    if let Ok(values) = &outcome {
-        vm.roots.values(values);
-    }
-    if let Some(usage) = previous_usage {
-        vm.test_heap_mut().frames.active = usage;
-    }
-    if trace_library {
-        vm.debug_state.failed = None;
-    }
-    outcome
-});
-if let Some((handler, _)) = installed {
-    if library && result.is_err() {
-        *resumed_error = handler.as_ref().is_some_and(|h| h.transformed);
-    }
-    let defer = handler.is_some_and(|h| h.defer_closers);
-    if defer
-        && result.is_err()
-        && !self.threads.closing_self()
-        && !self.threads.unwound.is_empty()
-    {
-        let mut frames = std::mem::take(&mut self.threads.unwound);
-        self.activate_stack(&mut frames);
-        rejoin_unwound(stack, frames);
-    }
-}
-if std::mem::take(&mut self.debug_state.native_yield) {"""
-    if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:
-        raise ValueError("review nearest protected handler selection and restoration for load(reader)")
-    print("load(reader) protected handler selection and restoration match")
-
-
-def without_fields(rust):
-    # The compiler checks these exhaustive field lists. Drop them before
-    # comparing the bodies that read the fields.
-    return re.sub(r"(?ms)(^ *//[^\n]*\n)?^ *let Self \{$.*?\} = self;\n", "", rust)
-
-
-def check_loaded_name():
-    model = (ROOT / "verification/loaded_name.rs").read_text()
-    for module, signature in (
-        ("storage", "    pub(super) fn named_entries"),
-        ("traceback", "    fn loaded_name"),
-        ("traceback", "    pub(in crate::vm) fn display_name"),
-        ("stdlib", "pub(crate) fn option_name"),
-    ):
-        rust = (ROOT / f"src/{module}.rs").read_text()
-        name = signature.split()[-1]
-        spaces = "    " if signature.startswith(" ") else ""
-        pattern = rf"^{re.escape(signature)}(?:<'a>)?\(.*?^{spaces}\}}$"
-        methods = re.findall(pattern, rust, re.M | re.S)
-        block = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
-        excerpts = re.findall(block, model, re.M | re.S)
-        if len(methods) != 1 or len(excerpts) != 1:
-            raise ValueError(f"expected one definition and model excerpt for {name}")
-        excerpt = "\n".join(line.removeprefix("// ") for line in excerpts[0].splitlines())
-        if dedent(methods[0]) != excerpt:
-            raise ValueError(f"review lookup order, depth and byte handling in {name}")
-    print("loaded callback name search and C string boundaries match")
-
-
-def check_register_fragment():
-    dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-    source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8") + dispatch
-    opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
-    model = (ROOT / "verification/register.rs").read_text(encoding="utf8")
-    bridge_return = """        let result = self.run_frame(&mut frame);
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if matches!(result, Ok(ByteExit::Return(_)))
-            && self.shares_call_window()
-            && let Some(owner) = owner
-            && let [.., caller, _] = self.debug_state.locals.as_slice()
-        {
-            frame.restore_caller(owner, caller);
-        }"""
-    restore_caller = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn restore_caller(&self, owner: usize, caller: &super::locals::Locals) {
-        let proto = &self.function.proto;
-        let hidden = proto.flags & 1 != 0;
-        let fixed = if hidden {
-            usize::from(proto.num_params)
-        } else {
-            0
-        };
-        with_extra(self.varargs.as_ref(), |extra| {
-            let extra = if hidden { extra } else { &[] };
-            let window = std::iter::repeat_n(Value::Nil, fixed)
-                .chain(extra.iter().cloned())
-                .chain(hidden.then_some(Value::Function(owner)))
-                .chain(self.regs.iter().map(|cell| cell.borrow().clone()));
-            caller.restore_call_window(owner, window);
-        });
-    }"""
-    heap_return = """                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if matches!(exit, ByteExit::Return(_))
-                        && self.shares_call_window()
-                        && let Some(owner) = frame.owner
-                    {
-                        if let Some(Activation::Lua(parent)) = stack.last()
-                            && let Some((_, pc)) = parent.last_instruction()
-                        {
-                            frame.restore_caller(owner, &parent.failed_locals(pc));
-                        } else if stack.is_empty()
-                            && self.threads.yield_depth != Some(self.depth + 1)
-                            && let [.., caller, _] = self.debug_state.locals.as_slice()
-                        {
-                            frame.restore_caller(owner, caller);
-                        }
-                    }"""
-    hook_window = """    pub(super) fn restore_hook_window(&self, owner: usize, frame: &Self, limit: usize) {
-        let fixed = usize::from(frame.hidden_fixed.unwrap_or(0));
-        with_extra(frame.extra.as_ref(), |extra| {
-            let hidden = frame.hidden_fixed.is_some();
-            let extra = if hidden { extra } else { &[] };
-            let window = std::iter::repeat_n(Value::Nil, fixed)
-                .chain(extra.iter().cloned())
-                .chain(hidden.then_some(Value::Function(owner)))
-                .chain(
-                    frame
-                        .bindings
-                        .iter()
-                        .take(limit)
-                        .map(|(_, cell)| cell.borrow().clone()),
-                );
-            self.restore_call_window(owner, window);
-        });
-    }"""
-    hook_transfer = """        let result = self.hook(event);
-        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.get_mut(owner)) {
-            p.position = old;
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if returning
-            && lua
-            && result.is_ok()
-            && self.shares_call_window()
-            && let Some(regs) = registers
-            && let Some(Value::Function(owner)) = self.debug_state.stack.last()
-            && let [.., caller, frame] = self.debug_state.locals.as_slice()
-        {
-            let limit = register_top.unwrap_or(base + count).min(regs.len());
-            caller.restore_hook_window(*owner, frame, limit);
-        }"""
-    if ((ROOT / "src/locals.rs").read_text(encoding="utf8").count(hook_window) != 1
-            or (ROOT / "src/debug.rs").read_text(encoding="utf8").count(hook_transfer) != 1):
-        raise ValueError("review loader return hook projection")
-    bridge_window = """    pub(super) fn restore_call_window(&self, owner: usize, child: impl Iterator<Item = Value>) {
-        let Some(view) = &self.view else { return };
-        let Some(base) = self.registered_call_base(owner) else {
-            return;
-        };
-        for (dst, value) in view.regs[base..].iter().zip(child) {
-            dst.replace(value);
-        }
-    }
-
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn registered_call_base(&self, owner: usize) -> Option<usize> {
-        use crate::opcode::{Instruction, Opcode};
-        if let Some((callee, base)) = self.direct_call {
-            return (callee == owner).then_some(base);
-        }
-        let view = self.view.as_ref()?;
-        let ins = Instruction(*view.function.proto.code.get(view.pc)?);
-        let a = ins.a();
-        (matches!(ins.opcode(), Ok(Opcode::Call))
-            && a == view.limit
-            && view
-                .regs
-                .get(a)
-                .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(id) if id == owner)))
-        .then_some(a + 1)
-    }"""
-    bridge_extra = """pub(super) fn with_extra<T>(extra: Option<&Extra>, read: impl FnOnce(&[Value]) -> T) -> T {
-    match extra {
-        Some(values) => read(&values.borrow()),
-        None => read(&[]),
-    }
-}"""
-    locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-    if (source.count(bridge_return) != 1 or source.count(restore_caller) != 1
-            or (ROOT / "src/coroutine.rs").read_text().count(heap_return) != 1
-            or locals_source.count(bridge_window) != 1
-            or locals_source.count(bridge_extra) != 1):
-        raise ValueError("review loader call register window restoration")
-    # The interpreter must fetch the current slots, including hook edits.
-    advance = """Opcode::Forloop => {
-            let mut control = Control::from_slots([r.read(a)?, r.read(a + 1)?, r.read(a + 2)?]);
-            if control.advance()? {
-                r.write(a, control.counter)?;
-                r.write(a + 2, control.index)?;
-                r.jump(-(ins.bx() as i64))?;
-            }
-        }"""
-    if dispatch.count(advance) != 1:
-        raise ValueError("review live numeric loop slot order and writeback")
-    # The model uses only a subset of the opcode enum and omits const
-    # evaluation. Compare the discriminants and operand method bodies.
-    names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
-    tags = re.findall(r"^            (\d+) => Ok\(Opcode::(\w+)\),$", model, re.M)
-    if (len(names) != 85 or names[46:49] != ["Mmbin", "Mmbini", "Mmbink"]
-            or names[84] != "Extraarg"):
-        raise ValueError("opcode list changed")
-    constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
-    wire = re.findall(r"(\w+) = (\d+)", constants.split("enum Wire {", 1)[-1].split("}", 1)[0])
-    if wire != [(names[tag], str(tag)) for tag in (3, 4, 55, 69, 70, 71, 72, 75, 84)]:
-        raise ValueError("constant and return proof wire projection changed")
-    # Each variant must occur exactly once in the decoder contract and
-    # once in its executable body, at the same wire discriminant.
-    variants = re.findall(r"enum Opcode \{([^}]+)\}", model)
-    if len(variants) != 1:
-        raise ValueError("expected one register proof opcode enum")
-    expected = [name.strip() for name in variants[0].split(",") if name.strip()]
-    decoded = (ROOT / "verification/dispatch.rs").read_text(encoding="utf8")
-    wire_order, = re.findall(r"#\[repr\(u8\)\]\nenum Opcode \{([^}]+)\}", decoded)
-    if [name.strip() for name in wire_order.split(",") if name.strip()] != names:
-        raise ValueError("dispatch proof wire opcode order changed")
-    if sorted(name for _, name in tags) != sorted(expected * 2):
-        raise ValueError("register proof wire tag coverage mismatch")
-    bindings = ["Getupval", "Setupval", "Gettabup", "Gettable", "Geti",
-                "Getfield", "Settabup", "Settable", "Seti", "Setfield"]
-    if names[9:19] != bindings or names[20] != "SelfOp":
-        raise ValueError("binding model wire numbers changed")
-    if names[68:73] != ["Call", "Tailcall", "Return", "Return0", "Return1"]:
-        raise ValueError("call model wire numbers changed")
-    if names[26:28] != ["Powk", "Divk"] or names[38:40] != ["Pow", "Div"]:
-        raise ValueError("numeric model wire numbers changed")
-    if names[53] != "Concat" or names[76] != "Tforcall":
-        raise ValueError("string or iterator model wire number changed")
-    if names[79:84] != ["Closure", "Vararg", "Getvarg", "Errnnil", "Varargprep"]:
-        raise ValueError("closure or variadic wire numbers changed")
-    # The fallback model produces an index into the runtime event list.
-    binary = (ROOT / "src/kernels/binary_fallback.rs").read_text(encoding="utf8")
-    suffix = (ROOT / "src/kernels/fallback.rs").read_text(encoding="utf8")
-    helpers = re.findall(r"fn arithmetic_helper_operation\(.*?^\}", binary, re.M | re.S)
-    if len(helpers) != 1 or source.count("arithmetic_helper_operation(self, r, helper)") != 1:
-        raise ValueError("expected one arithmetic helper")
-    order = re.findall(r"let original = \[(.*?)\];", helpers[0], re.S)
-    events = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"]
-    codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-    if names[34:46] != ["Add", "Sub", "Mul", "Mod", "Pow", "Div",
-                        "Idiv", "Band", "Bor", "Bxor", "Shl", "Shr"]:
-        raise ValueError("compiler arithmetic event order changed")
-    if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
-            or helpers[0].count("arithmetic_event_index(helper.c())") != 1
-            or suffix.count("c.checked_sub(6)?") != 1):
-        raise ValueError("arithmetic fallback event order changed")
-    meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-    fallback = re.findall(r"fn binary_fallback\(.*?^\}", binary, re.M | re.S)
-    methods = ("add", "sub", "mul", "mod", "pow", "div", "idiv",
-               "band", "bor", "bxor", "shl", "shr")
-    if len(fallback) != 1 or meta.count("binary_fallback(self, op, a, b)") != 1:
-        raise ValueError("expected one binary fallback")
-    for op, method in zip(events, methods, strict=True):
-        arm = f'else if op == "{op}" {{\n        ("__{method}", "{method}")\n    }}'
-        if fallback[0].count(arm) != 1:
-            raise ValueError(f"binary method changed for {op}")
-    priority = """let method = match vm.metamethod(&a, field) {
-        Some(f) => Some(f),
-        None => vm.metamethod(&b, field),
-    };"""
-    if fallback[0].count(priority) != 1:
-        raise ValueError("binary metamethod priority changed")
-    if names[19] != "Newtable" or names[78] != "Setlist":
-        raise ValueError("constructor wire numbers changed")
-    for tag, name in tags:
-        if names[int(tag)] != name:
-            raise ValueError(f"wrong wire tag for {name}")
-    ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
-    for text in (ops, model):
-        if text.count("    !matches!(v, Nil | Bool(false))\n") != 1:
-            raise ValueError("register proof truth test mismatch")
-    flow = (ROOT / "verification/flow.rs").read_text(encoding="utf8")
-    projected = re.findall(r"^            (\d+) => Ok\(Opcode::(\w+)\),$", flow, re.M)
-    expected_flow = ("Jmp", "Mmbin", "Mmbini", "Mmbink", "Call", "Tailcall", "Return",
-                     "Tforloop", "Setlist", "Vararg", "Varargprep", "Extraarg")
-    if (sorted(name for _, name in projected) != sorted(expected_flow * 2)
-            or any(names[int(tag)] != name for tag, name in projected)):
-        raise ValueError("open-list proof wire projection changed")
-    for field in ("a", "b", "c", "vb", "vc", "bx", "ax", "sbx", "sj", "sc", "sb", "k"):
-        rust = re.findall(rf"^    pub const fn {field}\(self\) -> (\w+) \{{\n(.*?)^    \}}$", opcode, re.M | re.S)
-        proof = re.findall(rf"^    fn {field}\(self\) -> \(\w+:(\w+)\)\n.*?^    \{{\n(.*?)^    \}}$", model, re.M | re.S)
-        if len(rust) != 1 or rust != proof:
-            raise ValueError(f"register proof: {field} mismatch")
-        if field in ("a", "b", "c", "vb", "bx", "ax", "sj"):
-            accessor = re.findall(rf"^    fn {field}\(self\) -> \(\w+:(\w+)\)\n.*?^    \{{\n(.*?)^    \}}$", flow, re.M | re.S)
-            if rust != accessor:
-                raise ValueError(f"flow proof: {field} mismatch")
-
-    # Compare full selected match arms after removing common indentation.
-    # The proof supplies simplified frame accessors, not the Rc/RefCell heap.
-    for name in ("Move", "Loadi", "Loadk", "Loadkx", "Loadfalse", "Jmp", "Test", "Tforloop"):
-        def arm(text, spaces):
-            pad = " " * spaces
-            pattern = rf"^{pad}Opcode::{name}\b[^\n]*?=> (?:\{{\n.*?^{pad}\}}|[^\n]+,)$"
-            matches = re.findall(pattern, text, re.M | re.S)
-            if len(matches) != 1:
-                raise ValueError(f"expected one {name} dispatch arm")
-            return dedent(matches[0])
-
-        if arm(dispatch, 8) != arm(model, 8):
-            raise ValueError(f"register proof: {name} dispatch mismatch")
-    unary_arm = """fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
-    let op = match name {
-        Opcode::Unm => "-",
-        Opcode::Bnot => "~",
-        Opcode::Not => "not",
-        _ => "#",
-    };
-    match vm.prepare_register_unary(op, r.read(ins.b())?) {
-        Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
-        Err(err) => Err(vm.register_error(r, ins.b(), err)),
-    }
-}"""
-    prepare_unary = """    pub(crate) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
-        unary_fallback(self, op, value)
-    }
-
-    pub(crate) fn unary_primitive(&self, op: &str, value: Value) -> Result<Value> {
-        unary(op, value)
-    }
-
-    pub(crate) fn unary_missing(&self, op: &str, value: Value) -> Result<Value> {
-        match (op, value) {
-            ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
-            ("-", Value::Bytes(_)) => Err("attempt to perform arithmetic on a string value".into()),
-            ("~", Value::Bytes(_)) => {
-                Err("attempt to perform bitwise operation on a string value".into())
-            }
-            (_, v @ (Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_))) => {
-                unary(op, v.clone()).map_err(|err| self.operand_message(err, &v))
-            }
-            (_, v) => unary(op, v),
-        }
-    }"""
-    unary_selection = """pub(crate) fn unary_fallback(vm: &Lua, op: &str, value: Value) -> Result<Operation> {
-    if op == "not" {
-        return Ok(Operation::Ready(Value::Bool(!truth(&value))));
-    }
-    if (op == "#" && matches!(value, Value::Bytes(_)))
-        || (op == "-" && matches!(value, Value::Int(_) | Value::Float(_)))
-        || (op == "~" && integer_operand(&value))
-    {
-        return Ok(Operation::Ready(vm.unary_primitive(op, value)?));
-    }
-    let (field, event) = if op == "#" {
-        ("__len", "len")
-    } else if op == "-" {
-        ("__unm", "unm")
-    } else if op == "~" {
-        ("__bnot", "bnot")
-    } else {
-        return Ok(Operation::Ready(vm.unary_primitive(op, value)?));
-    };
-    match vm.metamethod(&value, field) {
-        Some(method) => Ok(Operation::Call(method, vec![value.clone(), value], event)),
-        None => Ok(Operation::Ready(vm.unary_missing(op, value)?)),
-    }
-}"""
-    ready_path = """pub(crate) fn finish(
-    vm: &mut Lua,
-    r: &mut Frame,
-    operation: Operation,
-    dest: Destination,
-    pair: Option<usize>,
-) -> Result<Option<Step>> {
-    match operation {
-        Operation::Ready(value) => {
-            complete(r, dest, value)?;
-            Ok(None)
-        }
-        Operation::Call(f, args, event) => {
-            let (pc, limit) = metamethod_site(r.pc, r.size(), pair);
-            vm.expose(r, pc, limit);
-            r.suspension.waiting = Some(dest);
-            Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
-        }
-    }
-}"""
-    meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-    ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
-    validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
-    if (source.count(unary_arm) != 1 or source.count(ready_path) != 1
-            or meta.count(prepare_unary) != 1
-            or source.count("crate::kernels::unary_fallback::register_unary(self, op, value)") != 1
-            or (ROOT / "src/kernels/unary_fallback.rs").read_text(encoding="utf8").count(unary_selection) != 1
-            or source.count("Destination::Register(reg) => r.write(reg, value),") != 1
-            or source.count("self.reg(n)?.replace(v);") != 1
-            or source.count("Ok(self.reg(n)?.borrow().clone())") != 1
-            or source.count("let ins = r.fetch()?;") != 1
-            or ops.count('("not", v) => Ok(Bool(!truth(&v))),') != 1
-            or ops.count("!matches!(v, Nil | Bool(false))") != 1
-            or validate.count("Move | Unm | Bnot | Not | Len | Geti => {\n            reg(a)?;\n            reg(b)?;") != 1
-            or model.count("Opcode::Not => r.write(a,Bool(!truth(&r.read(b)?)))?,") != 1):
-        raise ValueError("review register NOT validation, truth conversion and ready result")
-    stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-    if (meta.count("fn integer_operand(v: &Value) -> bool {\n    match v {\n        Value::Int(_) => true,") != 1
-            or ops.count('("#", Bytes(b)) => Ok(Int(b.len() as i64)),') != 1
-            or ops.count('("~", v) => Ok(Int(!bit_operand(&v)?)),') != 1
-            or ops.count('("-", Int(x)) => Ok(Int(x.wrapping_neg())),') != 1
-            or ops.count("fn bit_operand(value: &Value) -> Result<i64, String> {\n    integer(value).map_err(|err| {") != 1
-            or stdlib.count("Int(_) | Float(_) => Some(value.clone()),") != 1
-            or stdlib.count("pub(crate) fn integer(value: &Value) -> Result<i64, String> {\n    match numeric(value) {\n        Some(Int(n)) => Ok(n),") != 1):
-        raise ValueError("review primitive register UNM, BNOT and LEN")
-    arithmetic_dispatch = """fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
-    let Some(op) = arithmetic(name) else {
-        return Err(vm.unsupported(name));
-    };
-    let lhs = r.read(ins.b())?;
-    let rhs = match name {
-        Opcode::Addk
-        | Opcode::Subk
-        | Opcode::Mulk
-        | Opcode::Modk
-        | Opcode::Powk
-        | Opcode::Divk
-        | Opcode::Idivk
-        | Opcode::Bandk
-        | Opcode::Bork
-        | Opcode::Bxork => r.constant(ins.c())?,
-        Opcode::Addi | Opcode::Shli | Opcode::Shri => Value::Int(ins.sc()),
-        _ => r.read(ins.c())?,
-    };
-    let helper = r.helper()?;
-    if let Some(value) = primitive_math(name, &lhs, &rhs) {
-        r.write(ins.a(), value)?;
-        return Ok(None);
-    }
-    // Lua skips MMBIN only if the primitive opcode succeeded.
-    // A count hook can change the operands before the helper,
-    // so read them from its register fields again afterwards.
-    let primitive = numeric_primitive(op, &lhs, &rhs);
-    let hooked = vm.hooked() && !primitive;
-    if hooked && vm.helper_hook(r)? {
-        return Ok(Some(
-            r.suspension.pause_hook(Pause::Arithmetic(helper, ins.a())),
-        ));
-    }
-    if !primitive && (hooked || vm.has_metatable(&lhs) || vm.has_metatable(&rhs)) {
-        #[cfg(verus_keep_ghost)]
-        proof! { assert(framed(moved(*old(r), old(r).pc + 1), *r)); }
-        return retry_arithmetic(vm, r, helper, ins.a());
-    }
-    let (x, y) = if name == Opcode::Shli {
-        (rhs, lhs)
-    } else {
-        (lhs, rhs)
-    };
-    match vm.prepare_binary(op, x, y) {
-        Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
-        Err(err) => Err(vm.arithmetic_error(r, helper, err)),
-    }
-}"""
-    arithmetic_names = """fn arithmetic(op: Opcode) -> Option<&'static str> {
-    Some(match op {
-        Opcode::Add | Opcode::Addi | Opcode::Addk => "+",
-        Opcode::Sub | Opcode::Subk => "-",
-        Opcode::Mul | Opcode::Mulk => "*",
-        Opcode::Mod | Opcode::Modk => "%",
-        Opcode::Pow | Opcode::Powk => "^",
-        Opcode::Div | Opcode::Divk => "/",
-        Opcode::Idiv | Opcode::Idivk => "//",
-        Opcode::Band | Opcode::Bandk => "&",
-        Opcode::Bor | Opcode::Bork => "|",
-        Opcode::Bxor | Opcode::Bxork => "~",
-        Opcode::Shl | Opcode::Shli => "<<",
-        Opcode::Shr | Opcode::Shri => ">>",
-        _ => return None,
-    })
-}"""
-    arithmetic_fast_path = """fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
-    primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
-}
-
-// Keep the multiplication primitive separate so the verifier can check
-// the VM's operand and result transport for an arbitrary binary64 product.
-#[inline]
-fn primitive_math_with_mul(
-    op: Opcode,
-    lhs: &Value,
-    rhs: &Value,
-    multiply: impl FnOnce(f64, f64) -> f64,
-) -> Option<Value> {
-    use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
-    use Value::{Float, Int};
-    if let (Int(x), Int(y)) = (lhs, rhs) {
-        return primitive_integer(op, *x, *y).map(Int);
-    }
-    let x = crate::stdlib::promote_number(lhs)?;
-    let y = crate::stdlib::promote_number(rhs)?;
-    let operator = match op {
-        Add | Addi | Addk => "+",
-        Sub | Subk => "-",
-        Mul | Mulk => "*",
-        _ => return None,
-    };
-    crate::ops::binary64(operator, x, y, multiply).map(Float)
-}"""
-    arithmetic_float = """    let (x, y) = (as_float(&x)?, as_float(&y)?);
-    binary64(op, x, y, <f64 as std::ops::Mul>::mul)
-        .map(Float)
-        .ok_or_else(|| format!("unsupported operator {op}"))
-}
-
-// Both the register fast path and the primitive used by folding end here.
-#[inline]
-pub(crate) fn binary64(
-    op: &str,
-    x: f64,
-    y: f64,
-    multiply: impl FnOnce(f64, f64) -> f64,
-) -> Option<f64> {
-    Some(match op {
-        "+" => x + y,
-        "-" => x - y,
-        "*" => multiply(x, y),
-        "/" => x / y,
-        "//" => (x / y).floor(),
-        "%" => {
-            let r = x % y;
-            if r != 0.0 && r.is_sign_negative() != y.is_sign_negative() {
-                r + y
-            } else {
-                r
-            }
-        }
-        "^" => x.powf(y),
-        _ => return None,
-    })
-}"""
-    fold_adapter = """pub(crate) fn numeric_constant(&self) -> Option<Constant> {
-        fn value(k: Constant) -> Option<crate::Value> {
-            match k {
-                Constant::Int(n) => Some(crate::Value::Int(n)),
-                Constant::Float(n) => Some(crate::Value::Float(n)),
-                _ => None,
-            }
-        }
-        fn number(v: crate::Value) -> Option<Constant> {
-            match v {
-                crate::Value::Int(n) => Some(Constant::Int(n)),
-                crate::Value::Float(n) => Some(Constant::Float(n)),
-                _ => None,
-            }
-        }
-        crate::kernels::folding::fold_number(
-            self,
-            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
-            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
-        )
-    }"""
-    compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-    if (compiler.count(fold_adapter) != 1
-            or codegen.count("fn folded_number(expr: &Expr) -> Option<Constant> {\n    expr.numeric_constant()\n}") != 1):
-        raise ValueError("review the typed native numbers binding used by the shared fold walk")
-    arithmetic_numeric = """pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
-    if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
-        integer_operand(a) && integer_operand(b)
-    } else {
-        matches!(a, Value::Int(_) | Value::Float(_)) && matches!(b, Value::Int(_) | Value::Float(_))
-    }
-}"""
-    arithmetic_bitwise = """            return Ok(Int(match op {
-                "&" => x & y,
-                "|" => x | y,
-                "~" => x ^ y,
-                "<<" => shift(x, y),
-                _ => shift(x, y.wrapping_neg()),
-            }));
-        }"""
-    arithmetic_integer = """    let x = numeric(&a).ok_or_else(|| invalid(op, &a))?;
-    let y = numeric(&b).ok_or_else(|| invalid(op, &b))?;
-    if let (Int(i), Int(j)) = (&x, &y) {
-        match op {
-            "+" => return Ok(Int(i.wrapping_add(*j))),
-            "-" => return Ok(Int(i.wrapping_sub(*j))),
-            "*" => return Ok(Int(i.wrapping_mul(*j))),
-            "//" => return Ok(Int(div_rem(*i, *j)?.0)),
-            "%" if *j == 0 => return Err("attempt to perform 'n%0'".into()),
-            "%" => return Ok(Int(div_rem(*i, *j)?.1)),
-            _ => {}
-        }
-    }"""
-    arithmetic_div_rem = """fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {
-    floor_pair(a, b).ok_or_else(|| "attempt to divide by zero".into())
-}"""
-    # check_mixed_order checks the whole shared binary_route predicate.
-    arithmetic_ready = """        if route == BinaryRoute::Primitive {
-            return binary(op, a, b).map(Operation::Ready);
-        }"""
-    arithmetic_validation = """        Addi | Shli | Shri | Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork
-        | Bxork | Add | Sub | Mul | Mod | Pow | Div | Idiv | Band | Bor | Bxor | Shl | Shr => {
-            reg(a)?;
-            reg(b)?;
-            let helper = if matches!(name, Addi | Shli | Shri) {
-                require(p, next, Mmbini)?
-            } else if matches!(
-                name,
-                Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork | Bxork
-            ) {
-                // Lua's op_bitwiseK reads the integer payload directly.
-                // Even an integral float has the wrong representation.
-                match constant(c)? {
-                    Constant::Int(_) => {}
-                    Constant::Float(_) if !matches!(name, Bandk | Bork | Bxork) => {}
-                    Constant::Float(_) => return Err("expected integer constant".into()),
-                    _ => return Err("expected numeric constant".into()),
-                }
-                let helper = require(p, next, Mmbink)?;
-                constant(helper.b())?;
-                helper
-            } else {
-                reg(c)?;
-                let helper = require(p, next, Mmbin)?;
-                reg(helper.b())?;
-                helper
-            };
-            reg(helper.a())?;
-            check_helper(name, ins, helper)?;
-        }"""
-    if (source.count(arithmetic_dispatch) != 1
-            or source.count(arithmetic_names) != 1
-            or source.count(arithmetic_fast_path) != 1
-            or meta.count(arithmetic_numeric) != 1
-            or ops.count(arithmetic_bitwise) != 1
-            or ops.count(arithmetic_integer) != 1
-            or ops.count(arithmetic_float) != 1
-            or ops.count(arithmetic_div_rem) != 1
-            or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
-            or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
-        raise ValueError("review integer binary register selection, helper consumption and result")
-    conditional_dispatch = """fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
-    let op = match name {
-        Opcode::Lt | Opcode::Lti => "<",
-        Opcode::Le | Opcode::Lei => "<=",
-        Opcode::Gti => ">",
-        Opcode::Gei => ">=",
-        _ => "==",
-    };
-    let rhs = match name {
-        Opcode::Eqk => r.constant(ins.b())?,
-        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(ins.b())?,
-        _ if ins.c() != 0 => whole_float(ins.sb()),
-        _ => Value::Int(ins.sb()),
-    };
-    let operation = vm.prepare_binary(op, r.read(ins.a())?, rhs)?;
-    finish(vm, r, operation, Destination::Test(ins.k()), None)
-}"""
-    conditional_destination = """        Destination::Test(expected) if truth(&value) != expected => r.jump(1),
-        Destination::Test(_) => r.next_jump(),"""
-    conditional_frame = """    pub(crate) fn next_jump(&mut self) -> Result<()> {
-        paired_jump(&self.function.proto.code, &mut self.pc)
-    }
-
-    pub(crate) fn jump(&mut self, offset: i64) -> Result<()> {
-        jump_pc(&mut self.pc, self.function.proto.code.len(), offset)
-    }"""
-    conditional_validation = """        Eq | Lt | Le | Eqk | Eqi | Lti | Lei | Gti | Gei | Test | Testset => {
-            reg(a)?;
-            if matches!(name, Eq | Lt | Le | Testset) {
-                reg(b)?;
-            } else if name == Eqk {
-                constant(b)?;
-            }
-            require(p, next, Jmp)?;
-        }"""
-    conditional_equality = """fn equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Int(n), Float(x)) | (Float(x), Int(n)) => exact_int(*x) == Some(*n),
-        _ => a == b,
-    }
-}"""
-    conditional_operations = """        "==" => return Ok(Bool(equal(&a, &b))),
-        "~=" => return Ok(Bool(!equal(&a, &b))),
-        "<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),
-        ">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),"""
-    conditional_primitive_eq = """    let (field, event) = if op == "==" || op == "~=" {
-        if a == b
-            || !matches!(
-                (&a, &b),
-                (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_))
-            )
-        {
-            return Ok(Operation::Ready(vm.binary_primitive(op, a, b)?));
-        }"""
-    primitive_body = """    pub(crate) fn binary_primitive(&self, op: &str, a: Value, b: Value) -> Result<Value> {
-        binary(op, a, b)
-    }"""
-    stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-    conditional_test = """        Opcode::Test | Opcode::Testset => {
-            let value = r.read(if name == Opcode::Test { a } else { b })?;
-            if truth(&value) != ins.k() {
-                r.jump(1)?;
-            } else {
-                if name == Opcode::Testset {
-                    r.write(a, value)?;
-                }
-                r.next_jump()?;
-            }
-        }"""
-    if (source.count(conditional_dispatch) != 1
-            or source.count(conditional_test) != 1
-            or source.count(conditional_destination) != 1
-            or source.count(conditional_frame) != 1
-            or validate.count(conditional_validation) != 1
-            or ops.count(conditional_equality) != 1
-            or ops.count(conditional_operations) != 1
-            or binary.count(conditional_primitive_eq) != 1
-            or meta.count(primitive_body) != 1
-            or opcode.count("pub const fn sb(self) -> i64 {\n        self.b() as i64 - 127") != 1):
-        raise ValueError("review register comparisons and conditional JMP")
-    load_dispatch = """        Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
-        Opcode::Loadf => r.write(a, whole_float(ins.sbx()))?,
-        Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,
-        Opcode::Loadkx => {
-            let idx = r.extra()?;
-            r.write(a, r.constant(idx)?)?;
-        }
-        Opcode::Loadfalse | Opcode::Loadtrue | Opcode::Lfalseskip => {
-            r.write(a, Value::Bool(name == Opcode::Loadtrue))?;
-            if name == Opcode::Lfalseskip {
-                r.jump(1)?;
-            }
-        }
-        Opcode::Loadnil => {
-            let mut i = 0;
-            #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant ins_ok(ins), a == ins.ra, b == ins.rb, i <= b + 1,
-                    name == Opcode::Loadnil, *vm == *old(vm),
-                    framed(*old(r), *r), r.regs.len() == old(r).regs.len(),
-                    i > 0 ==> a + i <= r.regs.len(),
-                    forall |j: int| 0 <= j < r.regs.len() ==> #[trigger] r.regs@[j]
-                        == if a <= j < a + i { Value::Nil } else { old(r).regs@[j] },
-                decreases b + 1 - i,
-            ))]
-            while i <= b {
-                r.write(a + i, Value::Nil)?;
-                i += 1;
-            }
-        }"""
-    load_frame_extra = """    pub(crate) fn extra(&mut self) -> Result<usize> {
-        fetch_extra(&self.function.proto.code, &mut self.pc)
-    }"""
-    load_pool = """    pub(crate) fn constant(&self, n: usize) -> Result<Value> {
-        Ok(
-            match self
-                .function
-                .proto
-                .constants
-                .get(n)
-                .ok_or("invalid constant index")?
-            {
-                Constant::Nil => Value::Nil,
-                Constant::Bool(b) => Value::Bool(*b),
-                Constant::Int(i) => Value::Int(*i),
-                Constant::Float(f) => Value::Float(*f),
-                Constant::Bytes(s) => Value::Bytes(s.clone()),
-            },
-        )
-    }"""
-    load_validation = """        Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,
-        Loadk => {
-            reg(a)?;
-            constant(ins.bx())?;
-        }
-        Loadkx => {
-            reg(a)?;
-            constant(require(p, next, Extraarg)?.ax())?;
-        }
-        Loadnil => span(a, b + 1)?,
-        Lfalseskip => {
-            reg(a)?;
-            if require(p, next, Loadtrue)?.a() != a {
-                return Err("boolean result uses different registers".into());
-            }
-        }"""
-    if (source.count(load_dispatch) != 1
-            or source.count(load_frame_extra) != 1
-            or source.count(load_pool) != 1
-            or validate.count(load_validation) != 1):
-        raise ValueError("review register loads, pool conversion and literal PC advancement")
-    numeric_loop = (ROOT / "src/numeric_loop.rs").read_text(encoding="utf8")
-    register_loop = (ROOT / "src/register_loop.rs").read_text(encoding="utf8")
-    for_prepare = """        Opcode::Forprep => match Control::prepare(r.read(a)?, r.read(a + 1)?, r.read(a + 2)?) {
-            Ok(Some(control)) => {
-                r.write(a, control.counter)?;
-                r.write(a + 1, control.step)?;
-                r.write(a + 2, control.index)?;
-                accelerate(vm, r, a, ins.bx())?;
-            }
-            Ok(None) => r.jump(ins.bx() as i64 + 1)?,
-            Err(err) => return Err(vm.loop_error(r, err)),
-        },"""
-    for_control = """    pub fn from_slots([counter, step, index]: [Value; 3]) -> Self {
-        Self {
-            counter,
-            step,
-            index,
-        }
-    }
-
-    pub fn prepare(
-        initial: Value,
-        limit: Value,
-        step: Value,
-    ) -> Result<Option<Self>, crate::ops::ForError> {
-        let (index, limit, step) = crate::ops::numeric_for(initial, limit, step)?;
-        let counter = match (&index, limit, &step) {
-            (Int(start), bound, Int(delta)) => {
-                let end = match bound {
-                    Int(i) => i,
-                    Float(f) => {
-                        let Some(end) = float_limit(f, *delta > 0) else {
-                            return Ok(None);
-                        };
-                        end
-                    }
-                    _ => return Err(crate::ops::ForError::InvalidLimit),
-                };
-                let Some(remaining) = integer_remaining(*start, end, *delta) else {
-                    return Ok(None);
-                };
-                Int(remaining as i64)
-            }
-            (Float(x), Float(end), Float(delta)) => {
-                if if *delta > 0.0 { end < *x } else { *x < end } {
-                    return Ok(None);
-                }
-                Float(end)
-            }
-            _ => return Err(crate::ops::ForError::InvalidLoop),
-        };
-        Ok(Some(Self {
-            counter,
-            step,
-            index,
-        }))
-    }"""
-    for_control_advance = """    pub fn advance(&mut self) -> Result<bool, String> {
-        match (&mut self.counter, &self.step, &mut self.index) {
-            (Int(count), Int(delta), Int(x)) => {
-                let Some((remaining, next)) = integer_next(*count as u64, *x, *delta) else {
-                    return Ok(false);
-                };
-                *count = remaining as i64;
-                *x = next;
-            }"""
-    for_numeric_conversion = """    if matches!((&initial, &step), (Int(_), Int(_))) {
-        if matches!(step, Int(0)) {
-            return Err(ForError::ZeroStep);
-        }
-        let bound = number(&limit).ok_or(ForError::Limit(limit))?;
-        return Ok((initial, bound, step));
-    }
-    let bound = to_float(&limit).ok_or(ForError::Limit(limit))?;
-    let delta = to_float(&step).ok_or(ForError::Step(step))?;"""
-    for_validate = """        Forprep => {
-            span(a, 3)?;
-            let tail = require(p, next + ins.bx(), Forloop)?;
-            if !loop_matches(ins, tail, false) {
-                return Err("numeric loop uses different registers".into());
-            }
-        }"""
-    for_tail_validate = """        Forloop | Tforloop => {
-            span(a, if name == Forloop { 3 } else { 4 })?;
-            loop_header(p, pc, ins, name == Tforloop)?;"""
-    for_acceleration_guard = """pub(crate) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Result<()> {
-    if vm.budget.is_some()
-        || vm.debug_state.hook_enabled
-        || vm.collector.due()
-        || vm.depth >= 16
-        || vm.test_heap.is_some()
-        // Both ordinary and suspendable frames now have closure owners.
-        // A host can also resume thread zero. Its yield depth stays set.
-        || vm.threads.current != 0
-        || vm.threads.yield_depth.is_some()
-        || !vm.upvalue_ids.joined.is_empty()
-        || r.top.is_some()
-    {
-        return Ok(());
-    }"""
-    if (source.count(for_prepare) != 1
-            or numeric_loop.count(for_control) != 1
-            or numeric_loop.count(for_control_advance) != 1
-            or ops.count(for_numeric_conversion) != 1
-            or validate.count(for_validate) != 1
-            or validate.count(for_tail_validate) != 1
-            or register_loop.count(for_acceleration_guard) != 1):
-        raise ValueError("review scalar numeric FORPREP and FORLOOP dispatch")
-    tbc_dispatch = """    fn track_close(&mut self, r: &mut Frame, reg: usize, value: Option<&Value>) -> Result<()> {
-        let pc = (r.pc - 1) as u32;
-        let debug = &r.function.proto.debug;
-        let name = debug
-            .active_locals(pc)
-            .nth(reg)
-            .and_then(|v| v.name.as_deref())
-            // Source lowering omits the synthetic iterator locals.
-            .unwrap_or(if value.is_some() && !debug.line_deltas.is_empty() {
-                b"(for state)"
-            } else {
-                b"(temporary)"
-            });
-        let cell = r.regs.get(reg).ok_or("invalid register")?;
-        let local;
-        let value = match value {
-            Some(value) => value,
-            None => {
-                local = cell.borrow();
-                &local
-            }
-        };
-        r.closers
-            .add(self, reg, cell, value, &String::from_utf8_lossy(name))
-            .map_err(|err| self.instruction_error(r, err))
-    }
-
-    pub(crate) fn track_local(&mut self, r: &mut Frame, reg: usize) -> Result<()> {
-        self.track_close(r, reg, None)
-    }
-
-    pub(crate) fn track_iterator(
-        &mut self,
-        r: &mut Frame,
-        reg: usize,
-        value: &Value,
-    ) -> Result<()> {
-        self.track_close(r, reg, Some(value))
-    }"""
-    errnnil_dispatch = """        Opcode::Errnnil if r.read(a)? != Value::Nil => {
-            return Err(vm.global_error(r, ins.bx()));
-        }
-        Opcode::Errnnil => {}"""
-    errnnil_validate = """        Errnnil => {
-            reg(a)?;
-            if ins.bx() != 0 {
-                string(ins.bx() - 1)?;
-            }
-        }"""
-    if (source.count(tbc_dispatch) != 1 or source.count(errnnil_dispatch) != 1
-            or validate.count(errnnil_validate) != 1
-            or validate.count("Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,") != 1):
-        raise ValueError("review register close admission and non-nil error dispatch")
-    abc_constructor = """    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
-        Self(abc_bits(op as u8, a, b, c, k))
-    }"""
-    compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-    numeric_fold_gate = """        crate::kernels::folding::fold_number(
-            self,
-            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
-            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
-        )"""
-    if compiler.count(numeric_fold_gate) != 1 or opcode.count(abc_constructor) != 1:
-        raise ValueError("review numeric folding and instruction emission")
-    comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
-    if (dispatch.count(comparison_upvalue) != 1
-            or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
-        raise ValueError("review source comparison selection")
-    closure_lowering = (ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8")
-    logical_return_emit = """    pub(crate) fn emit_implicit_return(&mut self, adjustment: usize) -> Result<()> {
-        self.emit_k(Op::Return, self.top, 1, adjustment, true)
-    }"""
-    ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
-    truth_body = """pub fn truth(v: &Value) -> bool {
-    !matches!(v, Nil | Bool(false))
-}"""
-    fixed_return = """Opcode::Return1 => {
-            let value = r.read(a)?;
-            return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
-        }"""
-    if (closure_lowering.count(logical_return_emit) != 1
-            or codegen.count(".emit_implicit_return(") != 2
-            or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
-        raise ValueError("review logical source selection and single-result return")
-    if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:
-        raise ValueError("review NOT evaluation")
-    print("register wire tags, operand methods and selected dispatch arms match")
-
-
-def check_userdata_gc():
-    model = (ROOT / "verification/userdata_gc.rs").read_text(encoding="utf8")
-    for name, path in (
-        ("userdata_create", "c-host/client.c"),
-        ("userdata_publish", "c-host/client.c"),
-        ("allocation_retry", "c-host/child_alloc.inc"),
-        ("worker_userdata", "src/host_api.rs"),
-        ("allocation_checkpoint", "src/host_control.rs"),
-        ("reservation_protocol", "src/host_control.rs"),
-        ("finalize_refusal", "src/gc.rs"),
-        ("deferred_root", "src/gc.rs"),
-        ("userdata_retire", "src/gc.rs"),
-        ("userdata_delivery", "src/host_api.rs"),
-        ("userdata_unlink", "c-host/alloc.inc"),
-        ("userdata_rejection", "c-host/client.c"),
-        ("userdata_dispose_reply", "c-host/client.c"),
-        ("worker_table", "src/host_api.rs"),
-        ("thread_preallocation", "src/host_api.rs"),
-        ("load_preallocation", "src/host_api.rs"),
-        ("worker_thread_publish", "src/coroutine.rs"),
-        ("client_thread_allocate", "c-host/threads.inc"),
-        ("client_thread_wrapper", "c-host/child_alloc.inc"),
-        ("client_load_enter", "c-host/client.c"),
-        ("client_load_finish", "c-host/client.c"),
-        ("client_table", "c-host/client.c"),
-        ("table_identity_decode", "c-host/reply_frame.h"),
-        ("client_string_push", "c-host/client.c"),
-        ("client_string_export", "c-host/client.c"),
-        ("worker_string_push", "src/host_api.rs"),
-        ("restore_number", "src/host_api.rs"),
-        ("emergency_checkpoint", "src/gc.rs"),
-        ("external_worker_checkpoint", "src/host_api.rs"),
-        ("external_client_publish", "c-host/alloc.inc"),
-        ("external_client_dispose", "c-host/alloc.inc"),
-        ("numeric_conversion_state", "c-host/client.c"),
-        ("numeric_conversion_reply", "c-host/client.c"),
-        ("numeric_conversion_result", "c-host/client.c"),
-        ("numeric_conversion_client", "c-host/client.c"),
-        ("numeric_stack_address", "src/test_stack.rs"),
-        ("numeric_stack_resolve", "src/test_stack.rs"),
-        ("numeric_stack_put", "src/test_stack.rs"),
-        ("numeric_conversion_frame", "c-host/reply_frame.h"),
-        ("numeric_conversion_tag", "src/host_reply.rs"),
-        ("worker_closure_checkpoint", "src/host_api.rs"),
-        ("client_closure_checkpoint", "c-host/client.c"),
-        ("worker_concat_debit", "src/host_api.rs"),
-        ("worker_concat_checkpoint", "src/host_api.rs"),
-        ("client_format_checkpoint", "c-host/auxiliary.inc"),
-        ("client_format_export", "c-host/auxiliary.inc"),
-        ("collector_restart", "src/gc.rs"),
-        ("published_string_identity", "src/host_copies.rs"),
-        ("finalizer_reply", "c-host/client.c"),
-        ("allocation_reservation_reply", "c-host/client.c"),
-        ("allocation_release_boundary", "src/host_api.rs"),
-    ):
-        source = (ROOT / path).read_text(encoding="utf8")
-        marker = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
-        blocks = re.findall(marker, model, re.M | re.S)
-        if len(blocks) != 1:
-            raise ValueError(f"expected one automatic GC excerpt for {name}")
-        excerpt = "\n".join(
-            line.removeprefix("// ") if line != "//" else "" for line in blocks[0].splitlines()
-        )
-        if not any(source.count(indent(excerpt, " " * width)) == 1
-                   for width in (0, 4, 8, 12, 16, 20)):
-            raise ValueError(f"review automatic allocation GC protocol in {name}")
-    api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-    if api.count("self.host_allocation_step(s)?;") != 7:
-        raise ValueError("review coverage of automatic GC shared caller entry points")
-    print("automatic allocation and userdata GC excerpts match")
-
-
-if __name__ == "__main__":
-    check_calendar()
-    check_loaded_name()
-    check_decimal_roundtrip()
-    check_hex_format()
-    check_math_order()
-    check_load_reader_boundary()
-    check_userdata_gc()
-    check_register_fragment()
-    check_kernels()
-    for entry in KERNELS + SHARED:
-        check(*entry)
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éí×nùëdèµ©hºÚn¶X§zÍHˆˆÚXÚÈ]™\\È^Xİ]X›HÙ\›™[ÈYÜ™YHÚ]Ü™[˜\H\İ‚‚“Y]ÙÈ\ÙH›İ\ˆÜXÙ\ÈÙˆ[™[][Û‹ˆÚYÛ˜]\™\ÈX^HÜ[ˆ][\H[™\Ë‚•™\\ÈÛİ[\œ\ÈX^H™Yš^›ÛÙˆİ][Y[Ë›ÛİÙYHHÛÛ\]B™^Xİ]X›H›ÙKˆÛÛ\\™HH]\ˆ™\˜˜][HY\ˆ™[[İš[™Èİ]\ˆ[™[][Û‹‚“›È]]][Ûˆ\İ™XYÈ\Èš[HÜˆH™\\ÈÛİ\˜Ù\Ë‚ˆˆˆ‚™œ›ÛH]Xˆ[\Ü]š[\Ü™B™œ›ÛH^Ü˜\[\ÜY[[™[‚”“ÓÕH]
+×Ùš[W×ÊKœ™\ÛÛ™J
+Kœ\™[ÖÌWB’ÑT“‘SÈHÂˆ
+™XYÈ‹™XY×Ú[™XÙ\È‹™XY×Ú[YÙ\ˆŠKˆ
+˜]]›H‹™œ˜YÛY[ËÙXY×Ú›Ú[ˆ‹™\™XİØØ\\™\ÈŠKˆ
+˜]]›H‹š›Ú[™Y‹›]™Wİ\˜[Y\ÈŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİ]\È‹šÜİÛXWÜİ]\ÈŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİÚ]Ú‹\İØÛİ[ŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİÚ]Ú‹š\×İ™XYŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİÚ]Ú‹š\×ŞZY[X›HŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİÚ]Ú‹™[\ˆŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİÚ]Ú‹›X]™HŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİÚ]Ú‹œİÚ]ÚŠKˆ
+›ÜÈ‹™œ˜YÛY[ËÜ™YÚ\İ˜][Ûˆ‹]ŠKˆ
+›H‹™œ˜YÛY[ËÜ™YÚ\İ˜][Ûˆ‹›™YY×ØÛÜÙHŠKˆ
+›H‹™œ˜YÛY[ËÛÛÚİ\‹˜ÛÜÙWÛY][Y]ÙŠKˆ
+™XYÛ›ÜİXÜÈ‹™œ˜YÛY[ËÜ™]H‹œ›İXİYÙ\œ›ÜˆŠKˆ
+™ØÈ‹™œ˜YÛY[ËÚ[™\—Ü›ÛİÈ‹œÛİŠKˆ
+™XYÈ‹šÛÚ×ØÛİ[‹œÙ]ÚÜİÚÛÚÈŠKˆ
+›ÜÛÙH‹™œ˜YÛY[ËØX˜È‹˜X˜×Øš]ÈŠKˆ
+˜]]›H‹™œ˜YÛY[ËØÛÛ[X][Ûˆ‹œ]\ÙWÚÛÚÈŠKˆ
+˜]]›H‹™œ˜YÛY[ËØÛÛ[X][Ûˆ‹ZÙWÙ\İ[˜][ÛˆŠKˆ
+šÙ\›™[ËÙ\Ü]Ú‹™œ˜YÛY[ËØÛÛ[X][Ûˆ‹˜ÛÛ\]HŠKˆ
+šÜİØ\H‹œ]Y]YH‹šY[]HŠKˆ
+˜ÛÜ›İ][™H‹šÜİÜİXÚÈ‹œ™\İ[YYÜ™Yš^ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹œ™\Ù\™WÜİXÚÈŠKˆ
+™ØÈ‹˜ÛÛ˜Ø]‹˜Ú\™ÙHŠKˆ
+šÙ\›™[ËÜİXÚÈ‹›Ü[—Ü™\İ[È‹[˜Ø]HŠKˆ
+˜ÛÛ\[\ˆ‹œ›İİ\H‹œ™YÚ\İ\—Ûİ™\™›İÈŠKˆ
+˜ÛÜ›İ][™H‹˜š]X\‹™›Ü™Ù]İÜ˜\\ˆŠKˆ
+™ØÈ‹™Ù[™\˜][ÛœÈ‹™š[š\ÚÛX\šÈŠKˆ
+™ØÈ‹œİš[™×Ø˜]Ú‹™\ÚÛŠKˆ
+™ØÈ‹œİš[™×Ø˜]Ú‹™YHŠKˆ
+™ØÈ‹œİš[™×Ø˜]Ú‹˜Ú\™Ù\×İ[[ÙYHŠKˆ
+™ØÈ‹™œ˜[YH‹›X\šÈŠKˆ
+™ØÈ‹™œ˜[YH‹™œ˜[YHŠKˆ
+™ØÈ‹™œ˜[YH‹œ™\İÜ™HŠKˆ
+™ØÈ‹™œ˜YÛY[ËİX›WÜ›ÛİÈ‹˜[YHŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜ›ÛİÈ‹œÙ\]Y[˜ÙWÜ™XYŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜ›ÛİÈ‹œÙ\]Y[˜ÙWİÜš]HŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜ›ÛİÈ‹˜ÛÜWÚ[™^ŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜØØ[œÈ‹œÛÜÙÙ]ŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜØØ[œÈ‹œÛÜÜİØ\ŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜØØ[œÈ‹œ\][ÛˆŠKˆ
+X›H‹™œ˜YÛY[ËİX›WÜØØ[œÈ‹œÛÜÜ˜[™ÙHŠKˆ
+œ™YÚ\İ\—ÛÛÜ‹˜˜]Ú‹˜˜]ÚŠKˆ
+›ÜÈ‹œ™YÚ\İ\ˆ‹œÚYŠKˆ
+›ÜÈ‹™›ÛÜˆ‹™›ÛÜ—ÜZ\ˆŠK—B‚ˆÈ™\\È™XYÈ\ÙHœ›ÛHÜ˜ËÚÙ\›™[ËˆÛ›HZ\ˆØ[Ú]\È\™H[›™Y‚”ÒT‘QHÂˆ
+™XYÈ‹™œ˜YÛY[ËÜ™]H‹›İ™\™›İ×ÜÚ]HŠKˆ
+™XYÛ›ÜİXÜÈ‹™œ˜YÛY[ËÜ™]H‹›™^Ú[™\—Ù\ŠKˆ
+›H‹š[™\—Ùœ˜[Y\È‹›˜]]™WØØ[Ù[ŠKˆ
+›H‹š[™\—Ùœ˜[Y\È‹›X]™WÛXœ˜\WÚX\ŠKˆ
+˜]]›H‹™œ˜YÛY[ËÛ]™WØÛÜÙH‹œ™Xš[™ØÛÜÙ\œÈŠKˆ
+›H‹™œ˜YÛY[ËÛÜ™[˜\H‹˜™YÚ[—ØÛÜÙWÙ\œ›ÜˆŠKˆ
+›H‹™œ˜YÛY[ËÛÜ™[˜\H‹œ™XÛÜ™ØÛÜÙWÜİXØÙ\ÜÈŠKˆ
+˜]]›H‹™œ˜YÛY[ËÜ[™[™È‹˜Y˜[˜ÙWØÛÜÙHŠKˆ
+˜]]›H‹™œ˜YÛY[ËÜ[™[™È‹˜ÛÛ[Z]Ü™]\›ˆŠKˆ
+™ØÈ‹™œ˜YÛY[ËØ›Ûİİ˜\‹›[šÙYØ›Ûİİ˜\ŠKˆ
+›H‹™œ˜YÛY[ËØ›Ûİİ˜\‹œİ™X[WØš[™[™ÈŠKˆ
+˜]]›H‹™œ˜YÛY[ËØÛÛ[X][Ûˆ‹™\œ›Ü—Ø\™İ[Y[ŠKˆ
+˜Ú[šÈ‹™œ˜YÛY[ËØÛÛœİ[È‹œİš[™×ÙšY[ŠKˆ
+˜ÛÙYÙ[ˆ‹™œ˜YÛY[ËØÛÛœİ[È‹˜ÛÛœİ[İÛÜ™ÈŠKˆ
+˜ÛÙYÙ[ˆ‹™œ˜YÛY[ËØÛÛœİ[È‹˜Ø[—Ù[Z]ÜÙ[ˆŠKˆ
+˜]]›H‹™œ˜YÛY[Ëİ\˜[Y\È‹˜š[™ÜÛİÈŠKˆ
+˜]]›H‹™œ˜YÛY[ËØ\™İ[Y[È‹œÛ˜\ÚİÚÛ\ÈŠKˆ
+™ØÈ‹™œ˜[YH‹œ\šÙYÜİY™š^ŠKˆ
+™ØÈ‹™œ˜[YH‹œÛİÜ™Yš^ŠKˆ
+™ØÈ‹™œ˜[YH‹œ›ÛİÜÛİÈŠKˆ
+™ØÈ‹œ]Y]YH‹œÜÛX\šÈŠKˆ
+™ØÈ‹œ]Y]YH‹™Y™\—İ˜[YHŠKˆ
+˜]]›H‹˜ÛÛ˜Ø]‹˜ÛÛ˜Ø]İÚ[™İÈŠKˆ
+˜ÛÛ\[\ˆ‹œ›İİ\H‹›\İÙšY[ŠKˆ
+˜ÛÛ\[\ˆ‹œ›İİ\H‹˜š[™[™×ÜÜXÙHŠKˆ
+˜ÛÛ\[\ˆ‹œ›İİ\H‹œ\œÙ\—ØY˜[˜ÙHŠKˆ
+˜[Y]H‹œ›İİ\H‹˜\˜\™×ØY\İY[ŠKˆ
+˜[Y]H‹œ›İİ\H‹˜\˜\™×Ü™YÚ\İ\ˆŠKˆ
+›H‹˜›Ü™\ˆ‹œÜ\œÙWØ›Ü™\ˆŠKˆ
+˜[Y]H‹™›İÈ‹š[œİXİ[Û—İÚYŠKˆ
+˜[Y]H‹™›İÈ‹\™Ù]ŠKˆ
+›^\ˆ‹š^YXÚ[X[‹™^Û™[ÙYÚ]ÈŠKˆ
+›^\ˆ‹›ÛÜÈ‹™XÚ[X[Ú[YÙ\ˆŠKˆ
+œİXˆ‹œ˜Y^‹œ˜Y^Ú[YÙ\ˆŠKˆ
+œİXˆ‹›ÛÜÈ‹›^Üİ\ŠKˆ
+œİXˆ‹›ÛÜÈ‹›[Y\šX×ÜÜ[ˆŠKˆ
+˜[Y]H‹™œ˜[YH‹œ™YÚ\İ\—ÜÜ[ˆŠKˆ
+šÜİØ\H‹šÜİÛØY‹›ØYÜÜ]ÈŠKˆ
+šÜİØ\H‹šÜİİ™XYÈ‹˜ÛÛ[X][Û—Ø›İ[™\HŠKˆ
+˜ÛÜ›İ][™H‹šÜİİ™XYÈ‹œ™\İ[YWØÛİ[ŠKˆ
+™XYÈ‹šÜİÙ[šY\È‹œÚÜÜÜ[ˆŠKˆ
+œÛİ\˜ÙWÛX™[È‹šÜİÙ[šY\È‹›X™[Ü›İÈŠKˆ
+šÜİØ\H‹šÜİÙ[šY\È‹›Øš™XİÜ™\HŠKˆ
+šÜİØ\H‹šÜİÙ[šY\È‹œ™\Ú^™WİÚÙ[ˆŠKˆ
+šÜİØ\H‹šÜİÙ[šY\È‹›˜]]™WÚ[™HŠKˆ
+šÜİÛXœ˜\šY\È‹šÜİÙ[šY\È‹œÙX\˜Úİ™XYŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹ÛÜšÙ\—Ü›ÛÛHŠKˆ
+›H‹šÜİÜİXÚÈ‹›Xœ˜\WİÛÜšÙ\—Û[Z]ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹™XYØ˜\Ù[[™HŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹œ™\XÙWÜİXÚÈŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹œ™\XÙWİ™XYŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹œİXÚ×İ\™Ù]ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹˜Ø[Ü™Yš^ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹˜[œÙ™\—Ü™Yš^ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹™XYÜ™Yš^ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹˜Ø[\—ÜÛİÈŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹˜Ø[˜XÚ×İ\™Ù]ŠKˆ
+šÜİØ\H‹šÜİÜİXÚÈ‹™œ˜[YWİ\™Ù]ŠKˆ
+œİÜ˜YÙH‹™Y™\œ™Y‹˜\™İ[Y[Ú[ŠKˆ
+œİÜ˜YÙH‹™Y™\œ™Y‹™˜\İÜXÙ[Y[ŠKˆ
+œİÜ˜YÙH‹™Y™\œ™Y‹˜ÛÛ\XİÜÜ\œÙHŠKˆ
+œİÜ˜YÙH‹™Y™\œ™Y‹™šY[ØØ[™Y]HŠKˆ
+™XYÈ‹™XY×Ú[™XÙ\È‹\˜[YWÜ™\XÙ[Y[ŠKˆ
+›ØØ[È‹™XY×Ú[™XÙ\È‹[\Ü˜\HŠKˆ
+›ØØ[È‹™XY×Ú[™XÙ\È‹šY[—ÛÙ™œÙ]ŠKˆ
+™XYÈ‹šÛÚ×ØÛİ[‹šÛÚ×İÜŠKˆ
+™XYÈ‹šÛÚ×ØÛİ[‹ZÙWÛ˜[YYŠKˆ
+™XYÈ‹šÛÚ×ØÛİ[‹˜[œÙ™\—Üİ]\ÈŠKˆ
+œİÜ˜YÙH‹˜š]X\‹˜]™\œØ[ØÚ\™ÙHŠKˆ
+™ØÈ‹˜š]X\‹œİ\ÚÜİØŞXÛHŠKˆ
+™ØÈ‹˜š]X\‹œ›İİ\WØÚ\™ÙHŠKˆ
+™ØÈ‹˜š]X\‹˜Y˜[˜ÙWİÛÜšÈŠKˆ
+™ØÈ‹˜š]X\‹œİ\ØÜ™Y]ŠKˆ
+™Ø×ÙYÙ\È‹˜š]X\‹ÙXZ×Û[ÙHŠKˆ
+™Ø×ÙYÙ\È‹˜š]X\‹œÛİŠKˆ
+™ØÈ‹™İY\İÛ^[İ]‹˜Ù[ØÛÜİŠKˆ
+™ØÈ‹™İY\İÛ^[İ]‹œ›İİ\WØ]\ÈŠKˆ
+™ØÈ‹™İY\İÛ^[İ]‹œİš[™×Ø]\ÈŠKˆ
+šÜİÛY™][YH‹™İY\İÛ^[İ]‹™^\›˜[Ø]\ÈŠKˆ
+™ØÈ‹œİš[™×Ø˜]Ú‹œİ\Ü][İHŠKˆ
+œİXˆ‹œİš[™×Ø˜]Ú‹œ™\X]Ûİ™\™›İÈŠKˆ
+œİÜ˜YÙH‹›ZYÜ˜][Ûˆ‹›ZYÜ˜][Û—ÜÛİŠKˆ
+™XYÈ‹™œ˜[YWÛÛÚİ\‹™œ˜[YWÚ[™^ŠKˆ
+šÜİÙXYÈ‹™œ˜[YWÛÛÚİ\‹™œ˜[YWÛ]™[ŠKˆ
+šÜİÙXYÈ‹™œ˜[YWÛÛÚİ\‹™^ÜÙYÛØØ[ŠKˆ
+˜XÙX˜XÚÈ‹™œ˜[YWÛÛÚİ\‹˜XÙWÜ›İÈŠKˆ
+™XYÈ‹š[™›×ÛÜ[ÛœÈ‹š[™›×Ù^[ŠKˆ
+šÜİÛ[™\È‹›[™WÙšY[È‹›[™WÙšY[ÈŠKˆ
+™XYÈ‹šÜİİ\˜[Y\È‹›™^İ\˜[YHŠKˆ
+œ]\›ˆ‹œ]\›—ØØ\\™H‹œ™]WÛ]™[ŠKˆ
+œ]\›ˆ‹œ]\›—ØØ\\™H‹˜˜XÚÜ™Y™\™[˜ÙHŠKˆ
+œ]\›ˆ‹œ]\›—ØØ\\™H‹˜Ø\\™WØ]ŠKˆ
+™ÛX]Ú‹œ]\›—ØØ\\™H‹[˜Ú[™ÙYÜİXš™XİÜÛİŠKˆ
+›H‹œÙ[Xİ[Ûˆ‹œÙ[XİÛÙ™œÙ]ŠKˆ
+›ØØ[È‹œÙ[Xİ[Ûˆ‹™^˜WÚ[™^ŠKˆ
+›H‹œÙ[Xİ[Ûˆ‹˜\˜\™×ØÛİ[ŠKˆ
+›H‹œÙ[Xİ[Ûˆ‹œÙ[XİÜ—Ü™Yš^ŠKˆ
+™XYÛ›ÜİXÜÈ‹œ™Y\™Xİ‹›™^Ü™Y\™XİŠKˆ
+œŞ[X›ÛÈ‹Üš]\ˆ‹Üš]\×Ü™YÚ\İ\ˆŠKˆ
+X›H‹[œXÚÈ‹[œXÚ×ÛÙ™œÙ]ŠKˆ
+˜]]›H‹™œ˜YÛY[ËÛY][Y]ÙÜÚ]H‹˜ÛÛ˜Ø]ÜZ\ˆŠKˆ
+˜]]›H‹™œ˜YÛY[ËÛY][Y]ÙÜÚ]H‹›Y][Y]ÙÜÚ]HŠKˆ
+›^\ˆ‹›^\ˆ‹šY[YšY\—Û[ˆŠKˆ
+›^\ˆ‹›^\ˆ‹›]\˜[Ü[ˆŠK—B‚‚™YˆÚXÚÊ[Ù[K[Ù[˜[YJN‚ˆÚ\™YH
+[Ù[K[Ù[˜[YJH[ˆÒT‘Qˆ\İH
+“ÓÕÈœÜ˜ÈˆÈˆÛ[Ù[_KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™\\ÈH
+“ÓÕÈ™\šYšXØ][ÛˆˆÈˆÛ[Ù[KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ˜[YHOH[˜Ú[™ÙYÜİXš™XİÜÛİ‚ˆ›Ú™Xİ[ÛˆHˆˆˆYˆ]ÛÛYJ[™^
+HH[˜Ú[™ÙYÜİXš™XİÜÛİ
+\ØØ\™Y
+HÂˆËÈXH™]\›œÈ]Èİ\œ™[š\œİÛİÚ[ˆ›ÈX]ÚÚ[™ÙY‚ˆ˜[Y\ÖÌK˜ÛÛ™WÙœ›ÛJ	œÛİÖÚ[™^JNÂˆBˆÚÊ˜[Y\ÊBˆˆˆ‚ˆYˆ\İ˜Ûİ[
+›Ú™Xİ[ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]Èİ\œ™[İXš™XİÛİÙ[Xİ[ÛˆY\ˆ[˜Ú[™ÙYİXœİ]][ÛˆŠBˆYˆ˜[YHOHœ™]WÛ]™[‚ˆ›ØÚÜÈH
+ˆˆˆˆ]]]İXÚÎˆ™XÏÚÚXÙOˆH™XÎ›™]Ê
+NÂˆËÈXHÛİ[ÈXİ]™HØ[ÈÈX]Ú
+
+K[˜ÛY[™ÈH[š]X[ˆËÈØ[[™Ø\\™H›İ[™\šY\ËˆZ[˜[œÚ][ÛœÈÛÜİ›È\‚ˆ]]]\HNÂˆ	ÜØØ[ˆÛÜÂˆXY×Ø\ÜÙ\JİXÚË›[Š
+H\
+NÂˆYˆ\ˆPVÓPUÒÑTÂˆ™]\›ˆ\œŠœ]\›ˆÛÈÛÛ\^‹š[Ê
+JNÂˆBˆˆˆ‹ˆˆˆˆX]Ú™Ù]
+[™
+HÂˆÛÛYJ‰ËIÊHOˆÂˆYˆÙ[‹˜XØÙ\Ê]K[™
+OÈÂˆ\
+ÏHNÂˆİXÚËœ\Ú
+ÚÚXÙHÂˆ™]WÙ\ˆ\ˆ]ˆ™\İ[YNˆ[™
+ÈKˆ™]Nˆ™]N“Û™Ù\ˆÈ]ÛNˆK[™KˆØ\\™\ÎˆØ\\™\Ë˜ÛÛ™J
+KˆJNÂˆBˆHH[™
+ÈNÂˆBˆÛÛYJ]X[YšY\ˆ
+‰ÊÉÈ‰Ê‰È‰ÏÉÊJHOˆÂˆ]™YÚ[ˆH]ÂˆÚ[HÙ[‹˜XØÙ\Ê]K[™
+OÈÂˆ]
+ÏHNÂˆYˆ
+œ]X[YšY\ˆOH‰ÏÉÈÂˆœ™XZÎÂˆBˆBˆ]Z[ˆH™YÚ[ˆ
+È\Ú^™N™œ›ÛJ
+œ]X[YšY\ˆOH‰ÊÉÊNÂˆYˆ]HZ[ˆÂˆYˆ]ˆ™YÚ[ˆÂˆËÈ]™[ˆ[ˆ^XİÚ[™ÛH	ÊÉÈX]ÚØ[ÂˆËÈHİY™š^Ú]Û™H[Ü™HXİ]™H]™[‚ˆ\
+ÏHNÂˆBˆYˆ]ˆZ[ˆÂˆİXÚËœ\Ú
+ÚÚXÙHÂˆËÈ	ÏÉÈ™]šY\ÈH[\H[\›˜]]™BˆËÈHHZ[˜[œÚ][Ûˆ[ˆ]ÈØ[\‹‚ˆ™]WÙ\ˆ™]WÛ]™[
+\
+œ]X[YšY\ˆOH‰ÏÉÊKˆ]ˆ™\İ[YNˆ[™
+ÈKˆ™]Nˆ™]N”ÚÜ\ˆÈZ[ˆKˆØ\\™\ÎˆØ\\™\Ë˜ÛÛ™J
+KˆJNÂˆBˆHH[™
+ÈNÂˆBˆBˆˆˆ‹ˆˆˆˆÚ[H]ÛÛYJœ˜[YJHHİXÚË›\İÛ]]
+
+HÂˆ]ÜÜÚX›HHX]Úœ˜[YKœ™]HÂˆ™]N”ÚÜ\ˆÈZ[ˆHYˆœ˜[YK˜]ˆZ[ˆOˆÂˆœ˜[YK˜]OHNÂˆYBˆBˆ™]N“Û™Ù\ˆÈ]ÛK[™HYˆÙ[‹˜XØÙ\Êœ˜[YK˜]]ÛK[™
+OÈOˆÂˆœ˜[YK˜]
+ÏHNÂˆYBˆBˆÈOˆ˜[ÙKˆNÂˆYˆÜÜÚX›HÂˆ]Hœ˜[YK˜]ÂˆHHœ˜[YKœ™\İ[YNÂˆØ\\™\Ë˜ÛÛ™WÙœ›ÛJ	™œ˜[YK˜Ø\\™\ÊNÂˆ\Hœ˜[YKœ™]WÙ\ÂˆYˆX]Ú\ÈJœ˜[YKœ™]K™]N”ÚÜ\ˆÈZ[ˆHYˆ]OHZ[ŠHÂˆİXÚËœÜ
+
+NÂˆBˆXY×Ø\ÜÙ\JİXÚË›[Š
+H\
+NÂˆÛÛ[YH	ÜØØ[ÂˆBˆİXÚËœÜ
+
+NÂˆBˆˆˆ‹ˆ
+BˆYˆ
+[J\İ˜Ûİ[
+›ØÚÊHOHH›Üˆ›ØÚÈ[ˆ›ØÚÜÊBˆÜˆ\İ˜Ûİ[
+œİXÚËœ\Ú
+ÚÚXÙHÈŠHOH‚ˆÜˆ\İ˜Ûİ[
+˜ÛÛœİPVÓPUÒÑTˆ\Ú^™HHŒÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È]X[YšY\ˆ\[™ÚÚXÙH™\İÜ˜][ÛˆŠBˆYˆ˜[YHOH˜˜XÚÜ™Y™\™[˜ÙH‚ˆ\Ü]ÚHˆˆˆX]Ú˜XÚÜ™Y™\™[˜ÙJ	˜Ø\\™\Ë[X™\ŠHÂˆ˜XÚÜ™YÛÛ\\™JKŠHOˆÂˆÙ[‹œÜ[™
+ˆHJOÎÂˆYˆÖØ]‹—Kœİ\×İÚ]
+	œÖØK‹—JHÂˆ]
+ÏHˆHNÂˆH
+ÏHÂˆÛÛ[YNÂˆBˆBˆËÈHÜÚ][Ûˆ\ÈHš[š\ÚYØ\\™K]›Èİš[™ÂˆËÈØ[ˆX]Ú]ˆ™]H[ˆX\›Y\ˆÚÚXÙH\È\İX[‚ˆ˜XÚÜ™Y”™]HOˆßBˆ˜XÚÜ™Y’[˜[YOˆÂˆ™]\›ˆ\œŠ›Ü›X]Jš[˜[YØ\\™H[™^	^Û[X™\ŸHŠJNÂˆBˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+\Ü]Ú
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜÚ][ÛˆØ\\™H™]H[™Ü[ˆÛÛ\\š\ÛÛˆŠBˆYˆ˜[YHOH˜Ø\\™WØ]‚ˆ›Ú™Xİ[ÛˆHˆˆˆ›ˆØ\\™J	œÙ[‹[™^ˆ\Ú^™JHOˆ™\İ[Ø\\™OˆÂˆØ\\™WØ]
+Ù[‹[™^
+K›Ú×ÛÜ—Ù[ÙJ›Ü›X]Jš[˜[YØ\\™H[™^	^Ú[™^HŠJBˆB‚ˆ›ˆ™\İ[×İÚ]Ü™Yš^
+ˆ	œÙ[‹ˆÎˆ	–İNKˆš[™ˆ›ÛÛˆ™\İ[ˆ	›]]™XÏ˜[YO‹ˆš\œİÛÛ›Nˆ›ÛÛˆ
+HOˆ™\İ[™XÏ˜[YOˆÂˆYˆš[™Âˆ™\İ[œ\Ú
+[
+]\›—ÜÜÚ][ÛŠÙ[‹œİ\
+JJNÂˆ™\İ[œ\Ú
+[
+Ù[‹™[™\ÈM
+JNÂˆBˆ]]]™[XZ[š[™ÈHPVÓÕUUÂˆËÈH™\XÙ[Y[X›H\Ù\È\İHš\œİØ\\™H\È]ÈÙ^K‚ˆËÈ[H[™š[š\ÚYØ\\™HY\ˆ]]\İİ^H[›ØœÙ\™Y‚ˆ]Ûİ[HØ\\™WØÛİ[
+Ù[‹˜Ø\\™\Ë›[Š
+Kš[™š\œİÛÛ›JNÂˆ›ÜˆH[ˆK‹XÛİ[Âˆ™\İ[œ\Ú
+X]ÚÙ[‹˜Ø\\™JJOÈÂˆØ\\™N”ÜÚ][ÛŠ]
+HOˆ[
+]\›—ÜÜÚ][ÛŠ]
+JKˆØ\\™N”Ü[ŠKŠHOˆÂˆ™[XZ[š[™ÈBˆØ\\™WÜ™[XZ[š[™Ê™[XZ[š[™ËKŠK›Ú×ÛÜŠœ]\›ˆ™\İ[ÛÈ\™ÙHŠOÎÂˆ˜[YN˜]\ÊÖØK‹˜—K×İ™XÊ
+JBˆBˆØ\\™N“Ü[ŠÊHOˆ™]\›ˆ\œŠ[™š[š\ÚYØ\\™H‹š[Ê
+JKˆJNÂˆBˆÚÊİ›Y[NZÙJ™\İ[
+JBˆB‚ˆˆˆ‚ˆYˆ\İ˜Ûİ[
+›Ú™Xİ[ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È]\›ˆØ\\™HX›XØ][ÛˆÜ™\ˆ[™™Yš^\œ›ÜœÈŠBˆYˆ˜[YH[ˆ
+šY[YšY\—Û[ˆ‹›]\˜[Ü[ˆŠN‚ˆØØ[ˆHˆˆˆ]ˆHY[YšY\—Û[ŠÙ[‹œ™\İ
+
+JNÂˆYˆˆOHÂˆYˆ\Ù[‹š[œ]œ™\Ù\™WÛ^[YJŠHÂˆ™]\›ˆ\œŠ˜Ø[››İÜ›İÈ^\ˆY™™\ˆŠNÂˆBˆÙ[‹˜Y˜[˜ÙJŠNÂˆYˆN”Õ‘PSRS‘ÈÂˆÚ[HÙ[‚ˆœYZÊ
+Bˆš\×ÜÛÛYWØ[™
+Ÿ‹š\×Ø\ØÚZWØ[[[Y\šXÊ
+HˆOH‰×ÉÊBˆÂˆYˆ\Ù[‹š[œ]œ™\Ù\™WÛ^[YJÙ[‹œÜÈHÙ[‹ÚÙ[ˆ
+ÈJHÂˆ™]\›ˆ\œŠ˜Ø[››İÜ›İÈ^\ˆY™™\ˆŠNÂˆBˆÙ[‹˜Y˜[˜ÙJJNÂˆBˆBˆ]ÛÜ™Hİ™œ›ÛWİ]
+Ù[‹œÜ[[™Ê
+JK›X\Ù\œŠßš[˜[YY[YšY\ˆŠOÎÈˆˆ‚ˆYˆ\İ˜Ûİ[
+ØØ[ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈHY[YšY\ˆ™Yš^[™İY™š^ŠBˆYˆ˜[YHOH[œXÚ×ÛÙ™œÙ]‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆXÚÈHˆˆˆ›ˆXÚÊ	›]]Ù[ŠHOˆ™\İ[
+
+OˆÂˆÙ[‹˜ÚXÚ×Ù^]
+
+OÎÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+H	‰ˆ\Ù[‹šÜİÜÛÚÛÚÜÊ
+OÈÂˆ™]\›ˆ\œŠ››İ[›İYÚY[[ÜH‹š[Ê
+JNÂˆBˆYˆÙ[‹˜ÛÛ[X[™ÙXYÛ›ÜİXÜÈ	‰ˆÜ˜]Nš[\œ\Ü[™[™Ê
+HÂˆ™]\›ˆ\œŠš[\œ\YH‹š[Ê
+JNÂˆBˆYˆXÚ\™ÙWÜİ\
+	›]]Ù[‹˜YÙ]
+HÂˆ™]\›ˆ\œŠ™^Xİ][ÛˆYÙ]^ÙYYY‹š[Ê
+JNÂˆBˆÚÊ
+
+JBˆHˆˆ‚ˆš[Hˆˆ™›ˆ[œXÚ×ÚÛ\Êˆ˜[Y\Îˆ	›]]˜[Y\ËˆÛİ[ˆ\Ú^™Kˆ]][\œ\Yˆ[\›“]]
+
+HOˆ›ÛÛŠHOˆ™\İ[
+
+OˆÂˆ›ÜˆÈ[ˆ‹˜Ûİ[ÂˆYˆ[\œ\Y
+
+HÂˆ™]\›ˆ\œŠš[\œ\YH‹š[Ê
+JNÂˆBˆ˜[Y\Ëœ\Ú
+˜[YN“š[
+NÂˆBˆÚÊ
+
+JBŸHˆˆ‚ˆY™™\ˆHˆˆˆ›ˆ[œXÚ×ØY™™\Š	›]]Ù[‹Ûİ[ˆ\Ú^™JHOˆ™\İ[˜[Y\ÏˆÂˆXY×Ø\ÜÙ\JÛİ[ˆ	‰ˆÙ[‹˜YÙ]š\×Û›Û™J
+JNÂˆ]]]˜[Y\ÈH™XÎ›™]Ê
+NÂˆ˜[Y\ÂˆWÜ™\Ù\™WÙ^Xİ
+Ûİ[
+Bˆ›X\Ù\œŠß››İ[›İYÚY[[ÜHŠOÎÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆËÈHY\ˆØ[ˆØœÙ\™HXXÚXÚÈ[™Ø[ˆ]Ù[ˆ™\]Y\İ^]‚ˆ›ÜˆÈ[ˆ‹˜Ûİ[ÂˆÙ[‹XÚÊ
+OÎÂˆ˜[Y\Ëœ\Ú
+˜[YN“š[
+NÂˆBˆ™]\›ˆÚÊ˜[Y\ÊNÂˆBˆËÈÚ]›ÈY\‹YÙ]ÜˆİY\İØ[˜XÚÈÛ›H[ˆ[\œ\Ø[‚ˆËÈÚ[™ÙHHİ]ÛÛYHÙˆHXÚÈÚ[H\ÈY™™\ˆ\È™Z[™Èš[Y‚ˆÙ[‹˜ÚXÚ×Ù^]
+
+OÎÂˆYˆÙ[‹˜ÛÛ[X[™ÙXYÛ›ÜİXÜÈÂˆ[œXÚ×ÚÛ\Ê	›]]˜[Y\ËÛİ[Ü˜]Nš[\œ\Ü[™[™ÊOÎÂˆH[ÙHÂˆ˜[Y\Ëœ™\Ú^™WİÚ]
+Ûİ[˜[YN“š[
+NÂˆBˆÚÊ˜[Y\ÊBˆHˆˆ‚ˆœ˜[˜ÚHˆˆˆYˆ]˜[YN•X›JY
+HH›İË™Ù]
+Ù[‹
+Bˆ	‰ˆÙ[‹˜YÙ]š\×Û›Û™J
+Bˆ	‰ˆ]ÛÛYJX›\ÊHHÙ[‹œÜ\œÙWİ[œXÚ×ØÚZ[ŠYÛİ[	›]]ÚZ[ŠBˆÂˆ]]]˜[Y\ÈHÙ[‹[œXÚ×ØY™™\ŠÛİ[
+OÎÈˆˆ‚ˆYˆ›K˜Ûİ[
+XÚÊHOHHÜˆ[J\İ˜Ûİ[
+\
+HOHH›Üˆ\[ˆ
+š[Y™™\‹œ˜[˜Ú
+JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ\œÙH[œXÚÈ[\œ\[™^]ÚXÚÜÈŠBˆYˆ˜[YHOHœİ™X[WØš[™[™È‚ˆØÈH
+“ÓÕÈœÜ˜ËÙØËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆİ™X[\ÈHˆˆ˜ÛÛœİÕ‘PSTÎˆÊ\Ú^™K\Ú^™JNÈ—HHÂˆ
+Z[[”İİ]šY
+
+KZ[[‘š[SY]KšY
+
+JKˆ
+Z[[”İ\œ‹šY
+
+KZ[[‘š[SY]KšY
+
+JK—NÈˆˆ‚ˆ™XYHˆˆˆX]Úİ˜Ù[“^PÙ[™Ù]
+	œÙ[‹›Y]]X›\ÊHÂˆÛÛYJX\
+HOˆX\™Ù]
+	šY
+K˜ÛÜYY
+
+Kˆ›Û™HOˆİ™X[WØš[™[™ÊYÕ‘PSTÊKˆHˆˆ‚ˆ]XÚHˆˆˆYˆİ˜Ù[“^PÙ[™Ù]
+	œÙ[‹›Y]]X›\ÊKš\×ÜÛÛYJ
+Bˆİ\\œİ™X[WØš[™[™ÊYİ\\”Õ‘PSTÊHOHÛÛYJ]
+BˆÂˆÙ[‹›Y]]X›\Ëš[œÙ\
+Y]
+NÂˆHˆˆ‚ˆ[š]H›Y]]X›\Îˆİ˜Ù[“^PÙ[›™]Ê\ÚX\™œ›ÛJÕ‘PSTÊJK‚ˆ™YÚ\İ˜][ÛˆHˆˆˆÛÛœİÕUˆ\Ú^™HHİ\\”Õ‘PSTÖÌKŒÂˆÛÛœİT”ˆ\Ú^™HHİ\\”Õ‘PSTÖÌWKŒÂˆÛÛœİÕÎˆMH
+]MÕU
+H
+]MT”ŠNÂˆÛÛœİÈ\ÜÙ\JÕUOHT”ŠHNÂˆÙ[ˆÂˆÜ™\ˆÛİÎ›Üœ›İÙY
+	–ÓÕUT”—JKˆİÎˆÕËˆ‹”Ù[™Y˜][
+
+BˆHˆˆ‚ˆÚ]İÛˆHˆˆˆYˆÙ[‹œ]ZY]Üİ™X[WÜÚ]İÛŠ	œÙ[‹™š[˜[^™\œË›Ü™\ŠHÂˆ™]\›ˆ
+Ù[‹ZÙWÛİ]]
+
+K›Û™JNÂˆBˆÙ[‹œÚ]İÛŠ
+Hˆˆ‚ˆ\Ü]ÚHˆˆˆÙ[‹™^]Ü™\]Y\İH›Û™NÂˆ][™[™ÈHİ›Y[NZÙJ	›]]Ù[‹™š[˜[^™\œË›Ü™\ŠNÂˆÙ[‹™š[˜[^™J[™[™Ëš[×ÛİÛ™Y
+
+JNÂˆËÈÛÜÚ[™È˜Z[œÈH]Y]YH]™[ˆY\ˆ[ˆ[Y\™Ù[˜ŞHÛÛXİ[Û‹‚ˆÚ[Hİ›Y[NZÙJ	›]]Ù[‹™š[˜[^™\œËš[\œ\Y
+HÂˆÙ[‹™š[˜[^™J™XÎ›™]Ê
+JNÂˆBˆ
+Ù[‹ZÙWÛİ]]
+
+KÙ[‹ZÙWÙ^]Ü™\]Y\İ
+
+JHˆˆ‚ˆYˆ
+ØË˜Ûİ[
+™YÚ\İ˜][ÛŠHOHBˆÜˆØË˜Ûİ[
+œÙ[‹™š[˜[^™\œË›Ü™\‹×Û]]
+
+Kœ\Ú
+Y
+NÈŠHOHBˆÜˆØË˜Ûİ[
+Ú]İÛŠHOHBˆÜˆØË˜Ûİ[
+\Ü]Ú
+HOHBˆÜˆ\İ˜Ûİ[
+™š[˜[^™\œÎˆØÎ‘š[˜[^™\œÎœİ[™\™Üİ™X[\Ê
+KŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[š]X[İ™X[Hš[˜[^™\ˆÜ™\ˆ[™Y[X™\œÚ\ŠBˆYˆ
+\İ˜Ûİ[
+İ™X[\ÊHOHHÜˆ\İ˜Ûİ[
+[š]
+HOHHÜˆ\İ˜Ûİ[
+™XY
+HOHBˆÜˆØË˜Ûİ[
+]XÚ
+HOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[š]X[Y]]X›H›Ú™Xİ[Ûˆ[™š\œİ]]][ÛˆŠBˆYˆ˜[YHOH›[šÙYØ›Ûİİ˜\‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ^[İ]H™K™š[™[
+ˆ—œX—
+Ü˜]W
+H[[HZ[[ˆÊŠÊW—H‹›K™K“H™K”ÊBˆ[Ù[ÜÛİËH™K™š[™[
+ˆ™[[HZ[[ˆÊ×ŸWJÊWH‹™\\ÊBˆYˆ
+Hˆ[ˆ^[İ]Üˆ›İ^[İ]œİš\
+
+Kœİ\İÚ]
+‘ÛØ˜[ŠBˆÜˆ™K™š[™[
+ˆ—ÊÈ‹^[İ]
+HOH™K™š[™[
+ˆ—ÊÈ‹[Ù[ÜÛİÊBˆÜˆ›XKš[œİ[Ø›ÛİÜÛİÊÛÛ[X[™
+NÈˆ›İ[ˆ›BˆÜˆ™˜XİÜšY\ÖÌHHÛØ˜[Ë™˜XİÜJ
+NÈˆ›İ[ˆ›BˆÜˆœš[Z]]™WÛY]]X›\ÖÛY]N”Õ’S‘×Ô’SRUU‘WHHÛÛYJZ[[”İš[™ÓY]KšY
+
+JNÈˆ›İ[ˆ›BˆÜˆœ™XY\œË™š[WÛY]]X›HHÛÛYJZ[[‘š[SY]KšY
+
+JNÈˆ›İ[ˆ›BˆÜˆœ™XY\œËœİ\œ—ÚYHÛÛYJZ[[”İ\œ‹šY
+
+JNÈˆ›İ[ˆ›BˆÜˆœ™YÚ\İNˆZ[[”™YÚ\İKšY
+
+Kˆ›İ[ˆ›BˆÜˆœİİ]ÚYˆZ[[”İİ]šY
+
+Kˆ›İ[ˆ›BˆÜˆ›]]]˜XİÜšY\ÎˆX›Q˜XİÜšY\ÈHÕX›N›™]ÎÈZ[[“ÜËšY
+
+H
+ÈWNÈˆ›İ[ˆ›BˆÜˆœÙ[‹X›\Ëœ\Ú
+X›TÛİ›™]Ê˜XİÜJJNÈˆ›İ[ˆ›BˆÜˆ™K™š[™[
+ˆ—ˆ
+Ú[œİ[W
+
+ÊÊH‹›K™K“JHOH™K™š[™[
+ˆ—ÊÈ‹[Ù[ÜÛİÊBˆÜˆšYˆÛÛ[X[™×ˆ[œİ[JÜÊN×ˆHˆ›İ[ˆ›BˆÜˆ”Ù[›Ü[—ÜXÚØYÙJ	›]]˜XİÜšY\ËÛÛ[X[™
+NÈˆ›İ[ˆ›BˆÜˆ”Ù[š[œİ[ØÛÛ[X[™ÙY˜][Ê	›]]˜XİÜšY\ÊNÈˆ›İ[ˆ›BˆÜˆš[œİ[JÛØ˜[Ù[ÓÓSPS‘ÑPÕÔ’QTÖÌJNÈˆ›İ[ˆ›BˆÜˆš[œİ[JØYYÙ[ÓÓSPS‘ÑPÕÔ’QTÖÌWJNÈˆ›İ[ˆ›JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™\Ù\™Y\™[˜H^[İ][™ÛÛ[X[™[Û›HÔÈÛİŠBˆİÜ˜YÙHH
+“ÓÕÈœÜ˜ËÜİÜ˜YÙKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆšY[ËH™K™š[™[
+ˆ—˜ÛÛœİÓĞSÑ’QSÎˆŠ×—NÈ‹İÜ˜YÙK™K”È™K“JBˆ^Ù\œHˆ‹š›Ú[Šˆ‹ËÈÛ[™_Wˆˆ›Üˆ[™H[ˆšY[ËœÜ][™\Ê
+JBˆYˆ™\\Ë˜Ûİ[
+‹ËÈ‘QÒSˆÓĞS’QS×ˆˆ
+È^Ù\œ
+È‹ËÈS‘ÓĞS’QSÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈY™\œ™YÛØ˜[šY[Y[]Y\È[™İ]ÛÚ[™ÈYÙ\ÈŠBˆY]HH
+“ÓÕÈœÜ˜ËÛY]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ\š]Y]XËH™K™š[™[
+ˆ˜ÛÛœİÕ’S‘×ĞT’UQUPÎˆŠÏHÊŠÊWNÈ‹Y]K™K”ÊBˆ]™[ÈH™K™š[™[
+‰×
+Š×ˆ—JÊH‹	Ë\š]Y]XÊBˆYˆ[ŠÙ]
+]™[ÊJHOHÜˆÙ]
+]™[ÊH	ˆÈ—×Ú[™^‹—×İÜİš[™È‹—×ØÛÜÙHŸN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\Ú›Ú[İš[™ÈY]]X›H]™[ÈŠBˆÈ™\]Z\™H™]šY]ÈÚ[ˆH[šÙY[š]X[^™\ˆØZ[œÈÜˆÜÙ\È[ˆYÙK‚ˆ›Üˆ[Ù[WÛ˜[YKY]Ù[ˆ
+
+›Y]H‹š[š]Üİš[™×ÛY]]X›HŠK
+š[È‹›Ü[—Ú[ÈŠKˆ
+œXÚØYÙH‹›Ü[—ÜXÚØYÙHŠK
+™XYÈ‹›Ü[—Ü™YÚ\İHŠKˆ
+œ™XY\ˆ‹˜Ü™X]WÙš[WÛY]]X›HŠKˆ
+›Y]H‹œÙ]Ü˜]×ÛY]]X›HŠK
+›Y]H‹›Y][Y]ÙŠJN‚ˆÛİ\˜ÙHH
+“ÓÕÈˆœÜ˜ËŞÛ[Ù[WÛ˜[Y_KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆš\ÚXš[]HH˜Ü˜]HˆYˆY]ÙOH›Y][Y]Ùˆ[ÙHœİ\\ˆ‚ˆ›ÙKH™K™š[™[
+™ˆ—ˆX—
+İš\ÚXš[]_W
+H
+Î˜ÛÛœİ
+OÙ›ˆÛY]ÙW
+Š×ˆ_H‹Ûİ\˜ÙK™K“H™K”ÊBˆ›Ú™Xİ[ÛˆHÛ[™Kœİš\
+
+H›Üˆ[™H[ˆ›ÙKœÜ][™\Ê
+BˆYˆZ[[ˆˆ[ˆ[™HÜˆ•˜[YNˆˆ[ˆ[™HÜˆ•X›TÛİˆˆ[ˆ[™BˆÜˆ™˜XİÜšY\ÖÈˆ[ˆ[™HÜˆŸØYY
+ˆ[ˆ[™WBˆYˆY]Ù[ˆ
+œÙ]Ü˜]×ÛY]]X›H‹›Y][Y]ÙŠN‚ˆ›Ú™Xİ[ÛˆHÛ[™Kœİš\
+
+H›Üˆ[™H[ˆ›ÙKœÜ][™\Ê
+WBˆİ\Hˆ‹ËÈ‘QÒSˆÛY]ÙWˆ‚ˆ[™Hˆ‹ËÈS‘ÛY]ÙH‚ˆYˆ™\\Ë˜Ûİ[
+İ\
+Èˆ‹š›Ú[Šˆ‹ËÈÛ[™_Wˆˆ›Üˆ[™H[ˆ›Ú™Xİ[ÛŠH
+È[™
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈY™\œ™Y™Y™\™[˜Ù\È[ˆÛY]ÙHŠBˆ™XY\ˆH
+“ÓÕÈœÜ˜ËÜ™XY\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[›Ü[™YHˆˆˆXŠİ\\ŠH›ˆ[›Ü[™YÙš[WÛY]]X›J	œÙ[‹]ˆ\Ú^™JHOˆ›ÛÛÂˆ]OHİ\\Z[[‘š[SY]KšY
+
+Bˆ	‰ˆÙ[‹œ™XY\œË™š[WÛY]]X›HOHÛÛYJ]
+Bˆ	‰ˆİ\\•X›TÛİ™Ù]
+	œÙ[‹X›\ÖÛ]JKš\×Û›Û™J
+BˆHˆˆ‚ˆYˆ
+™XY\‹˜Ûİ[
+[›Ü[™Y
+HOHHÜˆ™XY\‹˜Ûİ[
+šYˆ\Ù[‹[›Ü[™YÙš[WÛY]]X›J]
+HŠHOHBˆÜˆ\İ˜Ûİ[
+šYˆ
+Ù[‹[›Ü[™YÙš[WÛY]]X›J]
+HŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È^Hš[H[™\ˆ™YÚ\İ˜][Ûˆ[™Ú]İÛˆŠBˆYˆ˜[YHOHœ™\X]Ûİ™\™›İÈ‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆX\šÙ\ˆHˆˆˆYˆ]ÛÛYJØY™™\™Y
+HBˆÜ˜]NœİXœ™\X]Ûİ™\™›İÊ^›[Š
+KÙ\\˜]Ü‹Ûİ[
+BˆÂˆ]Y\ÜØYÙHHœ™\İ[[™Èİš[™ÈÛÈ\™ÙHÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆYˆØY™™\™YÂˆ\™ÜËœ\Ú
+Ù[‹šÜİØY™™\—ÛX\šÙ\Š
+OÊNÂˆBˆ™]\›ˆÙ[‹šÜİÛØØ]YÙ\œ›ÜŠ\™ÜËY\ÜØYÙK˜\×Ø]\Ê
+K×İ™XÊ
+JNÂˆBˆ™]\›ˆ\œŠÙ[‹˜Ø[\—ÛØØ][ÛŠY\ÜØYÙKš[Ê
+JJNÂˆHˆˆ‚ˆYˆ›K˜Ûİ[
+X\šÙ\ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™\X]İ™\™›İÈ[™]^[X\H\œ›ÜˆX\šÙ\ˆŠBˆYˆ˜[YHOHœ™\İ[YWØÛİ[‚ˆ™\İ[Hˆˆˆ]
+İ]\Ë˜[Y\ÊHHX]Úİ]ÛÛYHÂˆÚÊİ]
+HOˆ
+Ù[‹šÜİÜİ]\ÊY
+Kİ]
+Kˆ\œŠ\œŠHOˆÂˆ]İ]\ÈHÙ[‹šÜİÜİ]\ÊY
+NÂˆÛİË˜ÛX\Š
+NÂˆ]]]œ˜[YHHÙ[‹™XYË\İÜÛİËœ™[[İ™J	šY
+K[Ü˜\ÛÜ—ÙY˜][
+
+NÂˆœ˜[YKœ\Ú
+\œŠNÂˆYˆ]ÛÛYJİ]N‘˜Z[Y
+ËØ]™YÚ[™˜Z[\™N”[[YJJHBˆÙ[‹™XYËœİ]\Ë™Ù]Û]]
+	šY
+BˆÂˆ
+œØ]™YH˜[YN“š[Âˆ
+šÚ[™H˜Z[\™N‘^ÜÙYÂˆBˆ
+İ]\Ëœ˜[YJBˆBˆNÂˆ]ZY[YH˜[Y\Ë›[Š
+NÂˆYˆİ]\ÈOHHÂˆÙ[‹™XYËœY\—Ü™Yš^™[JY
+K›Ü—ÙY˜][
+
+NÂˆÙ[‹™XYË™^ÜÙWÜY\—ÜÛİÊYÛİÊNÂˆH[ÙHYˆİ]\ÈOHˆ	‰ˆ]ÛÛYJ™Yš^
+HHÙ[‹™XYËœY\—Ü™Yš^œ™[[İ™J	šY
+BˆÂˆ
+œÛİÈH™Yš^ÂˆBˆÛİË™^[™
+˜[Y\ÊNÂˆ]ˆH™\İ[YWØÛİ[
+YKİ]\ÈOHKÛİË›[Š
+KZY[Y
+K›Ú×ÛÜŠœİXÚÈİ™\™›İÈŠOÎÂˆÚÊ
+İ]\Ë‹×ÛWØ]\Ê
+K×İ™XÊ
+JJHˆˆ‚ˆYˆ\İ˜Ûİ[
+™\İ[
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]Èš[˜[\œ›Üˆ™\İ[š\ÚX›HİXÚÈ[™Ûİ[ŠBˆÜİH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÚ\™HHˆˆˆ]]]\œ›Ü—Üİ]\ÈHÂˆYˆ]\œŠJHH	œ™\İ[Âˆ]\œ›ÜˆHÙ[‹œ[™[™×Ù\œ›Ü‹ZÙJ
+K[Ü˜\ÛÜ—Ù[ÙJÂˆËÈHÙ[‹XÛÜÙH[Ú[™È\İ\È™\]Y\İˆ]Èš]˜]BˆËÈÚYÛ˜[]\İ™]™\ˆ[ØØ]HHİY\İXYÛ›ÜİXË‚ˆYˆÙ[‹™XYË˜ÛÜÚ[™×ÜÙ[Š
+HÂˆ]\ÊJBˆH[ÙHÂˆÙ[‹™Ù[™\˜]YÙXYÛ›ÜİXÊJBˆBˆJNÂˆYˆÙ[‹šÜİØ[ØØ][Û—Ù\œ›ÜŠ	™\œ›ÜŠHÂˆ\œ›Ü—Üİ]\ÈHÂˆBˆİXÚË˜[Y\Ëœ\Ú
+\œ›ÜŠNÂˆHˆˆ‚ˆÙ[™Ù\œ›ÜˆH‘\œŠJHOˆÙ[™
+™\N‘\œ›Ü‹\œ›Ü—Üİ]\ËK˜\×Ø]\Ê
+JOË‚ˆÛY[H
+“ÓÕÈ˜ËZÜİØÛY[˜ÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆXYÛ›ÜİXÈHˆˆˆYˆ
+İ]\ÏOSÑT”“ÔŠHÂˆÚ[H
+›Ü›X]Ù\
+HÂˆ™XY›Ş
+˜›ŞXXİ]™WÙ›Ü›X]
+›Ü›X]ÚYË›Ü›X]Ù\›Ü›X]ÚYÖÙ›Ü›X]Ù\LWJNÂˆKY›Ü›X]Ù\Âˆ›ÜÜ™XY
+›Ş
+NÂˆBˆÊˆH“H[™XYH]H\œ›ÜˆØš™XİÛˆHXHİXÚË‚ˆ
+ˆ˜Z[ˆHXYÛ›ÜİXÈÚ]İ][ØØ][™Ëˆ›Û˜XÚÈ[™\Âˆ
+ˆH“HY›İXØÙ\™Y›Ü™H[Ú[™[™ÈÈHØ[\‹ˆ
+‹Âˆ˜Z[—Ü^[ØY
+
+Ú^™Wİ
+[‹
+NÂˆYˆ
+\İ˜Û\
+Ü™^\›˜[ŠJH\ÜÜÙWÚ[™JXJNÂˆYˆ
+\İ˜Û\
+ÜYŠH\İ˜Û\
+ÜX›XÛÛ[Z]ŠJHÂˆ[İYÂˆYˆ
+[ˆO\Ú^™[ÙŠY
+JHX›Ü
+
+NÂˆY[XÜJ	šY]KÚ^™[ÙŠY
+JNÂˆYˆ
+ÜÌOOIİIÊH\ÜÜÙWÚ[™JY
+NÂˆ[ÙH™[X\ÙWÚY[]JY[]WÜÛİ
+Y
+JNÂˆBˆÊˆH[\Ü˜\HY[[ÜH\œ›Üˆ™[Û™ÜÈÈH™\]Y\İˆH\™Xİˆ
+ˆXWÙ\œ›ÜˆØ[ˆ›İÈHØ[YH[\›™Yİš[™È\ÈH™X[Ûİˆ
+‹ÂˆYˆ
+˜[YOOSPWÑT”“QSH	‰ˆOš[™\ŠHÛ™Ú›\
+
+“Oš[™\‹
+NÂˆ™]\›ˆXWÙ\œ›ÜŠ
+NÂˆHˆˆ‚ˆ[\HˆˆˆØ\ÙHNˆØ[˜Ù[ØÛÛ[X][ÛœÊÚXÚÜÚ[
+NÈœ™XZÎÂˆØ\ÙHˆØ[˜Ù[ØÛÛ[X][ÛœÊÚXÚÜÚ[
+NÈ™\İ[KMNÈœ™XZÎÈˆˆ‚ˆ\™XİHˆˆš[XWÙ\œ›ÜŠXWÔİ]H
+“
+HÂˆYŠOš[™\ŠHÛ™Ú›\
+
+“Oš[™\‹JNÈˆˆ‚ˆY˜][H›Û][H[™\İ[HLNÈ‚ˆYˆ
+Üİ˜Ûİ[
+Ú\™JHOHHÜˆÜİ˜Ûİ[
+Ù[™Ù\œ›ÜŠHOHHÜˆÜİš[™^
+Ú\™JHHÜİš[™^
+Ù[™Ù\œ›ÜŠBˆÜˆÛY[˜Ûİ[
+XYÛ›ÜİXÊHOHHÜˆÛY[˜Ûİ[
+[\
+HOHBˆÜˆÛY[˜Ûİ[
+\™Xİ
+HOHHÜˆÛY[˜Ûİ[
+Y˜][
+HOHBˆÜˆÛY[š[™^
+Y˜][
+HHÛY[š[™^
+[\
+JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[\Ü˜\HY[[ÜH\œ›Üˆ˜[œÜÜ[™[\™\İ[ŠBˆİÛ™YHˆˆˆYˆ
+œ˜[YH	‰ˆ
+™\İ[L™\İ[OKLH™\İ[OKMJJHÂˆ[İ\×Ü™XÛÜ™LNÂˆY[XÜJXY\ŠÌ	š\×Ü™XÛÜ™
+NÂˆHˆˆ‚ˆÛÛ™š\›HHˆˆˆYˆ
+İ]\ÈOHÔ‘URS—Ñ”SQHİ]\ÈOHÔ‘SPTÑWÑ”SQJHÂˆXWÔİ]H
+]Wİ™XYÜİ]J˜[YJNÂˆYˆ
+]
+HX›Ü
+
+NÂˆ[ÚÏ\İ]\ÏOSÔ‘URS—Ñ”SQHÈ™]Z[—Ü™XÛÜ™
+O™œ˜[Y\ÊHˆ™[X\ÙWÜ™XÛÜ™
+O™œ˜[Y\ÊNÂˆYˆ
+[ÚÊHX›Ü
+
+NÂˆÛÛ[YNÂˆHˆˆ‚ˆ™\Ù]Ùœ˜[Y\ÈHˆˆˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆXŠİ\\ŠH›ˆÜİÜ™\Ù]Ùœ˜[Y\Ê	œÙ[ŠHOˆ™\İ[
+
+OˆÂˆ]YHÙ[‹™XYË˜İ\œ™[ÂˆYˆ]ÛÛYJY\ŠHH	œÙ[‹œY\‚ˆ	‰ˆY\‹™XYÚ[™\Ë˜ÛÛZ[œÊ	šY
+BˆÂˆ]YHMWÙœ›ÛJY
+K›X\Ù\œŠßš[˜[Y™\Ù]™XYŠOÎÂˆÙ[™
+™\N”™\Ù]œ˜[Y\ËY	–×JOÎÂˆBˆÚÊ
+
+JBˆHˆˆ‚ˆ™[X\ÙWÙœ˜[Y\ÈHˆˆˆYˆ
+İ]\ÈOHÔ‘TÑUÑ”SQTÊHÂˆXWÔİ]H
+]Wİ™XYÜİ]J˜[YJNÂˆYˆ
+]
+HX›Ü
+
+NÂˆØ[˜Ù[ØÛÛ[X][ÛœÊ
+NÂˆ™\Ù]Ü™XÛÜ™ÊO™œ˜[Y\ÊNÂˆÛÛ[YNÂˆHˆˆ‚ˆØ[˜Ù[ÛİÛ™\ˆHˆˆˆXŠİ\\ŠH›ˆÜİØØ[˜Ù[Ùœ˜[YJ	œÙ[‹[™NˆM
+HOˆ™\İ[
+
+OˆÂˆ]YHMWÙœ›ÛJÙ[‹™XYË˜İ\œ™[
+K›X\Ù\œŠßš[˜[YØ[˜XÚÈ™XYŠOÎÂˆÙ[™
+™\NØ[˜Ù[œ˜[YK[™K	Y×ÛWØ]\Ê
+JBˆHˆˆ‚ˆØ[˜Ù[Ù\Ü]ÚHˆˆˆYˆ
+İ]\ÈOHĞĞSÑSÑ”SQJHÂˆ[İYÂˆYˆ
+]˜[œÙ™\ŠO™™	YÚ^™[ÙŠY
+K
+HY
+HX›Ü
+
+NÂˆXWÔİ]H
+]Wİ™XYÜİ]JY
+NÂˆYˆ
+]
+HX›Ü
+
+NÂˆ
+›ÚY
+]ZÙWÚÊ˜[YK[œ\š×Ùœ˜[YJO™œ˜[Y\Ë˜[YJJNÂˆÛÛ[YNÂˆHˆˆ‚ˆYˆÜİ˜Ûİ[
+Ø[˜Ù[ÛİÛ™\ŠHOHHÜˆÛY[˜Ûİ[
+Ø[˜Ù[Ù\Ü]Ú
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX˜[™Û™YÈÛÛ[X][Ûˆ™[X\ÙHŠBˆYˆÜİ˜Ûİ[
+™\Ù]Ùœ˜[Y\ÊHOHHÜˆÛY[˜Ûİ[
+™[X\ÙWÙœ˜[Y\ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØ[™XÛÜ™™\Ù]™Y›Ü™H[\XÚ]ÛX[\ŠBˆYˆ
+ÛY[˜Ûİ[
+İÛ™Y
+HOHHÜˆÛY[˜Ûİ[
+ÛÛ™š\›JHOHBˆÜˆÜİ˜Ûİ[
+œÙ[‹šÜİÙš[š\Ú
+ËKÛÜÚ[™ËˆOHJHŠHOHBˆÜˆÜİ˜Ûİ[
+œÙ[‹šÜİÙš[š\Ú
+ËLKÛÜÚ[™Ë˜[ÙJHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈY™\œ™Y˜]]™H™XÛÜ™İÛ™\œÚ\ŠBˆ˜\™HHˆˆˆ]ÛÛ[X][ÛˆHYˆHOHMˆÂˆÙ[™
+™\N”™]Z[‘œ˜[YKÙ[‹™XYË˜İ\œ™[\ÈM	–×JOÎÂˆİ\\\İØ\N\PÛÛ[X][Û˜˜\™WŞZY[
+ÛİËÛÜÚ[™ÊBˆH[ÙHÂˆİ\\\İØ\N\PÛÛ[X][ÛœY\ŠÛİËÛÜÚ[™Ë[™JBˆNÈˆˆ‚ˆ\HH
+“ÓÕÈœÜ˜Ëİ\İØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™\İ[YHHˆˆˆYˆ]ÛÛYJ
+ÛÛYJÊK™^
+JHH	›]]XK™XYË˜\WÜ™\]Y\İˆ	‰ˆ™^œ™]\›š[™Ëš\×ÜÛÛYJ
+BˆÂˆ™^œ™\İ[YWİÚ]HÙ[œ™]\›—Ú[Âˆ™^š[HYNÂˆËÈHÈ™]\›ˆ\šÜÈHÚÛHœ˜[YH[[H\İÛÜÙ\‹‚ˆËÈÙY\Û›HH™\İ[Ûİ[İ]ÚYHHÚ\™YÙ[Ë‚ˆYˆ]ÛÛYJ[™^
+HHXK™XY×Üİ]K›ØØ[Ë›[Š
+K˜ÚXÚÙYÜİXŠJBˆ	‰ˆXBˆ™XY×Üİ]BˆœİXÚÂˆ™Ù]
+[™^
+Bˆš\×ÜÛÛYWØ[™
+ŸX]Ú\ÈJ‹[˜İ[ÛŠY
+HYˆXK˜Ø[˜XÚÜË˜ÛÛZ[œ×ÚÙ^JY
+JJBˆÂˆ]˜[YNˆ˜ÏİˆH˜Î™œ›ÛJŠÈ[\Ü˜\JHŠNÂˆ]Ù[Îˆİ\\›ØØ[Îš[™[™ÜÈH˜Î›™]Êˆ™^œÛİÂˆ˜[Y\Âˆš]\—Û]]
+
+Bˆ›X\
+˜[Y_Âˆ]˜[YHHİ›Y[Nœ™\XÙJ˜[YKš[
+NÂˆ
+˜[YK˜ÛÛ™J
+K˜Î›™]Ê™YÙ[›™]Ê˜[YJJJBˆJBˆ˜ÛÛXİ
+
+Kˆ
+NÂˆ]œ˜[YHH	›]]XK™XY×Üİ]K›ØØ[ÖÚ[™^NÂˆ]ÚİÛˆHœ˜[YK˜š[™[™ÜË›[Š
+NÂˆœ˜[YK˜š[™[™ÜÈHÙ[Ë˜ÛÛ™J
+NÂˆ™^œ™Yš^HÛÛYJ\šÙYY\”™Yš^Âˆ[™^ˆÙ[ËˆÚİÛ‹ˆJNÂˆYˆ]ÛÛYJ™\İ[ÊHH	›]]™^œ™]\›š[™ÈÂˆ™\İ[Ë™š[
+š[
+NÂˆBˆ›Üˆ
+Ë˜[YJH[ˆ	›]]™^˜ÛÜÙHÂˆ
+˜[YHHš[ÂˆBˆBˆH[ÙHÂˆXKšÜİÜ™[X\ÙWÙœ˜[YJ
+OÎÂˆHˆˆ‚ˆÛÜ™]\›ˆHˆˆˆ]™]\›š[™ÈH\×Ü™XÛÜ™	‰ˆ™\İ[ÈHÂˆYˆ™]\›š[™ÈÂˆÙ[™
+™\N”™]Z[‘œ˜[YKÙ[‹™XYË˜İ\œ™[\ÈM	–×JOÎÂˆHˆˆ‚ˆš[š\ÚÜ™]\›ˆHˆˆˆ]™\İ[HYˆ™\İ[ÈHˆ	‰ˆ
+Ù[‹™XYËZY[Ù\OHÛÛYJÙ[‹™\
+HÙ[‹™XY×Üİ]K˜\ŞJBˆÂˆËÈHŞ[˜Ú›Û›İ\È™]\›ˆÛÜY\È]È™\İ[İY™š^Y\ˆ×ØÛÜÙK‚ˆ]İ\HË˜[Y\Ë›[Š
+HH™\İ[È\È\Ú^™NÂˆÙ[‹šÜİØÛÜÙWÜÛİÊËÛÜÚ[™ÊBˆ›X\
+
+
+_Ë˜[Y\ËœÜ]ÛÙ™Šİ\
+JBˆH[ÙHÂˆ]˜[Y\ÈHÛÜÚ[™Âˆš[×Ú]\Š
+Bˆ›X\
+Ûİ
+Ûİ\ÈMË™Ù]
+Ûİ\ÈM
+JJBˆ˜ÛÛXİ
+
+NÂˆÙ[‹™š[š\ÚØ\JË˜[Y\Ëİ]ÛÛYJBˆNÂˆÙ[‹œ›ÛİËœ™\İÜ™JX\šÊNÂˆYˆ™]\›š[™ÈÂˆİ\\\İØ\N\PÛÛ[X][Û™š[š\ÚÚ[
+Ù[ŠOÎÂˆHˆˆ‚ˆX˜[™ÛˆHˆˆˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ\Ù[‹™\™Xİˆ	‰ˆ\Ù[‹œ›İXİYˆ	‰ˆ]ÛÛYJ[™JHHÙ[‹œY\‚ˆÂˆXKšÜİØØ[˜Ù[Ùœ˜[YJ[™JOÎÂˆHˆˆ‚ˆYˆ\K˜Ûİ[
+X˜[™ÛŠHOHHÜˆ\Kš[™^
+X˜[™ÛŠHH\Kš[™^
+›][HÙ[‹š[ÈŠN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØ[˜Ù[][Ûˆ™Y›Ü™H[Ú[™[™È[ˆ[\œ\YØ[ŠBˆYˆ
+ÛY[˜Ûİ[
+š[İ˜[YHH™\İ[OKLˆ	‰ˆœ˜[YHÈMˆˆ™\İ[ÈŠHOHBˆÜˆÜİ˜Ûİ[
+ÛÜ™]\›ŠHOHBˆÜˆÜİ˜Ûİ[
+š[š\ÚÜ™]\›ŠHOHHÜˆÜİš[™^
+ÛÜ™]\›ŠHHÜİš[™^
+š[š\ÚÜ™]\›ŠBˆÜˆ\K˜Ûİ[
+”Ù[™š[š\ÚÚ[
+XJOÎÈŠHOHBˆÜˆÜİ˜Ûİ[
+˜\™JHOHHÜˆ\K˜Ûİ[
+™\İ[YJHOHBˆÜˆ\İ˜Ûİ[
+‹[Ú[™
+›K\œŠY\ÜØYÙJJHŠHOHBˆÜˆ\K˜Ûİ[
+›XKšÜİÜ™[X\ÙWÙœ˜[YJ
+OÎÈŠHOH‚ˆÜˆÜİ˜Ûİ[
+œÙ[™
+™\N”™[X\ÙQœ˜[YKÙ[‹™XYË˜İ\œ™[\ÈM	–×JHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™\İ[YYØ[˜XÚÈ\œ›ÜœÈ[™[\XÚ]ÛÜÙHİÛ™\œÚ\ŠBˆ™\İ[YWÙ\œ›ÜˆHˆˆˆYˆ
+œ˜[YJHœ˜[YKOš[™\SOš[™\Âˆ™XÛİ™\—Ùœ˜[Y\Ê™\İ[Z[™ÊNÂˆ™\İ[ZËœ™\İ[YJ™\İ[Z[™ËË˜İ
+NÈˆˆ‚ˆØ[Ù\œ›ÜˆHˆˆˆ[İ]\ÏXØ[ØÛY[
+˜\™ÜË™\İ[Ë\œ‹İËœØ[ÈŠNÂˆ™XÛİ™\—Ùœ˜[Y\Êİ]\ÊNÂˆ™]\›ˆİ]\ÎÈˆˆ‚ˆYˆ
+ÛY[˜Ûİ[
+™\İ[YWÙ\œ›ÜŠHOHHÜˆÛY[˜Ûİ[
+Ø[Ù\œ›ÜŠHOHBˆÜˆÛY[˜Ûİ[
+œ™XÛİ™\—Ùœ˜[Y\ÊŠHOH‚ˆÜˆÛY[˜Ûİ[
+šYŠİ]\ÏOSPWÖRQS
+HÛ™Ú›\
+
+“Oš[™\‹ÊNÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›İXİY™XÛİ™\HÚš[šÈÜ™\ˆŠBˆX›\ÚHˆˆˆ]]]X\šÙ\œÈH™XÈV×NÂˆ]]]›Üœ›İÙYH˜[ÙNÂˆ]]]Ø]™YØÛÜÙHH›Û™NÂˆËÈHØ[Ûˆ[›İ\ˆXH™XYØ[ˆ[\ˆH˜]]™HØ[˜XÚËˆËÈÚXÚØ[ˆ\ÙHHÜšYÚ[˜[XWÔİ]HYØZ[ˆ™Y›Ü™HÙH™]\›‹‚ˆËÈX›\ÚHØ[\‰ÜÈ]™HİXÚË[˜ÛY[™È]ÈÛÜÙHX\šÙ\œËˆËÈ[™^Ú[™ÙH]˜XÚÈY\ˆ[H™Y[˜[Üš]\Ë‚ˆYˆXİ\œ™[Âˆİ›Y[NœİØ\
+Ù[‹šÜİÜÛİÊØ[\ŠK	›]]Ë˜[Y\ÊNÂˆ]Y\ˆHÙ[‹œY\‹˜\×Û]]
+
+K[Ü˜\
+
+NÂˆØ]™YØÛÜÙHHY\‹˜ÛÜÚ[™Ëš[œÙ\
+Ø[\‹İ›Y[NZÙJ	›]]ÛÜÚ[™ÊJNÂˆY\‹œ\šÙYš[œÙ\
+ˆØ[\‹ˆ
+ˆİ›Y[NZÙJ	›]]Ëœİ]\ÊKˆİ›Y[NZÙJ	›]]Ë\˜[Y\ÊKˆ
+Kˆ
+NÂˆYˆ]ÛÛYJ
+İ]\ËÙ[ÊJHHY\‹œ\šÙYœ™[[İ™J	šY
+HÂˆ›Üœ›İÙYHYNÂˆİ\‹œİ]\ÈHİ]\ÎÂˆİ\‹\˜[Y\ÈHÙ[ÎÂˆBˆBˆ]
+İXÚËÛÜÙJHHYˆİ\œ™[Âˆ
+	›]]
+œË	›]]ÛÜÚ[™ÊBˆH[ÙHÂˆİ\‹œ™YÚ\İHHX›JÙ[‹œ™YÚ\İJNÂˆİ\‹˜[Y\ÈHİ›Y[NZÙJÙ[‹šÜİÜÛİÊY
+JNÂˆÙ[‹œ›ÛİËšÜİÜİXÚÊ	›İ\ŠNÂˆYˆ]ÛÛYJŠHHÙ[‹œY\‹˜\×Û]]
+
+K[Ü˜\
+
+K˜ÛÜÚ[™Ëœ™[[İ™J	šY
+HÂˆX\šÙ\œÈH‚ˆBˆ
+	›]]İ\‹	›]]X\šÙ\œÊBˆNÂˆˆˆ‚ˆ™\İÜ™HHˆˆˆYˆXİ\œ™[Âˆ
+œÙ[‹šÜİÜÛİÊY
+HHİ›Y[NZÙJ	›]]İ\‹˜[Y\ÊNÂˆİ›Y[NœİØ\
+Ù[‹šÜİÜÛİÊØ[\ŠK	›]]Ë˜[Y\ÊNÂˆÙ[‹œ›ÛİË\]WÚÜİÜİXÚÊÊNÂˆ]Y\ˆHÙ[‹œY\‹˜\×Û]]
+
+K[Ü˜\
+
+NÂˆY\‹˜ÛÜÚ[™Ëš[œÙ\
+YX\šÙ\œÊNÂˆÛÜÚ[™ÈHY\‹˜ÛÜÚ[™Ëœ™[[İ™J	˜Ø[\ŠK[Ü˜\ÛÜ—ÙY˜][
+
+NÂˆYˆ]ÛÛYJØ]™Y
+HHØ]™YØÛÜÙHÂˆY\‹˜ÛÜÚ[™Ëš[œÙ\
+Ø[\‹Ø]™Y
+NÂˆBˆ
+Ëœİ]\ËË\˜[Y\ÊHBˆY\‹œ\šÙYœ™[[İ™J	˜Ø[\ŠK›Ú×ÛÜŠ›Z\ÜÚ[™ÈØ[\ˆœ˜[YHŠOÎÂˆYˆ›Üœ›İÙYÂˆY\‹œ\šÙYš[œÙ\
+ˆYˆ
+ˆİ›Y[NZÙJ	›]]İ\‹œİ]\ÊKˆİ›Y[NZÙJ	›]]İ\‹\˜[Y\ÊKˆ
+Kˆ
+NÂˆBˆBˆˆˆ‚ˆYˆÜİ˜Ûİ[
+X›\Ú
+HOHHÜˆÜİ˜Ûİ[
+™\İÜ™JHOHHÜˆÜİš[™^
+X›\Ú
+HHÜİš[™^
+™\İÜ™JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™\™Xİ™XY[™Ù™ˆÚ[™ÙYŠBˆYˆ˜[YHOHÜš]\×Ü™YÚ\İ\ˆ‚ˆÜÛÙHH
+“ÓÕÈœÜ˜ËÛÜÛÙKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ˜[Y\ÈH™K™š[™[
+‰×ˆ
+ÊÊHOˆ–ĞKVŒNWJÈ‹		ËÜÛÙK™K“JBˆ[Ù[H™K™š[™[
+ˆ™[[HÜÛÙHÊ×ŸWJÊWH‹™\\ÊBˆYˆ[Š˜[Y\ÊHOHHÜˆ˜[Y\ÈOH™K™š[™[
+ˆ—ÊÈ‹[Ù[
+N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆÜš]\ˆÜÛÙH\İŠBˆYˆ\İ˜Ûİ[
+›]Üš]\ÈHÜš]\×Ü™YÚ\İ\ŠÜ[œË˜J
+K[œË˜Š
+K™YÊNÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆÜš]\ˆÜ\˜[™ÈŠBˆYˆ˜[YHOH›\İÙšY[‚ˆÛÛ\XİHˆ‹š›Ú[Š\İœÜ]
+
+JBˆ›ÜˆÚ]H[ˆ
+ˆ›]œ™YOXÛÛœİXİÜ—Ü›ÛÛJ˜\ÙKØÛÜKšY[—Ü™YÚ\İ\œË	œÙ[‹˜š[™[™ÜÖÜØÛÜK˜˜\ÙK‹—JH‹ˆ›]˜]ÚXÛÛœİXİÜ—Ø˜]Ú
+œ™YJNÛ]]][™[™ÏLÈ‹ˆ›]™^X˜\ÙJÜ[™[™ÎÈ‹ˆ›]\İZÙ^Kš\×Û›Û™J
+NÛ]˜[YO\Ù[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊ™^™^Š
+JOÎÈ‹ˆšY›\İÜ[™[™Ï[\İÙšY[
+œ™YK˜]Ú[™[™ÊH‹ˆ
+N‚ˆYˆÛÛ\Xİ˜Ûİ[
+Ú]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛÛœİXİÜˆ™Yš^ÜˆÑUTÕ˜]ÚXØÛİ[[™ÈŠBˆ[Z]Hˆ‹š›Ú[Š
+“ÓÕÈœÜ˜ËÚÙ\›™[ËİX›WÛİÙ\š[™ËœœÈŠKœ™XYİ^
+
+KœÜ]
+
+JBˆYˆ[Z]˜Ûİ[
+›]˜]ÚXÛÛœİXİÜ—Ø˜]Ú
+MKJ\İ
+ÌJJNÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[Z]\ˆÛÛœİXİÜˆ˜]ÚØ\XÚ]HŠBˆYˆ˜[YHOHœ\œÙ\—ØY˜[˜ÙH‚ˆÛÛ\XİHˆ‹š›Ú[Š\İœÜ]
+
+JBˆ›ÜˆÚ]H[ˆ
+ˆ›]ÛÛYJ™^
+O\\œÙ\—ØY˜[˜ÙJ\^˜JY[Ù^È‹ˆ›]\\Ù[‹œ\œÙ\—Ù\İÚ[\Ù[‹œYZÊ
+OOI•ÚÙ[”Ş[J‹‹—Š^ÜÙ[‹œ\œÙ\—Ù[\ŠJOÎÜÙ[‹ZÙJ
+NÈ‹ˆœÙ[‹œ\œÙ\—Ù[\ŠJOÎİÚ[\Ù[‹™X]
+×Š^ßH‹ˆ›]\\Ù[‹œ\œÙ\—Ù[\Š˜[Y\Ë›[Š
+JOÎÈ‹ˆ›™^\Ù[‹œ™Yš^
+YJOÎÛ]Ï\Ù[‹œ\œÙ\—Ù[\ŠJOÎÈ‹ˆ›]\\Ù[‹œ\œÙ\—Ù[\ŠJOÎÛ]š\œİ\Ù[‹œÜÚ][ÛÈ‹ˆ›]\\Ù[‹œ\œÙ\—Ù[\ŠJOÎÛ]]]›ÙOU™XÎ›™]Ê
+NÈ‹ˆ
+N‚ˆYˆÛÛ\Xİ˜Ûİ[
+Ú]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›Ú™XİYXH\œÙ\ˆØ[\ŠBˆYˆÛÛ\Xİ˜Ûİ[
+œÙ[‹œ\œÙ\—Ù\Y\ÈŠHOH‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\œÙ\ˆØ[Y\™\İÜ˜][ÛˆŠBˆ›HHˆ‹š›Ú[Š
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+
+KœÜ]
+
+JBˆYˆ
+›K˜Ûİ[
+˜ÛÛœİUU‘WÓSRU\Ú^™OLŒÈŠHOHHÜ‚ˆ›K˜Ûİ[
+˜Ü˜]N˜ÛÛ\[\œ\œÙWÜ[[YJ]KÛÛYJX™[˜ÛÛ™J
+JK‚ˆœÙ[‹™\LÙ[‹\İÚX\š\×ÜÛÛYJ
+K‚ˆ”ÛÛYJÙ[‹›˜]]™WÙ\
+ÜÙ[‹œŞ[˜×Ù\Ü]Ú\ÊK
+HŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›İXİY\œÙ\ˆ˜]]™H[H\ŠBˆYˆ˜[YHOH›˜]]™WØØ[Ù[‚ˆYˆ
+™\\Ë˜Ûİ[
+˜ÛÛœİUU‘WÓSRUˆ\Ú^™HHŒÈŠHOHBˆÜˆ\İ˜Ûİ[
+˜ÛÛœİUU‘WÓSRUˆ\Ú^™HHŒÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜]]™HYZ\ÜÚ[Ûˆ™\ÚÛŠBˆYˆ˜[YHOH˜š[™[™×ÜÜXÙH‚ˆÛÛ\XİHˆ‹š›Ú[Š\İœÜ]
+
+JBˆYˆÛÛ\Xİ˜Ûİ[
+œÙ[‹œ™YÚ\İ\—Ù^œÊ›Û™JOÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™]\›‹[š]X[^™\‹\ÜÚYÛ›Y[[™]\˜]Üˆ™YÚ\İ\ˆ\İÈŠBˆ›ÜˆÚ]H[ˆ
+ˆ›]]™OIœÙ[‹˜š[™[™ÜÖÜØÛÜK˜˜\ÙK‹—NØš[™[™×ÜÜXÙJ[Z]ØÛÜKšY[—Ü™YÚ\İ\œËÛİË]™JH‹ˆšY[—Ü™YÚ\İ\œÎ\Ú^™N™œ›ÛJ˜\˜\™Ë˜\×Ù\™YŠ
+OOTÛÛYJ—ŠJK‹ˆ‹œ\Ú
+š[™[™Î“ØØ[
+˜[YK˜ÛÛ™J
+KØØ[Ú[™•˜\˜\™ÊJNÈ‹ˆšYœÙ[‹š\×Ü™YÚ\İ\œÊŒ^˜J^È‹ˆ›]ØÛÜO\Ù[‹œØÛÜ\Ë›\İ
+
+K[Ü˜\ÛÜŠ	œÙ[‹›XZ[—ÜØÛÜJNÛ]]™OIœÙ[‹˜š[™[™ÜÖÜØÛÜK˜˜\ÙK‹—NÈ‹ˆ›]]™O\Ù[‹™^™\ÜÚ[Û—ÜÛİÊÜ™XÙY[™ÎÈ‹ˆ›]˜[YO\Ù[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊ]™K™^Š™XÙY[˜ÙJJOÎÈ‹ˆœ\Ëœ\Ú
+Ù[‹˜ÛÛ˜Ø]ÛÜ\˜[™
+Y\Ë›[Š
+JOÊNÈ‹ˆ›]]™O\Ù[‹™^™\ÜÚ[Û—ÜÛİÊİ\Ú^™N™œ›ÛJÙ[‹›Ü\˜[™İ[\Ü˜\J	›ÊJNÈ‹ˆ›]šÏ\Ù[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊ]™K™^ŠšYÚ
+JOÎÈ‹ˆšYœÙ[‹œ™YÚ\İ\—Ûİ™\™›İÊÛİÊ^È‹ˆ›]™Yš^\Ù[‹™^™\ÜÚ[Û—ÜÛİÊÜ™Yš^È‹ˆœÙ[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊ™Yš^™^Š
+JOÈ‹ˆœÙ[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊÛİË™^Š
+JOÈ‹ˆœÙ[‹™^™\ÜÚ[Û—ÜÛİÏLÈ‹ˆŠÙ[‹›ÛÜËÙ[‹˜\˜\™ËÙ[‹™^™\ÜÚ[Û—ÜÛİÊO[ÛÈ‹ˆœÙ[‹œ™YÚ\İ\—Ù^œÊ™Yš^ÛÛYJ[™JJH‹ˆ›]Ï\Ù[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊK™^Š
+JOÎÈ‹ˆœÙ[‹Ú]Ù^™\ÜÚ[Û—ÜÛİÊ‹™^Š
+JOÈ‹ˆ
+N‚ˆYˆÛÛ\Xİ˜Ûİ[
+Ú]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈXÛ\˜][ÛˆÛİËY[ˆ\™İ[Y[È[™š[™[™Ë\ÜXÙH[Z]ÈŠBˆYˆ˜[YHOH˜\˜\™×ØY\İY[‚ˆ[Z]\ˆHˆ‹š›Ú[Š
+“ÓÕÈœÜ˜ËØÛÙYÙ[‹œœÈŠKœ™XYİ^
+
+KœÜ]
+
+JBˆÙ\›™[Hˆ‹š›Ú[Š
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÜİ][Y[œœÈŠKœ™XYİ^
+
+KœÜ]
+
+JBˆÚXÚÈHšY›X]Ú\ÈJ˜[YK™]\›ŸZ[Ø[
+I‰˜ÈO]˜\˜\™×ØY\İY[
+™›YÜË›[WÜ\˜[\Ê^È‚ˆYˆ
+ˆ‹š›Ú[Š\İœÜ]
+
+JK˜Ûİ[
+ÚXÚÊHOHBˆÜˆ[Z]\‹˜Ûİ[
+˜ÛÛœİ—ÕRQNLNÈŠHOHBˆÜˆ[Z]\‹˜Ûİ[
+˜Ü˜]N˜[Y]N˜\˜\™×ØY\İY[
+Ù[‹œ›İË™›YÜËÙ[‹œ›İË›[WÜ\˜[\ÊHŠHOHBˆÜˆ[Z]\‹˜Ûİ[
+˜Ú[™[Z]Ú[\XÚ]Ü™]\›ŠÚ[œ™]\›—ØY\İY[
+
+JOÎÈŠHOHBˆÜˆ[Z]\‹˜Ûİ[
+™Ù[™\˜]Ü‹™[Z]Ú[\XÚ]Ü™]\›ŠÙ[™\˜]Ü‹œ™]\›—ØY\İY[
+
+JOÎÈŠHOHBˆÜˆÙ\›™[˜Ûİ[
+›]Y\İY[YËœ™]\›—ØY\İY[
+
+NÈŠHOH‚ˆÜˆÙ\›™[˜Ûİ[
+™[Z]ØØ[
+Ë	™^œÖÌK˜\ÙK\™ØËY\İY[YJHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™]\›ˆ[™Z[XØ[œ˜[YHY\İY[ŠBˆYˆ˜[YHOH˜\˜\™×Ü™YÚ\İ\ˆ‚ˆ\Ù\ÈHˆˆˆ˜\˜\™ÈOˆÂˆÜ[ŠKËœØ]\˜][™×ÜİXŠJJOÎÂˆ˜\˜\™×Ü™YÚ\İ\Š™›YÜË›[WÜ\˜[\Ë‹ÛÛYJ[œËšÊ
+JJOÎÂˆBˆÙ]˜\™ÈOˆÂˆ™YÊJOÎÂˆ™YÊŠOÎÂˆ™YÊÊOÎÂˆ˜\˜\™×Ü™YÚ\İ\Š™›YÜË›[WÜ\˜[\Ë‹›Û™JOÎÂˆHˆˆ‚ˆYˆ
+\İ˜Ûİ[
+\Ù\ÊHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜\˜\™È\ØÜš\Üˆ›YÜÈ[™Ü\˜[™˜[Y][ÛˆÜ™\ˆŠBˆYˆ˜[YHOHš[œİXİ[Û—İÚY‚ˆØØ[ˆHˆˆˆ]]]ÈHÂˆ]]]Ü[ˆH›Û™NÂˆÚ[HÈ˜ÛÙK›[Š
+HÂˆ]ÛÜ™H[œİXİ[ÛŠ˜ÛÙVÜ×JNÂˆÜ[ˆHY˜[˜ÙWİÜ
+Ü[‹ÛÜ™
+K›X\Ù\œŠ\œŸÂˆYˆ\œˆOHš[˜[YÜÛÙHˆÂˆ\œ‹×ÛİÛ™Y
+
+BˆH[ÙHÂˆ›Ü›X]Jš[œİXİ[ÛˆÜßNˆÙ\œŸHŠBˆBˆJOÎÂˆÚXÚ×ÛÜ
+ÊK›X\Ù\œŠ\œŸ›Ü›X]Jš[œİXİ[ÛˆÜßNˆÙ\œŸHŠJOÎÂˆ™\šYWÙYÙ\Ê	œ˜ÛÙKÊK›X\Ù\œŠ\œŸ›Ü›X]Jš[œİXİ[ÛˆÜßNˆÙ\œŸHŠJOÎÂˆ]ÚYH[œİXİ[Û—İÚY
+	œ˜ÛÙKÊBˆ›Ú×ÛÜ—Ù[ÙJ›Ü›X]Jš[œİXİ[ÛˆÜßNˆ[˜[Y[œİXİ[ÛˆÚYŠJOÎÂˆYˆ™YY×ÜİXØÙ\ÜÛÜŠÛÜ™Œ
+H	‰ˆÈ
+ÈÚYH˜ÛÙK›[Š
+HÂˆ™]\›ˆ\œŠ›Ü›X]Jš[œİXİ[ÛˆÜßNˆZ\ÜÚ[™È˜[›İYÚ[œİXİ[ÛˆŠJNÂˆBˆÈ
+ÏHÚYÂˆBˆˆˆ‚ˆYˆ\İ˜Ûİ[
+ØØ[ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜[Y]ÜˆÈY˜[˜ÙH[™Ü[‹[\İØØ[ˆŠBˆYˆ˜[YHOH›ØYÜÜ]È‚ˆ\ÈHˆˆˆ]
+X™[›YÜÊHHØYÜÜ]Ê]K›[Š
+KKŠOÎÂˆ][ÙHHYˆˆÂˆš[ˆH[ÙHÂˆ˜[YN˜]\Ê]KœÜ]ÛÙ™Š›YÜÊJBˆNÂˆ]˜[YHH
+HH
+K[Š˜[YN˜]\Ê]KœÜ]ÛÙ™ŠX™[
+JJNÂˆ]Ûİ\˜ÙHH˜[YN˜]\Ê]JNÂˆ]˜[YHH˜[YK[Ü˜\ÛÜ—Ù[ÙJÛİ\˜ÙK˜ÛÛ™J
+JNÂˆ
+Ûİ\˜ÙK˜[YK[ÙJBˆNÈˆˆ‚ˆYˆ\İ˜Ûİ[
+\ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØYY™™\ˆ[ÙK˜[YH[™Ûİ\˜ÙHİÛ™\œÚ\ŠBˆYˆ˜[YHOH™^˜WÚ[™^‚ˆ™YÜÈHˆ‹š›Ú[Š
+
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+
+H
+È
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠJKœÜ]
+
+JBˆÛÛ\XİHˆ‹š›Ú[Š\İœÜ]
+
+JBˆ›ÜˆÛÙK^™\ÜÚ[Ûˆ[ˆ
+ˆ
+™YÜË“ÚÊ^˜WÙšY[
+‹˜\˜\™ÜË˜\×Ü™YŠ
+KÙ^N›™]Ê‹œ™XY
+ÊOÊJJHŠKˆ
+™YÜË“ÜÛÙN‘Ù]˜\™ÏOœ‹Üš]JK›KšY[—Ø\™İ[Y[
+‹ÊOÊOËŠKˆ
+ÛÛ\Xİ™^˜WÚ[™^
+K˜[Y\Ë›[Š
+JK›X\ÛÜŠ˜[YN“š[Ù™œÙ]˜[Y\ÖÛÙ™œÙ]K˜ÛÛ™J
+JHŠKˆ
+ÛÛ\Xİ”ÛÛYJÙ^N]\Ê˜[YJJZY™^˜WØÛİ[ÚÙ^J˜[YK˜\×ÜÛXÙJ
+JOOˆŠKˆ
+N‚ˆYˆÛÙK˜Ûİ[
+^™\ÜÚ[ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›Ü›X[^™YÙ^H[™]™H^˜HÛÚİ\ŠBˆYˆ˜[YHOH˜\˜\™×ØÛİ[‚ˆÛÛ\XİHˆ‹š›Ú[Š\İœÜ]
+
+JBˆ\Ù\ÈH
+ˆ	Û]Y]X›WÚY
+˜[YJOÎÛ]Ûİ[[X]ÚÙ[‹™Ù]Û]\˜[
+Yˆ›ˆŠ^ÉÂˆ	Õ˜[YN’[
+ŠOO˜\˜\™×ØÛİ[
+‹Ø[Y
+KÏO“›Û™KIËˆ	ÓÚÊ
+K‹XÛİ[
+K›X\
+_Ù[‹™Ù]
+Y˜[YN’[
+X\ÚM
+JJK˜ÛÛXİ
+
+JIËˆ
+Bˆ™YÜÈHˆ‹š›Ú[Š
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠKœÜ]
+
+JBˆYˆ
+[JÛÛ\Xİ˜Ûİ[
+YÙJHOHH›ÜˆYÙH[ˆ\Ù\ÊBˆÜˆ™YÜË˜Ûİ[
+›K™^[™İ˜\˜\™ÜÊX›KË˜ÚXÚÙYÜİXŠJK‹œÚ^™J
+JHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È]™H˜[YY˜\˜\™ÈÛİ[[™˜]È™XYÈŠBˆYˆ˜[YHOHœÙ[XİÜ—Ü™Yš^‚ˆÜ]Hˆˆˆ]ÛÛYJİ\
+HHÙ[XİÜ—Ü™Yš^
+K\™ÜË›[Š
+JH[ÙHÂˆ™]\›ˆÙ[‹˜˜\ÙWÙ˜Z[\™J˜[YK\™ÜËK›Û™Kš[™^İ]Ùˆ˜[™ÙHŠNÂˆNÂˆ™]\›ˆÚÊ\™ÜËœÜ]ÛÙ™Šİ\
+JNÈˆˆ‚ˆXYÈH
+“ÓÕÈœÜ˜ËÙXYËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ\İ˜Ûİ[
+Ü]
+HOHHÜˆXYË˜Ûİ[
+œİ\\œÙ[XİÜ—Ü™Yš^
+KŠK[Ü˜\ÛÜŠ
+HŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÙ[Xİ™\İ[Ü][™™]\›‹ZÛÚÈÙ™œÙ]ŠBˆYˆ˜[YHOHœÙ[XİÛÙ™œÙ]‚ˆ]]›HH
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆZ[Hˆˆˆ›ˆÙ[XİİZ[
+	œÙ[‹[™^ˆ	•˜[YK[ˆ\Ú^™KZ[ˆ	–Õ˜[YWJHOˆÜ[Û˜[Y\ÏˆÂˆYˆÙ[‹™XY×Üİ]KšÛÚ×Ù[˜X›YˆÙ[‹˜YÙ]š\×ÜÛÛYJ
+BˆÙ[‹\İÚX\š\×ÜÛÛYJ
+BˆÙ[‹™\HM‚ˆÂˆ™]\›ˆ›Û™NÂˆBˆX]Ú[™^Âˆ˜[YN]\ÊÊHYˆËœİ\×İÚ]
+ˆˆÈŠHOˆÛÛYJ™XÈVÕ˜[YN’[
+[ˆ\ÈM
+WJKˆ˜[YN’[
+JHOˆXÚ×İZ[
+
+šK[‹Z[
+KˆÈOˆ›Û™KˆBˆHˆˆ‚ˆÜ[HˆˆˆÚÊİXÚÎœÙ[XİÛÜ[Šˆ	›]]Ù[‹œÜ[ˆ›Kˆ	š[™^ˆ[™HHH‹ˆ[™HÚYˆ
+JHˆˆ‚ˆ\Ü]ÚHˆˆˆYˆ˜[YHOHÜÛÙNØ[	‰ˆˆOH	‰ˆ›Kš\×ÜÙ[Xİ
+	˜Ø[YJHÂˆYˆ]ÛÛYJ˜[Y\ÊHH‹œÙ[XİÛÜ[Š›KK[™
+OÈÂˆ‹˜Û\ÜÜ[
+[™
+NÂˆ‹œİÜ™WÛİÛ™Y
+KË˜[Y\ÊOÎÂˆ‹œ™Yœ™\Ú
+›JNÂˆ™]\›ˆÚÊ›Û™JNÂˆBˆHˆˆ‚ˆÙ\›™[H
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+\İ˜Ûİ[
+Z[
+HOHHÜˆ]]›K˜Ûİ[
+Ü[
+HOHHÜˆÙ\›™[˜Ûİ[
+\Ü]Ú
+HOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ[ˆÙ[XİİX\™Ë›Ú™Xİ[Ûˆ[™^[™Y™]HŠBˆYˆ˜[YHOH˜ÛÛ˜Ø]İÚ[™İÈ‚ˆØ]™HHˆˆˆXŠÜ˜]JH›ˆØ]™WØÛÛ˜Ø]
+	›]]Ù[‹İ\ˆ\Ú^™K[™ˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆÙ[‹˜ÛÛ˜Ø]HÛÛYJÛÛ˜Ø]İÚ[™İÊİ\[™
+K›Ú×ÛÜŠš[˜[YÛÛ˜Ø]Ú[™İÈŠOÊNÂˆÚÊ
+
+JBˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+Ø]™JHOHHÜˆ\İ˜Ûİ[
+˜ÛÛ˜Ø]ˆÜ[Û
+LM‹LMŠO‹ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[™[™ÈÛÛ˜Ø]›İ[™È[™İÜ˜YÙHŠBˆYˆ˜[YHOH›Y][Y]ÙÜÚ]H‚ˆ]˜[X]HHˆˆœXŠÜ˜]JH›ˆš[š\Ú
+ˆ›Nˆ	›]]XKˆˆ	›]]œ˜[YKˆÜ\˜][ÛˆÜ\˜][Û‹ˆ\İˆ\İ[˜][Û‹ˆZ\ˆÜ[Û\Ú^™O‹ŠHOˆ™\İ[Ü[Ûİ\ˆÂˆX]ÚÜ\˜][ÛˆÂˆÜ\˜][Û”™XYJ˜[YJHOˆÂˆÛÛ\]J‹\İ˜[YJOÎÂˆÚÊ›Û™JBˆBˆÜ\˜][ÛØ[
+‹\™ÜË]™[
+HOˆÂˆ]
+Ë[Z]
+HHY][Y]ÙÜÚ]J‹œË‹œÚ^™J
+KZ\ŠNÂˆ›K™^ÜÙJ‹Ë[Z]
+NÂˆ‹œİ\Ü[œÚ[Û‹ØZ][™ÈHÛÛYJ\İ
+NÂˆÚÊÛÛYJİ\Ø[
+‹\™ÜËÛÛYJ
+]™[›Y][Y]ÙŠJJJJBˆBˆBŸHˆˆ‚ˆ™YÚ\İ\œÈHˆ‹š›Ú[Š\İœÜ]
+
+JBˆ\Ü]ÚH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+\Ü]Ú˜Ûİ[
+]˜[X]JHOHBˆÜˆˆ‹š›Ú[Š\Ü]ÚœÜ]
+
+JK˜Ûİ[
+™š[š\Ú
+›K‹ŠHOHÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆš\ÚXš[]H™Y›Ü™HHY][Y]ÙØ[ŠBˆYˆ˜[YHOH˜ÛÛ˜Ø]ÜZ\ˆ‚ˆY]HH
+“ÓÕÈœÜ˜ËÛY]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆØØ[ˆHˆˆˆXŠİ\\ŠH›ˆÛÛ˜Ø]Ü[Šˆ	›]]Ù[‹ˆ˜\ÙNˆ\Ú^™Kˆ[™ˆ\Ú^™Kˆ™XYˆ[\›Š\Ú^™JHOˆ™\İ[˜[YO‹ˆ
+HOˆ™\İ[Ü[Û
+\Ú^™K˜[YJOˆÂˆYˆ[™H˜\ÙHÈÂˆ™]\›ˆÚÊ›Û™JNÂˆBˆ]]]İ\H[™Âˆ]]][ˆH\Ú^™NÂˆ]]][X™\œÈH™XÎ›™]Ê
+NÂˆÚ[Hİ\ˆ˜\ÙHÂˆ]^HX]Ú™XY
+İ\HJOÈÂˆ˜[YN]\Ê^
+HOˆ^ˆˆ
+˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊJHOˆÂˆ]^Hİœ˜Î”˜Î›™]Ê™[™\Š	›ŠJNÂˆ[X™\œËœ\Ú
+
+İ\HK^˜ÛÛ™J
+JJNÂˆ^ˆBˆÈOˆœ™XZËˆNÂˆYˆİ\H[™HH	‰ˆ^š\×Ù[\J
+HÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ]^\›˜[HÙ[‹œY\‹˜\×Ü™YŠ
+Kš\×ÜÛÛYWØ[™
+š\×Ù^\›˜[
+	^
+JNÂˆÖØÙ™Ê›İ
+™X]\™HH˜ËZÜİŠJWBˆ]^\›˜[H˜[ÙNÂˆYˆY^\›˜[Âˆ™]\›ˆÚÊ›Û™JNÂˆBˆBˆ[ˆH[‚ˆ˜ÚXÚÙYØY
+^›[Š
+JBˆ›Ú×ÛÜŠœİš[™È[™İİ™\™›İÈŠOÎÂˆİ\OHNÂˆBˆYˆ[™Hİ\ÈÂˆ™]\›ˆÚÊ›Û™JNÂˆBˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆ›Üˆ
+Ë^
+H[ˆ	›[X™\œÈÂˆÙ[‹šÜİØÛÛ˜Ø]ÛÜ\˜[™
+	•˜[YN]\Ê^˜ÛÛ™J
+JJOÎÂˆBˆ]]]İ]HÜ˜]NœİXœİš[™×ØY™™\Š[‹ŸÙ[‹\İØ[ØÊŠJOÎÂˆ›ÜˆH[ˆİ\‹™[™Âˆ]^HYˆ]ÛÛYJ
+Ë^
+JHH[X™\œËœÜÚYŠ
+]Ê_
+˜]OHJHÂˆ^ˆH[ÙHYˆ]˜[YN]\Ê^
+HH™XY
+JOÈÂˆ^ˆH[ÙHÂˆ™]\›ˆ\œŠš[˜[YÛÛ˜Ø]Ü\˜[™‹š[Ê
+JNÂˆNÂˆİ]™^[™Ùœ›ÛWÜÛXÙJ	^
+NÂˆBˆ]˜[YHH˜[YN˜]\Êİ]
+NÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆÙ[‹šÜİØÛÛ˜Ø]Ü™\İ[
+	˜[YJOÎÂˆÚÊÛÛYJ
+İ\˜[YJJJBˆHˆˆ‚ˆ™YÚ\İ\œÈHˆˆœXŠÜ˜]JH›ˆÛÛ˜Ø]Üİ\
+ˆ›Nˆ	›]]XKˆˆ	›]]œ˜[YKˆİ\ˆ\Ú^™Kˆ[™ˆ\Ú^™KŠHOˆ™\İ[Ü[Ûİ\ˆÂˆ][ˆHYˆ[™Hİ\ˆˆÂˆ›K˜ÛÛ˜Ø]Ü™YÚ\İ\œÊ‹İ\[™
+OÂˆH[ÙHÂˆ›Û™BˆNÂˆYˆ]ÛÛYJ
+š\œİ˜[YJJHH[ˆÂˆ›K˜Ú\™ÙWİ^
+	˜[YJNÂˆ‹Üš]Jš\œİ˜[YJOÎÂˆYˆš\œİˆİ\Âˆ‹œØ]™WØÛÛ˜Ø]
+İ\š\œİ
+ÈJOÎÂˆBˆ™]\›ˆÚÊ›Û™JNÂˆBˆ]
+YšYÚ[Ü™JHHÛÛ˜Ø]ÜZ\Šİ\[™
+NÂˆYˆ[Ü™HÂˆ‹œØ]™WØÛÛ˜Ø]
+İ\šYÚ
+OÎÂˆBˆ]ÈH‹œ™XY
+Y
+OÎÂˆ]˜YHX]ÚÈÂˆ˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊH˜[YN]\ÊÊHOˆšYÚˆÈOˆYˆNÂˆX]Ú›Kœ™\\™WØš[˜\J‹‹ˆ‹Ë‹œ™XY
+šYÚ
+OÊHÂˆÚÊÜ\˜][ÛŠHOˆÂˆËÈ[\Ü˜\Hİš[™ÜÈ]\İY˜[˜ÙH[˜Ü™[Y[[ĞÈ]™[ˆY‚ˆËÈ\ÈÛÜÜ™X]\È›ÈX›\ÈÜˆÛÜİ\™\Ë‚ˆYˆ]Ü\˜][Û”™XYJ˜[YJHH	›Ü\˜][ÛˆÂˆ›K˜Ú\™ÙWİ^
+˜[YJNÂˆBˆš[š\Ú
+›K‹Ü\˜][Û‹\İ[˜][Û”™YÚ\İ\ŠY
+KÛÛYJY
+JBˆBˆ\œŠ\œŠHOˆ\œŠ›K˜ÛÛ˜Ø]Ù\œ›ÜŠ‹˜Y\œŠJKˆBŸHˆˆ‚ˆÜÛÙHH
+“ÓÕÈœÜ˜ËÛÜÛÙKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ˜[Y]HH
+“ÓÕÈœÜ˜Ëİ˜[Y]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆX›HH
+“ÓÕÈœÜ˜ËİX›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ˜[Y\ÈH™K™š[™[
+‰×ˆ
+ÊÊHOˆ–ĞKVŒNWJÈ‹		ËÜÛÙK™K“JBˆYˆ[Š˜[Y\ÊHOHHÜˆ˜[Y\ÖÍL×HOHÛÛ˜Ø]‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÓÓĞUÚ\™HYÈŠBˆÛÛ˜Ø]H
+“ÓÕÈ™\šYšXØ][Û‹ØÛÛ˜Ø]œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›ÜˆšY[ÚY[ˆ
+
+˜H‹ÊK
+˜ˆ‹MŠJN‚ˆ^™\ÜÚ[ÛˆHˆŠ
+Ù[‹ŒˆÜÚYJH	ˆMJH\È\Ú^™H‚ˆYˆ
+ˆœXˆÛÛœİ›ˆÙšY[JÙ[ŠHOˆ\Ú^™HŞ×ˆÙ^™\ÜÚ[ÛŸWˆ_Hˆ›İ[ˆÜÛÙBˆÜˆÛÛ˜Ø]˜Ûİ[
+^™\ÜÚ[ÛŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÓÓĞUÜ\˜[™XÛÙ[™ÈŠBˆYZ]HˆˆˆÛÛ˜Ø]OˆÂˆYˆˆˆÂˆ™]\›ˆ\œŠ˜ÛÛ˜Ø][˜][Ûˆ™YYÈ]X\İÛÈ˜[Y\È‹š[Ê
+JNÂˆBˆÜ[ŠKŠOÎÂˆHˆˆ‚ˆ[œİ[HˆˆˆÜÛÙNÛÛ˜Ø]OˆÂˆYˆˆˆÂˆ™]\›ˆ\œŠ›K[œİ\ÜY
+˜[YJJNÂˆBˆ‹œØ]™WØÛÛ˜Ø]
+KH
+ÈŠOÎÂˆHˆˆ‚ˆ™XYİÜš]HHˆˆˆ›ˆ™YÊ	œÙ[‹ˆ\Ú^™JHOˆ™\İ[	”ÛİˆÂˆÙ[‹œ™YÜË™Ù]
+ŠK›Ú×ÛÜ—Ù[ÙJš[˜[Y™YÚ\İ\ˆ‹š[Ê
+JBˆB‚ˆXŠÜ˜]JH›ˆ™XY
+	œÙ[‹ˆ\Ú^™JHOˆ™\İ[˜[YOˆÂˆÚÊÙ[‹œ™YÊŠOË˜›Üœ›İÊ
+K˜ÛÛ™J
+JBˆB‚ˆXŠÜ˜]JH›ˆÜš]J	œÙ[‹ˆ\Ú^™Kˆ˜[YJHOˆ™\İ[
+
+OˆÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆ]ÛÛYJÚ[™İÊHH	œÙ[‹š[˜Xİ]™HÂˆÚ[™İË›İ™\Üš]J‹JNÂˆBˆÙ[‹œ™YÊŠOËœ™\XÙJŠNÂˆÚÊ
+
+JBˆHˆˆ‚ˆZ\ˆHˆˆˆXŠÜ˜]JH›ˆ™\\™WØš[˜\J	›]]Ù[‹Üˆ	œİ‹Nˆ˜[YKˆ˜[YJHOˆ™\İ[Ü\˜][ÛˆÂˆ]›İ]HHš[˜\WÜ›İ]JÙ[‹Ü	˜K	˜ŠNÂˆYˆ›İ]HOHš[˜\T›İ]N’›Ú[ˆÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆ][X™\ˆHˆ	•˜[Y_X]Ú\ÈJ‹˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊJNÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆ]
+‹JHHYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆ]]]ÛÛ™\Hˆ˜[Y_Oˆ™\İ[˜[YOˆÂˆYˆ[[X™\Š	ŠHÂˆ™]\›ˆÚÊŠNÂˆBˆ]^H˜[YN˜]\Ê™[™\Š	ŠJNÂˆÙ[‹šÜİØÛÛ˜Ø]ÛÜ\˜[™
+	^
+OÎÂˆÚÊ^
+BˆNÂˆ
+ÛÛ™\
+ŠOËÛÛ™\
+JOÊBˆH[ÙHÂˆ
+‹JBˆNÂˆËÈHÚÜ[\Hİš[™È™\Ù\™\ÈHİ\ˆÜ\˜[™[˜ÛY[™ÂˆËÈ[ˆ^\›˜[İš[™ÉÜÈİÛ™\‹ˆ^\›˜[[\Y\È\™HÛ™Èİš[™ÜË‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]
+˜[YN]\Ê
+K˜[YN]\ÊJKÛÛYJY\ŠJHH
+	˜K	˜‹	œÙ[‹œY\ŠHÂˆYˆKš\×Ù[\J
+H	‰ˆ\Y\‹š\×Ù^\›˜[
+JHÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJJJNÂˆBˆYˆš\×Ù[\J
+H	‰ˆ\Y\‹š\×Ù^\›˜[
+
+HÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJŠJNÂˆBˆBˆ]YHİ\\X›N˜\×Üİš[™Ê	˜JOÎÂˆ]šYÚHİ\\X›N˜\×Üİš[™Ê	˜ŠOÎÂˆ][ˆHYˆ›[Š
+Bˆ˜ÚXÚÙYØY
+šYÚ›[Š
+JBˆ›Ú×ÛÜŠœİš[™È[™İİ™\™›İÈŠOÎÂˆ]]]İ]HÜ˜]NœİXœİš[™×ØY™™\Š[‹ŸÙ[‹\İØ[ØÊŠJOÎÂˆİ]™^[™Ùœ›ÛWÜÛXÙJ	›Y
+NÂˆİ]™^[™Ùœ›ÛWÜÛXÙJ	œšYÚ
+NÂˆ]˜[YHH˜[YN˜]\Êİ]
+NÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆÙ[‹šÜİØÛÛ˜Ø]Ü™\İ[
+	˜[YJOÎÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJ˜[YJJNÂˆHˆˆ‚ˆ™]ÚHˆˆˆ][œÈH‹™™]Ú
+
+OÎÂˆ]˜[YHH[œË›ÜÛÙJ
+OÎÂˆ]
+K‹ÊHH
+[œË˜J
+K[œË˜Š
+K[œË˜Ê
+JNÈˆˆ‚ˆ™XYHHˆˆˆÜ\˜][Û”™XYJ˜[YJHOˆÂˆÛÛ\]J‹\İ˜[YJOÎÂˆÚÊ›Û™JBˆHˆˆ‚ˆ\Ü]ÚH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆš[˜\HH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËØš[˜\WÙ˜[˜XÚËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Ú[ˆHˆˆˆYˆÜOH‹‹ˆ‚ˆ	‰ˆX]Ú\ÈJK˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊH˜[YN]\ÊÊJBˆ	‰ˆX]Ú\ÈJ‹˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊH˜[YN]\ÊÊJBˆÂˆ™]\›ˆš[˜\T›İ]N’›Ú[ÂˆHˆˆ‚ˆYˆ
+˜[Y]K˜Ûİ[
+YZ]
+HOHHÜˆšYˆ\™YÚ\İ\—ÜÜ[Š˜\ÙK[‹Ü
+HÈˆ›İ[ˆ˜[Y]BˆÜˆš[˜\K˜Ûİ[
+›Ú[ŠHOHBˆÜˆ\Ü]Ú˜Ûİ[
+™YÚ\İ\œÊHOHBˆÜˆ[J›ØÚÈ›İ[ˆ\İ›Üˆ›ØÚÈ[ˆ
+™XYİÜš]K™]Úˆ™™]ÚİÛÜ™
+	œÙ[‹™[˜İ[Û‹œ›İË˜ÛÙK	›]]Ù[‹œÊH‹ˆ
+JBˆÜˆ[œİ[›İ[ˆ\Ü]ÚÜˆ™XYH›İ[ˆ\Ü]ÚˆÜˆ‘\İ[˜][Û”™YÚ\İ\Š™YÊHOˆ‹Üš]J™YË˜[YJKˆ›İ[ˆ\Ü]ÚˆÜˆY]K˜Ûİ[
+Z\ŠHOHBˆÜˆ•˜[YN]\Ê]\ÊHOˆÚÊİ˜›Üœ›İÎÛİÎ›Üœ›İÙY
+]\ÊJKˆ›İ[ˆX›JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÓÓĞU˜[Y][Û‹™]Ú[™™XYH™YÚ\İ\ˆÜš]HŠBˆÜİH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜİÜ™\\™HHˆˆˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆ›ˆÜİØÛÛ˜Ø]ØÛÛ™\
+	›]]Ù[‹Ûİˆ	›]]˜[YJHOˆ™\İ[›ÛÛˆÂˆX]ÚÛİÂˆ]\ÊÊHOˆÚÊYJKˆ[
+ÊH›Ø]
+ÊHOˆÂˆ]ÛÛ™\YH˜[YN˜]\Ê™[™\ŠÛİ
+JNÂˆÙ[‹šÜİØÛÛ˜Ø]ÛÜ\˜[™
+	˜ÛÛ™\Y
+OÎÂˆ
+œÛİHÛÛ™\YÂˆÚÊYJBˆBˆÈOˆÚÊ˜[ÙJKˆBˆB‚ˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆ›ˆÜİØÛÛ˜Ø]Ü™\\™J	›]]Ù[‹˜[Y\Îˆ	›]]Õ˜[YWK˜\ÙNˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆ][™H˜[Y\Ë›[Š
+NÂˆ]YH[™HÂˆ]šYÚH[™HNÂˆËÈH›Û‹\İš[™ÛZÙHYÜ\˜[™™XXÚ\È×ØÛÛ˜Ø]Ú]›İˆËÈÜšYÚ[˜[˜[Y\Ëˆİ\Ú\ÙHÛÛ™\HšYÚÜ\˜[™š\œİ‚ˆYˆ[X]Ú\ÈJ˜[Y\ÖÛYK]\ÊÊH[
+ÊH›Ø]
+ÊJBˆ\Ù[‹šÜİØÛÛ˜Ø]ØÛÛ™\
+	›]]˜[Y\ÖÜšYÚJOÂˆÂˆ™]\›ˆÚÊ
+
+JNÂˆBˆ][\HH˜[YNˆ	•˜[Y_ÂˆX]Ú\ÈJ˜[YK]\Ê^
+BˆYˆ^š\×Ù[\J
+H	‰ˆ\Ù[‹œY\‹˜\×Ü™YŠ
+K[Ü˜\
+
+Kš\×Ù^\›˜[
+^
+JBˆNÂˆ]İ\HYˆ[\J	˜[Y\ÖÛYJH[\J	˜[Y\ÖÜšYÚJHÂˆYˆH[ÙHÂˆ˜\ÙBˆNÂˆ›ÜˆÛİ[ˆ˜[Y\ÖÜİ\‹œšYÚKš]\—Û]]
+
+Kœ™]Š
+HÂˆYˆ\Ù[‹šÜİØÛÛ˜Ø]ØÛÛ™\
+Ûİ
+OÈÂˆœ™XZÎÂˆBˆBˆÚÊ
+
+JBˆHˆˆ‚ˆÜİØØ[˜XÚÈHˆˆˆ›ˆÜİÙš[š\ÚÛÜ\˜]ÜŠˆ	›]]Ù[‹ˆÎˆ	›]]\TİXÚËˆÜ\˜][Ûˆİ\\›Y]N“Ü\˜][Û‹ˆ
+HOˆ™\İ[˜[YOˆÂˆYˆ]İ\\›Y]N“Ü\˜][Û”™XYJ˜[YJHHÜ\˜][ÛˆÂˆ™]\›ˆÚÊ˜[YJNÂˆBˆÙ[‹Ú]ÚÜİØØ[\—ÜÛİÊË›_Ü\˜][Û‹™š[š\Ú
+›JJBˆB‚ˆÖÚ[›[™J™]™\ŠWBˆ›ˆÚ]ÚÜİØØ[\—ÜÛİÏŠˆ	›]]Ù[‹ˆÎˆ	›]]\TİXÚËˆ[ˆ[\›“Û˜ÙJ	›]]Ù[ŠHOˆ™\İ[‹ˆ
+HOˆ™\İ[ˆÂˆÙ[‹Ú]ÚÜİÜÛİİšY]ÊË›Kß[Š›JJBˆB‚ˆ›ˆÚ]ÚÜİÜÛİİšY]ÏŠˆ	›]]Ù[‹ˆÎˆ	›]]\TİXÚËˆ[ˆ[\›“Û˜ÙJ	›]]Ù[‹Ü[Û	œİ\\›ØØ[Îš[™[™ÜÏŠHOˆ™\İ[‹ˆ
+HOˆ™\İ[ˆÂˆ]ÛÛYJ[™^
+HHÙ[‚ˆ™XY×Üİ]Bˆ›ØØ[Âˆ›[Š
+Bˆ˜ÚXÚÙYÜİXŠJBˆ™š[\Š	š[™^ÂˆËœİ]\ÈOH’ÓÒÈ‚ˆ	‰ˆÙ[‚ˆ™XY×Üİ]BˆœİXÚÂˆ™Ù]
+[™^
+Bˆš\×ÜÛÛYWØ[™
+ŸÙ[‹›˜]]™Wİ\™Ù]
+ŠJBˆJBˆ[ÙHÂˆËÈHÈXZ[ˆœ˜[YH\È›Èš\ÚX›HØ[\‹ˆHÛÚÈX^H[ˆÛ‚ˆËÈHXHœ˜[YHÚÜÙH™YÚ\İ\œÈ[™XYH]™HZ\ˆİÛˆšY]Ë‚ˆËÈ›Ûİ\İH™[XZ[š[™È›İÈY\ˆ[İš[™ÈHÜ\˜[™Ë‚ˆÙ[‹œ›ÛİË\]WÚÜİÜİXÚÊÊNÂˆ™]\›ˆ[ŠÙ[‹›Û™JNÂˆNÂˆ]X\šÈHÙ[‹œ›ÛİË›X\šÊ
+NÂˆ]˜[YHH˜Îİ™œ›ÛJŠÈ[\Ü˜\JHŠNÂˆ]ÛİÎˆİ\\›ØØ[Îš[™[™ÜÈH˜Î›™]ÊˆË˜[Y\Âˆš]\—Û]]
+
+Bˆ›X\
+˜[Y_Âˆ]ÛİH˜Î›™]Ê™YÙ[›™]Êİ›Y[Nœ™\XÙJ˜[YKš[
+JJNÂˆÙ[‹œ›ÛİËœÛİ
+	œÛİ
+NÂˆ
+˜[YK˜ÛÛ™J
+KÛİ
+BˆJBˆ˜ÛÛXİ
+
+Kˆ
+NÂˆ]™]š[İ\ÈBˆİ›Y[Nœ™\XÙJ	›]]Ù[‹™XY×Üİ]K›ØØ[ÖÚ[™^K˜š[™[™ÜËÛİË˜ÛÛ™J
+JNÂˆÙ[‹œ›ÛİË˜ÛX\—ÚÜİÜİXÚÊÊNÂˆËÈHÛÛXİÜˆØ[ˆ›İÈ™XYHØ[\ˆ\™XİHœ›ÛHBˆËÈXYÈšY]È[œİXYÙˆHØ]™Y\™XİXØ[›Ú™Xİ[Û‹‚ˆYˆ]ÛÛYJY\ŠHH	›]]Ù[‹œY\ˆÂˆ›Üˆ
+™XY\˜[YJH[ˆ	›]]Y\‹˜Ø[Ü›ÛİÈÂˆYˆ
+™XYOHÙ[‹™XYË˜İ\œ™[	‰ˆ
+™\OH[™^
+ÈHÂˆ
+˜[YHHš[ÂˆBˆBˆBˆ]™\İ[H[ŠÙ[‹ÛÛYJ	œÛİÊJNÂˆ›Üˆ
+˜[YK
+ËÛİ
+JH[ˆË˜[Y\Ëš]\—Û]]
+
+Kš\
+ÛİËš]\Š
+JHÂˆ
+˜[YHHÛİ˜›Üœ›İÊ
+K˜ÛÛ™J
+NÂˆBˆYˆ]ÛÛYJœ˜[YJHHÙ[‹™XY×Üİ]K›ØØ[Ë™Ù]Û]]
+[™^
+HÂˆœ˜[YK˜š[™[™ÜÈH™]š[İ\ÎÂˆBˆÙ[‹œ›ÛİËœ™\İÜ™JX\šÊNÂˆÙ[‹œ›ÛİË\]WÚÜİÜİXÚÊÊNÂˆ™\İ[ˆB‚ˆËÈÙY\[™[™ÈÛÜÙH\™Ù]È]™KˆH]\ˆÛİØ[ˆÚ[™ÙHH˜[YBˆËÈÙˆ[ˆX\›Y\ˆÛ™H›İYÚXWÜÙ]ØØ[™Y›Ü™H]È\›ˆÈÛÜÙK‚ˆ›ˆÜİØÛÜÙWÜÛİÊ	›]]Ù[‹Îˆ	›]]\TİXÚËÛÜÚ[™Îˆ™XÏ\Ú^™OŠHOˆ™\İ[
+
+OˆÂˆ]\™Ù]Îˆ™XÏÏˆHÛÜÚ[™Âˆš[×Ú]\Š
+Bˆ›X\
+_
+HHKË™Ù]
+H\ÈM
+JJBˆ˜ÛÛXİ
+
+NÂˆËÈXQ—ØÛÜÙH[œÈXXÚY]Ù›İYÚÛ™H[Ü™H˜]]™HØ[‚ˆÙ[‹Ú]Û˜]]™WØØ[
+›_Âˆ›KÚ]ÚÜİÜÛİİšY]ÊË›KÛİßÂˆYˆ]ÛÛYJÛİÊHHÛİÈÂˆ]Ù[ÈH\™Ù]Âˆš[×Ú]\Š
+Bˆ›X\
+
+KÊ_ÛİÖÚWKŒK˜ÛÛ™J
+JBˆ˜ÛÛXİ
+
+NÂˆ›K[Ú[™
+Ù[ËÚÊ
+
+JJBˆH[ÙHÂˆ›K[Ú[™
+\™Ù]Ëš[×Ú]\Š
+K›X\
+
+ËŠ_ŠK˜ÛÛXİ
+
+KÚÊ
+
+JJBˆBˆJBˆJBˆHˆˆ‚ˆÜİÜİXÚÈHˆˆˆ›ˆÜİØÛÛ˜Ø]
+	›]]Ù[‹Îˆ	›]]\TİXÚËÛİ[ˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆ]˜\ÙHHË˜[Y\Ë›[Š
+K˜ÚXÚÙYÜİXŠÛİ[
+K›Ú×ÛÜŠ›Z\ÜÚ[™È˜[Y\ÈŠOÎÂˆYˆÛİ[OHÂˆ]˜[YHH]\ÊˆŠNÂˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆÙ[‹šÜİÜİš[™×Ü™\İ[
+	˜[YJOÎÂˆË˜[Y\Ëœ\Ú
+˜[YJNÂˆBˆÚ[HË˜[Y\Ë›[Š
+HH˜\ÙHˆHÂˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆÙ[‹šÜİØÛÛ˜Ø]Ü™\\™J	›]]Ë˜[Y\Ë˜\ÙJOÎÂˆYˆ]ÛÛYJ
+İ\˜[YJJHBˆÙ[‹˜ÛÛ˜Ø]Ü[Š˜\ÙKË˜[Y\Ë›[Š
+K_ÚÊË˜[Y\ÖÚWK˜ÛÛ™J
+JJOÂˆÂˆË˜[Y\Ë[˜Ø]Jİ\
+NÂˆË˜[Y\Ëœ\Ú
+˜[YJNÂˆH[ÙHÂˆ]Ü\˜][ÛˆHÙ[‹œ™\\™WØš[˜\J‹‹ˆ‹Ë™Ù]
+LŠKË™Ù]
+LJJOÎÂˆ]˜[YHHX]ÚÜ\˜][ÛˆÂˆİ\\›Y]N“Ü\˜][Û”™XYJ˜[YJHOˆ˜[YKˆÜ\˜][ÛˆOˆÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛŠOËˆNÂˆË˜[Y\Ë[˜Ø]JË˜[Y\Ë›[Š
+HHŠNÂˆË˜[Y\Ëœ\Ú
+˜[YJNÂˆBˆBˆÚÊ
+
+JBˆHˆˆ‚ˆÜİÛ[™İHˆˆˆ›[ˆˆOˆÂˆ]Ü\˜][ÛˆHÙ[‹œ™\\™Wİ[˜\JˆÈ‹
+OÎÂˆ]˜[YHHÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛŠOÎÂˆË˜[Y\Ëœ\Ú
+˜[YJNÂˆHˆˆ‚ˆÜİÚ[™^Hˆˆˆ™Ù]ˆœ˜]ÙÙ]ˆœÙ]ˆœ˜]ÜÙ]ˆœÙ]šY[ˆ™Ù]Hˆœ˜]ÙÙ]HˆœÙ]H‚ˆœ˜]ÜÙ]HˆOˆÂˆËÈH˜Z[YXWÜ™\İ[YH^ÜÙ\ÈHÜ\˜[™È[ˆZ\‚ˆËÈÜšYÚ[˜[Ü™\‹ˆ[YÙ\ˆÙ^\È™]™\ˆØØİ\HHİXÚÈÛİ‚ˆ]Ù]HX]Ú\ÈJÜœÙ]ˆœ˜]ÜÙ]ˆœÙ]šY[ˆœÙ]Hˆœ˜]ÜÙ]HŠNÂˆ][YÙ\—ÚÙ^HHÜ™[™×İÚ]
+	ÚIÊNÂˆ]ÛÛœİ[YYH\Ú^™N™œ›ÛJÙ]
+H
+È\Ú^™N™œ›ÛJZ[YÙ\—ÚÙ^JNÂˆ]˜\ÙHHÂˆ˜[Y\Âˆ›[Š
+Bˆ˜ÚXÚÙYÜİXŠÛÛœİ[YY
+Bˆ›Ú×ÛÜŠœİXÚÈ[™\™›İÈŠOÎÂˆ]Ù^HHYˆ[YÙ\—ÚÙ^HÂˆ[
+ŠBˆH[ÙHYˆÜOHœÙ]šY[ˆÂˆË™Ù]
+LJBˆH[ÙHÂˆË˜[Y\ÖØ˜\ÙWK˜ÛÛ™J
+BˆNÂˆ]X›HHYˆHOHÈÙ[‹šÜİÙÛØ˜[Ê
+HH[ÙHÈNÂˆYˆÙ]Âˆ]˜[YHHË™Ù]
+YˆÜOHœÙ]šY[ˆÈLˆH[ÙHÈLHJNÂˆYˆÜœİ\×İÚ]
+œ˜]ÈŠHÂˆÙ[‹œ˜]×ÜÙ]
+X›WÚY
+X›JOËÙ^NÜš]X›JÙ^JOË˜[YK[YÙ\—ÚÙ^JOÂˆH[ÙHÂˆ]Ü\˜][ÛˆHÙ[‹˜\ÜÚYÛ—ÛÜ
+X›K˜ÛÛ™J
+KÙ^K˜[YJNÂˆYˆÜ\˜][Û‹š\×Ù\œŠ
+Bˆ	‰ˆ]ÛÛYJ[˜ÚÜŠHHÙ[‹œÛİ×ÜÙ]Ø[˜ÚÜŠ	X›JBˆÂˆË˜[Y\Ëœ\Ú
+[˜ÚÜŠNÂˆBˆÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛÊOÎÂˆBˆË˜[Y\Ë[˜Ø]J˜\ÙJNÂˆH[ÙHÂˆ]ˆHYˆÜœİ\×İÚ]
+œ˜]ÈŠHÂˆÙ[‹™Ù]
+X›WÚY
+X›JOËÙ^JBˆH[ÙHÂˆ]Ü\˜][ÛˆHÙ[‹›ÛÚİ\ÛÜ
+X›KÙ^JOÎÂˆÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛŠOÂˆNÂˆˆHÚ[™
+	ŠNÂˆË˜[Y\Ë[˜Ø]J˜\ÙJNÂˆË˜[Y\Ëœ\Ú
+ŠNÂˆBˆHˆˆ‚ˆÜİØÛÛ\\™HHˆˆˆ™\Hˆ›ˆ›HˆOˆÂˆYˆË˜[Y
+JH	‰ˆË˜[Y
+ŠHÂˆ]Ü\˜][ÛˆHÙ[‹œ™\\™WØš[˜\JˆX]ÚÜÂˆ™\HˆOˆOH‹ˆ›ˆOˆ‹ˆÈOˆH‹ˆKˆˆË™Ù]
+ŠKˆ
+OÎÂˆˆHM™œ›ÛJ]
+	œÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛŠOÊJNÂˆBˆHˆˆ‚ˆÜİØ\š]Y]XÈHˆˆˆ˜\š]ˆOˆÂˆ]ÜH
+–ÂˆŠÈ‹‹H‹Šˆ‹‰H‹—ˆ‹‹È‹‹ËÈ‹‰ˆ‹Ÿ‹Ÿˆ‹‹ˆ‹‹H‹Ÿˆ‹ˆBˆ™Ù]
+H\È\Ú^™JBˆ›Ú×ÛÜŠš[˜[YÜ\˜]ÜˆŠOÎÂˆYˆHHLˆÂˆËÈXWØ\š]\XØ]\ÈH[˜\HÜ\˜[™™Y›Ü™H\Ü]Ú‚ˆË˜[Y\Ëœ\Ú
+Ë™Ù]
+LJJNÂˆBˆ]˜\ÙHHË˜[Y\Ë›[Š
+K˜ÚXÚÙYÜİXŠŠK›Ú×ÛÜŠœİXÚÈ[™\™›İÈŠOÎÂˆ]Ü\˜][ÛˆHYˆHHLˆÂˆÙ[‹œ™\\™Wİ[˜\JÜË™Ù]
+LJJOÂˆH[ÙHÂˆÙ[‹œ™\\™WØš[˜\JÜË™Ù]
+LŠKË™Ù]
+LJJOÂˆNÂˆ]ˆHÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛŠOÎÂˆË˜[Y\Ë[˜Ø]J˜\ÙJNÂˆË˜[Y\Ëœ\Ú
+ŠNÂˆHˆˆ‚ˆYˆÜİ˜Ûİ[
+ÜİÜİXÚÊHOHHÜˆÜİ˜Ûİ[
+ÜİÜ™\\™JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÈİXÚÈÛÛ˜Ø][˜][Ûˆ[™[\H™\İ[ŠBˆØÈH
+“ÓÕÈœÜ˜ËÙØËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜİÜ›ÛİÜ›İÜÈHˆˆˆËÈ›Ûİ[ˆTH›İÈ[[H™\]Y\İ[™ÈÜˆHØ[˜XÚÈ™YYÈÂˆËÈY]]ˆÛ›HHÚ\™YÙ[È\™H›ÛİÈ\š[™È]Ø[˜XÚË‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆXŠİ\\ŠH›ˆÜİÜİXÚÊ	›]]Ù[‹İXÚÎˆ	œİ\\\İÜİXÚÎ\TİXÚÊHÂˆÙ[‹šÜİÜİXÚÜËœ\Ú
+ÜİİXÚÔ›ÛİÈÂˆİXÚÎˆİœ™œ›ÛWÜ™YŠİXÚÊKˆØš™XİÎˆİXÚË˜[Y\Ëš]\Š
+K™š[\—ÛX\
+Øš™Xİ™œ›ÛWİ˜[YJK˜ÛÛXİ
+
+KˆJNÂˆB‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆXŠİ\\ŠH›ˆÛX\—ÚÜİÜİXÚÊ	›]]Ù[‹İXÚÎˆ	œİ\\\İÜİXÚÎ\TİXÚÊHÂˆ]Y[]HHİœ™œ›ÛWÜ™YŠİXÚÊNÂˆ›Üˆ›ÛİÈ[ˆÙ[‚ˆšÜİÜİXÚÜÂˆš]\—Û]]
+
+Bˆ™š[\Š›Ûİß›ÛİËœİXÚÈOHY[]JBˆÂˆ›ÛİË›Øš™XİË˜ÛX\Š
+NÂˆBˆB‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆXŠİ\\ŠH›ˆ\]WÚÜİÜİXÚÊ	›]]Ù[‹İXÚÎˆ	œİ\\\İÜİXÚÎ\TİXÚÊHÂˆ]Y[]HHİœ™œ›ÛWÜ™YŠİXÚÊNÂˆ›Üˆ›ÛİÈ[ˆÙ[‚ˆšÜİÜİXÚÜÂˆš]\—Û]]
+
+Bˆ™š[\Š›Ûİß›ÛİËœİXÚÈOHY[]JBˆÂˆ›ÛİË›Øš™XİË˜ÛX\Š
+NÂˆ›ÛİÂˆ›Øš™XİÂˆ™^[™
+İXÚË˜[Y\Ëš]\Š
+K™š[\—ÛX\
+Øš™Xİ™œ›ÛWİ˜[YJJNÂˆBˆHˆˆ‚ˆYˆ
+ØË˜Ûİ[
+ÜİÜ›ÛİÜ›İÜÊHOHBˆÜˆØË˜Ûİ[
+œÙ[‹šÜİÜİXÚÜË[˜Ø]JX\šËšÜİÜİXÚÜÊNÈŠHOH‚ˆÜˆØË˜Ûİ[
+šÜİÜİXÚÜÎˆÙ[‹šÜİÜİXÚÜË›[Š
+KŠHOHBˆÜˆÜİ˜Ûİ[
+œÙ[‹œ›ÛİËšÜİÜİXÚÊÊNÈŠHOH‚ˆÜˆÜİ˜Ûİ[
+œÙ[‹œ›ÛİËšÜİÜİXÚÊ	›İ\ŠNÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜİ›Ûİ™YÚ\İ˜][ÛœË\]H[™ØÛÜH›Û˜XÚÈŠBˆØØ[×ÜœÈH
+“ÓÕÈœÜ˜ËÛØØ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆš[š\ÚHˆˆˆXŠİ\\ŠH›ˆš[š\Ú
+Ù[‹›Nˆ	›]]XJHOˆ™\İ[˜[YOˆÂˆX]ÚÙ[ˆÂˆÙ[”™XYJŠHOˆÚÊŠKˆÙ[Ø[
+‹\™ÜË]™[
+HOˆÂˆÚÊ]
+	›K˜Ø[Û˜[YY
+‹\™ÜËÛÛYJ
+]™[›Y][Y]ÙŠJJOË
+JBˆBˆBˆHˆˆ‚ˆYˆ
+[JÜİ˜Ûİ[
+›ØÚÊHOHH›Üˆ›ØÚÈ[ˆ
+ÜİØØ[˜XÚËÜİÛ[™İÜİØ\š]Y]XËÜİØÛÛ\\™KÜİÚ[™^
+JBˆÜˆY]K˜Ûİ[
+š[š\Ú
+HOHBˆÜˆØË˜Ûİ[
+œÙ[‹œÛİËœ\Ú
+Ûİ˜ÛÛ™J
+JNÈŠHOHBˆÜˆØË˜Ûİ[
+™›ÜˆÛİ[ˆ	œÙ[‹œÛİÈ×ˆš\Ú]
+	œÛİ˜›Üœ›İÊ
+JNÈŠHOHBˆÜˆØË˜Ûİ[
+œÙ[‹œÛİË[˜Ø]JX\šËœÛİÊNÈŠHOHBˆÜˆØØ[×ÜœË˜Ûİ[
+›]ÛÛYJ
+˜[YKÛİ
+JHHœ˜[YK˜š[™[™ÜË™Ù]
+[™^
+H[ÙHÈŠHOHBˆÜˆØØ[×ÜœË˜Ûİ[
+ˆˆˆ]˜[YHHYˆ]ÛÛYJŠHH™\XÙ[Y[ÂˆÛİœ™\XÙJŠNÂˆ›Û™BˆH[ÙHÂˆÛÛYJÛİ˜›Üœ›İÊ
+K˜ÛÛ™J
+JBˆNÈˆˆŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÈÜ\˜]ÜˆÚ\™Yš[™[™ÜËĞÈ›ÛİÈ[™Üš]X˜XÚÈŠBˆÛY[H
+“ÓÕÈ˜ËZÜİØÛY[˜ÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜÈH
+“ÓÕÈœÜ˜ËÛÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+ÛY[˜Ûİ[
+	Ú[XWØÛÛ\\™JXWÔİ]H
+“[K[‹[Ü
+HÈ™]\›ˆŠÜOSPWÓÔTOÈ™\H›ÜOSPWÓÔÈ›ˆ›H‹KŠNÈIÊHOHBˆÜˆÜË˜Ûİ[
+œXˆ›ˆ]
+ˆ	•˜[YJHOˆ›ÛÛ×ˆ[X]Ú\ÈJ‹š[›ÛÛ
+˜[ÙJJWŸHŠHOHBˆÜˆÜİ˜Ûİ[
+›]HË™Ù]
+JN×ˆ]]]ˆH×ˆ]]]^[ØYH™XÈV×NÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛÛ\\š\ÛÛˆÙ[Xİ[Û‹˜[ÙHY˜][[™]ÛÛ™\œÚ[ÛˆŠBˆÛY[Ú[™^Hˆˆš[XWÙÙ]ÛØ˜[
+XWÔİ]H
+“ÛÛœİÚ\ˆ
+šÊHÈ\ÚÙšY[ÚÙ^JÊNÈ™]\›ˆŠ™Ù]‹
+NÈB›ÚYXWÜÙ]ÛØ˜[
+XWÔİ]H
+“ÛÛœİÚ\ˆ
+šÊHÈ\ÚÙšY[ÚÙ^JÊNÔŠœÙ]šY[‹
+NÈBš[XWÙÙ]X›JXWÔİ]H
+“[JHÈ™]\›ˆŠ™Ù]‹K
+NÈBš[XWÜ˜]ÙÙ]
+XWÔİ]H
+“[JHÈ™]\›ˆŠœ˜]ÙÙ]‹K
+NÈB›ÚYXWÜÙ]X›JXWÔİ]H
+“[JHÈŠœÙ]‹K
+NÈB›ÚYXWÜ˜]ÜÙ]
+XWÔİ]H
+“[JHÈŠœ˜]ÜÙ]‹K
+NÈBš[XWÙÙ]šY[
+XWÔİ]H
+“[KÛÛœİÚ\ˆ
+šÊHÂˆO[XWØXœÚ[™^
+JNÜ\ÚÙšY[ÚÙ^JÊNÜ™]\›ˆXWÙÙ]X›JJNÂŸB›ÚYXWÜÙ]šY[
+XWÔİ]H
+“[KÛÛœİÚ\ˆ
+šÊHÂˆO[XWØXœÚ[™^
+JNÜ\ÚÙšY[ÚÙ^JÊNÔŠœÙ]šY[‹K
+NÂŸBš[XWÙÙ]JXWÔİ]H
+“[KXWÒ[YÙ\ˆÊHÂˆ™]\›ˆŠ™Ù]H‹KÊNÂŸBš[XWÜ˜]ÙÙ]JXWÔİ]H
+“[KXWÒ[YÙ\ˆÊHÂˆ™]\›ˆŠœ˜]ÙÙ]H‹KÊNÂŸB›ÚYXWÜÙ]JXWÔİ]H
+“[KXWÒ[YÙ\ˆÊHÂˆŠœÙ]H‹KÊNÂŸB›ÚYXWÜ˜]ÜÙ]JXWÔİ]H
+“[KXWÒ[YÙ\ˆÊHÂˆŠœ˜]ÜÙ]H‹KÊNÂŸHˆˆ‚ˆYˆÛY[˜Ûİ[
+ÛY[Ú[™^
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈP’HšY[Ûİ[™[YÙ\ˆÚ\™HÙ^H^[İ]ŠBˆÛÜÙWØÛÛ[X[™ÈHˆˆˆYˆÜOHØÛÜÙHˆÂˆYˆÛÜÚ[™Ë›\İ
+
+Kš\×ÜÛÛYWØ[™
+	›\İ\İHÛİ
+HÂˆ™]\›ˆ\œŠš[˜[YÛÜÚ[™ÈÜ™\ˆ‹š[Ê
+JNÂˆBˆ]]]™YÚ\İ\™YH™XÈV×NÂˆÙ[‹œ™YÚ\İ\—ØÛÜÙJ	›]]™YÚ\İ\™YŠÈ[\Ü˜\JH‹
+OÎÂˆYˆ\™YÚ\İ\™Yš\×Ù[\J
+HÂˆÛÜÚ[™Ëœ\Ú
+Ûİ
+BˆBˆH[ÙHÂˆYˆÛÜÚ[™Ë›\İ
+
+HOHÛÛYJ	œÛİ
+HÂˆ™]\›ˆ\œŠš[˜[YÛÜÚ[™ÈÛİ‹š[Ê
+JNÂˆBˆÛÜÚ[™ËœÜ
+
+NÂˆÙ[‹šÜİØÛÜÙWÜÛİÊË™XÈVÜÛİJOÎÂˆËœ]
+Kš[
+OÂˆBˆBˆœ™\Ú^™HˆOˆÂˆ]Ú^™HHÛİ[
+YˆHÈËÜ
+
+H
+ÈH
+ÈHH[ÙHÈHJOÎÂˆYˆÛÜÚ[™Ë›\İ
+
+Kš\×ÜÛÛYWØ[™
+	›\İ\İˆÚ^™JHÂˆ]İ\HÛÜÚ[™Ëœ\][Û—ÜÚ[
+	œÛİÛİHÚ^™JNÂˆÙ[‹šÜİØÛÜÙWÜÛİÊËÛÜÚ[™ËœÜ]ÛÙ™Šİ\
+JOÎÂˆBˆË˜[Y\Ëœ™\Ú^™JÚ^™Kš[
+BˆHˆˆ‚ˆÛÜÙWİ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+Üİ˜Ûİ[
+ÛÜÙWØÛÛ[X[™ÊHOHBˆÜˆÛÜÙWİ›K˜Ûİ[
+›]˜[YHH\™Ù]˜İ\œ™[
+
+NÈŠHOHBˆÜˆÛÜÙWİ›K˜Ûİ[
+™›ˆİ\œ™[
+Ù[ŠHOˆ˜[YH×ˆÙ[‹˜›Üœ›İÊ
+K˜ÛÛ™J
+HŠHOHBˆÜˆÛÜÙWİ›K˜Ûİ[
+Î™]XÚ
+™\İ˜\×Û]]ÜÛXÙJ
+JNÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÈÛÜÙHÜ™\ˆ[™İ\œ™[Ú\™Y\™Ù]ŠBˆŞ[˜×ØØ[Hˆˆˆ]]]ˆHÂˆ][™\ˆHËœÜ
+
+OÎÂˆ][™^HÂˆ˜[Y\Âˆ›[Š
+Bˆ˜ÚXÚÙYÜİXŠÛİ[
+JOÈ
+ÈJBˆ›Ú×ÛÜŠ›Z\ÜÚ[™È[˜İ[ÛˆŠOÎÂˆ]]]\™ÜÈHË˜[Y\ËœÜ]ÛÙ™Š[™^
+NÂˆ][™\—Ú[™^HYˆ]Kš\×Ù[\J
+HËœİ]\ÈOH’ÓÒÈˆÂˆ›Û™BˆH[ÙHÂˆ]Ü™[˜[HM™œ›ÛWÛWØ]\Ê]KWÚ[Ê
+K›X\Ù\œŠßš[˜[Y[™\ˆ[™^ŠOÊNÂˆ\Ú^™NWÙœ›ÛJÜ™[˜[
+Bˆ›ÚÊ
+Bˆ˜[™İ[ŠÜ™[˜[Ü™[˜[˜ÚXÚÙYÜİXŠJJBˆ™š[\Š	œÛİÛİ[™^
+BˆNÂˆ]ˆHYˆ[™\ˆOHš[ÂˆœØ[‚ˆH[ÙHÂˆ\™ÜËš[œÙ\
+K[™\ŠNÂˆØ[‚ˆNÂˆ]İ]\ˆHİ›Y[NZÙJ	›]]Ù[‹š[™\—Ù^]\İY
+NÂˆËÈXWØØ[YÈ›È™XÛİ™\HÚ[ˆH˜Z[\™H[™ÈHÛÜ›İ][™BˆËÈÚ]HØ[YIÜÈœ˜[Y\È[ˆXÙK‚ˆ]Ü[ˆHÜOH˜Ø[ˆ	‰ˆÙ[‹[œ™XÛİ™\˜X›J
+NÂˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆ]˜]]™WØØ[\ˆHÙ[‹™XY×Üİ]K›ØØ[Ë›[Š
+K˜ÚXÚÙYÜİXŠJK™š[\Š	œ›İßÂˆÜ[ˆ	‰ˆËœİ]\ÈOH’ÓÒÈˆ	‰ˆÙ[‹›˜]]™Wİ\™Ù]
+	œÙ[‹™XY×Üİ]KœİXÚÖÜ›İ×JBˆJNÂˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆYˆ]ÛÛYJ›İÊHH˜]]™WØØ[\‚ˆ	‰ˆ]ÛÛYJ[˜İ[ÛŠİÛ™\ŠJHH\™ÜË™š\œİ
+
+BˆÂˆÙ[‹œ™\\™WØØ[İÚ[™İÊ
+›İÛ™\‹[™^
+ÈKÛİ[
+JOË	–×JNÂˆÙ[‹™XY×Üİ]K›ØØ[ÖÜ›İ×K™\™XİØØ[HÛÛYJ
+
+›İÛ™\‹[™^
+ÈJJNÂˆBˆËÈH™Yš^\ÈHØ[\‰ÜÈÛ›Hš\ÚX›H\Ùˆ\È™\]Y\İ‚ˆËÈÙ[XİH[™\ˆH]ÈXœÛÛ]HÛİ]™[ˆYˆÛÈÛİÂˆËÈ[š]X[HÛHØ[YH[˜İ[Û‹‚ˆ]Ø[H›Nˆ	›]]Ù[‹ÛİÎˆÜ[Û	œİ\\›ØØ[Îš[™[™ÜÏŸÂˆYˆÜ[ˆÂˆ™]\›ˆ›K›˜]]™WÜ›İXİY
+˜Ø[‹\™ÜË›Û™K›Û™JNÂˆBˆ]ÛİH[™\—Ú[™^˜[™İ[Š_ÛİÏË™Ù]
+JK›X\
+
+ËÛİ
+_Ûİ˜ÛÛ™J
+JJNÂˆYˆÛİš\×ÜÛÛYJ
+HÂˆ›K›˜]]™WÜ›İXİY
+‹\™ÜË›Û™KÛİ
+BˆH[ÙHÂˆ›K›˜]]™J‹\™ÜÊBˆBˆNÂˆ]™\İ[HYˆË˜[Y\Ëš\×Ù[\J
+HÂˆËÈ[™\]Y\İÜ\˜[™È]™H[İ™Y[ÈH›İXİYØ[‚ˆÙ[‹œ›ÛİË˜ÛX\—ÚÜİÜİXÚÊÊNÂˆØ[
+Ù[‹›Û™JBˆH[ÙHÂˆÙ[‹Ú]ÚÜİÜÛİİšY]ÊËØ[
+BˆNÂˆÖØÙ™Ê\™Ù]ÛÜÈH›[^ŠWBˆYˆ]ÛÛYJØ[\ŠHH˜]]™WØØ[\‹˜[™İ[Š›İßÙ[‹™XY×Üİ]K›ØØ[Ë™Ù]Û]]
+›İÊJHÂˆØ[\‹™\™XİØØ[H›Û™NÂˆBˆ]^]\İYHİ›Y[Nœ™\XÙJ	›]]Ù[‹š[™\—Ù^]\İYİ]\ŠNÂˆ]]]ˆH™\İ[Ëš[×Ú]\Š
+NÂˆYˆ‹›™^
+
+HOHÛÛYJ›ÛÛ
+YJJHÂˆYˆˆOHLHÂˆË˜[Y\Ë™^[™
+ŠBˆH[ÙHÂˆ][ˆHÛİ[
+ŠOÎÂˆË˜[Y\Ë™^[™
+‹ZÙJ[ŠJNÂˆË˜[Y\Ëœ™\Ú^™J[™^
+È[‹š[
+BˆBˆH[ÙHÂˆ]\œ›ÜˆH‹›™^
+
+K[Ü˜\ÛÜŠš[
+NÂˆˆHÙ[‹šÜİÙ\œ›Ü—Üİ]\Ê	™\œ›Ü‹ˆOHØ[ˆ	‰ˆ^]\İY
+NÂˆË˜[Y\Ëœ\Ú
+\œ›ÜŠBˆBˆÚÊ
+‹™XÈV×JJBˆHˆˆ‚ˆØ[İ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆŞ[˜×ØØ[ØÛY[Hˆˆˆ[İ\œœÛİY\œˆÈXWØXœÚ[™^
+\œŠHˆÂˆŠ˜Ø[[™\ˆ‹\œœÛİ
+NÂˆYˆ
+ZÈSOš[™\ˆ[XWÚ\ŞZY[X›J
+JHÂˆÛÛœİÚ\ˆ
+˜ÛÛ[X[™[ÜÌOOIØÉÈÈ˜Ø[ˆˆœØ[ÂˆYˆ
+Y\œœÛİ
+H™]\›ˆŠÛÛ[X[™˜\™ÜË™\İ[ÊNÂˆ™]\›ˆ™\]Y\İ
+ÛÛ[X[™˜\™ÜË™\İ[Ë
+ÛÛœİÚ\ˆ
+ŠI™\œœÛİÚ^™[ÙŠ\œœÛİ
+JNÂˆHˆˆ‚ˆYˆ
+Üİ˜Ûİ[
+Ş[˜×ØØ[
+HOHHÜˆÛY[˜Ûİ[
+Ş[˜×ØØ[ØÛY[
+HOHBˆÜˆØ[İ›K˜Ûİ[
+šYˆ]ÛÛYJÛİ
+HH[™\—ÜÛİ×ˆXİ]™KœÛİHÛÛYJÛİ
+NÈŠHOHBˆÜˆØ[İ›K˜Ûİ[
+	ÚYˆ˜[YHOHØ[ˆ	‰ˆØ[\‹š\×ÜÛÛYJ
+H×ˆÙ[‹™XY×Üİ]Kœ™]Z[—Û˜]]™J\™ÜËš]\Š
+KZÙJŠK˜ÛÛ™Y
+
+JNÉÊHOHBˆÜˆØ[İ›K˜Ûİ[
+›]]]Xİ]™HHÙ[‹˜Xİ]™WÚ[™\Š[˜İ[Û‹Ø[\‹š\×ÜÛÛYJ
+JNÈŠHOHBˆÜˆØ[İ›K˜Ûİ[
+›]İXØÙ\ÜÈHYˆØ[\‹š\×ÜÛÛYJ
+H	‰ˆ\Ù[‹™XY×Üİ]KšÛÚ×Ù[˜X›Y×ˆÙ[‹™XY×Üİ]KœÜÜİXØÙ\ÜÊ˜[YJHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈŞ[˜Ú›Û›İ\ÈÈ™Yš^[™XH›İXİYØ[ÛİÈŠBˆ[›ÚÙHH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ\™XİÜ™]Z[ˆHˆˆˆ]X\šÈHÙ[‹œ›ÛİË›X\šÊ
+NÂˆÙ[‹œ›ÛİË˜[YJ	™ŠNÂˆËÈH\™XİÈØ[˜XÚÈZÙ\ÈİÛ™\œÚ\Ùˆ]È\™İ[Y[ÈÛ˜ÙH]ÂˆËÈY]X›HTHİXÚÈ\È[œİ[YˆÙY\H[˜İ[Ûˆ]Ù[ˆ]™K‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ]Ø[˜XÚÈHÂˆ]Y\ˆHYX]Ú\ÈJÙ[‹˜Ø[˜XÚÜË™Ù]
+Y
+KÛÛYJØ[˜XÚÎ”Y\Š
+JHYˆ
+šH
+NÂˆX]Ú	™ˆÂˆ˜[YN‘[˜İ[ÛŠY
+HYˆY\ŠY
+HOˆÛÛYJÙ[‹œ›ÛİË›X\šÊ
+JKˆ˜[YN“˜]]™JÊH˜[YN‘[˜İ[ÛŠÊHOˆ›Û™KˆËÈHØ[X›H™XÙZ]™\ˆ™XÛÛY\È\™İ[Y[Û™KˆH™\ÛÛ™YˆËÈØ[˜XÚÈØØİ\Y\ÈH[˜İ[ÛˆÛİ‚ˆÈYˆÙ[‹œY\‹š\×ÜÛÛYJ
+Bˆ	‰ˆX]Ú\ÈJÙ[‹˜ÚXÚ×ØØ[ØÚZ[Š	™ŠKÚÊ˜[YN‘[˜İ[ÛŠY
+JHYˆY\Š	šY
+JHO‚ˆÂˆÛÛYJX\šÊBˆBˆÈOˆ›Û™KˆBˆNÂˆÙ[‹œ›ÛİË˜[Y\Ê	˜\™ÜÊNÂˆ]™]Z[™YHÙ[‹œ›ÛİË›X\šÊ
+NÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ]™]Z[™YHØ[˜XÚË[Ü˜\ÛÜŠ™]Z[™Y
+NÂˆËÈ[ˆY]X›HØ[\ˆ›İÈİÛœÈ]È]™HÜ\˜[™ÈÙ\\˜][K‚ˆ]™]Z[™YHYˆ˜[œÙ™\ˆÈX\šÈH[ÙHÈ™]Z[™YNÈˆˆ‚ˆ\™XİÜÙ]\HˆˆˆË˜[Y\ÈH\™ÜÎÂˆËœ™YÚ\İHHX›JÙ[‹œ™YÚ\İJNÂˆË\˜[Y\ÈHÙ[‹˜Ø[˜XÚ×ÜÛİÖÉšYK˜ÛÛ™J
+NÂˆ]Û]™[ËXZ×HHÙ[‹šÜİØØ[Û]™[Ê
+NÂˆ]]][HHÌÈNÂˆ›Üˆ
+šY[˜[YJH[‚ˆ[Bˆ˜\×ØÚ[šÜ×Û]]Š
+BˆŒˆš]\—Û]]
+
+Bˆš\
+ÜÙ[‹™XYË˜İ\œ™[]™[ËXZ×JBˆÂˆšY[˜ÛÜWÙœ›ÛWÜÛXÙJ	Š˜[YH\ÈM
+K×ÛWØ]\Ê
+JNÂˆBˆÙ[™
+™\NØ[[™K	™[JOÎÈˆˆ‚ˆ\™XİÚ[™Ù™ˆHˆˆˆËÈXXÚ™\]Y\İ›İÈ˜XÙ\ÈHİ\œ™[›İË[˜ÛY[™È[HY]Ë‚ˆÙ[‹œ›ÛİËœ™\İÜ™JØ[\ŠNÂˆÙ[‹œ›ÛİË˜[YJ	‘[˜İ[ÛŠY
+JNÂˆÙ[‹šÜİØØ[˜XÚ×ÜÙ\ÜÚ[ÛŠ	›]]Ë™XÈV×JHˆˆ‚ˆ™\]Y\İÜ›ÛİHˆˆˆ]X\šÈHÙ[‹œ›ÛİË›X\šÊ
+NÂˆËÈÛH™\]Y\İ\™Ù]XÜ›ÜÜÈ™Y[˜[Ø[È[™ĞË‚ˆËÈ™]ÙY[ˆØ[ÈHÛY[]\İ›ÛİH™XY[ˆXK‚ˆÙ[‹œ›ÛİË˜[YJ	•™XY
+Y
+JNÂˆ]Ø[\ˆHÙ[‹™XYË˜İ\œ™[Âˆ]İ\œ™[HYOHØ[\ÂˆYˆİ\œ™[ÂˆÙ[‹œ›ÛİËšÜİÜİXÚÊÊNÂˆH[ÙHÂˆËÈH\šÙY™XY˜XÙ\È]ÈİÛˆY]X›H›İÈ™[İË‚ˆËÈHÛ˜\ÚİÛİ[™]Z[ˆ˜[Y\È™\XÙYH™Y[K‚ˆÙ[‹œ›ÛİË˜[YJ	•™XY
+Ø[\ŠJNÂˆÙ[‹œ›ÛİË˜ÛX\—ÚÜİÜİXÚÊÊNÂˆBˆ›ÜˆÙ[[ˆ	œË\˜[Y\ÈÂˆÙ[‹œ›ÛİËœÛİ
+Ù[
+BˆHˆˆ‚ˆ\™XİÙ[HHˆˆˆXŠİ\\ŠH›ˆÜİØØ[˜XÚÊˆ	›]]Ù[‹ˆ[™NˆMˆYˆ\Ú^™Kˆ\™ÜÎˆ˜[Y\ËˆØ[\ˆİ\\™ØÎ“X\šËˆ
+HOˆ™\İ[˜[Y\ÏˆÂˆYˆ[™HÈˆˆ‚ˆ™XYÈH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+™XYË˜Ûİ[
+šYˆ]ÛÛYJ˜[Y\ÊHH™XYË\İÜÛİË™Ù]
+	šY
+H×ˆ˜[Y\Ëš]\Š
+K™›Ü—ÙXXÚ
+š\Ú]
+NÈŠHOHBˆÜˆØË˜Ûİ[
+‹˜XÙJYŸ]Y]YWÛØš™Xİ
+Øš™Xİ™œ›ÛWİ˜[YJŠK]Y]YJJNÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\šÙYØ[\ˆ›İÈÛÛXİ[Ûˆ›ÛİÈŠBˆ™\ÛÛ™WÜ™XÙZ]™\ˆHˆˆˆ]\™Ù]HÙ[‹˜Ø[Ü™Y\™Xİ
+	™‹	›]]™Y\™XİÊOÎÂˆ\™ÜËš[œÙ\
+ŠNÂˆˆH\™Ù]Èˆˆ‚ˆYˆ
+[›ÚÙK˜Ûİ[
+\™XİÜ™]Z[ŠHOHBˆÜˆÜİ˜Ûİ[
+\™XİÜÙ]\
+HOHBˆÜˆÜİ˜Ûİ[
+\™XİÚ[™Ù™ŠHOHBˆÜˆÜİ˜Ûİ[
+™\]Y\İÜ›Ûİ
+HOHBˆÜˆÜİš[™^
+\™XİÜÙ]\
+HHÜİš[™^
+\™XİÚ[™Ù™ŠBˆÜˆ[›ÚÙK˜Ûİ[
+™\ÛÛ™WÜ™XÙZ]™\ŠHOHBˆÜˆÜİ˜Ûİ[
+\™XİÙ[JHOHBˆÜˆÜİš[™^
+\™XİÙ[JHHÜİš[™^
+\™XİÜÙ]\
+JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\™XİØ[˜XÚÈ™\]Y\İ›Ûİ[™Ù™ˆŠBˆYˆY]K˜Ûİ[
+ØØ[ŠHOHHÜˆ
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠK˜Ûİ[
+™YÚ\İ\œÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ›İ\YÛÛ˜Ø][˜][ÛˆÙ[Xİ[Û‹X›XØ][Ûˆ[™ÛÛ[X][ÛˆŠBˆYˆ˜[YHOHœİ\Ü][İH‚ˆØ×Üİ\Hˆˆˆ›ˆØ×Üİ\
+	›]]Ù[‹Ú^™NˆM
+HOˆ›ÛÛÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆÂˆÙ[‹˜ÛÛXİÜ‹˜Y\—Ø]ÛZXÈH›Û™NÂˆÙ[‹˜ÛÛXİÜ‹˜ŞXÛHHÜİŞXÛN™Y˜][
+
+NÂˆBˆYˆÙ[‹˜ÛÛXİÜ‹›[ÙHOH[ÙN’[˜Ü™[Y[[ˆ	‰ˆ
+Ù[‹˜ÛÛXİÜ‹œİ\Ú^™HOHÙ[‹˜ÛÛXİÜ‹œİ\][OH
+BˆÂˆÙ[‹˜ÛÛXİÛ]™J
+NÂˆ™]\›ˆYNÂˆBˆÙ[‹˜ÛÛXİÜ‹™XHÂˆYˆÙ[‹˜ÛÛXİÜ‹ÛÜšËš\×Ù[\J
+HÂˆÙ[‹›X\š×Û]™J˜[ÙJNÂˆBˆ]ÛÜšÈHİ\Ü][İJÚ^™KÙ[‹˜ÛÛXİÜ‹œİ\Ú^™KÙ[‹˜ÛÛXİÜ‹œİ\][
+NÂˆÙ[‹œİÙY\
+ÛÜšÊNÂˆÙ[‹˜ÛÛXİÜ‹ÛÜšËš\×Ù[\J
+BˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+Ø×Üİ\
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ™[˜\Hİ\\Ü]Ú[™İÙY\YÙ]ŠBˆYˆ˜[YHOH˜]™\œØ[ØÚ\™ÙH‚ˆY]ÙHˆˆˆXŠİ\\ŠH›ˆ˜]™\œØ[İÛÜšÊ	œÙ[ŠHOˆ\Ú^™HÂˆ˜]™\œØ[ØÚ\™ÙJÙ[‹˜\œ˜^K˜Ø\XÚ]J
+KÙ[‹œÜ\œÙK˜Ø\XÚ]J
+JBˆHˆˆ‚ˆYˆ
+\İ˜Ûİ[
+Y]Ù
+HOHHÜˆ\İ˜Ûİ[
+\H[HH
+Ù^K˜[YJNÈŠHOHBˆÜˆ\İ˜Ûİ[
+ˆ\œ˜^Nˆ™XÏ˜[YO‹ŠHOHBˆÜˆ\İ˜Ûİ[
+ˆÜ\œÙNˆ™XÏ[O‹ŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX›H˜]™\œØ[Ú\™ÙH[™[[Y[ÚY\Üİ[\[ÛœÈŠBˆYˆ˜[YHOHœİ\ÚÜİØŞXÛH‚ˆ\Ü]ÚHˆˆˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆËÈHÈ[H[™XYHİ\YY]ÈİXÚËˆHXHØ[ÂˆËÈÛÛXİØ\˜˜YÙH™XXÚ\È\ÈÚ[Ú]İ]][K‚ˆÙ[‹œ[—ÚÜİÜİ\
+\™ÜÊNÂˆ™]\›ˆÚÊ˜[YN›ÛÛ
+Ù[‹šÜİÙØ×Üİ\
+Ú^™JJJNÂˆHˆˆ‚ˆ\HH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™\[ˆHˆˆˆ™ØÈˆOˆÂˆ]Y\ˆHÙ[‹œY\‹˜\×Û]]
+
+K[Ü˜\
+
+NÂˆ]™Yš^H™XYÜ™Yš^
+	œY\‹˜Ø[Ø˜\Ù\ËÙ[‹™XYË˜İ\œ™[
+NÂˆ]™]š[İ\ÈHY\‹™Ø×İÜœ™\XÙJ
+™Yš^
+ÈH
+ÈË˜[Y\Ë›[Š
+KYJJNÂˆYˆHOHHÂˆÙ[‹œ[—ÚÜİÜİ\
+	œË˜[Y\ÊNÂˆBˆ]™\İ[HYˆX]Ú\ÈJKˆJH	‰ˆ\Ù[‹™š[˜[^š[™Ê
+HÂˆÙ[‹Ú]ÚÜİØØ[\—ÜÛİÊË›_›KšÜİØÛÛ›Û
+ÜK‹]JJBˆH[ÙHÂˆÙ[‹šÜİØÛÛ›Û
+ÜK‹]JBˆNÂˆÙ[‹œY\‹˜\×Û]]
+
+K[Ü˜\
+
+K™Ø×İÜH™]š[İ\ÎÂˆˆH™\İ[ÎÂˆHˆˆ‚ˆÛÛ›ÛH
+“ÓÕÈœÜ˜ËÚÜİØÛÛ›ÛœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆXİ[ÛœÈHˆˆˆ]Xİ[ÛœÈHÂˆœİÜ‹ˆœ™\İ\‹ˆ˜ÛÛXİ‹ˆ˜Ûİ[‹ˆ˜Ûİ[‹ˆœİ\‹ˆˆ‚ˆYˆÛÛ›Û˜Ûİ[
+Xİ[ÛœÊHOHHÜˆÛÛ›Û˜Ûİ[
+šYˆÙ[‹™š[˜[^š[™Ê
+H×ˆ™]\›ˆÚÊLJNÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÈÛÛXİ[™İ\Ù[XİÜœÈ[™š[˜[^˜][ÛˆØ]HŠBˆYˆ\İ˜Ûİ[
+\Ü]Ú
+HOHHÜˆ\K˜Ûİ[
+™\[ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈXH[™Èİ\[H[›š[™ÈŠBˆYˆ˜[YHOHœ›İİ\WØÚ\™ÙH‚ˆÛÛ\[\ˆH
+“ÓÕÈœÜ˜ËØÛÛ\[\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›ÜˆÛİ\˜ÙKİ\[ˆ
+ˆ
+ÛÛ\[\‹	Û]]]\œÙ\ˆH\œÙ\Õ‘PSOˆ×ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWWˆ[˜İ[ÛœÎˆK	ÊKˆ
+ÛÛ\[\‹ˆˆˆ›ˆ[˜İ[ÛŠ	›]]Ù[‹Y]Ùˆ›ÛÛš\œİˆLÌŠHOˆ\œÙY^ˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆÂˆÙ[‹™[˜İ[ÛœÈ
+ÏHNÂˆHˆˆŠKˆ
+ÛÛ\[\‹	Ü\œÙ\‹šY[YšY\œËˆ
+KˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWWˆ\œÙ\‹™[˜İ[ÛœË	ÊKˆ
+›KˆˆˆYˆX[İ×Ùš^Y	‰ˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆÙ[‹˜ÛÛXİÜ‹œ\œÙ\—İX›\ÈHÙ[‹˜ÛÛXİÜ‹œ\œÙ\—İX›\ËœØ]\˜][™×ØY
+JNÂˆBˆÙ[‹œ\œÙWÚ[œ]
+\™ÜË[ÙK[İ×Ùš^YÛİË›Û™K›Û™JHˆˆŠKˆ
+›KˆˆˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+Bˆ	‰ˆ]ÚÊ
+ËËÛİ[
+JHH	œ\œÙYˆÂˆÙ[‹˜ÛÛXİÜ‹œ\œÙ\—İX›\ÈHÙ[‚ˆ˜ÛÛXİÜ‚ˆœ\œÙ\—İX›\ÂˆœØ]\˜][™×ØY
+Ûİ[H\Ú^™N™œ›ÛJX]\šX[^™YØØXÚJJNÂˆHˆˆŠKˆ
+\İœÙ[‹˜ÛÛXİÜ‹œ\œÙ\—İX›\ÈHÈŠKˆ
+N‚ˆYˆÛİ\˜ÙK˜Ûİ[
+İ\
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØØ[›™\ˆ[˜ÚÜœÈ[™\œÙ\ˆØXÚHXØÛİ[[™ÈŠBˆ\ØÛİ™\ˆHˆˆˆ›ˆ\ØÛİ™\—Ü›İİ\J	›]]Ù[‹Ù^Nˆ›İÒÙ^JHÂˆYˆ]ÛÛYJ
+Ú\™ÙKÚ[™[ŠJHHÙ[‹œ›İİ\\Ë™Ù]Û]]
+	šÙ^JK˜[™İ[Š™Ü˜^KZÙJ
+JBˆÂˆÙ[‹œ[™[™Ëœ\Ú
+ÜİÜ˜^N”›İİ\JÚ\™ÙKÚ[™[ŠJNÂˆBˆHˆˆ‚ˆ]Y]YHHˆˆ™›ˆ]Y]YWÜ›İİ\J[˜İ[Ûˆ	œİ\\˜]]›N]Q›‹ŞXÛNˆ	›]]ÜİŞXÛJHÂˆ]]]ÙÈH™XÈVÊ	™[˜İ[Û‹œ›İË	™[˜İ[Û‹›ÜšYÚ[ŠWNÂˆÚ[H]ÛÛYJ
+›İËÜšYÚ[ŠJHHÙËœÜ
+
+HÂˆ]İ˜ÛÛXİ[ÛœÎ˜™YWÛX\‘[N•˜XØ[
+[JHBˆŞXÛKœ›İİ\\Ë™[J˜Î˜\×ÜŠ	›ÜšYÚ[‹šÙ^JJBˆ[ÙHÂˆÛÛ[YNÂˆNÂˆ]Ú\™ÙHH›İİ\WØÚ\™ÙJˆ›İË˜ÛÛœİ[Ë›[Š
+Kˆ›İË\˜[Y\Ë›[Š
+Kˆ›İËœ›İÜË›[Š
+Kˆ›İË™XYË›ØØ[Ë›[Š
+Kˆ
+NÂˆ]Ú[™[ˆHÜšYÚ[‚ˆ˜Ú[™[Š
+Bˆš]\Š
+Bˆ›X\
+Ú[˜Î˜\×ÜŠ	˜Ú[šÙ^JJBˆ˜ÛÛXİ
+
+NÂˆ[Kš[œÙ\
+Üİ›İİ\HÂˆÛİÛ™\ˆ˜Î™İÛ™Ü˜YJ	›ÜšYÚ[‹šÙ^JKˆÜ˜^NˆÛÛYJ
+Ú\™ÙKÚ[™[ŠJKˆJNÂˆ]İš[™ÜÈH	›]]ŞXÛKœİš[™ÜÎÂˆ›Üˆ][H[ˆ	œ›İË˜ÛÛœİ[ÈÂˆYˆ]Ü˜]N˜Ú[šÎÛÛœİ[]\Ê]\ÊHH][HÂˆİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+]\Ë˜ÛÛ™J
+JJNÂˆBˆBˆ]]]İÛ™\œÈHÜšYÚ[‹›˜[Y\Ëš]\Š
+NÂˆ›Üˆ˜[YH[ˆÜ˜]N˜ÛÙYÙ[“ÜšYÚ[›˜[Y\Ê›İÊHÂˆYˆ˜[YK›[Š
+HˆÜ˜]N˜Ú[šÎ“PVÔÒÔ•ÔÕ’S‘Âˆ	‰ˆ]ÛÛYJİÛ™\ŠHHİÛ™\œË›™^
+
+BˆÂˆİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+İÛ™\‹˜ÛÛ™J
+JJNÂˆH[ÙHÂˆİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+˜Î›™]Ê˜[YK˜ÛÛ™J
+JJJNÂˆBˆBˆÙË™^[™
+›İËœ›İÜËš]\Š
+Kš\
+ÜšYÚ[‹˜Ú[™[Š
+Kš]\Š
+JJNÂˆBˆŞXÛK™\ØÛİ™\—Ü›İİ\J˜Î˜\×ÜŠ	™[˜İ[Û‹›ÜšYÚ[‹šÙ^JJNÂŸHˆˆ‚ˆYˆ\İ˜Ûİ[
+]Y]YJHOHHÜˆ\İ˜Ûİ[
+\ØÛİ™\ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÚ\™Y›İİ\H\ØÛİ™\KÚ\™Ù\È[™X\šÙY˜[Y\ÈŠBˆÛÙYÙ[ˆH
+“ÓÕÈœÜ˜ËØÛÙYÙ[‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ]]›HH
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›ÜˆÛİ\˜ÙKYÙH[ˆ
+ˆ
+ÛÙYÙ[‹šÙ^Nˆ[™›Ëœİ][Y[Ë˜ÛÛ™J
+KŠKˆ
+ÛÙYÙ[‹ˆˆˆXŠÜ˜]JH›ˆ˜[Y\Ê›İÎˆ	”›İÊHOˆ[\]\˜]Ü][HH	•™XÏNˆÂˆ›İÂˆœÛİ\˜ÙBˆš]\Š
+Bˆ˜ÚZ[Š›İË™XYË\˜[YWÛ˜[Y\Ëš]\Š
+K™›][Š
+JBˆ˜ÚZ[Š›İË™XYË›ØØ[Ëš]\Š
+K™š[\—ÛX\
+Ÿ‹›˜[YK˜\×Ü™YŠ
+JJBˆB‚ˆXŠÜ˜]JH›ˆXÛÙY
+›İÎˆ	”›İËİÛ™\œÎˆ	˜Ü˜]N˜Ú[šÎ“˜[YSİÛ™\œÊHOˆÙ[ˆÂˆÙ[ˆÂˆÙ^NˆY˜][™Y˜][
+
+KˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆ\œÙ\—ØÚ[Ú[™^ˆ›Û™Kˆ˜[Y\ÎˆYˆİÛ™\œËš\×Ù[\J
+HÂˆ™XÎ›™]Ê
+BˆH[ÙHÂˆÙ[›˜[Y\Ê›İÊBˆ™š[\—ÛX\
+˜[Y_İÛ™\œË™Ù]
+	›˜[YK˜\×ÜŠ
+JK˜ÛÛ™Y
+
+JBˆ˜ÛÛXİ
+
+BˆKˆˆŠKˆ
+ÛÙYÙ[‹‹™š[\ŠßË›[Š
+HˆÜ˜]N˜Ú[šÎ“PVÔÒÔ•ÔÕ’S‘ÊHŠKˆ
+ÛÛ\[\‹ˆˆˆ›ˆ˜[YJ	›]]Ù[ŠHOˆ\œÙYİš[™ÏˆÂˆYˆ[X]Ú\ÈJÙ[‹œYZÊ
+KÚÙ[“˜[YJÊJHÂˆ™]\›ˆ\œŠÙ[‹™\œ›ÜŠ˜[YOˆ^XİYŠJNÂˆBˆX]ÚÙ[‹ZÙJ
+HÂˆÚÙ[“˜[YJÊHOˆÂˆYˆË›[Š
+HˆÜ˜]N˜Ú[šÎ“PVÔÒÔ•ÔÕ’S‘ÈÂˆ]İÛ™\ˆHÙ[‹›]\˜[Ëš[\›ŠË˜\×Ø]\Ê
+K×İ™XÊ
+JNÂˆ˜Î›XZÙWÛ]]
+Ù[‹šY[YšY\œË™Ù]ÛÜ—Ú[œÙ\İÚ]
+˜Î™Y˜][
+JKš[œÙ\
+İÛ™\ŠNÂˆBˆÚÊÊBˆBˆÈOˆ[œ™XXÚX›HJ›˜[YHÚÙ[ˆŠKˆBˆHˆˆŠKˆ
+›K›]
+›İËÜšYÚ[ŠHHİÙ\™Yš[×ÜÛİ\˜ÙJ[™\ËY[YšY\œÊNÈŠKˆ
+›K“ÚÊ]]›N]Q›Ú]ÛÜšYÚ[Š›İË[‹ÜšYÚ[ŠJHŠKˆ
+ÛÙYÙ[‹ˆˆˆ›ˆš[™ÙXY×ÚY[YšY\œÊ	›]]Ù[‹›İÎˆ	”›İËYÎˆ	’\ÚÙ]İœ˜Î”˜Ï™XÏNŠHÂˆ›Üˆ˜[YH[ˆÙ[›˜[Y\Ê›İÊKœÚÚ\
+\Ú^™N™œ›ÛJ›İËœÛİ\˜ÙKš\×ÜÛÛYJ
+JJHÂˆYˆ˜[YK›[Š
+HˆPVÔÒÔ•ÔÕ’S‘ÈÂˆÙ[‹›˜[Y\Ëœ\Ú
+ˆYË™Ù]
+˜[YJBˆ˜ÛÛ™Y
+
+Bˆ[Ü˜\ÛÜ—Ù[ÙJİœ˜Î”˜Î›™]Ê˜[YK˜ÛÛ™J
+JJKˆ
+NÂˆBˆBˆYˆ]ÛÛYJÚ[™[ŠHH	›]]Ù[‹˜Ú[™[ˆÂˆ›Üˆ
+Ú[›ÙJH[ˆİœ˜Î”˜Î›XZÙWÛ]]
+Ú[™[ŠBˆš]\—Û]]
+
+Bˆš\
+	œ›İËœ›İÜÊBˆÂˆÚ[˜š[™ÙXY×ÚY[YšY\œÊ›ÙKYÊNÂˆBˆBˆHˆˆŠKˆ
+
+“ÓÕÈœÜ˜ËØÚ[šËœœÈŠKœ™XYİ^
+
+Kˆˆˆ›ˆİš[™Ê	›]]Ù[ŠHOˆÚ\™T™\İ[Ü[Û™XÏNˆÂˆ]˜XÚÈHÙ[‹›İÛ™\œËš\×ÜÛÛYJ
+NÂˆ]ÛÛYJ[JHHÙ[‹Ú\™WÜİš[™Ê
+OÈ[ÙHÂˆ™]\›ˆÚÊ›Û™JNÂˆNÂˆ]]\ÈH[Kœ˜]Ë×İ™XÊ
+NÂˆYˆ˜XÚÈ	‰ˆ]\Ë›[Š
+HˆPVÔÒÔ•ÔÕ’S‘ÈÂˆ]İÛ™\ˆH[BˆœÚ\™Yˆ™Ù]ÛÜ—Ú[œÙ\İÚ]
+˜Î›™]Ê]\Ë˜ÛÛ™J
+JJBˆ˜ÛÛ™J
+NÂˆYˆ]ÛÛYJİÛ™\œÊHH	›]]Ù[‹›İÛ™\œÈÂˆİÛ™\œËš[œÙ\
+]\Ë˜\×ÜŠ
+KİÛ™\ŠNÂˆBˆBˆÚÊÛÛYJ]\ÊJBˆHˆˆŠKˆ
+ÛÙYÙ[‹“ÜšYÚ[œÛİ\˜ÙJ[™›ËİÙ\™Y˜Ú[™[ŠHŠKˆ
+ÛÙYÙ[‹˜Ú[™[ˆÙ[œÚ\™JÚ[™[ŠKŠKˆ
+ÛÙYÙ[‹ŠXÚ[™[‹š\×Ù[\J
+JK[Šİœ˜Î”˜Î›™]ÊÚ[™[ŠJHŠKˆ
+ÛÙYÙ[‹œÙ[‹˜Ú[™[‹˜\×Ù\™YŠ
+K›X\ÛÜŠ	–×K™XÎ˜\×ÜÛXÙJHŠKˆ
+ÛÙYÙ[‹‹›X\
+Ú[Ù[™XÛÙY
+Ú[İÛ™\œÊJHŠKˆ
+ÛÙYÙ[‹œÙ[‹š[œİ[ØÚ[
+İÙ\™Yœ›İË\İ[™›Ë›\İ
+HŠKˆ
+
+“ÓÕÈœÜ˜ËÚÙ\›™[ËØÛÜİ\™WÛİÙ\š[™ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠKœÙ[‹œ›İËœ›İÜËœ\Ú
+Ú[
+NÈŠKˆ
+ÛÙYÙ[‹›]]]ÜšYÚ[ˆHÜšYÚ[œÛİ\˜ÙJ[™›ËÙ[‹˜Ú[™[ŠNÈŠKˆ
+ÛÙYÙ[‹‹˜š[™Û]\˜[ÛİÛ™\œÊ	Ÿ]\ßYË›˜[Y\Ë™Ù]
+]\Ë˜\×Ü™YŠ
+JK˜ÛÛ™Y
+
+JNÈŠKˆ
+ÛÙYÙ[‹›ÜšYÚ[‹˜š[™ÙXY×ÚY[YšY\œÊ	œÙ[‹œ›İË	šYË›˜[Y\ÊNÈŠKˆ
+]]›K›]ÜšYÚ[ˆHÜ˜]N˜ÛÙYÙ[“ÜšYÚ[™XÛÙY
+	œ›İË˜[Y\ÊNÈŠKˆ
+]]›K›]ÜšYÚ[ˆH‹›ÜšYÚ[‹˜Ú[™[Š
+VÚ[™^K˜ÛÛ™J
+NÈŠKˆ
+]]›H
+È
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠK“ÜÛÙNÛÜİ\™HOˆ›K›™]×ØÛÜİ\™J‹K[œË˜
+
+JOËŠKˆ
+N‚ˆYˆÛİ\˜ÙK˜Ûİ[
+YÙJHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È^XØ[[™XÛÙY›İİ\HY[]Y\ÈŠBˆYˆ˜[YHOHœÜ\œÙWØ›Ü™\ˆ‚ˆYˆ™Yš^Û[Ù[
+[š]˜[YJN‚ˆ^H
+“ÓÕÈˆ™\šYšXØ][Û‹Şİ[š]KœœÈŠKœ™XYİ^
+
+Bˆİ\H^š[™^
+ˆˆÜXÈ›ˆÛ˜[Y_JŠBˆ™]\›ˆ^Üİ\^š[™^
+—ˆH‹İ\
+H
+È—B‚ˆ›ÜˆÜXÈ[ˆ
+œ™Yš^ÛØØİ\YY‹œ›Ø™WÙØ\‹œ›Ø™WØ›Ü™\ˆŠN‚ˆYˆ™Yš^Û[Ù[
+˜›Ü™\ˆ‹ÜXÊHOH™Yš^Û[Ù[
+™Y™\œ™Y‹ÜXÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆX›H˜XÙH[™ÙX\˜Ú\ØYÜ™YHÛˆÜÜXßHŠBˆ\Ü]ÚHˆˆˆ›ˆ[Š	œÙ[‹Yˆ\Ú^™JHOˆMÂˆ]X›Nˆ	•X›HH	œÙ[‹X›\ÖÚYNÂˆYˆ]ÛÛYJŠHHX›K˜ÛÛYİ[İ\×Û[Š
+HÂˆX›Kœ™[Y[X™\—Û[™İ
+ŠNÂˆ™]\›ˆÂˆBˆ]ˆHX›K˜\œ˜^WØ›Ü™\Š
+NÂˆX›Kœ™[Y[X™\—Û[™İ
+ŠNÂˆ]ˆHX›K™^[™Ø›Ü™\ŠŠNÂˆYˆˆHˆ	‰ˆ
+ˆOHX›K˜ÛÛZ[œ×ÚÙ^J	’Ù^N’[
+ŠJJBˆ	‰ˆ
+ˆOHM“PV]X›K˜ÛÛZ[œ×ÚÙ^J	’Ù^N’[
+ˆ
+ÈJJJBˆÂˆ™]\›ˆÂˆBˆÜ\œÙWØ›Ü™\ŠX›JBˆHˆˆ‚ˆİÜ˜YÙHH
+“ÓÕÈœÜ˜ËÜİÜ˜YÙKœœÈŠKœ™XYİ^
+
+Bˆ™[Y[X™\ˆHˆˆˆXŠİ\\ŠH›ˆ™[Y[X™\—Û[™İ
+	œÙ[‹ˆM
+HÂˆÙ[‹›[™İÚ[œÙ]
+ˆ\ÈLÌŠNÂˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+\Ü]Ú
+HOHHÜˆİÜ˜YÙK˜Ûİ[
+™[Y[X™\ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX›H[™İ˜\İ][™›Ü™\ˆØ[ŠBˆYˆ˜[YHOH˜Y˜[˜ÙWİÛÜšÈ‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™XÙ[Hˆˆˆ›ˆ[ØØ]WÙİY\İÜÛİ
+	›]]Ù[ŠHOˆ™\İ[\Ú^™OˆÂˆYˆÙ[‹™œ™YWİX›\Ëš\×Ù[\J
+HÂˆÙ[‹X›\ÂˆWÜ™\Ù\™JJBˆ›X\Ù\œŠß››İ[›İYÚY[[ÜHŠOÎÂˆBˆYˆ]ÛÛYJÛİ[
+HH	›]]Ù[‹X›WØYÙ]Âˆ
+˜Ûİ[HÛİ[ˆ˜ÚXÚÙYÜİXŠJBˆ›Ú×ÛÜŠX›H[ØØ][ÛˆYÙ]^ÙYYYŠOÎÂˆBˆÙ[‹˜ÛÛXİÜ‹˜Ú\™ÙJ
+NÂˆ]YHÙ[‹˜[ØÊ
+NÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆÙ[‹˜ÛÛXİÜ‹œ™XÙ[ÜÛİËœ\Ú
+Y
+NÂˆBˆÚÊY
+BˆHˆˆ‚ˆYˆ›K˜Ûİ[
+™XÙ[
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈİXØÙ\ÜÙ[Üİ[ØØ][ÛˆÙÙÚ[™È™Y›Ü™H]ÛZXÈŠBˆØØ[×ÜÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËÛØØ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜİÜÛİÈHˆˆˆXŠİ\\ŠH›ˆš\Ú]ÚÜİÜÛİÊ	œÙ[‹[˜İ[Ûˆ	•˜[YK]]š\Ú]ˆ[\›“]]
+	•˜[YJJHÂˆËÈY[ˆ˜\˜\™ÜÈX]™HHÜšYÚ[˜[[˜İ[Ûˆ[™ÛX\™Yš^YˆËÈ\™İ[Y[È™[İÈH^˜\Ë[ˆÛÜHH[˜İ[Ûˆ[™\˜[\Ë‚ˆYˆ]ÛÛYJš^Y
+HHÙ[‹šY[—Ùš^YÂˆYˆ]ÛÛYJÛİÊHH	œÙ[‹›ÜšYÚ[˜[ÂˆÛİÖÌK‹—Kš]\Š
+K™›Ü—ÙXXÚ
+	›]]š\Ú]
+NÂˆH[ÙHÂˆ›ÜˆÈ[ˆ‹™š^YÂˆš\Ú]
+	•˜[YN“š[
+NÂˆBˆBˆYˆ]ÛÛYJ^˜JHH	œÙ[‹™^˜Bˆ	‰ˆ]ÚÊ˜[Y\ÊHH^˜KWØ›Üœ›İÊ
+BˆÂˆ˜[Y\Ëš]\Š
+K™›Ü—ÙXXÚ
+	›]]š\Ú]
+NÂˆBˆš\Ú]
+[˜İ[ÛŠNÂˆBˆYˆ]ÛÛYJšY]ÊHH	œÙ[‹šY]ÈÂˆ›ÜˆÛİ[ˆšY]Ëœ™YÜËš]\Š
+KZÙJšY]Ë›[Z]
+HÂˆYˆ]ÚÊ˜[YJHHÛİWØ›Üœ›İÊ
+HÂˆš\Ú]
+	˜[YJNÂˆBˆBˆH[ÙHÂˆ›Üˆ
+ËÛİ
+H[ˆÙ[‹˜š[™[™ÜËš]\Š
+HÂˆYˆ]ÚÊ˜[YJHHÛİWØ›Üœ›İÊ
+HÂˆš\Ú]
+	˜[YJNÂˆBˆBˆBˆHˆˆ‚ˆ™YÚ\İ\—ÚY[ˆHˆˆˆÙ[‹šY[—Ùš^YH
+[˜İ[Û‹œ›İË™›YÜÈ	ˆHOH
+K[—ÜÛÛYJ[˜İ[Û‹œ›İË›[WÜ\˜[\ÊNÂˆÙ[‹™^˜HH^˜K™š[\Šß[˜İ[Û‹œ›İË™›YÜÈ	ˆHOH
+K˜ÛÛ™Y
+
+NÈˆˆ‚ˆYˆ[JØØ[×ÜÛİ\˜ÙK˜Ûİ[
+\
+HOHH›Üˆ\[ˆ
+ÜİÜÛİË™YÚ\İ\—ÚY[ŠJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈXİ]™H™YÚ\İ\ˆ[Z]È[™™XYX›H^XØ[š[™[™ÜÈŠBˆÛÜ›İ][™HH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆØ]™Yİ˜[Y\ÈHˆˆˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆXŠİ\\ŠH›ˆš\Ú]ÜY\—İ˜[Y\Ê	œÙ[‹]]š\Ú]ˆ[\›“]]
+	•˜[YJJHOˆ\Ú^™HÂˆYˆ]ÛÛYJ™Yš^
+HH	œÙ[‹œ™Yš^Âˆ]\šÙYY\”™Yš^Âˆ[™^ˆËˆÙ[ËˆÚİÛˆËˆHH™Yš^Âˆ›Üˆ
+ËÙ[
+H[ˆÙ[Ëš]\Š
+HÂˆš\Ú]
+	˜Ù[˜›Üœ›İÊ
+JNÂˆBˆÙ[Ë›[Š
+BˆH[ÙHÂˆÙ[‹œÛİË˜[Y\Ëš]\Š
+K™›Ü—ÙXXÚ
+š\Ú]
+NÂˆÙ[‹œÛİË˜[Y\Ë›[Š
+BˆBˆHˆˆ‚ˆ\HH
+“ÓÕÈœÜ˜Ëİ\İØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ\š×Ü™Yš^HˆˆˆXŠİ\\ŠH›ˆY\—ØØ[
+ˆXNˆ	›]]XKˆ]]ÛİÎˆ\TİXÚËˆ™Yš^ˆÜ[Û
+\Ú^™Kİ\\›ØØ[Îš[™[™ÜÊO‹ˆÛÜÚ[™Îˆ™XÏ\Ú^™O‹ˆ[™NˆMˆÛİ[ˆMˆ›İXİYˆ›ÛÛˆ
+HOˆÙ[ˆÂˆ]™Yš^H™Yš^˜[™İ[Š
+[™^Ù[Ê_Âˆ]œ˜[YHHXK™XY×Üİ]K›ØØ[Ë™Ù]Û]]
+[™^
+OÎÂˆ]ÚİÛˆHœ˜[YK˜š[™[™ÜË›[Š
+NÂˆœ˜[YK˜š[™[™ÜÈHÙ[Ë˜ÛÛ™J
+NÂˆËÈHÙ[ÈİÛˆH˜[Y\ÈÚ[H\šÙYˆ™]Z[ˆÛ›HBˆËÈÛİÜÚ][ÛœÈ™YYYÈ™XZ[HÛÛ[X][ÛˆİXÚË‚ˆÛİË˜[Y\Ë™š[
+š[
+NÂˆÛÛYJ\šÙYY\”™Yš^Âˆ[™^ˆÙ[ËˆÚİÛ‹ˆJBˆJNÂˆÙ[ˆÂˆ\™Xİˆ˜[ÙKˆ›İXİYˆÛİ[ˆ™Yš^ˆ‹”Ù[œY\ŠÛİËÛÜÚ[™ËÛÛYJ[™JJBˆBˆHˆˆ‚ˆXİ]˜]WÜ™Yš^HˆˆˆXŠİ\\ŠH›ˆXİ]˜]J	œÙ[‹›ÛİÎˆ	›]]İ\\™ØÎ”›ÛİÊHÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJ™Yš^
+HH	œÙ[‹œ™Yš^Âˆ›Üˆ
+ËÙ[
+H[ˆ™Yš^˜Ù[Ëš]\Š
+HÂˆ›ÛİËœÛİ
+Ù[
+NÂˆBˆH[ÙHYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆ›ÛİËšÜİÜİXÚÊ	œÙ[‹œÛİÊNÂˆH[ÙHÂˆ›ÛİË˜[Y\Ê	œÙ[‹œÛİË˜[Y\ÊNÂˆBˆÖØÙ™Ê›İ
+™X]\™HH˜ËZÜİŠJWBˆ›ÛİË˜[Y\Ê	œÙ[‹œÛİË˜[Y\ÊNÂˆÙ[‹˜XÙWØÛÛ[Ê˜[Y_›ÛİË˜[YJ˜[YJJNÂˆB‚ˆËÈH™\İ[YYÈÛÛ[X][Ûˆ›İÈİÛœÈ›İ›İÜÈÛˆ]ÈY]X›HTBˆËÈİXÚËˆHİ\Ü[™Y›İÈ]\İİÜ›Ûİ[™ÈHÛ˜[Y\Ë‚ˆXŠİ\\ŠH›ˆ™\\™WÜ™\İ[YJ	œÙ[‹›ÛİÎˆ	›]]İ\\™ØÎ”›ÛİË˜[Y\Îˆ	–Õ˜[YWJHÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆ›ÛİË˜ÛX\—ÚÜİÜİXÚÊ	œÙ[‹œÛİÊNÂˆ™]\›ÂˆBˆ›ÛİË˜[Y\Ê˜[Y\ÊNÂˆHˆˆ‚ˆ™\İÜ™WÜ™Yš^Hˆˆˆ›ˆ[×ØXİ]™JÙ[‹ÛXNˆ	›]]XJHOˆÙ[ˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÛXKœY\‹š\×ÜÛÛYJ
+HÂˆ]]]œ˜[YHHÙ[ÂˆYˆ]ÛÛYJ™Yš^
+HHœ˜[YKœ™Yš^ZÙJ
+HÂˆ›Üˆ
+˜[YK
+ËÙ[
+JH[ˆœ˜[YKœÛİË˜[Y\Ëš]\—Û]]
+
+Kš\
+™Yš^˜Ù[Ëš]\Š
+JHÂˆ
+˜[YHHİ›Y[Nœ™\XÙJ	›]]
+˜Ù[˜›Üœ›İ×Û]]
+
+Kš[
+NÂˆBˆYˆ]ÛÛYJ™\İ[ÊHH	›]]œ˜[YKœ™]\›š[™ÈÂˆ]İ\Hœ˜[YKœÛİË˜[Y\Ë›[Š
+HH™\İ[Ë›[Š
+NÂˆ™\İ[Ë˜ÛÛ™WÙœ›ÛWÜÛXÙJ	™œ˜[YKœÛİË˜[Y\ÖÜİ\‹—JNÂˆBˆYˆ]ÛÛYJXYÊHHÛXK™XY×Üİ]K›ØØ[Ë™Ù]Û]]
+™Yš^š[™^
+Bˆ	‰ˆ˜Îœ—Ù\J	™XYË˜š[™[™ÜË	œ™Yš^˜Ù[ÊBˆÂˆËÈHœ˜[YHÚİÜÈ]Èİ\œ™[İXÚË›İH˜[Y\ÂˆËÈœ›ÛH™Y›Ü™HHİ\Ü[œÚ[Û‹ˆHÛÛXİÜˆ›ÈÛ™Ù\‚ˆËÈØ]ÈÜÙK[™HÙ]ØØ[X^H]™H™\XÙY[K‚ˆXYË˜š[™[™ÜÈH˜Î›™]Êˆ™Yš^ˆ˜Ù[Âˆš]\Š
+Bˆš\
+	™œ˜[YKœÛİË˜[Y\ÊBˆZÙJ™Yš^œÚİÛŠBˆ›X\
+
+
+˜[YKÊK˜[YJ_Âˆ
+˜[YK˜ÛÛ™J
+K˜Î›™]Ê™YÙ[›™]Ê˜[YK˜ÛÛ™J
+JJJBˆJBˆ˜ÛÛXİ
+
+Kˆ
+NÂˆBˆBˆ›Üˆ
+[™^˜[YJH[ˆ	›]]œ˜[YK˜ÛÜÙHÂˆ
+˜[YHHœ˜[YKœÛİË™Ù]
+
+š[™^
+NÂˆBˆ™]\›ˆœ˜[YNÂˆBˆÙ[‚ˆB‚ˆXŠİ\\ŠH›ˆÛÜÙJÙ[‹XNˆ	›]]XK™\İ[ˆ™\İ[
+
+OŠHOˆ™\İ[
+
+OˆÂˆÙ[‹š[×ØXİ]™JXJBˆ™š[š\Ú
+XK™\İ[›X\
+
+
+_™XÈV×JJBˆ›X\
+ß
+
+JBˆHˆˆ‚ˆÚ\™YÙXY×Ü›İÈHˆˆˆYˆœ˜[YKœÚ\™\×ÜY\—Ü™Yš^
+
+HÂˆËÈHXYÈœ˜[YHİÛœÈHØ[YHÙ[È\š[™ÂˆËÈİ\Ü[œÚ[Ûˆ[™Xİ]™H^Xİ][ÛˆÙˆHØ[YK‚ˆ›Û™BˆH[ÙHÂˆÛÛYJœ˜[YKœY\—İ˜[Y\Ê
+JBˆHˆˆ‚ˆ[Ü™]\›ˆHˆˆˆYˆ]ÛÛYJ™]\›š[™ÊHHÙ[‹œ™]\›š[™ËZÙJ
+HÂˆËÈHÛÜÙ\‰ÜÈİÛˆ™]\›ˆ\İ\È\ØØ\™Y]™[ˆY\ˆHZY[‚ˆ™]\›ˆXK™š[š\ÚØ\J	›]]Ù[‹œÛİËÙ[‹˜ÛÜÙKÚÊ™]\›š[™ÊJNÂˆHˆˆ‚ˆ˜\™WÜ™\İ[YWÜ™]\›ˆHˆˆˆYˆ\™Ù]OH™\İ[YU\™Ù]”™]\›ˆÂˆËÈH˜\™HXWŞZY[™]\›œÈH™^™\İ[YH\™İ[Y[Ëˆ^BˆËÈ›ÛİÈHØ]™Y™Yš^Ú[H[\XÚ]ÛÜÙ\œÈ[œÜXİ]‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÙ[‹š[	‰ˆ\Ù[‹˜ÛÜÙKš\×Ù[\J
+HÂˆÙ[‹œÛİË˜[Y\Ë™^[™Ùœ›ÛWÜÛXÙJ	˜[Y\ÊNÂˆBˆ™]\›ˆXK™š[š\ÚØ\J	›]]Ù[‹œÛİËÙ[‹˜ÛÜÙKÚÊ˜[Y\ÊJNÂˆHˆˆ‚ˆ[™[™×Ü™]\›ˆHˆˆˆ]™^H\PÛÛ[X][ÛˆÂˆ™\İ[YWİÚ]ˆ\PÛÛ[X][Ûœ™\İ[YWÚ[›™\‹ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆY\ˆ›Û™KˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ[ˆ˜[ÙKˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ™Yš^ˆ›Û™KˆÛİËˆÛÜÙKˆ™]\›š[™ÎˆÛÛYJ™\İ[ÊKˆÛÛ^ˆ›Û™Kˆ›İXİYˆ˜[ÙKˆÛİ[ˆˆİ\Ü[™Yˆ˜[ÙKˆ\™Xİˆ˜[ÙKˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆXY×Ú[™^ˆ›Û™KˆNÈˆˆ‚ˆ™\İ[YWİ˜[œÙ™\ˆHˆˆˆËÈÙY\H™Yš^Ú]H™XYXÜ›ÜÜÈZY[È[™ÛÛXİ[ÛœË‚ˆËÈHÙ[‹XÛÜÙHØ[ˆ\ØØ\™]™Y›Ü™H™]\›š[™ÈÈ\È™\]Y\İ‚ˆX]ÚÙ[‹™XYËœY\—Ü™Yš^™[JY
+HÂˆİ˜ÛÛXİ[ÛœÎš\ÚÛX\‘[N“ØØİ\YY
+ÊHOˆÂˆÙ[‹™XYËœİØ\ÜY\—ÜÛİÊYÛİÊNÂˆÛİË˜ÛX\Š
+NÂˆBˆİ˜ÛÛXİ[ÛœÎš\ÚÛX\‘[N•˜XØ[
+[JHOˆÂˆYˆ\ÛİËš\×Ù[\J
+HÂˆ[Kš[œÙ\
+İ›Y[NZÙJÛİÊJNÂˆBˆBˆBˆËÈHÙ[‹XÛÜÙHØ[ˆÛÛœİ[YHH˜\ÙHX\šÙ\œÈ™Y›Ü™H™\İ[YH™]\›œË‚ˆ]\šÙYHXÛÜÚ[™Ëš\×Ù[\J
+NÂˆYˆ\šÙYÂˆÙ[‹œY\‚ˆ˜\×Û]]
+
+Bˆ[Ü˜\
+
+Bˆ˜ÛÜÚ[™Âˆš[œÙ\
+Yİ›Y[NZÙJÛÜÚ[™ÊJNÂˆBˆËÈH™XY›İÈİÛœÈH™Yš^[™HÛÛ[Z[™Èœ˜[YK‚ˆËÈÙY\[™ÈH^ÜÙY›İÈÛİ[[ˆ™\XÙYÛÛ[X][ÛˆÛİË‚ˆÙ[‹œ›ÛİË˜ÛX\—ÚÜİÜİXÚÊİXÚÊNÂˆ]İ]ÛÛYHHÙ[‹œ™\İ[YWİ\™Ù]
+Y\™ÜËXZ[ŠNÂˆ]ÛİÈH	›]]İXÚË˜[Y\ÎÈˆˆ‚ˆ™\İ[YYÚÜİÜ›İÈHˆˆˆË˜[Y\Ë™^[™
+\™ÜÊNÂˆÙ[™
+ˆ\Ü]Úˆ[™Kˆ	ŠÙ[‹™XYË˜İ\œ™[\ÈM
+K×ÛWØ]\Ê
+Kˆ
+OÎÂˆÙ[‹šÜİØØ[˜XÚ×ÜÙ\ÜÚ[ÛŠËÛÜÚ[™ÊBˆHˆˆ‚ˆİX\™İ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™\İ[YWÙİX\™Hˆˆˆ›ˆİX\™YİÏŠ	›]]Ù[‹[Z]ˆ\Ú^™Kˆ[\›“Û˜ÙJ	›]]Ù[ŠHOˆ™\İ[ŠHOˆ™\İ[ˆÂˆYˆÙ[‹™\H[Z]Âˆ™]\›ˆ\œŠÈİXÚÈİ™\™›İÈ‹š[Ê
+JNÂˆBˆÙ[‹™\
+ÏHNÂˆ]™\İ[HŠÙ[ŠNÂˆÙ[‹™\OHNÂˆ™\İ[ˆHˆˆ‚ˆYˆ
+[J\K˜Ûİ[
+YXÙJHOHH›ÜˆYXÙH[ˆ
+Ø]™Yİ˜[Y\Ë\š×Ü™Yš^Xİ]˜]WÜ™Yš^™\İÜ™WÜ™Yš^
+JBˆÜˆÛÜ›İ][™K˜Ûİ[
+Ú\™YÙXY×Ü›İÊHOHHÜˆ\K˜Ûİ[
+[Ü™]\›ŠHOHBˆÜˆÛÜ›İ][™K˜Ûİ[
+\J›Şİ\\\İØ\N\PÛÛ[X][ÛŠKŠHOHBˆÜˆÛÜ›İ][™K˜Ûİ[
+™\İ[YWİ˜[œÙ™\ŠHOHBˆÜˆİX\™İ›K˜Ûİ[
+™\İ[YWÙİX\™
+HOHBˆÜˆ
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠK˜Ûİ[
+™\İ[YYÚÜİÜ›İÊHOHBˆÜˆ\K˜Ûİ[
+˜\™WÜ™\İ[YWÜ™]\›ŠHOHHÜˆ\K˜Ûİ[
+[™[™×Ü™]\›ŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]Èİ\Ü[™YÈØ[\ˆİXÚÈ›Ú™Xİ[ÛˆŠBˆ\™[Ù\Hˆˆˆ]\HÙ[‹™XYËZY[Ù\œ™\XÙJÙ[‹™\
+ÈJNÂˆÙ[‹›˜]]™WÙ\
+ÏH\Ú^™N™œ›ÛJÜ[ŠNÂˆ]Xİ[ÛˆH]Q^]•Z[Ø[
+\™Ù]\™ÜÊNÂˆ]™\İ[HÙ[‹œ[—Ü›İXİYÜİXÚÊ	›]]œ˜[Y\ËXİ[ÛŠNÂˆÙ[‹›˜]]™WÙ\OH\Ú^™N™œ›ÛJÜ[ŠNÂˆÙ[‹™XYËZY[Ù\H\ÂˆX]Ú™\İ[ÂˆÚÊİÜ–ZY[
+˜[Y\ÊJHOˆÂˆËÈH[\Ü˜\H›İ[™\HÛ›HÙ\šXÙ\ÈHÜšYÚ[˜[ˆËÈŞ[˜Ú›Û›İ\È™\]Y\İˆY\ˆHZY[Û›HØ[ÈØ]Ú\Ë‚ˆYˆ\›İXİYÂˆœ˜[Y\ÖÌHHXİ]˜][ÛØ[
+ÜšYÚ[˜[
+NÂˆBˆÙ[‹™XYËœY\—ØØ[YHHœ˜[Y\ÎÂˆÚÊ
+YK˜[Y\ÊJBˆHˆˆ‚ˆ\™[Ø\[™HˆˆˆÛÛ[X][Û‹˜Xİ]˜]J	›]]Ù[‹œ›ÛİÊNÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ]Y\—ØØ[YHHÂˆ]]]œ˜[Y\ÈHİ›Y[NZÙJ	›]]Ù[‹™XYËœY\—ØØ[YJNÂˆYˆYœ˜[Y\Ëš\×Ù[\J
+HÂˆÙ[‹˜Xİ]˜]WÜİXÚÊ	›]]œ˜[Y\ÊNÂˆÙ[‹™XY×Üİ]K˜YÙİX\™Ê›İXİYØÛİ[
+	™œ˜[Y\ÊJNÂˆBˆœ˜[Y\ÂˆNÈˆˆ‚ˆ\™[ÜÛİÈHˆˆˆ]\™ÜÈHË˜[Y\ËœÜ]ÛÙ™Š˜\ÙH
+ÈJNÂˆ]\™Ù]HËœÜ
+
+OÎÂˆ][™\ˆH
+[™\ˆOHš[
+K[—ÜÛÛYJ[™\ŠNÂˆ]™]š[İ\ÈHİ›Y[NZÙJ	›]]Ù[‹š[™\—Ù^]\İY
+NÂˆ]Ø[H›Nˆ	›]]Ù[‹ÛİÎˆÜ[Û	œİ\\›ØØ[Îš[™[™ÜÏŸÂˆ]™Yš^HÛİË›X\
+Ûİß
+›K™XY×Üİ]K›ØØ[Ë›[Š
+HHKÛİË˜ÛÛ™J
+JJNÂˆ][™\—ÜÛİHÛİ[
+\œœÛİ
+Bˆ›ÚÊ
+Bˆ˜[™İ[ŠÜ™[˜[Ü™[˜[˜ÚXÚÙYÜİXŠJJBˆ˜[™İ[Š[™^ÛİÏË™Ù]
+[™^
+JBˆ›X\
+
+ËÙ[
+_Ù[˜ÛÛ™J
+JNÂˆ]™\İ[H›KšÜİÛ™\İYØØ[
+\™Ù]\™ÜË[™\‹[™\—ÜÛİ›İXİY
+OÎÂˆÚÊ
+™\İ[™Yš^
+JBˆNÂˆ]™\İ[HYˆË˜[Y\Ëš\×Ù[\J
+HÂˆËÈ[™\]Y\İÜ\˜[™È]™H[İ™Y[ÈH›İXİYØ[‚ˆÙ[‹œ›ÛİË˜ÛX\—ÚÜİÜİXÚÊÊNÂˆØ[
+Ù[‹›Û™JBˆH[ÙHÂˆÙ[‹Ú]ÚÜİÜÛİİšY]ÊËØ[
+BˆNÂˆ]^]\İYHİ›Y[Nœ™\XÙJ	›]]Ù[‹š[™\—Ù^]\İY™]š[İ\ÊNÂˆ]
+
+]\ÙY]]˜[Y\ÊK™Yš^
+HH™\İ[ÎÂˆYˆ]\ÙYÂˆ]ÛİÈHİ›Y[Nœ™\XÙJË\TİXÚÎ›™]Ê	–×K™XÈV×JOÊNÂˆ]œ˜[YHHİ\\\İØ\N\PÛÛ[X][ÛœY\—ØØ[
+ˆÙ[‹ˆÛİËˆ™Yš^ˆİ›Y[NZÙJÛÜÚ[™ÊKˆ[™Kˆ™\İ[Ëˆ›İXİYˆ
+NÂˆÙ[‹™XYË˜\WÜ™\]Y\İHÛÛYJ
+›Û™K›Ş›™]Êœ˜[YJJJNÂˆÙ[‹™XY×Üİ]K›˜]]™WŞZY[HYNÂˆ™]\›ˆÚÊ
+K˜[Y\ÊJNÂˆHˆˆ‚ˆÜİØØ[ÈH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+ÛÜ›İ][™K˜Ûİ[
+\™[Ù\
+HOHHÜˆÛÜ›İ][™K˜Ûİ[
+\™[Ø\[™
+HOHBˆÜˆÜİØØ[Ë˜Ûİ[
+\™[ÜÛİÊHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\šÙYÈÛİË›İXİ[Ûˆ\[™™\İYØ[YHÜ™\ˆŠBˆ™XYÜ›İÈHˆˆˆXŠİ\\ŠH›ˆÜİÜİ\Ü›İÊˆ	œÙ[‹ˆYˆ\Ú^™Kˆ]]š\Ú]ˆ[\›“]]
+	•˜[YJKˆ
+HOˆ
+\Ú^™K\Ú^™K\Ú^™JHÂˆ]™Yš^HÙ[‹šÜİÜ™Yš^
+Y
+NÂˆ™Yš^š]\Š
+K™›Ü—ÙXXÚ
+	›]]š\Ú]
+NÂˆ]]]Xİ]™HHÂˆX]ÚÙ[‹œİ]\Ë™Ù]
+	šY
+HÂˆÛÛYJİ]N“™]Ê˜[YJJHYˆ[X]Ú\ÈJ˜[YK˜[YN“š[
+HOˆÂˆš\Ú]
+˜[YJNÂˆXİ]™HHNÂˆBˆÛÛYJİ]N”İ\Ü[™Y
+İXÚÊJHYˆÙ[‹š\ÚX›WŞZY[ÜÛİÊY
+HOˆÂˆYˆ]ÛÛYJXYÊHHÙ[‹™XYË™Ù]
+	šY
+HÂˆËÈXXÚ™\İYÜİØ[\šÜÈ]ÈØ[\ˆ[[YYX][BˆËÈ™Y›Ü™HHØ[›İ[™\HYÙÙYHXYÈ\‚ˆ]]]\™[ÈHİXÚÂˆÚ[™İÜÊŠBˆ™š[\—ÛX\
+Z\ŸX]ÚZ\ˆÂˆÂˆXİ]˜][Û\Jœ˜[YJKˆXİ]˜][Û”›İXİY
+ËÛÛYJ\
+JHXİ]˜][ÛØ[
+\
+KˆHOˆÛÛYJ
+
+™\œ˜[YJJKˆÈOˆ›Û™KˆJBˆœYZØX›J
+NÂˆ›Üˆ
+K[˜İ[ÛŠH[ˆXYËœİXÚËš]\Š
+K™[[Y\˜]J
+HÂˆXİ]™H
+ÏHNÂˆËÈÛ›HH[›™\›[ÜİØ[˜XÚÈ^ÜÙ\È]ÈÛİÂˆËÈ[ˆHY]X›HTH›İÈ™[İË‚ˆYˆH
+ÈHOHXYËœİXÚË›[Š
+HÂˆš\Ú]
+[˜İ[ÛŠNÂˆœ™XZÎÂˆBˆYˆ]ÛÛYJ
+Ëœ˜[YJJHH\™[Ë›™^ÚYŠ
+\Ê_
+™\OHH
+ÈJHÂˆš\Ú]
+[˜İ[ÛŠNÂˆXİ]™H
+ÏHœ˜[YKš\Ú]ÜY\—İ˜[Y\Ê	›]]š\Ú]
+NÂˆH[ÙHYˆ]ÛÛYJœ˜[YJHHXYË›ØØ[Ë™Ù]
+JHÂˆš\Ú]
+œ˜[YK›ÜšYÚ[˜[Ù[˜İ[ÛŠ[˜İ[ÛŠJNÂˆœ˜[YKš\Ú]ÚÜİÜÛİÊ[˜İ[Û‹˜[Y_Âˆš\Ú]
+˜[YJNÂˆXİ]™H
+ÏHNÂˆJNÂˆH[ÙHÂˆš\Ú]
+[˜İ[ÛŠNÂˆBˆBˆBˆBˆÈOˆßBˆBˆ]›İÈHÙ[‹\İÜÛİË™Ù]
+	šY
+K›X\ÛÜŠ	–×VË‹—K™XÎ˜\×ÜÛXÙJNÂˆ›İËš]\Š
+K™›Ü—ÙXXÚ
+š\Ú]
+NÂˆ
+™Yš^›[Š
+KXİ]™K›İË›[Š
+JBˆHˆˆ‚ˆ™\İ[YWÜ›İÈHˆˆˆXŠİ\\ŠH›ˆÜİÜ™Yš^
+	œÙ[‹Yˆ\Ú^™JHOˆ	–Õ˜[YWHÂˆÙ[‹œY\—Ü™Yš^™Ù]
+	šY
+K›X\ÛÜŠ	–×K™XÎ˜\×ÜÛXÙJBˆHˆˆ‚ˆZY[ÜÛİÈHˆˆˆËÈÛÜ›İ][™KZY[^ÜÙ\È]È™\İ[ÈÚ]İ][ˆTHÛÛ[X][Û‹‚ˆËÈ^HØ[ˆ™H™XYÜˆ™\XÙY›İYÚHXYÙÙ\‹]^HİÛ‚ˆËÈ›ÈØ]™YØ[˜XÚÈÛÜÙHX\šÙ\œË‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆXŠİ\\ŠH›ˆš\ÚX›WŞZY[ÜÛİÊ	œÙ[‹Yˆ\Ú^™JHOˆ›ÛÛÂˆÙ[‹š\ÚX›WØØ[˜XÚÊY
+Bˆ
+X]Ú\ÈJÙ[‹œİ]\Ë™Ù]
+	šY
+KÛÛYJİ]N”İ\Ü[™Y
+ÊJJBˆ	‰ˆÙ[‹œY\—Ü™Yš^˜ÛÛZ[œ×ÚÙ^J	šY
+Bˆ	‰ˆX]Ú\ÈJˆÙ[‹™XYË™Ù]
+	šY
+K˜[™İ[ŠXYßXYËœİXÚË›\İ
+
+JKˆÛÛYJ˜[YN“˜]]™J˜ÛÜ›İ][™KZY[ŠJBˆ
+JBˆHˆˆ‚ˆYˆÛÜ›İ][™K˜Ûİ[
+ZY[ÜÛİÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜]]™HZY[Ûİš\ÚXš[]HŠBˆš\ÚX›WÜ›İÈHˆˆˆXŠİ\\ŠH›ˆš\ÚX›WØØ[˜XÚÊ	œÙ[‹Yˆ\Ú^™JHOˆ›ÛÛÂˆ]İXÚÈHX]ÚÙ[‹œİ]\Ë™Ù]
+	šY
+HÂˆÛÛYJİ]N”İ\Ü[™Y
+İXÚÊJHYˆÙ[‹œY\—Ü™Yš^˜ÛÛZ[œ×ÚÙ^J	šY
+HOˆİXÚËˆÛÛYJİ]N‘˜Z[Y
+İXÚË‹ŠJHOˆİXÚËˆÈOˆ™]\›ˆ˜[ÙKˆNÂˆX]Ú\ÈJİXÚË›\İ
+
+KÛÛYJXİ]˜][Û\Jœ˜[YJJHYˆœ˜[YK™\™Xİ
+BˆHˆˆ‚ˆYˆ[JÛÜ›İ][™K˜Ûİ[
+\
+HOHH›Üˆ\[ˆ
+™XYÜ›İË™\İ[YWÜ›İËš\ÚX›WÜ›İÊJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ›X[›ÙH[™TH›İÈ›ÜYØ][ÛˆŠBˆİÙY\ÚÙ^\ÈHˆˆˆœİXİÜİİš[™ÜÈÂˆÛÛ[ˆ•™YTÙ]İ\\]RÙ^O‹ˆØš™XİÎˆ•™YSX\
+˜ÛÛœİ™XÏN‹İœ˜Î•ÙXZÏ™XÏN‹ŸB‚™›ˆš^YÚÜİÜİš[™Ê]\Îˆ	–İNJHOˆ›ÛÛÂˆİ]XÈ’VQˆİœŞ[˜Î“Û˜ÙSØÚÏ•™YTÙ]	‰Üİ]XÈİNOˆHİœŞ[˜Î“Û˜ÙSØÚÎ›™]Ê
+NÂˆYˆ]\Ë›[Š
+HˆÂˆ™]\›ˆ˜[ÙNÂˆBˆ’VQˆ™Ù]ÛÜ—Ú[š]
+Âˆ]]]˜[Y\ÈH•™YTÙ]™œ›ÛJØˆ››İ[›İYÚY[[ÜH‹˜\×ÜÛXÙJ
+WJNÂˆ›Üˆ[™H[ˆ[˜ÛYWÜİˆJ‹‹‹ØËZÜİÙš^Yš[˜ÈŠK›[™\Ê
+HÂˆ]˜[YHH[™Bˆœİš\Ü™Yš^
+	È‰ÊBˆ˜[™İ[ŠßËœİš\ÜİY™š^
+—‹ŠJBˆ™^Xİ
+™š^Yİš[™È]\˜[ŠNÂˆ˜[Y\Ëš[œÙ\
+˜[YK˜\×Ø]\Ê
+JNÂˆBˆ˜[Y\ÂˆJBˆ˜ÛÛZ[œÊ]\ÊBŸB‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBš[\Üİİš[™ÜÈÂˆ›ˆ™XÛÜ™
+	›]]Ù[‹Ù^Nˆİ\\]RÙ^JHÂˆËÈHÜİ	ÜÈ[š]X[İš[™ÜÈ]™HÛˆXIÜÈš^Y\İˆ^BˆËÈ™]™\ˆÛÛœİ[YH[ˆÜ™[˜\HİÙY\Ûİ]™[ˆ\ÈX›HÙ^\Ë‚ˆYˆš^YÚÜİÜİš[™ÊÙ^K˜\×ÜÛXÙJ
+JHÂˆ™]\›ÂˆBˆYˆ]İ\\]RÙ^N”Ú\™Y
+]\ÊHH	šÙ^Bˆ	‰ˆ]\Ë›[Š
+HˆˆÂˆÙ[‹›Øš™XİÂˆ™[J˜Î˜\×ÜŠ]\ÊJBˆ›Ü—Ú[œÙ\İÚ]
+˜Î™İÛ™Ü˜YJ]\ÊJNÂˆH[ÙHÂˆÙ[‹˜ÛÛ[š[œÙ\
+Ù^JNÂˆBˆB‚ˆ›ˆÛİ[
+	œÙ[ŠHOˆ\Ú^™HÂˆÙ[‹˜ÛÛ[›[Š
+KœØ]\˜][™×ØY
+Ù[‹›Øš™XİË›[Š
+JBˆBŸHˆˆ‚ˆYˆ\İ˜Ûİ[
+İÙY\ÚÙ^\ÊHOHHÜˆ\İ˜Ûİ[
+ˆİš[™ÜÎˆÜİİš[™ÜËŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈİÙY\ÛÛ[[™İÛ™\ˆY[]HÛİ[ÈŠBˆ›ÜYØ][ÛˆHˆˆˆXŠİ\\ŠH›ˆ[—ÚÜİÜİ\
+	›]]Ù[‹İXÚÎˆ	–Õ˜[YWJHÂˆYˆ\İ\ÚÜİØŞXÛJˆÙ[‹˜ÛÛXİÜ‹›[ÙHOH[ÙN’[˜Ü™[Y[[ˆÙ[‹˜ÛÛXİÜ‹˜Y\—Ø]ÛZXËš\×ÜÛÛYJ
+Kˆ\Ù[‹˜ÛÛXİÜ‹ÛÜšËš\×Ù[\J
+Kˆ\Ù[‹˜ÛÛXİÜ‹˜ŞXÛK˜ÛÜİËš\×Ù[\J
+Kˆ
+HÂˆ™]\›ÂˆBˆ]ŞXÛHH	›]]Ù[‹˜ÛÛXİÜ‹˜ŞXÛNÂˆËÈXH™\İ\ÈÚ]HXZ[ˆ™XY[™™YÚ\İH›İÜ˜^K‚ˆËÈš[Z]]™HY]]X›\È\™H[ˆ\ÚY[ˆXHYÈÜ™\‹‚ˆËÈYÚ\Ù\™]H\ÈİÜ™Y\İ[ˆİ\ˆš[Z]]™H\œ˜^K‚ˆŞXÛK˜ÛÜİËœ\Ú
+JNÂˆŞXÛKš\Ú]Yš[œÙ\
+Øš™Xİ•X›JÙ[‹œ™YÚ\İJJNÂˆŞXÛBˆœ[™[™Âˆœ\Ú
+ÜİÜ˜^N\™[˜JØš™Xİ•X›JÙ[‹œ™YÚ\İJJJNÂˆ›ÜˆYÈ[ˆÌK‹‹ËWHÂˆYˆ]ÛÛYJY
+HHÙ[‹œš[Z]]™WÛY]]X›\ÖİY×Bˆ	‰ˆŞXÛKš\Ú]Yš[œÙ\
+Øš™Xİ•X›JY
+JBˆÂˆŞXÛKœ[™[™Ëœ\Ú
+ÜİÜ˜^N\™[˜JØš™Xİ•X›JY
+JJNÂˆBˆBˆ]™[Y[X™\ˆHŞXÛNˆ	›]]ÜİŞXÛK˜[YNˆ	•˜[Y_ÂˆYˆ]ÛÛYJ›Ûİ
+HHØš™Xİ™œ›ÛWİ˜[YJ˜[YJHÂˆŞXÛKœİXÚ×ÛØš™XİËœ\Ú
+›Ûİ
+NÂˆH[ÙHYˆ]˜[YN]\Ê]\ÊHH˜[YHÂˆŞXÛKœİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+]\Ë˜ÛÛ™J
+JJNÂˆBˆNÂˆËÈ\™XİÈØ[È[™HXYÈİXÚÈÚ\™H[˜İ[ÛˆÜÚ][ÛœË‚ˆËÈ™\Ù\™H[™[XZ[š[™ÈØ[\ˆÛİÈ™[İÈH›Ú™XİY›ÛİË‚ˆ]™Yš^HÙ[‹œY\‹˜\×Ü™YŠ
+K›X\ÛÜŠY\ŸÂˆY\‹™Ø×Ü™Yš^
+Ù[‹™XYË˜İ\œ™[Ù[‹™XY×Üİ]KœİXÚË›[Š
+JBˆJNÂˆ]™\İ[YHHÙ[‹™XYËšÜİÜ™Yš^
+Ù[‹™XYË˜İ\œ™[
+NÂˆ›Üˆ˜[YH[ˆ™\İ[YHÂˆ™[Y[X™\ŠŞXÛK˜[YJNÂˆBˆ]]]Ø[\œÈHÙ[‚ˆœY\‚ˆš]\Š
+Bˆ™›]ÛX\
+Y\Ÿ	œY\‹˜Ø[Ü›ÛİÊBˆ™š[\Š›Ûİ›ÛİŒOHÙ[‹™XYË˜İ\œ™[
+BˆœYZØX›J
+NÂˆ]]]Xİ]™HH\Ú^™NÂˆ›Üˆ
+K[˜İ[ÛŠH[ˆÙ[‹™XY×Üİ]KœİXÚËš]\Š
+K™[[Y\˜]J
+HÂˆÚ[HØ[\œËœYZÊ
+Kš\×ÜÛÛYWØ[™
+›Ûİ›ÛİŒHHJHÂˆ™[Y[X™\ŠŞXÛK	˜Ø[\œË›™^
+
+K[Ü˜\
+
+KŒŠNÂˆBˆ]œ˜[YHHÙ[‹™XY×Üİ]K›ØØ[Ë™Ù]
+JNÂˆ™[Y[X™\ŠˆŞXÛKˆœ˜[YK›X\ÛÜŠ[˜İ[Û‹Ÿ‹›ÜšYÚ[˜[Ù[˜İ[ÛŠ[˜İ[ÛŠJKˆ
+NÂˆXİ]™H
+ÏHNÂˆYˆ]ÛÛYJœ˜[YJHHœ˜[YHÂˆœ˜[YKš\Ú]ÚÜİÜÛİÊ[˜İ[Û‹˜[Y_Âˆ™[Y[X™\ŠŞXÛK˜[YJNÂˆXİ]™H
+ÏHNÂˆJNÂˆBˆBˆ›Üˆ
+ËË˜[YJH[ˆØ[\œÈÂˆ™[Y[X™\ŠŞXÛK˜[YJNÂˆBˆ›Üˆ˜[YH[ˆİXÚÈÂˆ™[Y[X™\ŠŞXÛK˜[YJNÂˆBˆ]Ú\™ÙHHÜİİ™XYØÚ\™ÙJ™Yš^™\İ[YK›[Š
+KXİ]™KİXÚË›[Š
+JNÂˆYˆÙ[‹™XYË˜İ\œ™[OHÂˆŞXÛK™XYİÛÜšÈHÛÛYJÚ\™ÙJNÂˆH[ÙHÂˆËÈHXZ[ˆİXÚÈ\È\šÙYÚ[HHÚ[\È[›š[™ËˆBˆËÈXİ]™HİXÚÈ™XÛÛY\ÈÜ˜^HÛ›HÚ[ˆ]È™XY\È™XXÚY‚ˆŞXÛKœ[›š[™ÈHÛÛYJ
+ˆÙ[‹™XYË˜İ\œ™[ˆÚ\™ÙKˆİ›Y[NZÙJ	›]]ŞXÛKœİXÚ×ÛØš™XİÊKˆ
+JNÂˆ]
+˜\ÙKœ˜[Y\Ë\JHHÙ[‚ˆ™XYÂˆšÜİÜİ\Ü›İÊ˜[Y_™[Y[X™\ŠŞXÛK˜[YJJNÂˆŞXÛK™XYİÛÜšÈHÛÛYJÜİİ™XYØÚ\™ÙJ˜\ÙKœ˜[Y\Ë\JJNÂˆBˆB‚ˆËÈ›ØÙ\ÜÈ][ÜİÛ™HÜ˜^HØš™Xİ\ˆ[™]š\ÚX›H›ÜYØ][ÛˆÚ\™ÙK‚ˆËÈYYÙ\È]\ØÛİ™\KÛÈ[X\Ù\È[™ŞXÛ\ÈÛÜİÛ›HÛ™Hš\Ú]‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ›ˆ›ÜYØ]WÚÜİÛØš™XİÊ	›]]Ù[‹]]Yˆ\Ú^™JHOˆ›ÛÛÂˆ]ŞXÛHH	›]]Ù[‹˜ÛÛXİÜ‹˜ŞXÛNÂˆYˆŞXÛK™[\™YÂˆ™]\›ˆYOHÂˆBˆ]ÛİÈHYˆ\Ú^™_Ù[‹œY\‹˜\×Ü™YŠ
+OË›Øš™XİË™Ù]
+	šY
+K›X\
+Øš™XİØš™XİŒŠNÂˆ]\ØÛİ™\ˆBˆ™^ˆØš™Xİš\Ú]Yˆ	›]]•™YTÙ]Øš™Xİ‹[™[™Îˆ	›]]™XÏÜİÜ˜^OŸÂˆX]Ú™^ÂˆËÈYÚÈ[˜İ[ÛœÈ]™H›ÈÙ\\˜][HİÙ\Øš™Xİ‚ˆØš™Xİ‘[˜İ[ÛŠY
+BˆYˆÙ[‹˜Ø[˜XÚ×ÜÛİË™Ù]
+	šY
+Kš\×Û›Û™WÛÜŠ™XÎš\×Ù[\JBˆ	‰ˆ\Ù[‹˜]WÙ[˜İ[ÛœË˜ÛÛZ[œ×ÚÙ^J	šY
+HO‚ˆÂˆ™]\›ÂˆBˆØš™Xİ•™XY
+
+HOˆ™]\›‹ˆÈOˆßBˆBˆYˆ]š\Ú]Yš[œÙ\
+™^
+HÂˆ™]\›ÂˆBˆËÈÚ]İ]\Ù\ˆ˜[Y\ÈXHX\šÜÈHY]]X›H[[YYX][K‚ˆËÈH\Ù\™]H\ÈİÙ\]™]™\ˆ[\œÈHÜ˜^H]Y]YK‚ˆYˆ]Øš™Xİ•X›JY
+HH™^ˆ	‰ˆÛİÊY
+HOHÛÛYJ
+BˆÂˆYˆ]ÛÛYJ	›]
+HHÙ[‹›Y]]X›\Ë™Ù]
+	šY
+Bˆ	‰ˆš\Ú]Yš[œÙ\
+Øš™Xİ•X›J]
+JBˆÂˆ[™[™Ëœ\Ú
+ÜİÜ˜^N\™[˜JØš™Xİ•X›J]
+JJNÂˆBˆH[ÙHÂˆ[™[™Ëœ\Ú
+ÜİÜ˜^N\™[˜J™^
+JNÂˆBˆNÂˆÚ[HYOHÂˆ]ÛÛYJØš™Xİ
+HHŞXÛKœ[™[™ËœÜ
+
+H[ÙHÂˆYˆ]ÛÛYJÚ\™ÙJHHŞXÛK™XYİÛÜšËZÙJ
+HÂˆYHYœØ]\˜][™×ÜİXŠÚ\™ÙJNÂˆ›Üˆ›Ûİ[ˆŞXÛKœİXÚ×ÛØš™XİË™˜Z[Š‹ŠHÂˆ\ØÛİ™\Š›Ûİ	›]]ŞXÛKš\Ú]Y	›]]ŞXÛKœ[™[™ÊNÂˆBˆÛÛ[YNÂˆBˆŞXÛK™[\™YHYNÂˆ™]\›ˆYˆNÂˆNÂˆ]Øš™XİHX]ÚØš™XİÂˆÜİÜ˜^N”›İİ\JÚ\™ÙKÚ[™[ŠHOˆÂˆYHYœØ]\˜][™×ÜİXŠÚ\™ÙJNÂˆ›ÜˆÚ[[ˆÚ[™[ˆÂˆŞXÛK™\ØÛİ™\—Ü›İİ\JÚ[
+NÂˆBˆÛÛ[YNÂˆBˆÜİÜ˜^N\™[˜JØš™Xİ
+HOˆØš™XİˆNÂˆ]]][œ]Y]YHH™^ˆØš™Xİ\ØÛİ™\Š™^	›]]ŞXÛKš\Ú]Y	›]]ŞXÛKœ[™[™ÊNÂˆ]YHX]ÚØš™XİÂˆØš™Xİ•X›JY
+HOˆYˆØš™Xİ‘[˜İ[ÛŠY
+HOˆÂˆ]Ø\\™\ÈHYˆ]ÛÛYJØ\\™\ÊHHÙ[‹˜Ø[˜XÚ×ÜÛİË™Ù]
+	šY
+HÂˆØ\\™\ÂˆH[ÙHÂˆ]ÛÛYJ[˜İ[ÛŠHHÙ[‹˜]WÙ[˜İ[ÛœË™Ù]
+	šY
+H[ÙHÂˆÛÛ[YNÂˆNÂˆ]Y]YWÜ›İİ\J[˜İ[Û‹ŞXÛJNÂˆ›ÜˆÙ[[ˆ	™[˜İ[Û‹\˜[Y\ÈÂˆŞXÛBˆ˜Ù[Âˆ™[J˜Î˜\×ÜŠÙ[
+JBˆ›Ü—Ú[œÙ\İÚ]
+˜Î™İÛ™Ü˜YJÙ[
+JNÂˆBˆ	™[˜İ[Û‹\˜[Y\ÂˆNÂˆYHYœØ]\˜][™×ÜİXŠH
+ÈØ\\™\Ë›[Š
+JNÂˆ›ÜˆÛİ[ˆØ\\™\ÈÂˆ]ÚÊ˜[YJHHÛİWØ›Üœ›İÊ
+H[ÙHÂˆÛÛ[YNÂˆNÂˆYˆ]˜[YN]\Ê]\ÊHH	Š˜[YHÂˆŞXÛKœİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+]\Ë˜ÛÛ™J
+JJNÂˆH[ÙHYˆ]ÛÛYJÚ[
+HHØš™Xİ™œ›ÛWİ˜[YJ	˜[YJHÂˆ\ØÛİ™\ŠÚ[	›]]ŞXÛKš\Ú]Y	›]]ŞXÛKœ[™[™ÊNÂˆBˆBˆÛÛ[YNÂˆBˆØš™Xİ•™XY
+Y
+HOˆÂˆYˆ]ÛÛYJ
+ËÚ\™ÙK›ÛİÊJHBˆŞXÛKœ[›š[™ËZÙWÚYŠ
+™XYËÊ_
+™XYOHY
+BˆÂˆYHYœØ]\˜][™×ÜİXŠÚ\™ÙJNÂˆ›Üˆ›Ûİ[ˆ›ÛİÈÂˆ[œ]Y]YJ›Ûİ
+NÂˆBˆÛÛ[YNÂˆBˆ]
+˜\ÙKœ˜[Y\Ë\JHHÙ[‹™XYËšÜİÜİ\Ü›İÊY˜[Y_ÂˆYˆ]˜[YN]\Ê]\ÊHH˜[YHÂˆŞXÛKœİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+]\Ë˜ÛÛ™J
+JJNÂˆH[ÙHYˆ]ÛÛYJÚ[
+HHØš™Xİ™œ›ÛWİ˜[YJ˜[YJHÂˆ[œ]Y]YJÚ[
+NÂˆBˆJNÂˆYHYœØ]\˜][™×ÜİXŠÜİİ™XYØÚ\™ÙJ˜\ÙKœ˜[Y\Ë\JJNÂˆÛÛ[YNÂˆBˆNÂˆ]X›HH	œÙ[‹X›\ÖÚYNÂˆ]\Ù\—ÜÛİÈHÛİÊY
+NÂˆ]ÛÜšÈH\Ù\—ÜÛİË›X\ÛÜ—Ù[ÙJX›K˜]™\œØ[İÛÜšÊ
+KŸH
+ÈŠNÂˆYHYœØ]\˜][™×ÜİXŠÛÜšÊNÂˆ]]]ÙXZÈH
+˜[ÙK˜[ÙJNÂˆYˆ]ÛÛYJ	›]
+HHÙ[‹›Y]]X›\Ë™Ù]
+	šY
+HÂˆ[œ]Y]YJØš™Xİ•X›J]
+JNÂˆYˆ\Ù\—ÜÛİËš\×Û›Û™J
+Bˆ	‰ˆ]ÛÛYJ˜[YN]\Ê[ÙJJHHÙ[‹X›\ÖÛ]K™Ù]
+	’Ù^N›]\˜[
+ˆ—×Û[ÙHŠJBˆÂˆÙXZÈHYÙ\ÎÙXZ×Û[ÙJ	›[ÙJNÂˆBˆBˆYˆX›Kš\×Ü˜[™ÙJ
+HÂˆÛÛ[YNÂˆBˆ›Üˆ
+Ù^K˜[YJH[ˆX›KœİÜ™YÙ[šY\Ê
+HÂˆËÈİš[™ÈØš™XİÈ\™HİÙ\]™]™\ˆ]Y]YY\ÈÜ˜^K‚ˆYˆ]Ù^N]\Ê]\ÊHH	šÙ^HÂˆŞXÛKœİš[™ÜËœ™XÛÜ™
+]\Ë˜ÛÛ™J
+JNÂˆBˆYˆ]˜[YN]\Ê]\ÊHH˜[YHÂˆŞXÛKœİš[™ÜËœ™XÛÜ™
+İ\\]RÙ^N”Ú\™Y
+]\Ë˜ÛÛ™J
+JJNÂˆBˆ]ÙXZ×ÚÙ^HHÙXZËŒ	‰ˆØš™Xİ™œ›ÛWÚÙ^J	šÙ^JKš\×ÜÛÛYJ
+NÂˆYˆ]ÙXZËŒˆ	‰ˆ]ÛÛYJÊHHØš™Xİ™œ›ÛWÚÙ^J	šÙ^JBˆÂˆ[œ]Y]YJÊNÂˆBˆYˆ]ÙXZËŒBˆ	‰ˆ]ÙXZ×ÚÙ^Bˆ	‰ˆ]ÛÛYJŠHHØš™Xİ™œ›ÛWİ˜[YJ˜[YJBˆÂˆ[œ]Y]YJŠNÂˆBˆBˆBˆ˜[ÙBˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+›ÜYØ][ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[š]X[ÛÜİËX›H\ØÛİ™\H[™[HÈ]ÛZXÈŠBˆYˆ˜[YHOHœİ\ØÜ™Y]‚ˆÜİHˆˆˆXŠİ\\ŠH›ˆÜİÙØ×Üİ\
+	›]]Ù[‹Ú^™NˆM
+HOˆ›ÛÛÂˆYˆÙ[‹˜ÛÛXİÜ‹›[ÙHOH[ÙN‘Ù[™\˜][Û˜[ÂˆÙ[‹™Ø×Üİ\
+
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆ]ÈH	›]]Ù[‹˜ÛÛXİÜÂˆYˆ]ÛÛYJÜ™Y]
+HHË˜Y\—Ø]ÛZXÈÂˆ]YHİ\ØÜ™Y]
+Ü™Y]Ë™X\ÈMÚ^™JNÂˆË™XHÂˆYˆYˆÂˆË˜Y\—Ø]ÛZXÈHÛÛYJY
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ]ÛÜšÈH
+Ëœİ\Ú^™HÈ
+KœØ]\˜][™×Û][
+Ëœİ\][
+HÈLÂˆYˆÛÜšÈOHÂˆÙ[‹˜ÛÛXİÛ]™J
+NÂˆ™]\›ˆYNÂˆBˆË™XHÂˆYˆXË˜ŞXÛK˜ÛÜİËš\×Ù[\J
+H
+Ë˜Y\—Ø]ÛZXËš\×Û›Û™J
+H	‰ˆËÛÜšËš\×Ù[\J
+JHÂˆË˜Y\—Ø]ÛZXÈHÛÛYJËœİ\Ú^™H\ÈM
+NÂˆ]
+™^Y
+HHY˜[˜ÙWİÛÜšÊ	˜Ë˜ŞXÛK˜ÛÜİËË˜ŞXÛK˜İ\œÛÜ‹ÛÜšÊNÂˆË˜ŞXÛK˜İ\œÛÜˆH™^ÂˆYˆ\Ù[‹œ›ÜYØ]WÚÜİÛØš™XİÊY
+HÂˆ™]\›ˆ˜[ÙNÂˆBˆËÈXXÚİÙY\\İÛÜİÈ]X\İÛ™H˜]Ú[™H˜[œÚ][Û‹‚ˆËÈš[š\ÚHİÙY\™Y›Ü™H™\Ü[™ÈH]\ÙK]™[ˆYˆ\™BˆËÈ\™H›È[œ™XXÚX›HØš™XİÈ[ˆH\İ\™[˜K‚ˆËÈHš\œİİ\š]š[™È[ØÈ[H\ÈZY\š[™È]ÛZXË‚ˆËÈHXZ[ˆ™XY˜[[˜Ù\È]İX˜Xİ[Û‹‚ˆ]Ü™[˜\HHÙ[‚ˆ˜ÛÛXİÜ‚ˆ˜ŞXÛBˆš\Ú]Yˆ›[Š
+BˆœØ]\˜][™×ØY
+İ›Y[NZÙJ	›]]Ù[‹˜ÛÛXİÜ‹œ\œÙ\—İX›\ÊJBˆœØ]\˜][™×ØY
+Ù[‹˜ÛÛXİÜ‹˜ŞXÛKœ›İİ\\Ë›[Š
+JBˆœØ]\˜][™×ØY
+Ù[‹˜ÛÛXİÜ‹˜ŞXÛK˜Ù[Ë›[Š
+JBˆœØ]\˜][™×ØY
+Ù[‹˜ÛÛXİÜ‹˜ŞXÛKœİš[™ÜË˜Ûİ[
+
+JNÂˆËÈ™YÚ\İ\™YØš™XİÈ]™HÛˆš[›Øš‹›İ[ØËˆ[œ™XXÚX›BˆËÈÛ™\È[İ™HÈØ™Y›ˆ\š[™È]ÛZXÈ™Y›Ü™H[HØ[˜XÚË‚ˆ]Ù\\˜]HHÙ[‚ˆ™š[˜[^™\œÂˆ›Ü™\‚ˆš]\Š
+Bˆ˜ÚZ[Š	œÙ[‹™š[˜[^™\œË™Y™\œ™Y
+Bˆ™š[\Š	‰šYÙ[‹˜ÛÛXİÜ‹˜ŞXÛKš\Ú]Y˜ÛÛZ[œÊ	“Øš™Xİ•X›JY
+JJBˆ˜Ûİ[
+
+NÂˆÙ[‹˜ÛÛXİÜ‹˜ŞXÛHHÜİŞXÛHÂˆY™\—ØØ[˜XÚÜÎˆYKˆ‹’ÜİŞXÛN™Y˜][
+
+BˆNÂˆ]™XÙ[Hİ›Y[NZÙJ	›]]Ù[‹˜ÛÛXİÜ‹œ™XÙ[ÜÛİÊNÂˆÙ[‹›X\š×Û]™J˜[ÙJNÂˆÙ[‹˜ÛÛXİÜ‹˜ŞXÛK™Y™\—ØØ[˜XÚÜÈH˜[ÙNÂˆËÈ[\œİÙY\ÚÚ\ÈHXYXYÙˆ[ØÈÈ™XXÚHİX›BˆËÈ]™Hİ\œÛÜ‹ˆHØ[™Y]H™XİÜˆ\È[ˆ\™[˜HÜ™\‹›İˆËÈ[ØØ][ÛˆÜ™\‹ˆ[İ™H\İHÛ›İÛˆXYİY™š^È]È[™‚ˆ]ÛÜšÈH	›]]Ù[‹˜ÛÛXİÜ‹ÛÜšÎÂˆ]XYˆ•™YTÙ]ÏˆHÛÜšËš]\Š
+K˜ÛÜYY
+
+K˜ÛÛXİ
+
+NÂˆ]XY[™Îˆ•™YTÙ]ÏˆH™XÙ[ˆš[×Ú]\Š
+Bˆœ™]Š
+Bˆ›X\
+Øš™Xİ•X›JBˆZÙWİÚ[JXY˜ÛÛZ[œÊ
+JBˆ˜ÛÛXİ
+
+NÂˆYˆ[XY[™Ëš\×Ù[\J
+HÂˆÛÜšËœ™]Z[Š[XY[™Ë˜ÛÛZ[œÊ
+JNÂˆÛÜšË™^[™
+XY[™Ëš]\Š
+K˜ÛÜYY
+
+JNÂˆÙ[‹œİÙY\ÛØš™XİÊXY[™Ë›[Š
+K˜[ÙJNÂˆBˆÙ[‹˜ÛÛXİÜ‹˜ŞXÛKœİÙY\Üİ\ÈH[ÜİÙY\ÊˆÜ™[˜\KˆÙ\\˜]KˆÙ[‹˜ÛÛXİÜ‹ÛÜšË›[Š
+KˆÙ[‹™š[˜[^™\œË›Ü™\‹›[Š
+KˆÙ[‹™š[˜[^™\œË™Y™\œ™Y›[Š
+Kˆ
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆ]
+™^]˜Z[X›KYÙ]
+HHİÙY\Ø˜]Ú\ÊÛÜšËË˜ŞXÛKœİÙY\Üİ\ÊNÂˆË˜ŞXÛKœİÙY\Üİ\ÈH™^ÂˆËÈİÙY\Ûİ[ÈØš™XİË›İZ\ˆšY[ËˆHX\šÚ[™È\ÜÂˆËÈ[™XYHZY›ÜˆØØ[›š[™ÈH]™HX›H[šY\Ë‚ˆÙ[‹œİÙY\ÛØš™XİÊYÙ]˜[ÙJNÂˆËÈXXÚ[™]š\ÚX›Hš[˜[^™\ˆÛÜİÈ[ˆ[š]ËˆHØ[ÛÛœİ[Z[™ÂˆËÈH\İ[š]X]™\ÈH˜[œÚ][ÛˆÈ]\ÙH›ÜˆH™^İ\‚ˆ][™[™ÈHÙ[‹™š[˜[^™\œË™Y™\œ™Y›[Š
+NÂˆ]Ûİ[HØ[˜XÚ×Üİ\Ê]˜Z[X›K[™[™ÊNÂˆ]]]Ú\™ÙYHÛİ[ÂˆYˆÛİ[OHÂˆ]]]]\ˆHİ›Y[NZÙJ	›]]Ù[‹™š[˜[^™\œË™Y™\œ™Y
+NÂˆ]™XYHH]\‹œÜ]ÛÙ™Š[™[™ÈHÛİ[
+NÂˆÙ[‹™š[˜[^™J™XYJNÂˆËÈH˜Z[YZ[š[][K\İXÚÈ™\Ù\˜][Ûˆ™]\›œÈHÚÛH˜]ÚˆËÈÈH]Y]YH[™[\œÈ]\ÙHÚ]İ][›š[™ÈHØ[˜XÚË‚ˆYˆ\Ù[‹™š[˜[^™\œË™Y™\œ™Yš\×Ù[\J
+HÂˆÚ\™ÙYHÂˆBˆ]\‹˜\[™
+	›]]Ù[‹™š[˜[^™\œË™Y™\œ™Y
+NÂˆÙ[‹™š[˜[^™\œË™Y™\œ™YH]\ÂˆBˆ]Û™HHİÙY\Ü]\ÙJ]˜Z[X›KÚ\™ÙY
+H	‰ˆÙ[‹˜ÛÛXİÜ‹ÛÜšËš\×Ù[\J
+NÂˆÙ[‹˜ÛÛXİÜ‹˜Y\—Ø]ÛZXÈH
+YÛ™JK[—ÜÛÛYJÙ[‹˜ÛÛXİÜ‹œİ\Ú^™H\ÈM
+NÂˆÛ™BˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+Üİ
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜİÜ™Y][™İÙY\][İHYØZ[œİÜİİ×Ü]\ÙHŠBˆYˆ˜[YHOHœÜÛX\šÈ‚ˆ™XY\œÈH
+“ÓÕÈœÜ˜ËÜ™XY\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™XY\—Ü›ÛİÈHˆˆˆXŠİ\\ŠH›ˆ›ÛİÊ	œÙ[ŠHOˆ[\]\˜]Ü][HH\Ú^™OˆÂˆÂˆÙ[‹™š[WÛY]]X›KˆÙ[‹œİ[—ÚYˆÙ[‹œİ\œ—ÚYˆÙ[‹š[œ]ˆÙ[‹›İ]]ˆBˆš[×Ú]\Š
+Bˆ™›][Š
+BˆHˆˆ‚ˆ™[[İ™WÜ™XY\ˆHˆˆˆXŠİ\\ŠH›ˆ™[[İ™J	›]]Ù[‹Yˆ\Ú^™JHÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆÙ[‹šÜİÜİ™X[\Ëœ™[[İ™J	šY
+NÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆÙ[‹˜×Ùš[\Ëœ™[[İ™J	šY
+NÂˆËÈH[‹[Y[[ÜHİ]]İ™X[HX^H]™H™Y[ˆ™\XÙYH[Ë›İ]]ˆËÈÚ]İ][ˆ^XÚ]ÛÜÙKˆX›\Ú[H[™[™È]\ÈÛˆÛÛXİ[Û‹‚ˆYˆ]ÛÛYJ[™JHHÙ[‹š[™\Ëœ™[[İ™J	šY
+Bˆ	‰ˆÙ[‹š\X[ÜÚ[šÜÂˆ	‰ˆ]ÛÛYJİ\œÛÜŠHH[™K˜›Üœ›İ×Û]]
+
+K˜\×Û]]
+
+BˆÂˆ]ÈHİ\œÛÜ‹™›\Ú
+Ù[‹Üš]\‹˜\×Ü™YŠ
+JNÂˆBˆYˆÙ[‹œİ[—ÚYOHÛÛYJY
+HÂˆÙ[‹œİ[—ÚYH›Û™NÂˆBˆHˆˆ‚ˆYˆ™XY\œË˜Ûİ[
+™[[İ™WÜ™XY\ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™XY\ˆš[™[™È™[[İ˜[›\Ú[™İ[ˆ™\Ù]ŠBˆYˆ™XY\œË˜Ûİ[
+™XY\—Ü›ÛİÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ[Û˜[™XY\ˆ›ÛİÈ[™›][š[™ÈÜ™\ˆŠBˆÈØØ[ˆÜ™\‹™Y›Ü™KØY\ˆX\šÚ[™È[™H[™[™Ë[X\\]BˆÈ\™H\ÙˆHœšYÙHÈH[[YH˜XÙH[ˆX\šËœœË‚ˆÚ\š[™ÈHˆˆš[\ÛÛXİX›H›Üˆ˜XÙO	×ÏˆÂˆÖÚ[›[™WBˆ›ˆ[™J	œÙ[‹[™Nˆ[™K]Y]YNˆ	›]]™XÏØš™XİŠHÂˆ]XHH	ŠœÙ[‹›XNÂˆX]Ú[™HÂˆ[™N‘^ÜYOˆÂˆYZ]ØÙ[Ê	›]]][\ÊXK™^ÜYš]\Š
+K˜ÛÜYY
+
+K›X\
+ÛÛYJJK]Y]YJBˆBˆ[™N•˜[Y\ÈOˆYZ]ØÙ[Êˆ	›]]][\ÊXKœ›ÛİË›Øš™XİËš]\Š
+K˜ÛÜYY
+
+K›X\
+ÛÛYJJKˆ]Y]YKˆ
+Kˆ[™N’ÜİİXÚÜÈO‚ˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆ›ÜˆİXÚÈ[ˆ	›XKœ›ÛİËšÜİÜİXÚÜÈÂˆYZ]ØÙ[Ê	›]]][\ÊİXÚË›Øš™XİËš]\Š
+K˜ÛÜYY
+
+K›X\
+ÛÛYJJK]Y]YJNÂˆBˆBˆ[™N•˜\˜\™ÜÈOˆÂˆ›Üˆ^˜H[ˆ	›XKœ›ÛİË™^˜\ÈÂˆ]^˜HH^˜K˜›Üœ›İÊ
+NÂˆYZ]ØÙ[Ê	›]]][\Ê^˜Kš]\Š
+K›X\
+Øš™Xİ™œ›ÛWİ˜[YJJK]Y]YJNÂˆBˆBˆ[™NÙ[ÈOˆYZ]ØÙ[Ê	›]]][\ÊXKœ›ÛİËœÛİËš]\Š
+K›X\
+[
+JK]Y]YJKˆ[™N”[™[™Ñ\œ›ÜˆOˆYZ]ØÙ[Êˆ	›]]][\ÊXKœ[™[™×Ù\œ›Ü‹š]\Š
+K›X\
+Øš™Xİ™œ›ÛWİ˜[YJJKˆ]Y]YKˆ
+Kˆ[™N‘XYÈOˆXBˆ™XY×Üİ]Bˆ˜XÙJ˜[Y_]Y]YWÛØš™Xİ
+Øš™Xİ™œ›ÛWİ˜[YJ˜[YJK]Y]YJJKˆ[™N‘ÛØ˜[ÈOˆ]Y]YWÛØš™Xİ
+ÛÛYJØš™Xİ•X›J
+JK]Y]YJKˆ[™N”š[Z]]™\ÈOˆYZ]ØÙ[Êˆ	›]]][\ÊˆXKœš[Z]]™WÛY]]X›\Âˆš]\Š
+Bˆ›X\
+]]›X\
+Øš™Xİ•X›JJKˆ
+Kˆ]Y]YKˆ
+Kˆ[™N“XZ[•™XYOˆ]Y]YWÛØš™Xİ
+ÛÛYJØš™Xİ•™XY
+
+JK]Y]YJKˆ[™N”İ™X[\ÈOˆÂˆ]Y]YWÛØš™Xİ
+ÛÛYJØš™Xİ•X›JXKœİİ]ÚY
+JK]Y]YJNÂˆ]™XY\œÈHXKœ™XY\œËœ›ÛİÊ
+K›X\
+YÛÛYJØš™Xİ•X›JY
+JJNÂˆYZ]ØÙ[Ê	›]]][\Ê™XY\œÊK]Y]YJNÂˆBˆ[™N”™YÚ\İHOˆ]Y]YWÛØš™Xİ
+ÛÛYJØš™Xİ•X›JXKœ™YÚ\İJJK]Y]YJKˆ[™N“[Ù[\ÈOˆÂˆ][Ù[\ÈHXK›[Ù[\Ëš[×Ú]\Š
+K›X\
+YÛÛYJØš™Xİ•X›JY
+JJNÂˆYZ]ØÙ[Ê	›]]][\Ê[Ù[\ÊK]Y]YJNÂˆBˆ[™N‘Y™\œ™YOˆÂˆ]Y™\œ™YHXK™š[˜[^™\œË™Y™\œ™Yš]\Š
+NÂˆYZ]ØÙ[Êˆ	›]]][\ÊY™\œ™Y›X\
+	šYÛÛYJØš™Xİ•X›JY
+JJJKˆ]Y]YKˆ
+NÂˆBˆ[™N•[\™YOˆÂˆYˆÙ[‹›Z[›ÜˆÂˆ]Y]YKœ™\Ù\™JXK˜ÛÛXİÜ‹›Û›[Š
+JNÂˆYZ]ØÙ[Êˆ	›]]][\ÊXK˜ÛÛXİÜ‹›Ûš]\Š
+K˜ÛÜYY
+
+K›X\
+ÛÛYJJKˆ]Y]YKˆ
+NÂˆBˆBˆBˆB‚ˆÖÚ[›[™WBˆ›ˆØØ[Šˆ	›]]Ù[‹ˆØš™XİˆØš™XİˆX\šÙYˆ	•™YTÙ]Øš™Xİ‹ˆ]Y]YNˆ	›]]™XÏØš™Xİ‹ˆ[™[™Îˆ	›]]•™YSX\Øš™Xİ™XÏØš™Xİ‹ˆ
+HÂˆ]XHH	›]]
+œÙ[‹›XNÂˆX]ÚØš™XİÂˆØš™Xİ•X›JY
+HOˆÂˆ]]]ÙXZÈH
+˜[ÙK˜[ÙJNÂˆ]Y]]X›HHXK›Y]]X›\Ë™Ù]
+	šY
+K˜ÛÜYY
+
+NÂˆYˆ]ÛÛYJ]
+HHY]]X›Bˆ	‰ˆ]ÛÛYJ˜[YN]\Ê[ÙJJHHXKX›\ÖÛ]K™Ù]
+	œÙ[‹›[ÙWÚÙ^JBˆÂˆÙXZÈHYÙ\ÎÙXZ×Û[ÙJ	›[ÙJNÂˆBˆ]X›HHX›TÛİ™Ù]
+	›XKX›\ÖÚYJNÂˆYˆX›Kš\×ÜÛÛYJ
+H	‰ˆ
+ÙXZËŒÙXZËŒJHÂˆÙ[‹ÙXZ×İX›\Ëœ\Ú
+
+YÙXZËŒJJNÂˆBˆ]›İÜÈHX›K›X\
+X›_X›T›İÜÊX›KœİÜ™YÙ[šY\Ê
+JJNÂˆØØ[—İX›JY]]X›KÙXZË›İÜËX\šÙY]Y]YK[™[™ÊNÂˆBˆØš™Xİ•™XY
+Y
+HOˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ\Ù[‹œİÜØ™Y›Ü™WØ]ÛZXÂˆ	‰ˆ]ÛÛYJœ˜[YJHHXK™XYË™˜Z[YÛXJY
+BˆÂˆœ˜[YK˜ÛX\—Ù\œ›Ü—İZ[
+
+NÂˆBˆXK™XYÂˆ˜XÙJYŸ]Y]YWÛØš™Xİ
+Øš™Xİ™œ›ÛWİ˜[YJŠK]Y]YJJNÂˆBˆØš™Xİ‘[˜İ[ÛŠY
+HOˆÂˆ]Ø\\™\ÈHXK˜Ø[˜XÚ×ÜÛİË™Ù]
+	šY
+Kš[×Ú]\Š
+K™›][Š
+NÂˆ]\˜[Y\ÈHXK˜]WÙ[˜İ[ÛœË™Ù]
+	šY
+Kš[×Ú]\Š
+NÂˆ]Ù[ÈHØ\\™\Ë˜ÚZ[Š\˜[Y\Ë™›]ÛX\
+Ÿ	™‹\˜[Y\ÊJNÂˆYZ]Ù[˜İ[ÛŠXK™XYËÜ˜\\ŠY
+K	›]]][\ÊÙ[Ë›X\
+[
+JK]Y]YJNÂˆBˆBˆHˆˆ‚ˆÛÙHH™KœİXŠˆŠÛJWˆ
+‹ËÖ×——J—ˆ‹ˆ‹\İ
+BˆYˆÛÙK˜Ûİ[
+Ú\š[™ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜ÛÛXİÜˆ›ÛİÜÜˆØš™XİYÙH\Ü]ÚÚ[™ÙYŠBˆY\\œÈH
+ˆˆˆ›ˆ[\™J	›]]Ù[‹X\šÙYˆ	•™YTÙ]Øš™XİŠHÂˆ]XHH	›]]
+œÙ[‹›XNÂˆXK˜ÛÛXİÜ‚ˆ™š[š\ÚÛX\šÊÙ[‹™[Ù[‹›Z[›Ü‹X\šÙY›[Š
+JNÂˆ]Ù[™\˜][Û˜[HXK˜ÛÛXİÜ‹›[ÙHOH[ÙN‘Ù[™\˜][Û˜[ÂˆYÙWÛX\šÜÊ	›]]XK˜ÛÛXİÜ‹›ÛX\šÙYÙ[‹™[Ù[™\˜][Û˜[
+NÂˆHˆˆ‹ˆˆˆ›ˆZÙWÜ™YÚ\İ˜][ÛœÊ	›]]Ù[‹X\šÙYˆ	•™YTÙ]Øš™XİŠHOˆÜ[Û™XÏ\Ú^™OˆÂˆ]Ü™\ˆH	›]]Ù[‹›XK™š[˜[^™\œË›Ü™\Âˆ][˜Ú[™ÙYHX]Ú\ÈJˆÜ™\‹ˆÛİÎ›Üœ›İÙY
+YÊHYˆYËš]\Š
+K˜[
+	šYX\šÙY˜ÛÛZ[œÊ	“Øš™Xİ•X›JY
+JJBˆ
+NÂˆ
+][˜Ú[™ÙY
+K[Šİ›Y[NZÙJÜ™\‹×Û]]
+
+JJBˆB‚ˆ›ˆ™\İÜ™WÜ™YÚ\İ˜][ÛœÊ	›]]Ù[‹YÎˆ™XÏ\Ú^™OŠHÂˆÙ[‹›XK™š[˜[^™\œË›Ü™\ˆHÛİÎ“İÛ™Y
+YÊNÂˆHˆˆ‹ˆˆˆ›ˆ›ÜÙXYİ˜[Y\Ê	›]]Ù[‹X›Nˆ\Ú^™KX\šÙYˆ	•™YTÙ]Øš™XİŠHÂˆÙ[‹›XKX›\ÖİX›WBˆœ™]Z[ŠËŸYÙ\Î™[™Ú[Û]™JØš™Xİ™œ›ÛWİ˜[YJŠKßX\šÙY˜ÛÛZ[œÊ	›ÊJJNÂˆHˆˆŠBˆYˆ[JÛÙK˜Ûİ[
+›ÙJHOHH›Üˆ›ÙH[ˆY\\œÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ[\™K™YÚ\İ˜][Ûˆ[™İ™\ˆÜˆÙXZÈ˜[YH›ÜÚ[™ÙYŠBˆ[HHˆˆˆ›ˆ˜XÙWÛ]™J	›]]Ù[‹[ˆ›ÛÛİÜØ™Y›Ü™WØ]ÛZXÎˆ›ÛÛ
+HÂˆ›ÜˆÛİ[ˆ[šÙYØ›Ûİİ˜\
+
+HÂˆX›TÛİ™›Ü˜ÙJ	œÙ[‹X›\ÖÜÛİšY
+
+WJNÂˆBˆ]Z[›ÜˆHY[	‰ˆÙ[‹˜ÛÛXİÜ‹›[ÙHOH[ÙN‘Ù[™\˜][Û˜[	‰ˆ\Ù[‹˜ÛÛXİÜ‹›XZ›ÜÂˆ]]]X\H˜XÙHÂˆXNˆÙ[‹ˆ[ˆZ[›Ü‹ˆİÜØ™Y›Ü™WØ]ÛZXËˆÙXZ×İX›\Îˆ™XÎ›™]Ê
+Kˆ[ÙWÚÙ^NˆÙ^N›]\˜[
+ˆ—×Û[ÙHŠKˆNÂˆYˆİÜØ™Y›Ü™WØ]ÛZXÈÂˆ]]]]Y]YHH™XÎ›™]Ê
+NÂˆ]]]X\šÙYH•™YTÙ]›™]Ê
+NÂˆÙYY
+	šX\	›]]]Y]YJNÂˆ›ÜYØ]J	›]]X\	›]]]Y]YK	›]]X\šÙY	›]]•™YSX\›™]Ê
+JNÂˆYˆ]ÛÛYJØœÊHH	›]]Ù[‹˜ÛÛXİÜ‹›ØœÙ\˜][ÛœÈÂˆØœËœ]\ÙWØ™Y›Ü™WØ]ÛZXÊX\šÙY
+BˆBˆ™]\›ÂˆBˆ]ÛÛYJ
+X\šÙYš[˜[^š[™ÊJHHÛÛXİ
+	›]]X\
+H[ÙHÂˆ™]\›ÂˆNÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆ]ÛÛYJY\ŠHH	›]]X\›XKœY\ˆÂˆY\‹Ú[™İÜË˜ÛX\Š
+NÂˆBˆ]ÙXZ×İX›\ÈHX\ÙXZ×İX›\ÎÈˆˆ‚ˆYˆÛÙK˜Ûİ[
+[JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜ÛÛXİÜˆ[HÈHX\šÚ[™ÈÙ\›™[ÈÚ[™ÙYŠBˆÛÛ\[Y[Hˆˆˆ›Üˆ
+YÊH[ˆÙXZ×İX›\ÈÂˆYˆÙ[‹X›\ÖÚYKš\×Ü˜[™ÙJ
+HÂˆÛÛ[YNÂˆBˆÙ[‹X›\ÖÚYKœ™]Z[ŠÙ^K˜[Y_Âˆİ\š]™\ÊØš™Xİ™œ›ÛWÚÙ^JÙ^JKØš™Xİ™œ›ÛWİ˜[YJ˜[YJK	›X\šÙY
+BˆJNÂˆBˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆÙ[‹˜ÛÛXİÜ‹œ™XÙ[ÜÛİË˜ÛX\Š
+NÂˆÙ[‹™XYÂˆœ™]Z[ŠYX\šÙY˜ÛÛZ[œÊ	“Øš™Xİ•™XY
+Y
+JJNÈˆˆ‚ˆYˆÛÙK˜Ûİ[
+ÛÛ\[Y[
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠÙXZÈ[™Ú[™][[Û‹™XYš[\š[™ÈÚ[™ÙYŠBˆİÙY\Hˆˆˆ›ˆİÙY\
+	›]]Ù[‹™[XZ[š[™Îˆ\Ú^™JHÂˆÙ[‹œİÙY\ÛØš™XİÊ™[XZ[š[™ËYJNÂˆB‚ˆ›ˆİÙY\ÛØš™XİÊ	›]]Ù[‹™[XZ[š[™Îˆ\Ú^™KÚ\™ÙWÙšY[Îˆ›ÛÛ
+HÂˆİÙY\ÜÛXÙJÙ[‹™[XZ[š[™ËÚ\™ÙWÙšY[ÊNÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJY\ŠHH	›]]Ù[‹œY\ˆÂˆY\‹œ™XÛÜ™ÜİÙY\
+
+NÂˆBˆBŸB‚š[\İÙY\[™È›ÜˆXHÂˆÖÚ[›[™WBˆ›ˆ™^İšXİ[J	›]]Ù[ŠHOˆÜ[ÛØš™XİˆÂˆÙ[‹˜ÛÛXİÜ‹ÛÜšËœÜ
+
+BˆB‚ˆÖÚ[›[™WBˆ›ˆ™[X\ÙJ	›]]Ù[‹ØšˆØš™Xİ
+HOˆ\Ú^™HÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJY\ŠHH	›]]Ù[‹œY\ˆÂˆY\‹™›Ü™Ù]ÚY[]JØšŠNÂˆBˆX]ÚØšˆÂˆØš™Xİ•X›JY
+HOˆÂˆ]šY[ÈHÙ[‹X›\ÖÚYK›[Š
+NÂˆÙ[‹X›\ÖÚYK˜ÛX\Š
+NÂˆÙ[‹›Y]]X›\Ëœ™[[İ™J	šY
+NÂˆYˆ]ÛÛYJ\İ
+HH	›]]Ù[‹\İÚX\Âˆ\İ™›Ü™Ù]
+Y
+NÂˆBˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJY\ŠHH	›]]Ù[‹œY\‚ˆ	‰ˆ]ÛÛYJ
+[™KËÊJHHY\‹›Øš™XİËœ™[[İ™J	šY
+BˆÂˆY\‹™\ÜÜÙYˆœ\Ú
+[™KÚ\™Jİ\\šÜİÛY™][YN’Ú[™•\Ù\™]JJNÂˆBˆÙ[‹œ™XY\œËœ™[[İ™JY
+NÂˆÙ[‹™œ™YWİX›\Ëœ\Ú
+Y
+NÂˆšY[ÂˆBˆØš™Xİ‘[˜İ[ÛŠY
+HOˆÂˆÙ[‹˜Ø[˜XÚÜËœ™[[İ™J	šY
+NÂˆÙ[‹˜Ø[˜XÚ×ÜÛİËœ™[[İ™J	šY
+NÂˆÙ[‹˜\WØÛÜİ\™\Ëœ™[[İ™J	šY
+NÂˆÙ[‹™XYË™›Ü™Ù]İÜ˜\\ŠY
+NÂˆÙ[‹˜]WÙ[˜İ[ÛœËœ™[[İ™J	šY
+NÂˆÙ[‹\˜[YWÚYËš›Ú[™Yœ™[[İ™J	šY
+NÂˆÙ[‹™œ™YWÙ[˜İ[ÛœËœ\Ú
+Y
+NÂˆˆBˆØš™Xİ•™XY
+ÊHOˆËÈ]XÚY]ÛZXØ[H\š[™ÈX\šÚ[™ÂˆBˆBŸHˆˆ‚ˆÛÛXİHˆˆˆÙ[‹œİÙY\
+\Ú^™N“PV
+NÂˆÙ[‹˜ÛÛXİÜ‹™XHÂˆÙ[‹›X\š×Û]™JYJNÂˆÙ[‹œİÙY\
+\Ú^™N“PV
+NÈˆˆ‚ˆYˆÛÙK˜Ûİ[
+ÛÛXİ
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[ÛÛXİ[ÛˆX\šÈ[™İÙY\Ü™\š[™ÈŠBˆYˆÛÙK˜Ûİ[
+İÙY\
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœİÙY\YÙ]ÛX[\Üˆœ™YK[\İ˜[œÙ™\ˆÚ[™ÙYŠBˆİÜ˜YÙHH
+“ÓÕÈœÜ˜ËÜİÜ˜YÙKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™\Ù]HˆˆˆXŠİ\\ŠH›ˆÛX\Š	›]]Ù[ŠHÂˆ
+œÙ[ˆHÙ[›™]Ê
+NÂˆBˆXŠÜ˜]JH›ˆ[Š	œÙ[ŠHOˆ\Ú^™HÂˆÙ[‹›]™BˆHˆˆ‚ˆ[\HHˆˆˆXŠİ\\ŠH›ˆ™]Ê
+HOˆÙ[ˆÂˆÙ[™Y˜][
+
+BˆHˆˆ‚ˆYˆ
+İÜ˜YÙK˜Ûİ[
+™\Ù]
+HOHHÜˆİÜ˜YÙK˜Ûİ[
+[\JHOHBˆÜˆˆÖÙ\š]™JY˜][
+WWœXŠÜ˜]JHİXİX›HÈˆ›İ[ˆİÜ˜YÙBˆÜˆˆ]™Nˆ\Ú^™Kˆ›İ[ˆİÜ˜YÙJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈİÙY\[™İ[™[\HX›H›Ú™Xİ[ÛˆŠBˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆX›WØ[ØÈHˆˆˆ›ˆ[ØÊ	›]]Ù[ŠHOˆ\Ú^™HÂˆ]
+Y™]\ÙY
+HH[ØØ]WÜÛİ
+	›]]Ù[‹™œ™YWİX›\Ë	›]]Ù[‹X›\ÊNÂˆYˆ™]\ÙY	‰ˆYHZ[[“ÜËšY
+
+HÂˆÙ[‹›ÜšYÚ[˜[ÛXœ˜\šY\ÈH˜[ÙNÂˆBˆYˆHˆˆ‚ˆ[˜İ[Û—Ø[ØÈHˆˆˆ›ˆ[Ø×Ù[˜İ[ÛŠ	›]]Ù[ŠHOˆ\Ú^™HÂˆ[ØØ]WÜÛİ
+	›]]Ù[‹™œ™YWÙ[˜İ[ÛœË	›]]Ù[‹™[˜İ[ÛœÊKŒˆHˆˆ‚ˆYˆ›K˜Ûİ[
+X›WØ[ØÊHOHHÜˆ›K˜Ûİ[
+[˜İ[Û—Ø[ØÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠX›HÜˆ[˜İ[Ûˆ\™[˜H™]\ÙHÚ[™ÙYŠBˆÛÜ›İ][™HH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÈÙ\›™[ËÜ™XXÚXš[]KœœÈ›İ™\È]]™\H\\È™XYˆH™XY\‚ˆÈÙˆXXÚ\\ÈÚXÚÙY\È^‚ˆ˜XÙHHˆˆˆXŠİ\\ŠH›ˆ˜XÙJ	œÙ[‹Yˆ\Ú^™Kš\Ú]ˆ[\›“]]
+	•˜[YJJHÂˆØØ[—İ™XY
+	›]]\ÈÂˆ™XYÎˆÙ[‹ˆYˆš\Ú]ˆJNÂˆHˆˆ‚ˆ\ÈHˆˆš[\ˆ›“]]
+	•˜[YJOˆ™XY\È›Üˆ\Ï	×ËˆÂˆÖÚ[›[™WBˆ›ˆ\
+	›]]Ù[‹\ˆ™XY\
+HÂˆ]
+™XYËYš\Ú]
+HH
+Ù[‹™XYËÙ[‹šY	›]]Ù[‹š\Ú]
+NÂˆX]Ú\Âˆ™XY\”™Yš^O‚ˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJ˜[Y\ÊHH™XYËœY\—Ü™Yš^™Ù]
+	šY
+HÂˆ˜[Y\Ëš]\Š
+K™›Ü—ÙXXÚ
+š\Ú]
+NÂˆBˆBˆ™XY\•[Ûİ[™OˆÂˆYˆYOH™XYË˜İ\œ™[Âˆ›Üˆ[H[ˆ	™XYË[Ûİ[™Âˆ[K˜XÙJš\Ú]
+NÂˆBˆBˆBˆ™XY\”ÛİÈOˆÂˆYˆ]ÛÛYJ˜[Y\ÊHH™XYË\İÜÛİË™Ù]
+	šY
+HÂˆ˜[Y\Ëš]\Š
+K™›Ü—ÙXXÚ
+š\Ú]
+NÂˆBˆBˆ™XY\‘XYÈOˆÂˆYˆ]ÛÛYJXYÊHH™XYË™XYË™Ù]
+	šY
+HÂˆXYË˜XÙJš\Ú]
+NÂˆBˆBˆ™XY\”İ]HOˆÂˆ]İXÚÈHX]Ú™XYËœİ]\Ë™Ù]
+	šY
+HÂˆÛÛYJİ]N“™]ÊŠJHOˆ™]\›ˆš\Ú]
+ŠKˆÛÛYJİ]N‘˜Z[Y
+İXÚËKÊJHOˆÂˆš\Ú]
+JNÂˆİXÚÂˆBˆÛÛYJİ]N”İ\Ü[™Y
+İXÚÊJHOˆİXÚËˆÈOˆ™]\›‹ˆNÂˆ›ÜˆXİ]˜][Ûˆ[ˆİXÚÈÂˆXİ]˜][Û‹˜XÙJš\Ú]
+NÂˆvï¶¶‰ËkºwµçXØ[˜XÚ×ÜÜXÙJYÛİË›[Š
+K˜\™ÜÊOÂˆÂˆ]Y[[ÜHH]\Ê››İ[›İYÚY[[ÜHŠNÂˆÙ[‹˜™YÚ[—Ü™Y\Ø[Ü™\Ù]
+YY[[ÜK˜ÛÛ™J
+JNÂˆÛİË™^[™
+\™ÜÊNÂˆÛİËœ\Ú
+Y[[ÜJNÂˆ]ˆH™\İ[YWØÛİ[
+YK˜[ÙKÛİË›[Š
+K
+K›Ú×ÛÜŠœİXÚÈİ™\™›İÈŠOÎÂˆ™]\›ˆÚÊ
+‹×ÛWØ]\Ê
+K×İ™XÊ
+JJNÂˆBˆYˆ™YY×Ø›ÙH	‰ˆ]ÛÛYJ›ÙJHHÛİËœÜ
+
+HÈˆˆ‚ˆYˆ
+\İ˜Ûİ[
+\™Xİ
+HOHHÜˆ™\İ[YK˜Ûİ[
+œ™\Ú
+HOHBˆÜˆ\İ˜Ûİ[
+›]\™Ù]HØ[˜XÚ×İ\™Ù]
+™Yš^˜[Y\ËØ\XÚ]JHŠHOHBˆÜˆ\İ˜Ûİ[
+œÙ[‹™Ü›İ×ÚÜİÜİXÚÊY\™Ù]
+HŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÈ[Hœ˜[YH™\Ù\˜][Ûˆ[™™Y\Ø[ŠBˆYˆ˜[YHOH™XYØ˜\Ù[[™H‚ˆİXÚÜÈHˆˆˆXŠİ\\ŠH›ˆ™XYØÛÜİ
+	œÙ[‹™XYÎˆ	œİ\\˜ÛÜ›İ][™N•™XYÊHOˆLLÂˆ]]]İ[H™XYØ˜\Ù[[™J™XYË\İØÛİ[
+
+HHJNÂˆ›Üˆ
+	šY	Š]\Ëœ˜[Y\ÊJH[ˆ	œÙ[‹œİXÚ×Ø]\ÈÂˆYˆ™XYËš\×İ™XY
+Y
+HÂˆİ[H™\XÙWİ™XY
+İ[]\Ëœ˜[Y\ÊNÂˆBˆBˆİ[ˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+İXÚÜÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™XY[™[ÜH[™İ™\œšYHš[\š[™ÈŠBˆYˆ˜[YHOHœ›İİ\WØ]\È‚ˆÚ[šÈH
+“ÓÕÈœÜ˜ËØÚ[šËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆØ[ÈHˆˆˆ›ˆİY\İÜ›İİ\WØ]\Ê	œÙ[‹İš[™ÜÎˆ	›]]İš[™ĞÙ[œİ\ÊHOˆLLÂˆ]]]ÙY[ˆH•™YTÙ]›İÒÙ^O›™]Ê
+NÂˆ]]]]\ÈHÂˆ›Üˆ[˜İ[Ûˆ[ˆÙ[‹˜]WÙ[˜İ[ÛœË˜[Y\Ê
+HÂˆ]]][™[™ÈH™XÈVÊ	™[˜İ[Û‹œ›İË	™[˜İ[Û‹›ÜšYÚ[ŠWNÂˆÚ[H]ÛÛYJ
+›İËÜšYÚ[ŠJHH[™[™ËœÜ
+
+HÂˆYˆ\ÙY[‹š[œÙ\
+˜Î˜\×ÜŠ	›ÜšYÚ[‹šÙ^JJHÂˆÛÛ[YNÂˆBˆ]\È
+ÏH›İİ\WØ]\ÊˆÂˆ›İËœ›İÜË›[Š
+Kˆ›İË˜ÛÛœİ[Ë›[Š
+Kˆ›İË™XYË›ØØ[Ë›[Š
+Kˆ›İË\˜[Y\Ë›[Š
+Kˆ›İË˜ÛÙK›[Š
+Kˆ›İË™XYË›[™WÙ[\Ë›[Š
+Kˆ›İË™XYË˜XœÛÛ]WÛ[™\Ë›[Š
+KˆKˆ›İË™›YÜÈ	ˆÜ˜]N˜Ú[šÎ”—Ñ’VQOHˆ
+NÂˆ›Üˆ][H[ˆ	œ›İË˜ÛÛœİ[ÈÂˆYˆ]Ü˜]N˜Ú[šÎÛÛœİ[]\Ê^
+HH][Bˆ	‰ˆYš^YÚÜİÜİš[™Ê^
+BˆÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJİ\\]RÙ^N”Ú\™Y
+^˜ÛÛ™J
+JJNÂˆBˆBˆ]]]İÛ™\œÈHÜšYÚ[‹›˜[Y\Ëš]\Š
+NÂˆ›Üˆ˜[YH[ˆÜ˜]N˜ÛÙYÙ[“ÜšYÚ[›˜[Y\Ê›İÊHÂˆYˆ˜[YK›[Š
+HˆÜ˜]N˜Ú[šÎ“PVÔÒÔ•ÔÕ’S‘ÈÂˆYˆ]ÛÛYJİÛ™\ŠHHİÛ™\œË›™^
+
+HÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJİ\\]RÙ^N”Ú\™Y
+İÛ™\‹˜ÛÛ™J
+JJNÂˆH[ÙHÂˆ]\È
+ÏHİš[™×Ø]\Ê˜[YK›[Š
+KYJNÂˆBˆH[ÙHYˆYš^YÚÜİÜİš[™Ê˜[YJHÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJİ\\]RÙ^N”Ú\™Y
+˜Î›™]Ê˜[YK˜ÛÛ™J
+JJJNÂˆBˆBˆ[™[™Ë™^[™
+›İËœ›İÜËš]\Š
+Kš\
+ÜšYÚ[‹˜Ú[™[Š
+Kš]\Š
+JJNÂˆBˆBˆ]\ÂˆHˆˆ‚ˆYˆ
+\İ˜Ûİ[
+Ø[ÊHOHHÜˆÚ[šË˜Ûİ[
+œXŠÜ˜]JHÛÛœİ—Ñ’VQˆNHÈŠHOHBˆÜˆÚ[šË˜Ûİ[
+œXŠÜ˜]JHÛÛœİPVÔÒÔ•ÔÕ’S‘Îˆ\Ú^™HHÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›İİ\HY[]Y\Ë™XİÜˆİÛ™\œÚ\[™^Ú\™Ú[™ÈŠBˆYˆ˜[YHOH™^\›˜[Ø]\È‚ˆØÈH
+“ÓÕÈœÜ˜ËÙØËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ^ÜÈHˆˆˆ]\È
+ÏHMŒ
+ÈL
+ˆ
+ÈY\‹™XYØÛÜİ
+	œÙ[‹™XYÊNÂˆ]\È
+ÏHLL™œ›ÛJY\‹™^˜WÜİš[™×ÚÚXŠH
+ˆLÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJİ\\]RÙ^N›Üœ›İÙY
+ˆ››İ[›İYÚY[[ÜHŠJNÂˆ›Üˆ
+[™İÙ^JH[ˆY\‹œİš[™×Ù^ÜÊ
+HÂˆ]\È
+ÏHX]ÚÙ^HÂˆÛÛYJÙ^JHOˆİš[™ÜË˜Ú\™ÙJÙ^JKˆ›Û™HOˆİš[™×Ø]\Ê[™İYJKˆNÂˆBˆ›Üˆ
+‹İÛ™Y
+H[ˆY\‹™^\›˜[Û^[İ]
+
+HÂˆİš[™ÜË™^\›˜[š[œÙ\
+ŠNÂˆ]\È
+ÏHİ\\šÜİÛY™][YN™^\›˜[Ø]\ÊİÛ™Y
+NÂˆBˆBˆYˆ]ÛÛYJY[[ÜJHH	œÙ[‹\İÚX\Âˆ›Üˆ^[ˆ	›Y[[ÜK™š^YÜİš[™ÜÈÂˆYˆ^œİ›Û™×ØÛİ[
+
+HOH	‰ˆİš[™ÜË™^\›˜[š[œÙ\
+^˜\×ÜŠ
+JHÂˆ]\È
+ÏHÌÈËÈ›Üœ›İÙYİš[™ÈXY\‹›İHš^Y^[ØY‚ˆBˆBˆBˆ]\È
+ÏHÙ[‹™İY\İÜ›İİ\WØ]\Ê	›]]İš[™ÜÊNÈˆˆ‚ˆYˆØË˜Ûİ[
+^ÜÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È^Ü[™^\›˜[İš[™ÈÙ[œİ\ÈÜ™\ˆŠBˆYˆ˜[YHOH˜Ù[ØÛÜİ‚ˆÛÜİ\™\ÈHˆˆˆ]]]ÙY[ˆH•™YTÙ]›™]Ê
+NÂˆ]]]Ú\™ÙHHÛİˆ	”ÛİÙ[ØÛÜİ
+ÙY[‹š[œÙ\
+˜Î˜\×ÜŠÛİ
+JJNÂˆ›Üˆ[˜İ[Ûˆ[ˆÙ[‹˜]WÙ[˜İ[ÛœË˜[Y\Ê
+HÂˆ]\È
+ÏHÛÜİ\™WØ]\Ê˜[ÙK[˜İ[Û‹\˜[Y\Ë›[Š
+JNÂˆ]\È
+ÏH[˜İ[Û‹\˜[Y\Ëš]\Š
+K›X\
+	›]]Ú\™ÙJKœİ[NLLŠ
+NÂˆBˆ›ÜˆÛİÈ[ˆÙ[‹˜Ø[˜XÚ×ÜÛİË˜[Y\Ê
+HÂˆ]\È
+ÏHÛÜİ\™WØ]\ÊYKÛİË›[Š
+JNÂˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+ÛÜİ\™\ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÚ\™Y\˜[YHY[]H[™ÛÜİ\™HÙ[œİ\ÈÜ™\ˆŠBˆYˆ˜[YHOHœİš[™×Ø]\È‚ˆ\İH\İœ™\XÙJœXŠİ\\ŠH›ˆİš[™×Ø]\Ê‹™›ˆİš[™×Ø]\ÊŠBˆÚ\™ÙHHˆˆš[\İš[™ĞÙ[œİ\ÈÂˆ›ˆÚ\™ÙJ	›]]Ù[‹Ù^Nˆİ\\]RÙ^JHOˆLLÂˆYˆ]İ\\]RÙ^N”Ú\™Y
+]\ÊHH	šÙ^Bˆ	‰ˆÙ[‹™^\›˜[˜ÛÛZ[œÊ	”˜Î˜\×ÜŠ]\ÊJBˆÂˆ™]\›ˆÂˆBˆ][ˆHÙ^K˜\×ÜÛXÙJ
+K›[Š
+NÂˆ]œ™\ÚHYˆ[ˆHÂˆÙ[‹œÚÜš[œÙ\
+Ù^JBˆH[ÙHÂˆÙ[‹›Û™Ëš[œÙ\
+Ù^K˜\×ÜÛXÙJ
+K˜\×ÜŠ
+JBˆNÂˆİš[™×Ø]\Ê[‹œ™\Ú
+BˆBŸHˆˆ‚ˆYˆ\İ˜Ûİ[
+Ú\™ÙJHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È^\›˜[İÛ™\ˆ^Û\Ú[Ûˆ[™İš[™ÈY[]H›Ú™Xİ[ÛˆŠBˆYˆ˜[YHOHœİš[™×ÙšY[‚ˆYˆ\İ˜Ûİ[
+œÛX[ˆÉ‰ØHİNNÈL—KŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜Ú[šÈ[›[™Hİš[™ÈØ\XÚ]HÚ[™ÙYŠBˆYˆ˜[YHOH›İ™\™›İ×ÜÚ]H‚ˆ˜[œÚ][ÛˆHˆˆˆYˆÙ[‹›˜]]™WÙ\OHİ\\“UU‘WÓSRUHHÂˆ]™]š[İ\ÈHÙ[‹™XY×Üİ]K›İ™\™›İ×ÜÚ]KZÙJ
+NÂˆ]ØØ][ÛˆHYˆ™\İ[š\×Ù\œŠ
+H	‰ˆ™]š[İ\Ëš\×Û›Û™J
+HÂˆÙ[‹™\œ›Ü—ÛØØ][ÛŠ
+K[Ü˜\ÛÜ—ÙY˜][
+
+BˆH[ÙHÂˆ™XÎ›™]Ê
+BˆNÂˆÙ[‹™XY×Üİ]K›İ™\™›İ×ÜÚ]HHİ™\™›İ×ÜÚ]J™]š[İ\Ë™\İ[š\×ÛÚÊ
+KØØ][ÛŠNÂˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+˜[œÚ][ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜]]™Hİ™\™›İÈÛİ\˜ÙH›ÜYØ][ÛˆŠBˆYˆ˜[YHOH›™^Ú[™\—Ù\‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›ÜˆÛİ\˜ÙH[ˆ
+›K™\\ÊN‚ˆYˆÛİ\˜ÙK˜Ûİ[
+˜ÛÛœİUU‘WÓSRUˆ\Ú^™HHŒÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[™\ˆİ™\™›İÈ[™™\Ù\™H\ŠBˆXYÛ›ÜİXÈHˆˆˆXŠİ\\ŠH›ˆÙ[™\˜]YÙXYÛ›ÜİXÊ	›]]Ù[‹Y\ÜØYÙNˆ	œİŠHOˆ˜[YHÂˆÙ[‹™XYÛ›ÜİX×İ˜[YJİ\\˜]\ÊY\ÜØYÙJJBˆB‚ˆXŠİ\\ŠH›ˆXYÛ›ÜİX×İ˜[YJ	›]]Ù[‹˜[YNˆ˜[YJHOˆ˜[YHÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆ]\œŠ™X\ÛÛŠHHÙ[‹šÜİÜİš[™×Ü™\İ[
+	˜[YJHÂˆ™]\›ˆÙ[‚ˆœ[™[™×Ù\œ›Ü‚ˆZÙJ
+Bˆ[Ü˜\ÛÜ—Ù[ÙJİ\\˜]\Ê	œ™X\ÛÛŠJNÂˆBˆ˜[YBˆB‚ˆXŠİ\\ŠH›ˆZÙWÜ›İXİYÙ\œ›ÜŠ	›]]Ù[‹Y\ÜØYÙNˆ	œİŠHOˆ˜[YHÂˆÙ[‹™XY×Üİ]KœİXÚ×Ù\œ›Ü—İÜH›Û™NÂˆX]ÚÙ[‹œ[™[™×Ù\œ›Ü‹ZÙJ
+HÂˆÛÛYJ˜[YN“š[
+HOˆÙ[‹™Ù[™\˜]YÙXYÛ›ÜİXÊ›È\œ›ÜˆØš™XİˆŠKˆÛÛYJ˜[YJHOˆ˜[YKˆ›Û™HOˆÙ[‹™Ù[™\˜]YÙXYÛ›ÜİXÊY\ÜØYÙJKˆBˆHˆˆ‚ˆ[HHˆˆˆ]™]š[İ\ÈHÙ[‹™XYË›İ™\™›İ×Ú[™\Âˆ]İ™\™›İ×İÜHÙ[‹™XY×Üİ]KœİXÚ×Ù\œ›Ü—İÜZÙJ
+NÂˆYˆİ™\™›İ×İÜš\×ÜÛÛYJ
+H	‰ˆİ\\˜ÛÜ›İ][™Nš\×ÜİXÚ×Ûİ™\™›İÊY\ÜØYÙJHÂˆÙ[‹™XYË›İ™\™›İ×Ú[™\ˆHÛÛYJÙ[‹™XYË˜İ\œ™[
+NÂˆBˆ]]]\œ›ÜˆHÙ[‚ˆœ[™[™×Ù\œ›Ü‚ˆZÙJ
+Bˆ[Ü˜\ÛÜ—Ù[ÙJÙ[‹™Ù[™\˜]YÙXYÛ›ÜİXÊY\ÜØYÙJJNÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆÙ[‹šÜİØ[ØØ][Û—Ù\œ›ÜŠ	™\œ›ÜŠHÂˆÙ[‹™XYË›İ™\™›İ×Ú[™\ˆH™]š[İ\ÎÂˆ™]\›ˆ\œ›ÜÂˆBˆˆˆ‚ˆX\šÙ\ˆHˆˆˆXŠİ\\ŠH›ˆÜİØ[ØØ][Û—Ù\œ›ÜŠ	œÙ[‹\œ›Üˆ	•˜[YJHOˆ›ÛÛÂˆX]Ú\ÈJ\œ›Ü‹]\ÊÊHYˆÙ[‹œY\‹˜\×Ü™YŠ
+Kš\×ÜÛÛYWØ[™
+Y\ŸÂˆY\‹˜[ØØ][Û—Ù\œ›Ü‹˜\×ÜŠ
+HOH˜Î˜\×ÜŠÊBˆJJBˆHˆˆ‚ˆ\HH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ\İ˜Ûİ[
+XYÛ›ÜİXÊHOHHÜˆ\K˜Ûİ[
+X\šÙ\ŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÙ[™\˜]YXYÛ›ÜİXÜËš[İXœİ]][Ûˆ[™[ØØ][ÛˆY[]HŠBˆÛÜHˆˆˆ]Y[[ÜWÛY\ÜØYÙHH˜[YNˆ	•˜[Y_X]Ú\ÈJ˜[YK˜[YN]\ÊÊHYˆË˜\×ÜÛXÙJ
+HOHˆ››İ[›İYÚY[[ÜHŠNÂˆ]ÜX›HHÙ[‹œİ[™[Û™WÛXœ˜\WØØ[˜XÚÜÊ
+NÂˆËÈÜ™[˜\HÜX›H]Hİš[™ÜÈ]™HXIÜÈÚÜ\İš[™ÈY[]K‚ˆYˆY[[ÜWÛY\ÜØYÙJ	™\œ›ÜŠH	‰ˆ
+ÜX›HÙ[‹\İÚX\š\×ÜÛÛYJ
+JHÂˆYˆ]ÛÛYJX\
+HH	›]]Ù[‹\İÚX\ÂˆX\š[™\—Ûİ]ÛÛYHH›Û™NÂˆBˆÙ[‹™XYË›İ™\™›İ×Ú[™\ˆH™]š[İ\ÎÂˆ™]\›ˆ\œ›ÜÂˆBˆ][š]X[HÙ[‹›˜]]™WÙ\Âˆ]™]š[İ\×ÜÛİHÙ[‹™XY×Üİ]KœİXÚ×Ù[˜ÎÂˆYˆ]ÛÛYJÜ
+HHİ™\™›İ×İÜÂˆÙ[‹™XY×Üİ]KœİXÚ×Ù[˜ÈHÜÂˆBˆ]]]^]\İYHYNÂˆ]]]™\İ[Hİ\\˜]\Ê™\œ›Üˆ[ˆ\œ›Üˆ[™[™ÈŠNÂˆ]X\šÈHÙ[‹œ›ÛİË›X\šÊ
+NÂˆ]˜\ÙHHÙ[‹™XY×Üİ]KœİXÚË›[Š
+NÂˆÙ[‹œ™\İÜ™WÚ[™\—Ùœ˜[Y\Ê
+NÂˆËÈHİ\Ü[™Y›İXİYØ[[™XYH\È]ÈÜšYÚ[˜[œ˜[Y\È]™K‚ˆËÈ]İ[™YYÈÛÛY]Ú\™HÈÛÛXİ˜Z[\™\È\š[™È™]šY\Ë‚ˆ][\Ü˜\HHÙ[‹™XY×Üİ]K™˜Z[Yš\×Û›Û™J
+NÂˆYˆ[\Ü˜\HÂˆÙ[‹™XY×Üİ]K™˜Z[YHÛÛYJ™XÎ›™]Ê
+JNÂˆBˆÙ[‹œ›ÛİË˜[YJ	š[™\ŠNÂˆYˆ]ÛÛYJÙ[
+HH	œÛİÂˆÙ[‹œ›ÛİËœÛİ
+Ù[
+NÂˆBˆ]]]İ\œ™[H[š]X[ÂˆÚ[H]ÛÛYJ
+\İ™\™›İÊJHH™^Ú[™\—Ù\
+İ\œ™[
+HÂˆİ\œ™[H\ÂˆÙ[‹›˜]]™WÙ\H\ÂˆYˆİ™\™›İÈÂˆ]]]^HÙ[‹™XY×Üİ]K›İ™\™›İ×ÜÚ]KZÙJ
+K[Ü˜\ÛÜ—ÙY˜][
+
+NÂˆ^™^[™Ùœ›ÛWÜÛXÙJˆÈİXÚÈİ™\™›İÈŠNÂˆ\œ›ÜˆH˜[YN˜]\Ê^
+NÂˆH[ÙHYˆ\OHUU‘WÓSRUHHÂˆÙ[‹™XY×Üİ]K›İ™\™›İ×ÜÚ]HH›Û™NÂˆBˆ]™Y›Ü™HHÙ[‹™XY×Üİ]KœİXÚË›[Š
+NÂˆ]™]HHÙ[‹™XY×Üİ]Kœ™]WÙ\œ™\XÙJ\
+NÂˆ]\™Ù]HX]Ú	œÛİÂˆÛÛYJÙ[
+HOˆÙ[˜›Üœ›İÊ
+K˜ÛÛ™J
+Kˆ›Û™HOˆ[™\‹˜ÛÛ™J
+KˆNÂˆ]][\HÙ[‹š[›ÚÙWÜØÛÜY
+\™Ù]™XÈVÙ\œ›Ü—K›Û™KYJNÂˆÙ[‹™XY×Üİ]Kœ™]WÙ\H™]NÂˆX]Ú][\ÂˆÚÊ™\İ[ÊHOˆÂˆ^]\İYH˜[ÙNÂˆ™\İ[HÙ[œ›İXİYÙ\œ›ÜŠİ\\˜]
+	œ™\İ[Ë
+JNÂˆœ™XZÎÂˆBˆËÈHØ[\œÈÛÈÛˆÈH™\Ù]ˆ›Ø›ÙH[™\È\È\œ›Ü‹‚ˆ\œŠÊHYˆÙ[‹™XYË˜ÛÜÚ[™×ÜÙ[Š
+HOˆœ™XZËˆ\œŠ\ÙÊBˆYˆÜX›Bˆ	‰ˆÙ[‚ˆœ[™[™×Ù\œ›Ü‚ˆ˜\×Ü™YŠ
+Bˆ›X\ÛÜŠ\ÙÈOH››İ[›İYÚY[[ÜH‹Y[[ÜWÛY\ÜØYÙJHO‚ˆÂˆ™\İ[HÙ[‹ZÙWÜ›İXİYÙ\œ›ÜŠ	›\ÙÊNÂˆ^]\İYH˜[ÙNÂˆœ™XZÎÂˆBˆ\œŠ\ÙÊBˆYˆÙ[‹™XYË›İ™\™›İ×Ú[™\ˆOHÛÛYJÙ[‹™XYË˜İ\œ™[
+Bˆ	‰ˆ\ÙË™[™×İÚ]
+™\œ›Üˆ[ˆ\œ›Üˆ[™[™ÈŠBˆ	‰ˆÙ[‹œ[™[™×Ù\œ›Ü‹š\×Û›Û™J
+HO‚ˆÂˆœ™XZÎÂˆBˆ\œŠ\ÙÊHOˆÂˆËÈ›ÛİH]™HÙ[Ë›İHÜšYÚ[˜[\™İ[Y[ˆBˆËÈ[™\ˆX^H]™Hİ™\Üš][ˆ]È\˜[Y]\ˆ™Y›Ü™H˜Z[[™Ë‚ˆYˆÙ[‹™XY×Üİ]KœİXÚË›[Š
+Hˆ™Y›Ü™Bˆ	‰ˆ]ÛÛYJœ˜[YJHHÙ[‹™XY×Üİ]K›ØØ[Ë›\İÛ]]
+
+BˆÂˆœ˜[YK›X]\šX[^™J
+NÂˆœ˜[YKœ›ÛİÙ›Ü—ÚÛÚÊ	›]]Ù[‹œ›ÛİÊNÂˆBˆËÈH[™\ˆİ^\È]™Kˆ™\İÜ™HÚ[™[ˆX›İ™H]ˆËÈ™Y›Ü™HH™^][\ØœÙ\™\ÈHİXÚË‚ˆÙ[‹œ™\İÜ™WÚ[™\—Ùœ˜[Y\Ê
+NÂˆ\œ›ÜˆHÙ[‚ˆœ[™[™×Ù\œ›Ü‚ˆZÙJ
+Bˆ[Ü˜\ÛÜ—Ù[ÙJİ\\˜]\Ê	›\ÙÊJBˆBˆBˆBˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆÂˆÙ[‹š[™\—Ù^]\İYH^]\İYÂˆBˆYˆ]ÛÛYJX\
+HH	›]]Ù[‹\İÚX\ÂˆX\š[™\—Ûİ]ÛÛYHHÛÛYJ^]\İY
+NÂˆBˆÚ[HÙ[‹™XY×Üİ]KœİXÚË›[Š
+Hˆ˜\ÙHÂˆÙ[‹™XY×Üİ]KœÜ
+
+NÂˆBˆYˆ[\Ü˜\HÂˆÙ[‹™XY×Üİ]K™˜Z[YH›Û™NÂˆBˆÙ[‹œ›ÛİËœ™\İÜ™JX\šÊNÂˆÙ[‹œ›ÛİË˜[YJ	œ™\İ[
+NÂˆÙ[‹›˜]]™WÙ\H[š]X[ÂˆÙ[‹™XY×Üİ]KœİXÚ×Ù[˜ÈH™]š[İ\×ÜÛİÂˆÙ[‹™XYË›İ™\™›İ×Ú[™\ˆH™]š[İ\ÎÂˆ™\İ[ˆˆ‚ˆYˆ\İ˜Ûİ[
+[H
+ÈÛÜ
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™]K›ÛİËš\œİ™\İ[[™\™\İÜ˜][ÛˆŠBˆXYÈH
+“ÓÕÈœÜ˜ËÙXYËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆXYË˜Ûİ[
+šYˆ™\İ[š\×Ù\œŠ
+Wˆ	‰ˆ
+™]Z[—Ù˜Z[\™HŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜Z[Y[™\ˆ™][[ÛˆŠBˆYˆ›K˜Ûİ[
+›K™XY×ØØ[
+‹\™ÜË˜[YK™]Z[—Ù˜Z[\™K™]Z[™YX\šÊHŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[™\ˆØ[›ÜØ\™[™ÈŠBˆYˆ˜[YHOHœÛİˆ[™[Ù[HOH™ØÈ‚ˆØØ[×ÜÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËÛØØ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆš[™[™ÜÈHˆˆˆ›Üˆ
+ËÛİ
+H[ˆÙ[‹˜š[™[™ÜËš]\Š
+HÂˆ›ÛİËœÛİ
+Ûİ
+NÂˆBˆYˆ]ÛÛYJ˜[Y\ÊHH	œÙ[‹™^˜HÂˆ›ÛİË™^˜J˜[Y\ÊNÂˆHˆˆ‚ˆYˆØØ[×ÜÛİ\˜ÙK˜Ûİ[
+š[™[™ÜÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™]Z[™YØØ[[™˜\˜\™È›Ú™Xİ[ÛœÈŠBˆÚYÛ˜]\™HHœXŠİ\\ŠH›ˆÛİ
+	›]]Ù[‹Ûİˆ	”Ûİ
+H‚ˆ\İH\İœ™\XÙJÚYÛ˜]\™H
+ÈˆÈ‹ÚYÛ˜]\™H
+ÈˆOˆ
+
+HÈŠBˆY]ÙÈH™K™š[™[
+ˆ—ˆX—
+İ\\—
+H›ˆÛİ
+Š×ˆI‹\İ™K“H™K”ÊBˆYˆ[ŠY]ÙÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™HĞÈ›ÛİÛİY]ÙŠBˆ\İHY[
+Y]ÙÖÌJBˆYˆ˜[YHOH˜Ø[—Ù[Z]ÜÙ[ˆ‚ˆÛÛœİ[H˜ÛÛœİPVÔÒÔ•ÔÕ’S‘Îˆ\Ú^™HHÈ‚ˆYˆÛÛœİ[›İ[ˆ
+“ÓÕÈœÜ˜ËØÚ[šËœœÈŠKœ™XYİ^
+
+HÜˆÛÛœİ[›İ[ˆ™\\Î‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÑSˆÙ^H[™İ[Z]ŠBˆÚÚXÙHH	ÚYˆØ[—Ù[Z]ÜÙ[ŠË˜[YK›[Š
+JH×ˆË™[Z]
+Ü”Ù[“Ü˜\ÙK™XÙZ]™\‹ÊOÎÉÂˆYˆÚÚXÙH›İ[ˆ
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÜİ][Y[œœÈŠKœ™XYİ^
+
+N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÑSˆİÙ\š[™È[™Y]ÙÛ\ÜÚYšXØ][ÛˆŠBˆYˆ˜[YHOH˜[œÙ™\—Ü™Yš^‚ˆÚ\™HH
+“ÓÕÈ˜ËZÜİİ™XYËš[˜ÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜİÛ[İ™HHˆˆˆ›ˆÜİÛ[İ™J	›]]Ù[‹œ›ÛNˆ\Ú^™KÜ˜Îˆ	›]]˜[Y\ËÎˆ\Ú^™Kˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆYˆœ›ÛHOHÈˆOHÂˆ™]\›ˆÚÊ
+
+JNÂˆBˆ]İ\H˜[œÙ™\—Ü™Yš^
+Ü˜Ë›[Š
+KŠK›Ú×ÛÜŠœİXÚÈ[™\™›İÈŠOÎÂˆYˆ\Ù[‹™XYËš\×İ™XY
+ÊHÂˆ™]\›ˆ\œŠš[˜[Y™XY‹š[Ê
+JNÂˆBˆ]İHÙ[‹šÜİÜÛİÊÊNÂˆİWÜ™\Ù\™JŠK›X\Ù\œŠß››İ[›İYÚY[[ÜHŠOÎÂˆ]]]›İÈHİ›Y[NZÙJİ
+NÂˆ]ØYYHYˆ
+ÈOHÙ[‹™XYË˜İ\œ™[Ù[‹™\OH
+Bˆ	‰ˆ]ÛÛYJœ˜[YJHHÙ[‹™XYË™˜Z[YÛXJÊBˆÂˆÛÛYJ
+œ˜[YKœ˜[YK›ØYÙ\œ›Ü—ÜÛİÊ	›]]›İÊJJBˆH[ÙHÂˆ›Û™BˆNÂˆ›İË™^[™
+Ü˜Ë™˜Z[Šİ\‹ŠJNÂˆYˆ]ÛÛYJ
+œ˜[YK™Y›Ü™JJHHØYYÂˆœ˜[YKœŞ[˜×Ù\œ›Ü—ÜÛİÊ	›]]›İË	˜™Y›Ü™JNÂˆBˆ
+œÙ[‹šÜİÜÛİÊÊHH›İÎÂˆÚÊ
+
+JBˆHˆˆ‚ˆ™\]Y\İHˆˆ›ÚYXWŞ[İ™JXWÔİ]H
+™œ›ÛKXWÔİ]H
+Ë[ŠHÂˆYˆ
+œ›ÛOO]È[ŠH™]\›ÂˆYˆ
+İÛ™\Šœ›ÛJHO[İÛ™\ŠÊH
+HX›Ü
+
+NÂˆ™\]Y\İ
+œ›ÛK[İ™H‹‹ËOY•S
+NÂŸHˆˆ‚ˆ™XYÈH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[HHˆˆˆXŠİ\\ŠH›ˆÜİÜÛİÊ	›]]Ù[‹Yˆ\Ú^™JHOˆ	›]]˜[Y\ÈÂˆ]ÛİÈHÙ[‹™XYË\İÜÛİË™[JY
+K›Ü—ÙY˜][
+
+NÂˆËÈÛÜ›İ][™K˜Ü™X]H]È]È[˜İ[ÛˆÛˆH™]È™XYˆ˜[œÙ™\‚ˆËÈHÜ›X[˜[YHÈHY]X›HÈİXÚÈÛˆš\œİ^Üİ\™K‚ˆYˆ]ÛÛYJİ]N“™]Ê›ÙJJHHÙ[‹™XYËœİ]\Ë™Ù]Û]]
+	šY
+Bˆ	‰ˆ[X]Ú\ÈJ›ÙK˜[YN“š[
+BˆÂˆÛİËš[œÙ\
+İ›Y[Nœ™\XÙJ›ÙK˜[YN“š[
+JNÂˆBˆÛİÂˆHˆˆ‚ˆYˆ™XYË˜Ûİ[
+[JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ›X[›ÙHXÙ[Y[™Y›Ü™HİXÚÈ™\Ù\˜][ÛˆŠBˆYˆ
+Ú\™K˜Ûİ[
+™\]Y\İ
+HOHHÜˆ\İ˜Ûİ[
+ÜİÛ[İ™JHOHBˆÜˆ\İ˜Ûİ[
+‹šÜİÛ[İ™JY	›]]İXÚË˜[Y\ËÛİ[
+ŠOËÛİ[
+JOÊHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[İ™HİY™š^Ø[\ˆ\šÚ[™È[™˜Z[Yœ˜[YHİÛ™\œÚ\ŠBˆ›ÜˆÛİ[[ˆ
+œ™\İ[È‹˜ˆŠN‚ˆYˆ\İ˜Ûİ[
+ˆ˜[œÙ™\—Ü™Yš^
+Ë˜[Y\Ë›[Š
+KÛİ[
+ØÛİ[JOÊHŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜİ™\İ[[™ZY[˜[œÙ™\ˆ›İ[™\šY\ÈŠBˆ™Yš^H
+ˆ	ÜÛİË™^[™
+Ë˜[Y\ÖË‹œİ\Hš]\Š
+H›X\
+˜[Y_	Âˆ	Ê[\Ü˜\K˜ÛÛ™J
+K˜Î›™]Ê™YÙ[›™]Ê˜[YK˜ÛÛ™J
+JJJJK
+NÉÂˆ
+BˆYˆ™Yš^›İ[ˆˆ‹š›Ú[Š\İœÜ]
+
+JHÜˆ\İ˜Ûİ[
+	ÜË˜[Y\ËœÜ]ÛÙ™Šİ\
+IÊH‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛÚÈİXÚÈ™Yš^ŠBˆXYÈH
+“ÓÕÈœÜ˜ËÙXYËœœÈŠKœ™XYİ^
+
+BˆYˆXYË˜Ûİ[
+™œ˜[YK˜[œÙ™\ˆH
+˜\ÙH
+ÈKÛİ[
+NÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛ™KX˜\ÙY˜[œÙ™\ˆ[™^\ÈŠBˆYˆ˜[YHOH›™^Ü™Y\™Xİ‚ˆXYÈH
+“ÓÕÈœÜ˜ËÙXYËœœÈŠKœ™XYİ^
+
+Bˆ›ÜˆX™[Ûİ\˜ÙKÚYÛ˜]\™H[ˆ
+ˆ
+”‘QT‘PÕ‹\İœXŠİ\\ŠH›ˆØ[Ü™Y\™XİŠKˆ
+”‘Q“QÒ‹\İœXŠİ\\ŠH›ˆÚXÚ×ØØ[ØÚZ[ˆŠKˆ
+”ÑPTÒTˆ‹\İœXŠİ\\ŠH›ˆ™Z™XİYÜÙX\˜Ú\ˆŠKˆ
+”QTˆ‹XYË™›ˆY\—Ù[HŠKˆ
+N‚ˆ›ØÚÈH™ˆ—ˆËÈ‘QÒSˆÛX™[WŠŠÊWˆËÈS‘ÛX™[I‚ˆY]ÙH™ˆ—ˆÜ™K™\ØØ\JÚYÛ˜]\™J_W
+Š×ˆ_H‚ˆ›ØÚÜÈH™K™š[™[
+›ØÚË™\\Ë™K“H™K”ÊBˆY]ÙÈH™K™š[™[
+Y]ÙÛİ\˜ÙK™K“H™K”ÊBˆYˆ[Š›ØÚÜÊHOHHÜˆ[ŠY]ÙÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİYÛ™HÜÚYÛ˜]\™_H[™Û™H[Ù[^Ù\œŠBˆ^Ù\œH—ˆ‹š›Ú[Š[™Kœ™[[İ™\™Yš^
+ˆËÈŠH›Üˆ[™H[ˆ›ØÚÜÖÌKœÜ][™\Ê
+JBˆYˆY[
+Y]ÙÖÌJHOH^Ù\œ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÜÚYÛ˜]\™_HÛÚİ\Ü™\š[™È[™\œ›Üˆ™XÙY[˜ÙHŠBˆÜ™\ˆH
+ˆœÙ[‹œY\—Ù[J‹	›]]\™ÜÊOÈ‹ˆ	Û]^ÜÙYHÙ[‹™[WÚÛÚÊ	™‹	›]]\™ÜÊOÎÉËˆœÙ[‹™\Ü]Ú
+‹\™ÜËY^ÜÙY™Y\™XİËØ[\ŠH‹ˆ
+BˆYˆXYË˜Ûİ[
+	Û]^ÜÙYHÙ[‹˜[œÙ™\—İ˜[Y\Ê˜Ø[‹\™ÜÊOÎÉÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈHØ[ÛÚÈÙˆH˜[œÙ™\ˆŠBˆYˆ[JXYË˜Ûİ[
+İ\
+HOHH›Üˆİ\[ˆÜ™\ŠHÜˆÛÜY
+Ü™\‹Ù^OYXYËš[™^
+HOH\İ
+Ü™\ŠN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØ[˜XÚÈ™\ÛÛ][Ûˆ™Y›Ü™H˜[œÙ™\ˆÛÚÜÈŠBˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+
+Bˆ›Üˆ\Ü]Ú[›ÚÙH[ˆ
+
+˜]]›N]Q^]‹˜Ø[ŠK
+N‚ˆYˆ›İ™KœÙX\˜Ú
+ˆ™ˆÙ\Ü]ÚN•Z[Ø[
+\™Ù]˜[Y\×
+WÊÚYˆÙ[—Z[ÚÙY\×ØØ[\—
+	\™Ù]
+HO—Êˆ‚ˆˆ—×Êœ™]\›ˆÙ[—ˆˆ
+È[›ÚÙH
+Èˆ—
+\™Ù]˜[Y\×
+N×Ê—H‹ˆ›Kˆ
+N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÙ\Ü]ÚH˜]]™HØ[\ˆ™][[ÛˆŠBˆ›Üˆš[K™XÙZ]™\‹\™Ù]\Ü]Ú[ˆ
+ˆ
+›H‹™ˆ‹\™Ù]‹™ˆH\™Ù]ÈŠKˆ
+˜ÛÜ›İ][™H‹\™Ù]‹›Y]Ù‹˜Xİ[ÛˆH]Q^]•Z[Ø[
+Y]Ù\™ÜÊNÈŠKˆ
+N‚ˆ]H
+“ÓÕÈˆœÜ˜ËŞÙš[_KœœÈŠKœ™XYİ^
+
+BˆÛÚİ\Hˆ›]İ\™Ù]HHÙ[‹˜Ø[Ü™Y\™Xİ
+	Ü™XÙZ]™\ŸK	›]]™Y\™XİÊOÎ×ˆ‚ˆYˆš[HOH˜ÛÜ›İ][™H‚ˆÛÚİ\Hˆˆ›]Y]ÙHÙ[‹˜Ø[Ü™Y\™Xİ
+	\™Ù]	›]]™Y\™XİÊNÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBšYˆ]\œŠY\ÜØYÙJHH	›Y]Ùˆ	‰ˆİXÚËš\×Ù[\J
+Bˆ	‰ˆÙ[‹™XY×Üİ]KœİXÚËš\×Ù[\J
+Bˆ	‰ˆÙ[‹œY\‹š\×ÜÛÛYJ
+Bˆ	‰ˆÙ[‹™XY×Üİ]K™İX\™Ëš\×ÜÛÛYJ
+BÂˆËÈ›ÈØ[œ˜[YHØ\È[\™YˆÙY\H[\™H˜\ÙKˆËÈ[˜ÛY[™È™XÙZ]™\œÈ[œÙ\YHX\›Y\ˆ™Y\™XİË‚ˆ]YHÙ[‹™XYË˜İ\œ™[Âˆ]]]ÛİÈHÙ[‹™XYËœY\—Ü™Yš^œ™[[İ™J	šY
+K[Ü˜\ÛÜ—ÙY˜][
+
+NÂˆËÈHZ\ÜÚ[™È[™\ˆ[œÙ\È›İ[™Ëˆ[ˆİ™\›Û™ÂˆËÈÚZ[ˆ[™XYH[œÙ\YHš[˜[˜]È[™\‹‚ˆÛİË™^[™
+Ù[‹›Y][Y]Ù
+	\™Ù]—×ØØ[ŠJNÂˆÛİËœ\Ú
+\™Ù]
+NÂˆÛİË™^[™
+\™ÜÊNÂˆËÈ›ÈXY×ØØ[˜[ˆÈ™\İÜ™HHš[˜\H×Û˜[YK‚ˆ]\œ›ÜˆHYˆ]ÛÛYJ˜]ÊHHÙ[‹™XY×Üİ]K›Ü\˜[™Ø]\ÊY\ÜØYÙJHÂˆÙ[‹™XYÛ›ÜİX×İ˜[YJ˜[YN˜]\Ê˜]Ëš[×İ™XÊ
+JJBˆH[ÙHÂˆÙ[‹™Ù[™\˜]YÙXYÛ›ÜİXÊY\ÜØYÙJBˆNÂˆYˆ\Ù[‹šÜİØ[ØØ][Û—Ù\œ›ÜŠ	™\œ›ÜŠHÂˆÛİËœ\Ú
+\œ›Ü‹˜ÛÛ™J
+JNÂˆBˆÙ[‹œ[™[™×Ù\œ›ÜˆHÛÛYJ\œ›ÜŠNÂˆÙ[‹™XYË\İÜÛİËš[œÙ\
+YÛİÊNÂˆ™]\›ˆ\œŠY\ÜØYÙK˜ÛÛ™J
+JNÂŸB›]Y]ÙHY]ÙÎÂˆˆˆ‚ˆ™\İÜ™HHˆˆˆ]]]ÛİÈHYˆİXÚËš\×Ù[\J
+HÂˆÙ[‹™XYË\İÜÛİËœ™[[İ™J	šY
+K[Ü˜\ÛÜ—ÙY˜][
+
+BˆH[ÙHÂˆ™XÎ›™]Ê
+BˆNÈˆˆ‚ˆYˆ]˜Ûİ[
+™\İÜ™JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\™Xİ™\İ[YH˜Z[\™HÛİ™\İÜ˜][ÛˆŠBˆ˜[œÙ™\ˆHÛÚİ\
+Èˆ˜\™ÜËš[œÙ\
+Ü™XÙZ]™\ŸJN×Ù\Ü]ÚW˜ÛÛ[YNÈ‚ˆYˆ]˜Ûİ[
+[™[
+˜[œÙ™\‹ˆˆ
+ˆŒ
+JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÙš[_H™XÙZ]™\ˆ[œÙ\[Ûˆ[™™Y\™XİÜ™\ˆŠBˆYˆ˜[YHOH™˜\İÜXÙ[Y[‚ˆÛÛœİ[HœXŠÜ˜]JHÛÛœİPVÔÒÔ•ÔÕ’S‘Îˆ\Ú^™HHÈ‚ˆYˆÛÛœİ[›İ[ˆ
+“ÓÕÈœÜ˜ËØÚ[šËœœÈŠKœ™XYİ^
+
+HÜˆÛÛœİ[›İ[ˆ™\\Î‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÚÜ\İš[™È˜\İXÙ[Y[›İ[™\HŠBˆYˆ™œ™\Ú›™]Ú[™^İ[šÛ›İÛˆHÙ[‹›™]Ú[™^İ[šÛ›İÛÈˆ›İ[ˆ\İ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™Z\Ú]\İ™\Ù\™HH™YØ]]™H™]Ú[™^ØXÚHŠBˆYˆ˜[YHOH˜\™İ[Y[Ú[‚ˆ\™İ[Y[ÈHˆˆˆXŠİ\\ŠH›ˆ[œİ[Ø\™İ[Y[
+	›]]Ù[‹ÜÚ][ÛˆM˜[YNˆ˜[YJHÂˆ]Ù^HHÙ^N’[
+ÜÚ][ÛŠNÂˆYˆÙ[‹˜\œ˜^K˜Ø\XÚ]J
+HOH	‰ˆÙ[‹[š[™^Y
+
+HÂˆYˆÙ[‹œÜ\œÙKš\×Ù[\J
+H	‰ˆÜÚ][ÛˆOHHÂˆÙ[‹œÜ\œÙKœ™\Ù\™JJNÂˆBˆ]ˆHÙ[‹œÜ\œÙK›[Š
+NÂˆ][™^HÙ[‹š[™^™Ù]
+
+K›X\
+\ÚX\˜Ø\XÚ]JNÂˆYˆ]ÛÛYJ[
+HH\™İ[Y[Ú[
+‹Ù[‹œÜ\œÙK˜Ø\XÚ]J
+K[™^
+HÂˆXY×Ø\ÜÙ\JÙ[‹œÜ\œÙWÜÛİ
+	šÙ^JKš\×Û›Û™J
+JNÂˆÙ[‹š[™^Ú[H[ÂˆÙ[‹›™]Ú[™^İ[šÛ›İÛˆHYNÂˆÙ[‹œÜ\œÙKœ\Ú
+
+Ù^K˜[YJJNÂˆÙ[‹›]™H
+ÏHNÂˆ™]\›ÂˆBˆBˆÙ[‹š[œÙ\
+Ù^K˜[YJNÂˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+\™İ[Y[ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\™İ[Y[[™^™\Ù\˜][Ûˆ[™Ù\]Y[X[[œÙ\[ÛˆŠBˆYˆ˜[YHOH™šY[ØØ[™Y]H‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+
+BˆY[[ÜHH
+“ÓÕÈœÜ˜Ëİ\İÛY[[ÜKœœÈŠKœ™XYİ^
+
+Bˆ\HH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+
+Bˆ\ÛÛ]HHˆˆˆXŠİ\\ŠH›ˆ\ÛÛ]WÙÛØ˜[Ê	›]]Ù[‹Ø][ÙÎˆ\Ú^™JHÂˆX›TÛİ™›Ü˜ÙJ	œÙ[‹X›\ÖÌJNÂˆX›TÛİ™›Ü˜ÙJ	œÙ[‹X›\ÖØØ][Ù×JNÂˆÙ[‹X›\ËœİØ\
+Ø][ÙÊNÂˆHˆˆ‚ˆYˆ
+Y[[ÜK˜Ûİ[
+\ÛÛ]JHOHHÜˆY[[ÜK˜Ûİ[
+œÙ[‹š\ÛÛ]WÙÛØ˜[ÊØ][ÙÊNÈŠHOHBˆÜˆ\K˜Ûİ[
+›Kš\ÛÛ]WÙÛØ˜[ÊØ]™Y
+NÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈHY[]HÙˆH[™›Ü˜ÙYÛØ˜[[š]X[^™\ˆY\ˆ\ÛÛ][ÛˆŠBˆÈH™Yš^[œİ[][ÛˆÜ™\ˆ[™Ûİ™]\ÙHİX\™YH[‚ˆÈ[›Ü[™Y˜]]™HšY[ÈHÜ™[˜\HÜ\œÙHÛÚİ\[Ù[‚ˆYš[š][Û‹H™K™š[™[
+ˆ—˜ÛÛœİ›ˆXœ˜\W
+Š×—H‹›K™K“H™K”ÊBˆ[Ù[\ÈH™K™š[™[
+ˆ›Xœ˜\HW
+ÊŠÊÊK
+×ŠWJŠW
+NÈ‹Yš[š][ÛŠBˆÛİÈHÈ“X]‹‘XYÈ‹”İš[™ÓXˆ‹ÛÜ›İ][™H‹•X›SXˆ‹•]‹’[È‹“ÜÈ—Bˆ[ÈH
+“ÓÕÈœÜ˜ËÚ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜ×Û[Ù[HH
+“ÓÕÈœÜ˜ËÛÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+[Ë˜Ûİ[
+˜ÛÛœİS×ÓP”T–Nˆ	œİ\\“Xœ˜\HHİ\\›Xœ˜\Jİ\\Z[[’[ËšY
+
+JK[Ü˜\
+
+NÈŠHOHBˆÜˆ[Ë˜Ûİ[
+X›Kš[œİ[Û˜]]™\ÊS×ÓP”T–K›˜[YK›[Š
+H
+ÈKS×ÓP”T–K™šY[ÊNÈŠHOHBˆÜˆÜ×Û[Ù[K˜Ûİ[
+˜ÛÛœİÔ×ÓSQTÎˆ	–Éœİ—HHİ\\›Xœ˜\Jİ\\Z[[“ÜËšY
+
+JK[Ü˜\
+
+K™šY[ÎÈŠHOHBˆÜˆÜ×Û[Ù[K˜Ûİ[
+	İX›Kš[œİ[Û˜]]™\Ê›ÜËˆ‹›[Š
+KÔ×ÓSQTÊNÉÊHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈSÈ[™ÔÈ˜]]™H[š]X[^™\œÈYØZ[œİZ\ˆ\™XİÜšY\ÈŠBˆYˆ
+ÜÛİ›ÜˆÛİÈ[ˆ[Ù[\×HOHÛİÂˆÜˆYš[š][Û‹˜Ûİ[
+™\™XİÜNˆ˜]]™WÙ\™XİÜJ’QSË	[Ù[K›[Š
+H
+ÈJKŠHOHBˆÜˆ›K˜Ûİ[
+›ÜšYÚ[˜[ÛXœ˜\šY\ÎˆYKŠHOHBˆÜˆ›K˜Ûİ[
+X›Kš[œİ[Û˜]]™\ÊP”T–K›˜[YK›[Š
+H
+ÈKP”T–K™šY[ÊNÈŠHOHBˆÜˆ›K˜Ûİ[
+˜[ØØ]WÜÛİ
+	›]]Ù[‹™œ™YWİX›\ËŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈY™\œ™Y[Ù[H[š]X[^˜][Ûˆ[™Ûİ™]\ÙHŠBˆ›ÜˆÛİÜ›İ\[ˆ[Ù[\Î‚ˆË
+™šY[ÈH™K™š[™[
+‰ÈŠ×ˆ—JÊH‰ËÜ›İ\
+BˆÛÛœİ[ÈHÈ“X]ˆÈœH‹šYÙH‹›X^[YÙ\ˆ‹›Z[š[YÙ\ˆŸKˆ•]ˆÈ˜Ú\œ]\›ˆŸK’[ÈˆÈœİ\œˆ‹œİİ]Ÿ_K™Ù]
+ÛİÙ]
+
+JBˆYˆ›İšY[ÈÜˆ[ŠÙ]
+šY[ÊJHOH[ŠšY[ÊHÜˆÙ]
+šY[ÊH	ˆÛÛœİ[Î‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™\XØ]H˜]]™HšY[[ˆÜÛİHŠBˆYˆ\HÙ^HHÙ^T™Y	Üİ]XÏÈˆ›İ[ˆ›N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœİÜ™YX›HÙ^\È]\İİÛˆÜˆ›Üœ›İÈİ]XÈ]\ÈŠBˆXİX[H™K™š[™[
+ˆ—œX—
+Ü˜]W
+H[[HÙ^T™Y	ØOˆÊŠÊW—H‹›K™K“H™K”ÊBˆ[Ù[H™K™š[™[
+ˆ—ˆ[[HÙ^HÊŠÊWˆH‹™\\Ë™K“H™K”ÊBˆYˆ[ŠXİX[
+HOHHÜˆ[Š[Ù[
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™H[[YH[™Û™H[Ù[YÙ^H[[HŠBˆØÚ[XHHXİX[ÌKœ™\XÙJ]\Ê]WÚÙ^N]RÙ^O	ØOŠH‹]\ÊÙ\ONŠHŠBˆØÚ[XHHØÚ[XKœ™\XÙJ“˜]]™J	‰Üİ]XÈİŠH‹“˜]]™JÙ\ONŠHŠBˆYˆY[
+ØÚ[XJHOHY[
+[Ù[ÌJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈY™\œ™YÛÚİ\[™›Ü›X[^™YÙ^HÛXZ[œÈŠBˆY]HH
+“ÓÕÈœÜ˜ËÛY]KœœÈŠKœ™XYİ^
+
+Bˆ]WÚÙ^HH
+“ÓÕÈœÜ˜ËØ]WÚÙ^KœœÈŠKœ™XYİ^
+
+BˆÜİH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+
+Bˆ›ÜˆX™[Ûİ\˜ÙK]\›ˆ[ˆ
+ˆ
+’UTUH‹\İˆ—ˆX—
+İ\\—
+H›ˆ™^
+Š×ˆHŠKˆ
+”ÕQ‘’V‹\İˆ—ˆ›ˆ[šY\×Ùœ›ÛW
+Š×ˆHŠKˆ
+”ÕÔ‘Q‹\İˆ—ˆX—
+İ\\—
+H›ˆİÜ™YÙ[šY\×
+Š×ˆHŠKˆ
+”S‘ÑH‹\İˆ—ˆX—
+İ\\—
+H›ˆ[YÙ\—Ü˜[™ÙW
+Š×ˆHŠKˆ
+”S‘ÑHÕTÈ‹
+“ÓÕÈœÜ˜ËİX›KœœÈŠKœ™XYİ^
+
+Kˆ—ˆ]]]İ\ÈH™XÎ›™]×
+
+NËŠ×ˆİ\×™Y\
+
+NËŠ×ˆHŠKˆ
+“PHUÔÑU‹›K‰×ˆœ˜]ÜÙ]ˆOˆËŠ×ˆIÊKˆ
+“PHTRT”ĞUV‹›Kˆ—ˆ›ˆ˜]]™WÚ\Z\œ×Û™^
+Š×ˆW—ˆ›ˆ]\˜]Ü—Ü™\İ[
+Š×ˆHŠKˆ
+”’SRUU‘HRST‘H‹›K‰×ˆ›ˆš[Z]]™WÙ˜Z[\™W
+Š×ˆIÊKˆ
+”UÈ‘V‹›K‰×ˆ›ˆ˜]×Û™^
+Š×ˆIÊKˆ
+“PH‘V‹›K‰×ˆ›™^ˆOˆËŠ×ˆIÊKˆ
+È‘V‹Üİ‰×ˆ›™^ˆOˆËŠ×ˆIÊKˆ
+–UH’QUÈ‹]WÚÙ^Kˆ—ˆ
+ÎœX—
+İ\\—
+H
+OÙ›ˆ\×ÜÛXÙW
+Š×ˆHŠKˆ
+–UHTUPSUH‹]WÚÙ^Kˆ—ˆ
+ÎœX—
+İ\\—
+H
+OÙ›ˆ\W
+Š×ˆHŠKˆ
+–UHTÒ‹]WÚÙ^Kˆ—ˆ
+ÎœX—
+İ\\—
+H
+OÙ›ˆ\Úˆ\Ú\—
+Š×ˆHŠKˆ
+”‘URSˆ‹\İˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆ™]Z[—
+Š×ˆHŠKˆ
+“ÓÒÕT‹Y]Kˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆÛÚİ\ÛÜ
+Š×ˆHŠKˆ
+“ÓÒÕTV‹Y]Kˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆÛÚİ\İ^
+Š×ˆHŠKˆ
+”‘QÒTÕTˆ’QS‹
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+
+Kˆˆ—™›ˆ™XYÚ[™^
+Š×—HŠKˆ
+‘’QSÓÓ”ÕS•‹
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+
+Kˆˆ—ˆX—
+Ü˜]W
+H›ˆÛÚİ\ØÛÛœİ[
+Š×ˆHŠKˆ
+“ÓÒÕTÒRSˆ‹Y]Kˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆÛÚİ\ØÚZ[—
+Š×ˆHŠKˆ
+“ÓÒÕTĞSÈ‹
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÚ[™^ØÚZ[‹œœÈŠKœ™XYİ^
+
+Kˆˆ—œX—
+Ü˜]W
+H›ˆÛÚİ\ØÚZ[—
+Š×—HŠKˆ
+“ÓÒÕTT”“Ô”È‹Y]Kˆ—ˆX—
+Ü˜]W
+H›ˆ[™^Ù\œ›Ü—
+Š×ˆW—ˆX—
+Ü˜]W
+H›ˆ[™^ØÚZ[—Ù\œ›Ü—
+Š×ˆHŠKˆ
+TÔÒQÓˆ‹Y]Kˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆ\ÜÚYÛ—ÛÜ
+Š×ˆHŠKˆ
+”UÈÑU‹Y]Kˆ—ˆX—
+İ\\—
+H›ˆ˜]×ÜÙ]
+Š×ˆHŠKˆ
+TÔÒQÓˆÓÕ‹Y]Kˆ—ˆ›ˆ\ÜÚYÛ—ÜÛİ
+Š×ˆX—
+Ü˜]W
+H›ˆ\ÜÚYÛ›Y[ØÚZ[—Ù\œ›Ü—
+Š×ˆHŠKˆ
+‘ÓĞS‘PQ‹\İˆ—ˆX—
+İ\\—
+H›ˆÛÚİ\
+Ù[‹\™Ù]‹Š×ˆHŠKˆ
+‘ÓĞSSQH‹\İˆ—ˆ›ˆ˜[YW
+˜[YNˆŠ×ˆHŠKˆ
+‘ÓĞST‘ÔÈ‹›Kˆ—ˆXˆ›ˆÙ]Ø\™×Üİš[™Ü×
+Š×ˆHŠKˆ
+“UU‘HĞS‘QUH‹›Kˆ—ˆ›ˆÛÚİ\
+	œÙ[‹Ù^Nˆ	—İNW
+HOˆÜ[Û	—Üİ]XÈİˆËŠ×ˆHŠKˆ
+“UU‘H•PÒÑU‹›Kˆ—˜ÛÛœİ›ˆ˜]]™WØXÚÙ]
+Š×—HŠKˆ
+“UU‘HS‘V‹›Kˆ—˜ÛÛœİ›ˆ˜]]™WÙ\™XİÜW
+Š×—HŠKˆ
+‘ÓĞST‘PÕÔ–H‹\İˆ—œİ]XÈÓĞSÒS•ÎˆŠ×—NÈŠKˆ
+“PUÓÓ”ÕS•È‹›Kˆ—™›ˆX]ÙšY[×
+Š×—HŠKˆ
+“PUS”ÕS‹›Kˆ—ˆ›ˆX]ØÛÛœİ[×
+Š×ˆHŠKˆ
+“UU‘H‘PQ‹›Kˆ—ˆ›ˆÛÚİ\ÙšY[
+Š×ˆHŠKˆ
+”UÈ‘PQ‹›Kˆ—ˆ›ˆÙ]
+	œÙ[‹Yˆ\Ú^™KÙ^Nˆ˜[YW
+KŠ×ˆHŠKˆ
+”‘PÖPÓH‹›Kˆ—ˆ›ˆ[Ø×
+Š×ˆHŠKˆ
+’QS•Q’QTˆ‹›Kˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆÛÚİ\ÚY[YšY\—
+Š×ˆHŠKˆ
+‘TÕPĞSÖH‹\İˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆ˜\İİ˜XØ[˜ŞW
+Š×ˆHŠKˆ
+ÓÓ•QÕSÕTÈ‹\İˆ—ˆX—
+İ\\—
+H›ˆÛÛYİ[İ\×Û[—
+Š×ˆHŠKˆ
+”ÔT”ÑHÓÕ‹\İˆ—ˆ›ˆÜ\œÙWÜÛİ	ØO—
+Š×ˆHŠKˆ
+“Ô‘Tˆ‹›Kˆ—ˆ›ˆ[—
+	œÙ[‹Yˆ\Ú^™W
+KŠ×ˆHŠKˆ
+“Ô”“ÕÑQUQT–H‹\İˆ—ˆX—
+İ\\—
+H›ˆÙ]Û˜[YW
+Š×ˆHŠKˆ
+T”VHQS‘È‹\İˆ—ˆ›ˆYØ\œ˜^W
+Š×ˆHŠKˆ
+‘S”ÑHS”ÑT•‹\İˆ—ˆX—
+İ\\—
+H›ˆ[œÙ\
+ŠÊÏWˆÙ[‹™[œİ\™WÚ[™^
+
+NÊHŠKˆ
+”‘SSÕ‘H‹\İˆ—ˆX—
+İ\\—
+H›ˆ™[[İ™W
+Š×ˆHŠKˆ
+N‚ˆX\šÙ\ˆH™ˆ—ˆËÈ‘QÒSˆÛX™[WŠŠÊWˆËÈS‘ÛX™[I‚ˆ›ØÚÜÈH™K™š[™[
+X\šÙ\‹™\\Ë™K“H™K”ÊBˆY]ÙÈH™K™š[™[
+]\›‹Ûİ\˜ÙK™K“H™K”ÊBˆYˆ[Š›ØÚÜÊHOHHÜˆ[ŠY]ÙÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆÛX™[H™YYÈÛ™H[[YH›ÙH[™Û™H[Ù[^Ù\œŠBˆ^Ù\œH—ˆ‹š›Ú[Š[™Kœ™[[İ™\™Yš^
+ˆËÈŠHYˆ[™HOHˆËÈˆ[ÙHˆ‚ˆ›Üˆ[™H[ˆ›ØÚÜÖÌKœÜ][™\Ê
+JBˆYˆY[
+Y]ÙÖÌJKœœİš\
+
+HOH^Ù\œ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÛX™[HYØZ[œİHZ^YÙ^H[Ù[ŠBˆYˆ˜[YHOH˜ÛÛ\XİÜÜ\œÙH‚ˆX\šÙ\ˆHˆ—ˆËÈ‘QÒSˆÔT”ÑHS”ÑT•ŠŠÊWˆËÈS‘ÔT”ÑHS”ÑT•	‚ˆ›ØÚÜÈH™K™š[™[
+X\šÙ\‹™\\Ë™K“H™K”ÊBˆY]ÙÈH™K™š[™[
+ˆ—ˆX—
+İ\\—
+H›ˆ[œÙ\
+Š×ˆH‹\İ™K“H™K”ÊBˆYˆ[Š›ØÚÜÊHOHHÜˆ[ŠY]ÙÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™HÜ\œÙH[œÙ\[Ûˆ[™Û™H[Ù[^Ù\œŠBˆ^Ù\œHˆ‹š›Ú[Š[™Kœ™[[İ™\™Yš^
+ˆËÈŠH›Üˆ[™H[ˆ›ØÚÜÖÌKœÜ][™\ÊYJJBˆYˆ›İY]ÙÖÌK™[™İÚ]
+[™[
+^Ù\œˆˆ
+ˆ
+H
+ÈˆHŠN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ\œÙHÛÛ\Xİ[Û‹[œÙ\[Ûˆ[™™]š]˜[YØZ[œİH[Ù[ŠBˆYˆ˜[YHOHœ˜Y^Ú[YÙ\ˆ‚ˆYˆ
+\İ˜Ûİ[
+œ™]\›ˆ˜Y^Ú[YÙ\Š	˜]\ÖÛË‹šWK˜Y^™YØ]]™JK›X\
+[
+NÈŠHOHBˆÜˆ\İ˜Ûİ[
+šYˆJ‹‹LÍŠK˜ÛÛZ[œÊ	œ˜Y^
+HŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È^XÚ]X˜\ÙH›İ][™È[™YÚ]™Xİ\œ™[˜ÙHŠBˆYˆ˜[YHOH›^Üİ\‚ˆØÚY[HHˆˆˆ]]]ˆH
+^Û™[\Èİ™™šN˜×Ú[
+K˜Û[\
+MM‹MŠNÂˆÚ[HˆOHÂˆ]İ\H^Üİ\
+ŠNÂˆ
+H™œ›ÛWØš]ÊØØ[WØš]Êİ\
+JNÂˆˆOHİ\ÂˆBˆˆˆ‚ˆYˆ\İ˜Ûİ[
+ØÚY[JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈH^^Û™[ØÚY[H[™ØØ[WØš]ÈŠBˆYˆ˜[YHOH›[Y\šX×ÜÜ[ˆ‚ˆYˆ\İ˜Ûİ[
+›]
+ËK™YØ]]™JHH[Y\šX×ÜÜ[Š]\ÊNÈŠHOHHÜˆ\İ˜Ûİ[
+œİ™œ›ÛWİ]
+	˜]\ÖÛË‹šWJK›ÚÊ
+OÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ›[Y\šXÈİš[™ÈÛÛ™\œÚ[Ûˆ]\İÛÛœİ[YHH™\šYšYY˜[™ÙHŠBˆYˆ˜[YHOH™^Û™[ÙYÚ]È‚ˆÈØ[šHÚXÚÜÈHXXÚ[™HÜ\˜][ÛœÈÛˆXXÚÚYHÙˆBˆÈ\˜š]˜\K[[™İ™Yš^[™ZYÚ[\™İ[Y[Ë‚ˆ›Üˆ\[ˆ
+ˆˆˆ™›ˆš[˜\WÙ^Û™[
+^ˆ	œİŠHOˆÜ[ÛMˆÂˆ]YÚ]ÈH^œİš\Ü™Yš^
+ÉËIË	ÊÉ×JK[Ü˜\ÛÜŠ^
+NÂˆ^Û™[ÙYÚ]ÊYÚ]Ë˜\×Ø]\Ê
+K^œİ\×İÚ]
+	ËIÊJBŸHˆˆ‹ˆˆˆ™›ˆ^ÛX[\ÜØWÜİ\
+ˆ˜[YNˆMˆØØ[NˆMˆİXÚŞNˆ›ÛÛˆÚ[ˆ›ÛÛˆ]NˆNŠHOˆÜ[Û
+MM›ÛÛ
+OˆÂˆ]ˆHM™œ›ÛJYÚ]
+]JOÊNÂˆ]ØØ[HHYˆÚ[ÂˆØØ[KœØ]\˜][™×ÜİXŠ
+BˆH[ÙHÂˆØØ[BˆNÂˆYˆ˜[YHˆŒOHÂˆÛÛYJ
+
+˜[YH
+H‹ØØ[KİXÚŞJJBˆH[ÙHÂˆÛÛYJ
+˜[YKØØ[KœØ]\˜][™×ØY
+
+KİXÚŞHˆOH
+JBˆBŸHˆˆ‹ˆˆˆˆ]
+X[\ÜØK]]ØØ[JHHX]Ú˜]ËœÜ]ÛÛ˜ÙJÉÜ	Ë	Ô	×JHÂˆÛÛYJ
+KJJHOˆ
+Kš[˜\WÙ^Û™[
+JOÊKˆ›Û™HOˆ
+˜]Ë
+KˆNÂˆ]]]Ú[H˜[ÙNÂˆ]]]ÙY[ˆH˜[ÙNÂˆ]]]ÚYÛšYšXØ[™HİMÂˆ]]]İXÚŞHH˜[ÙNÂˆ›Üˆ]H[ˆX[\ÜØK˜]\Ê
+HÂˆYˆ]HOH‰Ë‰È	‰ˆ\Ú[ÂˆÚ[HYNÂˆÛÛ[YNÂˆBˆ
+ÚYÛšYšXØ[™ØØ[KİXÚŞJHH^ÛX[\ÜØWÜİ\
+ÚYÛšYšXØ[™ØØ[KİXÚŞKÚ[]JOÎÂˆÙY[ˆHYNÂˆBˆÙY[‹[ŠÚÙ[‘›Ø]
+^Ù›Ø]
+ÚYÛšYšXØ[™ØØ[KİXÚŞJJJHˆˆ‹ˆˆˆ™›ˆYÚ]
+]NˆN
+HOˆÜ[ÛLÌˆÂˆÚ\™œ›ÛJ]JK×ÙYÚ]
+MŠBŸHˆˆ‹ˆˆˆˆYˆ˜]Ëš\×Ù[\J
+HÂˆ™]\›ˆ›Û™NÂˆBˆYˆ\˜]Ë˜ÛÛZ[œÊÉË‰Ë	Ü	Ë	Ô	×JHÈˆˆ‹ˆ›]ˆH˜]Ë˜]\Ê
+KWÙ›Û
+ÚM^Ú[YÙ\—Üİ\
+OÎÈ‹ˆ”ÛÛYJ˜[YKÜ˜\[™×Û][
+MŠKÜ˜\[™×ØY
+M™œ›ÛJYÚ]
+]JOÊJJH‹ˆ›]^Û™[HØØ[KœØ]\˜][™×ØY
+M™œ›ÛJŒÈH™\›ÜÊJNÈ‹ˆ›]ÜXÚ[™ÈH
+^Û™[HLŠK›X^
+LLÍ
+NÈ‹ˆ›]ÚYHÜXÚ[™ÈHLL™œ›ÛJØØ[JNÈ‹ˆ›][˜Ü™[Y[HİÛˆˆ\
+İÛˆOH\	‰ˆ
+İXÚŞHİÙ\ˆ	HˆOHJJNÈ‹ˆ™›ˆ^YXÚ[X[ÙYÚ]Ü]×ÛX]ÚİÚY[™YØXØİ[][][ÛŠ
+H‹ˆ™›ˆ^YXÚ[X[Ü›İ[™[™×ÜÙ[Xİ×İWÛ™X\™\İØš[˜\M
+
+H‹ˆ
+N‚ˆYˆ\İ˜Ûİ[
+\
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È^YXÚ[X[XØİ[][][Ûˆ[™›İ[™[™ÈÛÜœ™\ÜÛ™[˜ÙHŠBˆYˆ˜[YHOH™XÚ[X[Ú[YÙ\ˆ‚ˆ[Y\šXÈH
+“ÓÕÈœÜ˜ËÜİX‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›İ]HHˆˆˆ]˜]ÈHÙ[‹œÜ[[™Ê
+NÂˆËÈH[YÙ\ˆ\œÙ\ˆ[™XYH˜[Y]\È]™\H]H\ÈTĞÒRK‚ˆYˆZ^	‰ˆ]ÛÛYJŠHHXÚ[X[Ú[YÙ\Š˜]Ë˜[ÙJHÂˆ™]\›ˆÚÊÚÙ[’[
+ŠJNÂˆBˆ]˜]ÈHİ™œ›ÛWİ]
+˜]ÊK›X\Ù\œŠß›X[›Ü›YY[X™\ˆŠOÎÂˆYˆ^Âˆ^Û[X™\Š	œ˜]ÖÌ‹‹—JK›Ú×ÛÜŠ›X[›Ü›YY[X™\ˆŠBˆH[ÙHÂˆ˜]Ëœ\œÙJ
+Bˆ›X\
+ÚÙ[‘›Ø]
+Bˆ›X\Ù\œŠß›X[›Ü›YY[X™\ˆŠBˆHˆˆ‚ˆYˆ
+\İ˜Ûİ[
+›İ]JHOHBˆÜˆ[Y\šXË˜Ûİ[
+™XÚ[X[Ú[YÙ\Š[œÚYÛ™Y˜\×Ø]\Ê
+K™YØ]]™JHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™XÚ[X[[YÙ\ˆÛÛ™\œÚ[Ûˆ›İ][™ÈÚ[™ÙYŠBˆYˆ˜[YHOH›ZYÜ˜][Û—ÜÛİ‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆİXˆH
+“ÓÕÈœÜ˜ËÜİX‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ]WÚÙ^HH
+“ÓÕÈœÜ˜ËØ]WÚÙ^KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆXİX[ÚÙ^\ÈH™K™š[™[
+ˆˆ—ˆ×Ù\š]™W
+ÛÛ™K\K\X[\KÜ™\X[Ü™\Ú
+WWœX—
+Ü˜]W
+H[[HÙ^T™Y	ØOˆÊŠÊW—H‹ˆ›K™K“H™K”Ëˆ
+Bˆ›Ú™XİYÚÙ^\ÈH™K™š[™[
+ˆ—™[[H›Ü›X[^™YÙ^HÊŠÊW—H‹™\\Ë™K“H™K”ÊBˆYˆ[ŠXİX[ÚÙ^\ÊHOHHÜˆ[Š›Ú™XİYÚÙ^\ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYX]Ú[™ÈÛÛ˜Ü™]H[™›Ú™XİYZYÜ˜][ÛˆÙ^H˜\šX[ÈŠBˆØÚ[XHHXİX[ÚÙ^\ÖÌKœ™\XÙJ]\Ê]WÚÙ^N]RÙ^O	ØOŠH‹]\ÊÙ\ONŠHŠBˆØÚ[XHHØÚ[XKœ™\XÙJ“˜]]™J	‰Üİ]XÈİŠH‹“˜]]™JÙ\ONŠHŠBˆYˆØÚ[XHOH›Ú™XİYÚÙ^\ÖÌN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈZYÜ˜][ÛˆÙ^H˜[Y\ÜXÙH[™^[ØY›Ú™Xİ[ÛˆŠBˆ›Ü›X[^™HHˆˆˆ›ˆ™]Êˆ˜[YJHOˆÜ[ÛÙ[ˆÂˆÛÛYJX]ÚˆÂˆ˜[YN“š[Oˆ™]\›ˆ›Û™Kˆ˜[YN‘›Ø]
+
+HYˆš\×Û˜[Š
+HOˆ™]\›ˆ›Û™Kˆ˜[YN‘›Ø]
+
+HOˆX]ÚÜ˜]NœİX™^XİÚ[
+
+HÂˆÛÛYJJHOˆÙ[’[
+JKˆ›Û™HOˆÙ[‘›Ø]
+×Øš]Ê
+JKˆKˆ˜[YN›ÛÛ
+
+HOˆÙ[›ÛÛ
+
+Kˆ˜[YN’[
+
+HOˆÙ[’[
+
+Kˆ˜[YN]\Ê
+HOˆÙ[œÚ\™Y
+
+Kˆ˜[YN•X›J
+HOˆÙ[•X›J
+Kˆ˜[YN•\Ù\™]J
+HOˆÙ[•\Ù\™]J
+Kˆ˜[YN‘[˜İ[ÛŠ
+HOˆÙ[‘[˜İ[ÛŠ
+Kˆ˜[YN•™XY
+
+HOˆÙ[•™XY
+
+Kˆ˜[YN“˜]]™J
+HOˆÙ[“˜]]™J
+Kˆ˜[YN•\˜[YRY
+
+HOˆÙ[•\˜[YRY
+
+KˆJBˆHˆˆ‚ˆ^XİÚÙ^WÚ[YÙ\ˆHˆˆœXŠÜ˜]JH›ˆ^XİÚ[
+ˆ
+HOˆÜ[ÛMˆÂˆ
+
+M“RSˆ\È‹‹JM“RSˆ\È
+JK˜ÛÛZ[œÊ	›ŠH	‰ˆ‹™œ˜Xİ
+
+HOHŒ
+K[—ÜÛÛYJˆ\ÈM
+BŸHˆˆ‚ˆ]WÙ\]X[]HHˆˆš[\\X[\H›Üˆ]RÙ^O	×ÏˆÂˆ›ˆ\J	œÙ[‹İ\ˆ	”Ù[ŠHOˆ›ÛÛÂˆÙ[‹˜\×ÜÛXÙJ
+HOHİ\‹˜\×ÜÛXÙJ
+BˆBŸHˆˆ‚ˆYˆ
+›K˜Ûİ[
+›Ü›X[^™JHOHHÜˆİX‹˜Ûİ[
+^XİÚÙ^WÚ[YÙ\ŠHOHBˆÜˆ]WÚÙ^K˜Ûİ[
+]WÙ\]X[]JHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›Ü›X[^™Y[Y\šXÈÙ^\È[™›Üœ›İÙYÜÚ\™Y]H\]X[]HŠBˆÙ^WÚ\›™\ÜÙ\ÈH
+“ÓÕÈœÜ˜ËÚÙ^WÜ›ÛÙœËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ\›™\Ü×ÛÙ™œÙ]HˆˆˆÖØÙ™ÊØ[šJWBˆXŠİ\\ŠH›ˆÙ^WÜ›ÛÙ—ÛÙ™œÙ]
+Ù^Nˆ	’Ù^JHOˆÜ[Û\Ú^™OˆÂˆÙ[›Ù™œÙ]
+Ù^JBˆHˆˆ‚ˆ\›™\Ü×Ü›İ]HHˆˆˆ]Ù™œÙ]HÙ^N›™]Ê˜[YN‘›Ø]
+™œ›ÛWØš]Êš]ÊJJBˆ˜\×Ü™YŠ
+Bˆ˜[™İ[ŠX›NšÙ^WÜ›ÛÙ—ÛÙ™œÙ]
+NÂˆ\ÜÙ\Ù\HJÙ™œÙ]^XİY
+NÈˆˆ‚ˆYˆ
+\İ˜Ûİ[
+\›™\Ü×ÛÙ™œÙ]
+HOHBˆÜˆÙ^WÚ\›™\ÜÙ\Ë˜Ûİ[
+™›ˆ›Ü›X[^™YÛ[Y\šX×ÚÙ^\×ÜÙ[XİİZ\—Ü\ÚXØ[ÛÙ™œÙ]
+
+HŠHOHBˆÜˆÙ^WÚ\›™\ÜÙ\Ë˜Ûİ[
+\›™\Ü×Ü›İ]JHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈHØ[šH›Ü›X[^˜][Û‹]ËX\œ˜^HÙ™œÙ]œšYÙHŠBˆÚXÚÙYİİ[H	È]İ[HÙ[‹›]™K˜ÚXÚÙYØY
+JK›Ú×ÛÜŠX›Hİ™\™›İÈŠOÎÉÂˆYˆ\İ˜Ûİ[
+—ˆˆ
+ÈÚXÚÙYİİ[
+È—ˆŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈH™\™\Ù[X›H]™Hİ[›ÜˆX›HZYÜ˜][ÛˆŠBˆ\İÙÜ˜[HHˆˆˆ]]]Ûİ[ÈHÌ\Ú^™NÈ\Ú^™N’UÈ\È\Ú^™WNÂˆ]]]™XÛÜ™HÎˆ	’Ù^_ÂˆYˆ]ÛÛYJJHHÙ[›Ù™œÙ]
+ÊK™š[\Š	š_HÜ›İİ“PVÒS•
+HÂˆ™XÛÜ™ØXÚÙ]
+	›]]Ûİ[ËÜ›İİ˜XÚÙ]
+JJNÂˆBˆNÂˆ™XÛÜ™
+Ù^JNÂˆ›Üˆ
+ËŠH[ˆ	œÙ[‹œÜ\œÙHÂˆYˆ
+ˆOH˜[YN“š[Âˆ™XÛÜ™
+ÊNÂˆBˆBˆ]]]Ø\XÚ]HHÙ[‹˜\œ˜^K˜Ø\XÚ]J
+NÂˆ]]]Ü\œÙHHÙ[‹œÜ\œÙK›[Š
+HHÙ[‹šÛ\È
+ÈNÂˆYˆÛİ[Ëš]\Š
+K˜[J	›ŸˆOH
+HÂˆ›Üˆ
+KŠH[ˆÙ[‹˜\œ˜^Kš]\Š
+K™[[Y\˜]J
+HÂˆYˆ
+ˆOH˜[YN“š[	‰ˆHÜ›İİ“PVÒS•Âˆ™XÛÜ™ØXÚÙ]
+	›]]Ûİ[ËÜ›İİ˜XÚÙ]
+JJNÂˆBˆBˆ
+Ø\XÚ]KÜ\œÙJHHÜ›İİœÙ[XİÜ™Yš^
+	˜Ûİ[Ëİ[
+NÂˆBˆˆˆ‚ˆYˆ\İ˜Ûİ[
+\İÙÜ˜[JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ\œÙK[™[™È[™\œ˜^H\İÙÜ˜[H[œ]ÈŠBˆZYÜ˜]WÜ›İ]HHˆˆˆÜ\œÙHHÜ›İİœ›İ[™ÜÛİÊÜ\œÙKÙ[‹šÛ\ÈOH
+K›Ú×ÛÜŠX›Hİ™\™›İÈŠOÎÂˆ][ˆHYˆØ\XÚ]HOHÙ[‹˜\œ˜^K˜Ø\XÚ]J
+Bˆ	‰ˆÙ[‹šÛ\ÈOHˆ	‰ˆÜ\œÙHHÙ[‹œÜ\œÙK›[Š
+BˆÂˆ[’[™^ˆH[ÙHÂˆ[“ZYÜ˜]JÙ[œ™\Ù\™JBˆNÂˆÙ[‹˜Ú[™ÙJ[‹Ø\XÚ]KÜ\œÙK\›İ™JHˆˆ‚ˆYˆ\İ˜Ûİ[
+ZYÜ˜]WÜ›İ]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›İ[™YÜ›İİ[È[™H\ÚXØ[ZYÜ˜][Ûˆ›İ]HŠBˆ™\Ù\˜][ÛˆHˆˆˆœ™\Ú›™]Ú[™^İ[šÛ›İÛˆHÙ[‹›™]Ú[™^İ[šÛ›İÛÂˆ][™^Hœ™\Úš[™^™Ù]Û]]
+
+K™^Xİ
+œ™\Ù\™Y[™^ŠNÂˆXY×Ø\ÜÙ\Jœ™\Ú˜\œ˜^K˜Ø\XÚ]J
+HHØ\XÚ]JNÂˆXY×Ø\ÜÙ\Jœ™\ÚœÜ\œÙK˜Ø\XÚ]J
+HHÜ\œÙJNÂˆXY×Ø\ÜÙ\J[™^˜Ø\XÚ]J
+HHÜ\œÙJNÂˆÙ[‹›X]\šX[^™J
+NÂˆ›Üˆ
+ËŠH[ˆÙ[‚ˆ˜\œ˜^Bˆ™˜Z[Š‹ŠBˆ™[[Y\˜]J
+Bˆ›X\
+
+KŠ_
+Ù^N’[
+Ü›İİœÛİÚÙ^JJJKŠJBˆ˜ÚZ[ŠÙ[‹œÜ\œÙK™˜Z[Š‹ŠJBˆˆˆ‚ˆYˆ\İ˜Ûİ[
+™\Ù\˜][ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\ÚXØ[Ø\XÚ]H[™˜Z[ˆÜ™\ˆ[ˆ™]Z[™YÜ™\Ù\˜][ÛˆŠBˆÛÚİ\HˆˆˆXŠİ\\ŠH›ˆÙ]
+	œÙ[‹Ù^Nˆ	’Ù^JHOˆÜ[Û˜[YOˆÂˆYˆÙ[‹š\×Ü˜[™ÙJ
+HÂˆ™]\›ˆÙ[‹˜ÛÛZ[œ×ÚÙ^JÙ^JK[ŠÙ^K˜[YJ
+JNÂˆBˆÙ[‹œİÜ™Y
+Ù^JK˜ÛÛ™Y
+
+BˆB‚ˆ›ˆİÜ™Y
+	œÙ[‹Ù^Nˆ	’Ù^JHOˆÜ[Û	•˜[YOˆÂˆ][HHÙ[›Ù™œÙ]
+Ù^JBˆ˜[™İ[Š_Ù[‹˜\œ˜^K™Ù]
+JJBˆ›Ü—Ù[ÙJÙ[‹œÜ\œÙWÜÛİ
+Ù^JK›X\
+_	œÙ[‹œÜ\œÙVÚWKŒJJOÎÂˆ
+
+™[HOH˜[YN“š[
+K[—ÜÛÛYJ[JBˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+ÛÚİ\
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜšYÚ[˜[[™ZYÜ˜]Y\œ˜^KYš\œİÛÚİ\ŠBˆY[™ÈHˆˆˆ›ˆYØ\œ˜^J	›]]Ù[‹Ú^™Nˆ\Ú^™JHÂˆÚ[HÙ[‹˜\œ˜^K›[Š
+HÚ^™HÂˆ]Ù^HHÙ^N’[
+Ü›İİœÛİÚÙ^JÙ[‹˜\œ˜^K›[Š
+JJNÂˆ]ˆHYˆ]ÛÛYJÛİ
+HHÙ[‹œÜ\œÙWÜÛİ
+	šÙ^JHÂˆ]ˆHİ›Y[Nœ™\XÙJ	›]]Ù[‹œÜ\œÙVÜÛİKŒK˜[YN“š[
+NÂˆÙ[‹šÛ\È
+ÏH\Ú^™N™œ›ÛJˆOH˜[YN“š[
+NÂˆ‚ˆH[ÙHÂˆ˜[YN“š[ˆNÂˆÙ[‹˜\œ˜^Kœ\Ú
+ŠNÂˆBˆHˆˆ‚ˆ[™^İ\]HHˆˆˆYˆÛÛ\XİÜÜ\œÙJÙ[‹šÛ\ËÙ[‹œÜ\œÙK›[Š
+JH	‰ˆZ[™^˜ÛÛZ[œ×ÚÙ^J	šÙ^JHÂˆ[™^˜ÛX\Š
+NÂˆÙ[‹œÜ\œÙKœ™]Z[Š
+ËŠ_
+ˆOH˜[YN“š[
+NÂˆ[™^™^[™
+ˆÙ[‹œÜ\œÙBˆš]\Š
+Bˆ™[[Y\˜]J
+Bˆ›X\
+
+K
+ËÊJ_
+Ë˜ÛÛ™J
+KJJKˆ
+NÂˆÙ[‹šÛ\ÈHÂˆBˆ]HH
+š[™^™[JÙ^K˜ÛÛ™J
+JK›Ü—Ú[œÙ\
+Ù[‹œÜ\œÙK›[Š
+JNÂˆYˆHOHÙ[‹œÜ\œÙK›[Š
+HÂˆÙ[‹›™]Ú[™^İ[šÛ›İÛˆHYNÂˆÙ[‹œÜ\œÙKœ\Ú
+
+Ù^K˜[YJJNÂˆÙ[‹›]™H
+ÏHNÂˆH[ÙHÂˆYˆÙ[‹œÜ\œÙVÚWKŒHOH˜[YN“š[ÂˆÙ[‹›™]Ú[™^İ[šÛ›İÛˆHYNÂˆÙ[‹›]™H
+ÏHNÂˆÙ[‹šÛ\ÈOHNÂˆBˆÙ[‹œÜ\œÙVÚWKŒHH˜[YNÂˆHˆˆ‚ˆYˆ[J\İ˜Ûİ[
+›ØÚÊHOHH›Üˆ›ØÚÈ[ˆ
+Y[™Ë[™^İ\]JJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ\œÙH[œÙ\[Û‹ÛÛ\Xİ[Ûˆ[™›Û[İ[Ûˆ[˜\šX[ÈŠBˆ[œİ\™WÚ[™^Hˆˆˆ›ˆ[œİ\™WÚ[™^
+	›]]Ù[ŠHÂˆÙ[‹š[™^Û]]
+
+NÂˆ][™^HÙ[‹š[™^™Ù]Û]]
+
+K™^Xİ
+š[š]X[^™Y[™^ŠNÂˆYˆ\Ù[‹œÜ\œÙKš\×Ù[\J
+H	‰ˆ[™^š\×Ù[\J
+HÂˆ[™^™^[™
+ˆÙ[‹œÜ\œÙBˆš]\Š
+Bˆ™[[Y\˜]J
+Bˆ›X\
+
+K
+Ù^KÊJ_
+Ù^K˜ÛÛ™J
+KJJKˆ
+NÂˆXY×Ø\ÜÙ\Ù\HJ[™^›[Š
+KÙ[‹œÜ\œÙK›[Š
+JNÂˆBˆHˆˆ‚ˆ™]Z[ˆHˆˆˆXŠİ\\ŠH›ˆ™]Z[Š	›]]Ù[‹]]ÙY\ˆ[\›“]]
+	’Ù^K	•˜[YJHOˆ›ÛÛ
+HÂˆÙ[‹›X]\šX[^™J
+NÂˆ›Üˆ
+K˜[YJH[ˆÙ[‹˜\œ˜^Kš]\—Û]]
+
+K™[[Y\˜]J
+HÂˆYˆ
+˜[YHOH˜[YN“š[	‰ˆZÙY\
+	’Ù^N’[
+Ü›İİœÛİÚÙ^JJJK˜[YJHÂˆÙ[‹›]™HOHNÂˆ
+˜[YHH˜[YN“š[ÂˆBˆBˆ›Üˆ
+Ù^K˜[YJH[ˆ	›]]Ù[‹œÜ\œÙHÂˆYˆ
+˜[YHOH˜[YN“š[	‰ˆZÙY\
+Ù^K˜[YJHÂˆÙ[‹šÛ\È
+ÏHNÂˆÙ[‹›]™HOHNÂˆ
+˜[YHH˜[YN“š[ÂˆBˆBˆHˆˆ‚ˆYˆ[J\İ˜Ûİ[
+›ØÚÊHOHH›Üˆ›ØÚÈ[ˆ
+[œİ\™WÚ[™^™]Z[ŠJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›Ûİİ˜\[™^[™È[™™]Z[ˆ[˜\šX[ÈŠBˆ˜[™ÙWØÛÛ™][ÛˆHˆˆˆXŠİ\\ŠH›ˆ\×Ü˜[™ÙJ	œÙ[ŠHOˆ›ÛÛÂˆÙ[‹›]™HOH	‰ˆÙ[‹˜\œ˜^Kš\×Ù[\J
+H	‰ˆÙ[‹œÜ\œÙKš\×Ù[\J
+BˆHˆˆ‚ˆX]\šX[^™HHˆˆˆ›ˆX]\šX[^™J	›]]Ù[ŠHÂˆYˆÙ[‹š\×Ü˜[™ÙJ
+HÂˆXY×Ø\ÜÙ\JÙ[‹›]™HHÙ[‹˜\œ˜^K˜Ø\XÚ]J
+JNÂˆÙ[‹˜\œ˜^K™^[™
+
+K‹\Ù[‹›]™H\ÈM
+K›X\
+˜[YN’[
+JNÂˆBˆHˆˆ‚ˆÙ™œÙ]Ø[™ØÛÛZ[œÈHˆˆˆ›ˆÙ™œÙ]
+Ù^Nˆ	’Ù^JHOˆÜ[Û\Ú^™OˆÂˆ]Ù^N’[
+ŠHHÙ^H[ÙHÈ™]\›ˆ›Û™HNÂˆÜ›İİ˜\œ˜^WÛÙ™œÙ]
+
+›ŠBˆB‚ˆXŠÜ˜]JH›ˆÛÛZ[œ×ÚÙ^J	œÙ[‹Ù^Nˆ	’Ù^JHOˆ›ÛÛÂˆYˆÙ[‹›]™HOHÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆÙ[‹š\×Ü˜[™ÙJ
+HÂˆ™]\›ˆÙ[›Ù™œÙ]
+Ù^JKš\×ÜÛÛYWØ[™
+_HÙ[‹›]™JNÂˆBˆÙ[‹œİÜ™Y
+Ù^JKš\×ÜÛÛYJ
+BˆHˆˆ‚ˆYˆ[J\İ˜Ûİ[
+›ØÚÊHOHH›Üˆ›ØÚÈ[ˆ
+ˆ˜[™ÙWØÛÛ™][Û‹X]\šX[^™KÙ™œÙ]Ø[™ØÛÛZ[œÂˆ
+JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜[™ÙHÛÚİ\[™X]\šX[^˜][Ûˆ™Y›Ü™HX›HZYÜ˜][ÛˆŠBˆÚYÛ˜]\™HH™›ˆ™XÛÜ™ØXÚÙ]
+Ûİ[Îˆ	›]]İ\Ú^™WKÛİˆ\Ú^™JH‚ˆİ\H\İš[™^
+ÚYÛ˜]\™JBˆ›ÙHH\İÜİ\—KœÜ]
+—ŸH‹JVÌKœÜ]
+×ˆ‹JVÌWBˆ\]HH‹ËÈ‘QÒSˆ•PÒÑUˆˆ
+È[™[
+›ÙKˆŠH
+È—ˆËÈS‘•PÒÑU‚ˆYˆ\İ˜Ûİ[
+ÚYÛ˜]\™JHOHHÜˆ™\\Ë˜Ûİ[
+ÚYÛ˜]\™JHOHHÜˆ™\\Ë˜Ûİ[
+\]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™XÛÜ™ØXÚÙ]Z\ÛX]Ú™]ÙY[ˆİÜ˜YÙH[™ZYÜ˜][ÛˆŠBˆX\šÙ\ˆHˆ—‹ËÈ‘QÒSˆRQÔUSÓ—ŠŠÊW‹ËÈS‘RQÔUSÓ‰‚ˆ›ØÚÜÈH™K™š[™[
+X\šÙ\‹™\\Ë™K“H™K”ÊBˆY]ÙÈH™K™š[™[
+ˆ—ˆ›ˆYÜ
+Š×ˆH‹\İ™K“H™K”ÊBˆYˆ[Š›ØÚÜÊHOHHÜˆ[ŠY]ÙÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™HZYÜ˜][ÛˆÛÜ[™Û™H[Ù[^Ù\œŠBˆ^Ù\œHˆ‹š›Ú[Š[™Kœ™[[İ™\™Yš^
+‹ËÈŠH›Üˆ[™H[ˆ›ØÚÜÖÌKœÜ][™\ÊYJJBˆYˆY]ÙÖÌK˜Ûİ[
+[™[
+^Ù\œˆˆ
+ˆLŠJHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX›H^[İ][Ù[YØZ[œİZYÜ˜][ÛˆÛÜŠBˆX›XØ][ÛˆHˆˆˆXY×Ø\ÜÙ\Ù\HJœ™\Ú›]™KÙ[‹›]™JNÂˆ
+œÙ[ˆHœ™\ÚÂˆHˆˆ‚ˆYˆY]ÙÖÌK˜Ûİ[
+X›XØ][ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX›XØ][ÛˆÙˆZYÜ˜]YX›HŠBˆYˆ˜[YHOHÙXZ×Û[ÙH‚ˆØš™XİÈH
+“ÓÕÈœÜ˜ËÙØËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›ÜˆÚ[™[ˆ
+’Ù^H‹•˜[YHŠN‚ˆ˜\šX[H™ˆ—ŠÎœXŠÎ—
+Ü˜]W
+JOÈ
+OÙ[[HÚÚ[™HŞ×ŠŠÊW—_I‚ˆÛÛ˜Ü™]HH˜\šX[ˆYˆÚ[™OH’Ù^H‚ˆÈÛÚİ\ÈX^H›Üœ›İÈHÚÜ\‹[]™YÙ^KˆHX\[™ĞÂˆÈÙY\Hİ]XÈÜXÚX[^˜][ÛˆÚ]HØ[YH˜\šX[Ë‚ˆYˆ›K˜Ûİ[
+\HÙ^HHÙ^T™Y	Üİ]XÏÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYİÛ™YÜˆİ]XÈİÜ™YÙ^\ÈŠBˆÛÛ˜Ü™]HH˜\šX[œ™\XÙJ™[[HÙ^H‹™[[HÙ^T™Y	ØOˆŠBˆXİX[H™K™š[™[
+ÛÛ˜Ü™]K›K™K“H™K”ÊBˆYˆ[ŠXİX[
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİYÛ™HÚÚ[™HYš[š][ÛˆŠBˆØØ[\ˆHˆ—ˆ
+›ÛÛ[›Ø]]\ß˜]]™_\˜[YRY
+W
+Š—
+K	‚ˆ\˜\ÙYH™KœİXŠØØ[\‹ˆˆK‹XİX[ÌK›YÜÏ\™K“JBˆYˆÙ\˜\ÙYHOH™K™š[™[
+˜\šX[™\\Ë™K“H™K”ÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈX[˜YÙY[™Ú[È[ˆÚÚ[™HŠBˆ˜[Y\\HÚ[™›İÙ\Š
+BˆY]ÙH™ˆ—ˆ›ˆœ›ÛWŞÛ˜[Y\\W
+Û˜[Y\\Nˆ	ÚÚ[™W
+HOˆ‚ˆ\İÙ›ˆHY]Ù
+Èˆ“Ü[ÛÙ[ˆ×ŠŠÊWˆI‚ˆ›ÛÙ—Ù›ˆHY]Ù
+Èˆ—
+İ]“Ü[ÛÙ[—
+Wˆ[œİ\™\È×——J×ˆ×ŠŠÊWˆI‚ˆ›ÙY\ÈH™K™š[™[
+\İÙ›‹Øš™XİË™K“H™K”ÊBˆYˆ[Š›ÙY\ÊHOHHÜˆ›ÙY\ÈOH™K™š[™[
+›ÛÙ—Ù›‹™\\Ë™K“H™K”ÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ›Øš™Xİ›Ú™Xİ[ÛˆZ\ÛX]Ú›ÜˆÚÚ[™HŠBˆYˆ˜[YHOH˜˜]Ú‚ˆ[[HHˆ—™[[H\]H×‹Š×—I‚ˆYš[š][ÛœÈH™K™š[™[
+[[K\İ™K“H™K”ÊBˆYˆ[ŠYš[š][ÛœÊHOHHÜˆYš[š][ÛœÈOH™K™š[™[
+[[K™\\Ë™K“H™K”ÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ•\]H˜\šX[ÈZ\ÛX]ÚŠBˆ\]WÜÛİHˆˆ™›ˆ\]WÚ[YÙ\ŠÛİˆ	”Ûİ\]Nˆ[\›“Û˜ÙJM
+HOˆM
+HOˆÜ[Û
+
+OˆÂˆ]]]ÛİHÛİ˜›Üœ›İ×Û]]
+
+NÂˆ][
+˜[YJHH	›]]
+œÛİ[ÙHÂˆ™]\›ˆ›Û™NÂˆNÂˆ
+˜[YHH\]J
+˜[YJNÂˆÛÛYJ
+
+JBŸB‚™›ˆX›\ÚÚ[YÙ\ŠÙ[ˆ	”Ûİ˜[YNˆM
+HÂˆ]]]ÛİHÙ[˜›Üœ›İ×Û]]
+
+NÂˆYˆ][
+İ\œ™[
+HH	›]]
+œÛİÂˆ
+˜İ\œ™[H˜[YNÂˆH[ÙHÂˆ›Ü
+Ûİ
+NÂˆÙ[œ™\XÙJ[
+˜[YJJNÂˆBŸHˆˆ‚ˆ™XYØÛÛ›ÛÈHˆˆˆ]Ûİ[\ˆH‹œ™YÊJOÎÂˆ][™^H‹œ™YÊH
+ÈŠOÎÂˆ]
+ÛÛYJ™[JKÛÛYJİ\
+KÛÛYJ]]
+JHBˆ
+[YÙ\ŠÛİ[\ŠK[YÙ\Š‹œ™YÊH
+ÈJOÊK[YÙ\Š[™^
+JBˆ[ÙHÂˆ™]\›ˆÚÊ
+
+JNÂˆNÈˆˆ‚ˆ\]\ÈHˆˆˆ[•Üš]JİÜY™™Xİ
+HOˆÂˆ]ÛİH‹œ™YÊ
+™İ
+OÎÂˆ\]WÚ[YÙ\ŠÛİ˜[Y_Ü˜˜]Ú
+˜[YKİ\ŠJBˆ›Ú×ÛÜŠš[˜[YÛÜXØİ[][]ÜˆŠOÎÂˆYˆ]ÛÛYJ
+Ûİ[JJHHY™™XİÂˆ\]WÚ[YÙ\ŠÛİ˜[Y_˜[YKÜ˜\[™×ØY
+‹Ü˜\[™×Û][
+
+™[JJJBˆ›Ú×ÛÜŠš[˜[YÛÜ\˜[YHŠOÎÂˆBˆHˆˆ‚ˆX›\ÚØÛÛ›ÛÈHˆˆˆHÜ˜\[™×ØY
+İ\Ü˜\[™×Û][
+ŠJNÂˆÛİ[OHˆ\ÈMÂˆX›\ÚÚ[YÙ\ŠÛİ[\‹Ûİ[\ÈM
+NÂˆX›\ÚÚ[YÙ\Š[™^
+NÂˆYˆX]Ú\ÈJ[‹[•^
+‹ŠJH	‰ˆ]›K™Ø×Ü]\ÙY	‰ˆ›K˜ÛÛXİÜ‹™YJ
+HÈˆˆ‚ˆ]]›HH
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+[J\İ˜Ûİ[
+›ØÚÊHOHH›Üˆ›ØÚÈ[‚ˆ
+\]WÜÛİ™XYØÛÛ›ÛË\]\ËX›\ÚØÛÛ›ÛÊJBˆÜˆ]]›K˜Ûİ[
+	ÜÙ[‹œ™YÜË™Ù]
+ŠK›Ú×ÛÜ—Ù[ÙJš[˜[Y™YÚ\İ\ˆ‹š[Ê
+JIÊHOHBˆÜˆ]]›K˜Ûİ[
+œÙ[‹œ™YÊŠOËœ™\XÙJŠNÈŠHOHBˆÜˆ›İ\İš[™^
+™XYØÛÛ›ÛÊH\İš[™^
+\]\ÊH\İš[™^
+X›\ÚØÛÛ›ÛÊJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[‹\XÙH™YÚ\İ\ˆ\]\È[™˜Z[\™HÜ™\š[™ÈŠBˆYˆ˜[YHOHœ]\ÙWÚÛÚÈ‚ˆY]HH
+“ÓÕÈœÜ˜ËÛY]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ™XÛÜ™[ˆ
+™[[H\İ[˜][Ûˆ‹™[[H]\ÙH‹œİXİİ\Ü[œÚ[Ûˆ‹™[[Hİ\‹ˆ™[[H]Q^]‹™[[HÜ\˜][ÛˆŠN‚ˆÛİ\˜ÙHHY]HYˆ™XÛÜ™OH™[[HÜ\˜][Ûˆˆ[ÙH\İˆ]\›ˆH™ˆ—ŠÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÊÜ™XÛÜ™HŞ×‹Š×—_JI‚ˆYš[š][ÛœÈHÙ›İ[™œ™\XÙJˆXŠÜ˜]JH‹ˆŠBˆ›Üˆ›İ[™[ˆ™K™š[™[
+]\›‹Ûİ\˜ÙK™K“H™K”ÊWBˆYˆ[ŠYš[š][ÛœÊHOHHÜˆYš[š][ÛœÈOH™K™š[™[
+]\›‹™\\Ë™K“H™K”ÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ˜ÛÛ[X][ÛˆÜ™XÛÜ™HZ\ÛX]ÚŠBˆYˆ˜[YHOHœÙ]ÚÜİÚÛÚÈ‚ˆÚYÛ˜]\™HH™›ˆÙ]ÚÜİÚÛÚÊ	›]]Ù[‹ÚÙ[ˆMX\ÚÎˆNÛİ[ˆLÌŠH‚ˆ\İH\İœ™\XÙJœXŠİ\\ŠHˆ
+ÈÚYÛ˜]\™H
+ÈˆÈ‹ÚYÛ˜]\™H
+ÈˆOˆ
+
+HÈŠBˆYˆ˜[YHOH™š[š\ÚÛX\šÈ‚ˆ™XYÈH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™XÛÜ™ÈHˆˆˆXŠİ\\ŠH›ˆ\×İ™XYÜ™XÛÜ™Ê	œÙ[ŠHOˆ›ÛÛÂˆ\Ù[‹œİ]\Ëš\×Ù[\J
+BˆHˆˆ‚ˆYˆ™XYË˜Ûİ[
+™XÛÜ™ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]Èİš[™ÈÛÜ^Û\Ú[Ûˆ›Üˆ™XÛÜ™Y™XYÈŠBˆİX›HHˆˆˆXŠİ\\ŠH›ˆİš[™×ÛÛÜØÚXÚÜÚ[
+	›]]Ù[‹İX›Nˆ›ÛÛ
+HOˆ›ÛÛÂˆYˆ\İX›HÂˆ]ÈH	œÙ[‹˜ÛÛXİÜÂˆ]X^WÙš[˜[^™HBˆÙ[‹™š[˜[^™\œË›Ü™\‹š]\Š
+K˜[J	šYÂˆYOHÙ[‹œİİ]ÚY	‰ˆ\Ù[‹œ™XY\œËœ›ÛİÊ
+K˜[J›Ûİ›ÛİOHY
+BˆJNÂˆYˆÙ[‹™š[˜[^™\œË˜\ŞBˆ\Ù[‹™š[˜[^™\œË™Y™\œ™Yš\×Ù[\J
+BˆX^WÙš[˜[^™BˆË›ØœÙ\˜][ÛœËš\×ÜÛÛYJ
+BˆXËÛÜšËš\×Ù[\J
+BˆË›[ÙHOH[ÙN‘Ù[™\˜][Û˜[ˆXË›XZ›Ü‚ˆ\Ù[‹˜Ø[˜XÚÜËš\×Ù[\J
+BˆÙ[‹™XYËš\×İ™XYÜ™XÛÜ™Ê
+BˆÂˆ™]\›ˆ˜[ÙNÂˆBˆ][ÙHHÙ^N›]\˜[
+ˆ—×Û[ÙHŠNÂˆYˆÙ[‹›Y]]X›\Ë˜[Y\Ê
+K˜[J	šYÂˆX]Ú\ÈJÙ[‹X›\ÖÚYK™Ù]
+	›[ÙJKÛÛYJ˜[YN]\ÊŠJBˆYˆ‹˜ÛÛZ[œÊ	˜‰ÚÉÊH‹˜ÛÛZ[œÊ	˜‰İ‰ÊJBˆJHÂˆ™]\›ˆ˜[ÙNÂˆBˆÙ[‹™Ø×Üİ\
+
+NÂˆ™]\›ˆÙ[‹˜ÛÛXİÜ‹ÛÜšËš\×Ù[\J
+NÂˆBˆ]ÈH	›]]Ù[‹˜ÛÛXİÜÂˆË™XHÂˆË™š[š\ÚÛX\šÊ˜[ÙKXË›XZ›Ü‹Ë›Û›[Š
+JNÂˆYBˆHˆˆ‚ˆÈÜ[İ]HÛÈ™XY[Û›H\™İ[Y[È™Y›Ü™H›Üœ›İÚ[™ÈÈ]]X›K‚ˆ›ÙHHˆˆˆËÈÕT••TÕˆË™XHÂˆ]Z[›ÜˆHXË›XZ›ÜÂˆ]]™HHË›Û›[Š
+NÂˆË™š[š\ÚÛX\šÊ˜[ÙKZ[›Ü‹]™JNÂˆYBˆËÈS‘•TÕˆˆ‚ˆÛÙHH™KœİXŠˆŠÛJWˆ
+‹ËÖ×——J—ˆ‹ˆ‹\İ
+BˆØ[\ˆH
+“ÓÕÈœÜ˜ËÜ™YÚ\İ\—ÛÛÜœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆXÚ\Ú[ÛˆHˆˆˆYˆ]›Kœİš[™×ÛÛÜØÚXÚÜÚ[
+İX›JHÂˆœ™XZÎÂˆBˆİX›HHYNÈˆˆ‚ˆYˆ
+ÛÙK˜Ûİ[
+İX›JHOHHÜˆ™\\Ë˜Ûİ[
+›ÙJHOHHÜˆØ[\‹˜Ûİ[
+XÚ\Ú[ÛŠHOHBˆÜˆ™K™š[™[
+ˆ—œİX›WÊWÊŠ××JÊNÈ‹Ø[\ŠHOHÈ™˜[ÙH‹YH—JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœİX›Hİš[™Ë[ÛÜÚXÚÜÚ[Ú[™ÙYŠBˆÚYÛ˜]\™HH™›ˆš[š\ÚÛX\šÊ	›]]Ù[‹[ˆ›ÛÛZ[›Üˆ›ÛÛ]™Nˆ\Ú^™JH‚ˆ\İH\İœ™\XÙJÚYÛ˜]\™H
+ÈˆÈ‹ÚYÛ˜]\™H
+ÈˆOˆ
+
+HÈŠBˆYˆ˜[YHOH˜Ú\™ÙH‚ˆÈHİ\ˆÚ\™ÙHY]Ù™[Û™ÜÈÈHİš[™ÈXØÛİ[[™È[\‹‚ˆÚYÛ˜]\™HHœXŠİ\\ŠH›ˆÚ\™ÙJ	›]]Ù[‹]\Îˆ\Ú^™JHÈ‚ˆYˆ\İ˜Ûİ[
+ÚYÛ˜]\™JHOHHÜˆÚYÛ˜]\™H›İ[ˆ\İœÜ]
+š[\ÛÛXİÜˆÈ‹JVËLWN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛÛXİÜˆXY]ÙŠBˆİ\H\İš[™^
+ÚYÛ˜]\™JBˆ\İHY[
+\İÜİ\Hœ\İš[™^
+—ˆH‹İ\
+H
+È—JBˆ\İH\İœ™\XÙJÚYÛ˜]\™K™›ˆÚ\™ÙJ	›]]Ù[‹]\Îˆ\Ú^™JHOˆ
+
+HÈŠBˆYˆ˜[YHOHšY[]H‚ˆ™XYÈH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™YÚ\İ˜][ÛˆHˆˆˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆÙ[‹šÜİÜ™YÚ\İ\—İ™XY
+Y
+OÎÂˆBˆYˆ]˜[YN‘[˜İ[ÛŠŠHH™\İ[ÂˆÙ[‹œ™YÚ\İ\—İÜ˜\\Š‹Y
+OÎÂˆBˆİÜ™WÜİ]J	›]]Ù[‹™XYËœİ]\ËYİ]N“™]Ê\™Ù]
+JNÈˆˆ‚ˆXØÙ\YHˆˆˆYˆXØÙ\YOHÂˆ]Y\ÜØYÙHH˜Î›™]Êˆ››İ[›İYÚY[[ÜH‹×İ™XÊ
+JNÂˆÙ[‹›X\š×Ø[ØØ][Û—Ù\œ›ÜŠ	›Y\ÜØYÙJNÂˆ™]\›ˆÙ[‹œ˜Z\ÙJ]\ÊY\ÜØYÙJJK›X\
+ß
+
+JNÂˆBˆÙ[‹œY\‹˜\×Û]]
+
+K[Ü˜\
+
+K™XYÚ[™\Ëš[œÙ\
+Y
+NÈˆˆ‚ˆ™Y\ÙYHˆˆˆYˆXXØÙ\YÂˆY\‹šY[]Y\Ëœ™[[İ™J	›Øš™Xİ
+NÂˆ™]\›ˆÙ[‹šÜİÜ][İWÙ\œ›ÜŠ
+NÂˆHˆˆ‚ˆÛX[\Hˆˆˆ][™\ÈH	›]]Y\‹™XYÚ[™\ÎÂˆ]XYH[™\Ë™^˜XİÚYŠY\Ù[‹™XYËš\×İ™XY
+
+šY
+JNÂˆ›ÜˆY[ˆXYÂˆY\‹˜ÛÜÚ[™Ëœ™[[İ™J	šY
+NÂˆY\‹œİXÚ×Ø]\Ëœ™[[İ™J	šY
+NÂˆÙ[™
+™\N”™[X\ÙU™XYY\ÈM	–×JOÎÂˆHˆˆ‚ˆYˆ
+™XYË˜Ûİ[
+™YÚ\İ˜][ÛŠHOHHÜˆ™XYË˜Ûİ[
+šYOHÙ[‹œİ]\Ë˜ÛÛZ[œ×ÚÙ^J	šY
+HŠHOHBˆÜˆ\İ˜Ûİ[
+XØÙ\Y
+HOHHÜˆ\İ˜Ûİ[
+™Y\ÙY
+HOHHÜˆ\İ˜Ûİ[
+ÛX[\
+HOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ˜\\ˆÛÛœİXİÜˆÜ™\‹™Y\Ø[[™Ú[[™H˜Z[ˆŠBˆÛY[H
+“ÓÕÈ˜ËZÜİØÛY[˜ÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›İ[™ÈH
+“ÓÕÈ˜ËZÜİØ›İ[™ËšŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÛİHˆˆœİ]XÈY[]H
+ŠšY[]WÜÛİ
+XWÔİ]H
+“[İY
+HÂˆYˆ
+YÊHX›Ü
+
+NÂˆY[]H
+ŠœÛİIœÚ\™Y
+
+KOšY[]Y\ÖÚY	HÔÕĞ•PÒÑU×NÂˆÚ[H
+
+œÛİ	‰ˆ
+
+œÛİ
+KOšYOHY	‰ˆ
+
+œÛİ
+KOšYOHZY
+HÛİIŠ
+œÛİ
+KO›™^Âˆ™]\›ˆÛİÂŸHˆˆ‚ˆ™[X\ÙHHˆˆœİ]XÈ›ÚY™[X\ÙWÚY[]JXWÔİ]H
+“Y[]H
+ŠœÛİ
+HÂˆY[]H
+››ÙOJœÛİÂˆYˆ
+[›ÙJH™]\›ÈÊˆÛY[[ØØ][ÛˆØ\È™Z™XİY
+‹Âˆ
+œÛİ[›ÙKO›™^Èˆˆ‚ˆ[]™\HHˆˆˆ›ÜˆY[ˆY\‹œ™[X\ÙYÚY[]Y\Ë™˜Z[Š‹ŠHÂˆÙ[™
+™\N”™[X\ÙRY[]KY	–×JOÎÂˆHˆˆ‚ˆ™XÙZ\HˆˆˆYˆ
+İ]\ÈOHÔ‘SPTÑWÒQS•UH	‰ˆ[ŠHÂˆ™[X\ÙWÚY[]JY[]WÜÛİ
+˜[YJJNÂˆÛÛ[YNÂˆHˆˆ‚ˆ™Y\ÙYHˆˆˆYˆXXØÙ\YÂˆY\‹šY[]Y\Ëœ™[[İ™J	›Øš™Xİ
+NÂˆ™]\›ˆÙ[‹šÜİÜ][İWÙ\œ›ÜŠ
+NÂˆHˆˆ‚ˆYˆ\İ˜Ûİ[
+™Y\ÙY
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™Y\ÙYÛÛœİXİÜˆY[]HÚ]˜]Ø[ŠBˆYˆ
+›İ[™Ë˜Ûİ[
+™[[HÈÔÕĞ•PÒÑUÏNNÈŠHOHHÜˆÛY[˜Ûİ[
+Ûİ
+HOHBˆÜˆÛY[˜Ûİ[
+™[X\ÙJHOHHÜˆÛY[˜Ûİ[
+™XÙZ\
+HOHBˆÜˆ\İ˜Ûİ[
+[]™\JHOHHÜˆ™\\Ë˜Ûİ[
+šYˆÚ\™INOXİ\œ™[	NÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÚYÛ™YY[]HÛÚİ\[›[šÈÜˆ™[X\ÙH[]™\HŠBˆ›Ü™Ù]HˆˆˆXŠİ\\ŠH›ˆ›Ü™Ù]ÚY[]J	›]]Ù[‹Øš™Xİˆİ\\™ØÎ“Øš™Xİ
+HÂˆYˆ]İ\\™ØÎ“Øš™Xİ•X›JY
+HHØš™Xİˆ	‰ˆ]ÛÛYJY[ŠHHÙ[‹[\]\Ë™Ù]Û]]
+Y
+BˆÂˆ
+šY[ˆH˜[ÙNÂˆBˆYˆ]ÛÛYJY
+HHÙ[‹šY[]Y\Ëœ™[[İ™J	›Øš™Xİ
+HÂˆÙ[‹œ™[X\ÙYÚY[]Y\Ëœ\Ú
+Y
+NÂˆBˆHˆˆ‚ˆ™]\™HH›Ü™Ù]Ù›Ü™Ù]š[™^
+ˆYˆ]ÛÛYJY
+HHÙ[‹šY[]Y\Ëœ™[[İ™HŠN—BˆšY[ÈH
+šY[]Y\Îˆİ˜ÛÛXİ[ÛœÎ•™YSX\İ\\™ØÎ“Øš™XİM‹‹ˆ›™^ÚY[]NˆM‹œ™[X\ÙYÚY[]Y\Îˆ™XÏM‹‹ˆŠİ\\™ØÎ“Øš™Xİ•X›J›Kœ™YÚ\İJKÊK‹ˆŠİ\\™ØÎ“Øš™Xİ•X›J
+K
+K‹›™^ÚY[]NˆŠBˆYˆ
+\İ˜Ûİ[
+›Ü™Ù]
+HOHHÜˆ™\\Ë˜Ûİ[
+™]\™JHOHBˆÜˆ[J\İ˜Ûİ[
+šY[
+HOHH›ÜˆšY[[ˆšY[ÊJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÈY[]HX›XØ][Û‹[š]X[[X™\š[™È[™™[X\ÙH]Y]YHŠBˆ\İH\İœ™\XÙJ™›ˆY[]J	›]]Ù[‹Øš™Xİˆİ\\™ØÎ“Øš™Xİ
+H‹ˆ™›ˆY[]J	›]]Ù[‹Øš™XİˆÊHŠBˆYˆ˜[YHOH™›Ü™Ù]İÜ˜\\ˆ‚ˆÜİH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜ˜\\ˆHˆˆˆÙ[‹šÜİÜ™YÚ\İ\—ÛØš™Xİ
+İ\\™ØÎ“Øš™Xİ‘[˜İ[ÛŠ[˜İ[ÛŠKÌKWK›Û™JOÎÂˆÙ[‹˜Ø[˜XÚÜËš[œÙ\
+[˜İ[Û‹Ø[˜XÚÎ”Y\Š[™JJNÂˆÙ[‹˜Ø[˜XÚ×ÜÛİÂˆš[œÙ\
+[˜İ[Û‹™XÈVÔ˜Î›™]Ê™YÙ[›™]Êİ]JJWJNÈˆˆ‚ˆ[\ˆHˆˆˆ]ÛİHÙ[Ë™š\œİ
+
+K›Ú×ÛÜŠ›Z\ÜÚ[™ÈÜ˜\YÛÜ›İ][™HŠOÎÂˆ]™XY
+Y
+HHÛİ˜›Üœ›İÊ
+K˜ÛÛ™J
+H[ÙHÂˆ™]\›ˆ\œŠ™XY^XİY‹š[Ê
+JNÂˆNÂˆYˆ]ÛÛYJØ[\ŠHHØ[\ˆÂˆÙ[‹˜[œÙ™\—Ü™\İ[YJYØ[\ŠNÂˆBˆÙ[‹œ™\İ[YWİÜ˜\YÙœ›ÛJY\™ÜËÛÛYJÙ[ÊJHˆˆ‚ˆXİ]™HHˆˆˆÙ[‹œ›ÛİË˜[YJ	•˜[YN•™XY
+Y
+JNÂˆÙ[‹˜Xİ]˜]WÜİXÚÊ	›]]İXÚÊNÂˆ]\H^Ú[™ÙJ	›]]Ù[‹™XYËZY[Ù\ÛÛYJÙ[‹™\
+ÈJJNÈˆˆ‚ˆYˆ
+Üİ˜Ûİ[
+œÙ[‹˜Ø\\™WÛ˜]]™J[˜İ[Û‹ÔTÑS•–K™XY
+™XY
+JHŠHOHBˆÜˆÜİ˜Ûİ[
+œÙ[‹˜Ø[ÚÜİİÜ˜\\Š	œÛİË\™ÜËÛÛYJØ[\ŠJHŠHOHBˆÜˆÜİ˜Ûİ[
+œÙ[‹˜Ø[ÚÜİİÜ˜\\Š	œË\˜[Y\ËË˜[Y\Ë˜ÛÛ™J
+K›Û™JOÈŠHOHBˆÜˆÜİ˜Ûİ[
+Ü˜\\ŠHOHHÜˆÜİ˜Ûİ[
+[\ŠHOHHÜˆ\İ˜Ûİ[
+Xİ]™JHOHBˆÜˆ\İ˜Ûİ[
+œ™]\›ˆÙ[‹šÜİİÜ˜\\Š[˜İ[Û‹™XY
+NÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜]]™HÜ˜\\ˆ™YÚ\İ˜][Ûˆ[™Xİ]™H™XY›ÛİÈŠBˆ\İH\İœ™\XÙJ™›ˆ›Ü™Ù]İÜ˜\\Š	›]]Ù[‹Yˆ\Ú^™JHÈ‹ˆ™›ˆ›Ü™Ù]İÜ˜\\Š	›]]Ù[‹Yˆ\Ú^™JHOˆ
+
+HÈŠBˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆšY[ÈH
+›Y]]X›\Îˆİ˜Ù[“^PÙ[\ÚX\\Ú^™K\Ú^™O‹‹˜Ø[˜XÚÜÎˆY™\œ™YX\\Ú^™KØ[˜XÚÏ‹‹ˆ˜Ø[˜XÚ×ÜÛİÎˆY™\œ™YX\\Ú^™K™XÏÛİ‹‹˜\WØÛÜİ\™\ÎˆY™\œ™YX\\Ú^™K›ÛÛ‹‹ˆ˜]WÙ[˜İ[ÛœÎˆY™\œ™YX\\Ú^™K˜Ï]]›N]Q›‹ŠBˆYˆ
+Ü˜\\œÎˆY™\œ™YX\\Ú^™K\Ú^™O‹ˆ›İ[ˆ\İˆÜˆ[J›K˜Ûİ[
+šY[
+HOHH›ÜˆšY[[ˆšY[ÊJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈİÙY\Y]Y]H›Ú™Xİ[ÛˆŠBˆØÈH
+“ÓÕÈœÜ˜ËÙØËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆXY\ˆH›]]]]\ÈH
+Ù[‹X›\Ë›[Š
+HHÙ[‹™œ™YWİX›\Ë›[Š
+JH\ÈLL
+ˆÈ‚ˆ™\XÙWÚXY\ˆHˆˆˆ›Üˆ
+YX›JH[ˆÙ[‹X›\Ëš]\Š
+K™[[Y\˜]J
+HÂˆËÈš]˜]HXœ˜\H[\]\È™[Û™ÈÈHY\\‹‚ˆËÈİÙY\[™ÈHÛİÛX\œÈ]È›YÈ™Y›Ü™H\™[˜H™]\ÙK‚ˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJY\ŠHH	œÙ[‹œY\‚ˆ	‰ˆY\‹[\]\Ë™Ù]
+Y
+HOHÛÛYJ	YJBˆÂˆ]\ÈOHÂˆÛÛ[YNÂˆBˆYˆ]ÛÛYJ^[ØY
+HHÙ[‹\İİ\Ù\™]WÛ[ŠY
+HÂˆ]ÛİÈHÙ[‹\İİ\Ù\—ÜÛİÊY
+K[Ü˜\ÛÜŠ
+NÂˆËÈ™\XÙHHXÙZÛ\ˆX›HXY\ˆ[™^ÛYBˆËÈ]ÈİÜ˜YÙK]İ[š\Ú]İš[™ÜÈ[ˆ\Ù\ˆ˜[Y\Ë‚ˆ]\ÈH]\ÈH
+È\Ù\™]WØ]\Ê^[ØYÛİÊNÂˆH[ÙHÂˆ]\È
+ÏHX›K™İY\İÜİÜ˜YÙWØ]\Ê
+NÂˆHˆˆ‚ˆİÜ˜YÙHH
+“ÓÕÈœÜ˜ËÜİÜ˜YÙKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆØ\XÚ]HH™İY\İÜİÜ˜YÙJÙ[‹˜\œ˜^K˜Ø\XÚ]J
+KÙ[‹œÜ\œÙK˜Ø\XÚ]J
+JH‚ˆİš[™ÜÈHˆˆˆ›Üˆ
+Ù^K˜[YJH[ˆX›KœİÜ™YÙ[šY\Ê
+HÂˆYˆ]Ù^N]\ÊÊHHÙ^HÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJÊNÂˆBˆYˆ]˜[YN]\ÊÊHH˜[YHÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJİ\\]RÙ^N”Ú\™Y
+Ë˜ÛÛ™J
+JJNÂˆBˆBˆHˆˆ‚ˆÛÛ›ÛH
+“ÓÕÈœÜ˜ËÚÜİØÛÛ›ÛœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™\HH‘›Ø]
+ŠHOˆİ\\œİ\\™ØÎ˜Ûİ[Ü™\İ[
+‹HOH
+K‚ˆš\Ú]ÜˆHˆˆˆËÈ›İHÈİš[™ÈY™][YH\ÜÈ[™HİY\İÙ[œİ\È™YYˆËÈHİ\œ™[ÛÛ[ÈÙˆÙ[Ë[˜ÛY[™È\šÙYXİ]˜][ÛœË‚ˆXŠİ\\ŠH›ˆš\Ú]Ùœ˜[YWİ˜[Y\Ê	œÙ[‹]]š\Ú]ˆ[\›“]]
+	•˜[YJJHÂˆÙ[‹œ›ÛİËš\Ú]İ˜[Y\Ê	›]]š\Ú]
+NÂˆÙ[‹™XYËš\Ú]İ˜[Y\Ê	›]]š\Ú]
+NÂˆ›Üˆˆ[ˆÙ[‹˜]WÙ[˜İ[ÛœË˜[Y\Ê
+HÂˆ›ÜˆÛİ[ˆ	™‹\˜[Y\ÈÂˆš\Ú]
+	œÛİ˜›Üœ›İÊ
+JNÂˆBˆBˆ›ÜˆÛİ[ˆÙ[‹˜Ø[˜XÚ×ÜÛİË˜[Y\Ê
+K™›][Š
+HÂˆš\Ú]
+	œÛİ˜›Üœ›İÊ
+JNÂˆBˆYˆ]ÛÛYJ\œ›ÜŠHH	œÙ[‹œ[™[™×Ù\œ›ÜˆÂˆš\Ú]
+\œ›ÜŠNÂˆBˆHˆˆ‚ˆØØİ\œ™[˜ÙHHˆˆˆÙ[‹š\Ú]Ùœ˜[YWİ˜[Y\Ê˜[Y_ÂˆYˆ]˜[YN]\Ê^
+HH˜[YBˆ	‰ˆYš^YÚÜİÜİš[™Ê^
+BˆÂˆ]\È
+ÏHİš[™ÜË˜Ú\™ÙJİ\\]RÙ^N”Ú\™Y
+^˜ÛÛ™J
+JJNÂˆBˆJNÈˆˆ‚ˆY™][YWÜØØ[ˆH
+“ÓÕÈœÜ˜ËÚÜİÜİš[™ÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+ØË˜Ûİ[
+š\Ú]ÜŠHOHHÜˆØË˜Ûİ[
+ØØİ\œ™[˜ÙJHOHBˆÜˆY™][YWÜØØ[‹˜Ûİ[
+›Kš\Ú]Ùœ˜[YWİ˜[Y\Ê˜[YJNÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÚ\™Yœ˜[YH[™Ø\\™Yİš[™ÈØØ[ˆŠBˆYˆ
+ØË˜Ûİ[
+İš[™ÜÊHOHHÜˆØË˜Ûİ[
+œ™]\›ˆÚÊ˜[YN‘›Ø]
+İY\İÚÚXŠ]\ÊJJNÈŠHOHBˆÜˆÛÛ›Û˜Ûİ[
+™\JHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX›Hİš[™ÈØØİ\œ™[˜Ù\È[™Ûİ[ÛÛ™\œÚ[ÛˆŠBˆYˆØË˜Ûİ[
+XY\ŠHOHHÜˆØË˜Ûİ[
+™\XÙWÚXY\ŠHOHHÜˆİÜ˜YÙK˜Ûİ[
+Ø\XÚ]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[\]H[™\Ù\™]HX›HXY\ˆYXİ[ÛœÈŠBˆİÙY\HØËœÜ]
+ˆ›ˆ™[X\ÙJ	›]]Ù[‹ØšˆØš™Xİ
+H‹JVÌWKœÜ]
+—ˆH‹JVÌBˆ]XÚH™\\ËœÜ]
+ˆ›ˆ]XÚ
+	›]]Ù[‹Øš“Øš™Xİ
+H‹JVÌWKœÜ]
+—ˆH‹JVÌBˆ]\›ˆH
+ˆŠÛJWˆ
+ŠØš™XİŠÎ•X›_[˜İ[ÛŠW
+Y
+HOˆß‚ˆˆœÙ[—ŠÎ›Y]]X›\ßØ[˜XÚÜßØ[˜XÚ×ÜÛİß\WØÛÜİ\™\ß]WÙ[˜İ[Ûœß›Ú[™Y™XYß™XY\œÊH‚ˆˆ—ŠÎœ™[[İ™_›Ü™Ù]İÜ˜\\ŠW
+	ÚY
+NÊIŠBˆÛX\ˆHˆˆˆ›Ü™Ù]İ[\]J	›]]Ù[‹[\]\ËY
+NÂˆÙ[‹›Y]]X›\Ëœ™[[İ™J	šY
+NÂˆÙ[‹\Ù\œË™›Ü™Ù]
+Y
+NÂˆÙ[‹œ™XY\œËœ™[[İ™JY
+NÈˆˆ‚ˆY\ˆH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[š]X[Hˆˆˆ[\]\Îˆ
+‹›KX›\Ë›[Š
+JBˆ›X\
+YYOH	‰ˆYOH›Kœ™YÚ\İJBˆ˜ÛÛXİ
+
+Kˆˆ‚ˆY[[ÜHH
+“ÓÕÈœÜ˜Ëİ\İÛY[[ÜKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆY™][YHH
+“ÓÕÈœÜ˜ËÚÜİÛY™][YKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ^[İ]HˆˆˆXŠİ\\ŠH›ˆ\İİ\Ù\™]WÛ[Š	œÙ[‹Yˆ\Ú^™JHOˆÜ[Û\Ú^™OˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJØšŠHHÙ[‹œY\‹˜\×Ü™YŠ
+K˜[™İ[Š›Øš™XİË™Ù]
+	šY
+JHÂˆ™]\›ˆÛÛYJØš‹ŒJNÂˆBˆÛÛYJÙ[‹\İÚX\˜\×Ü™YŠ
+OË\Ù\™]K™Ù]
+	šY
+OËŒ›[Š
+JBˆB‚ˆXŠİ\\ŠH›ˆ\İİ\Ù\—ÜÛİÊ	œÙ[‹Yˆ\Ú^™JHOˆÜ[Û\Ú^™OˆÂˆÖØÙ™Ê™X]\™HH˜ËZÜİŠWBˆYˆ]ÛÛYJØšŠHHÙ[‹œY\‹˜\×Ü™YŠ
+K˜[™İ[Š›Øš™XİË™Ù]
+	šY
+JHÂˆ™]\›ˆÛÛYJØš‹ŒŠNÂˆBˆÛÛYJÙ[‹\İÚX\˜\×Ü™YŠ
+OË\Ù\™]K™Ù]
+	šY
+OËŒJBˆHˆˆ‚ˆYˆ
+Y[[ÜK˜Ûİ[
+^[İ]
+HOHHÜˆY[[ÜK˜Ûİ[
+œÙ[‹\Ù\™]Kœ™[[İ™J	šY
+NÈŠHOHBˆÜˆY™][YK˜Ûİ[
+’Ú[™•\Ù\™]HOˆÙ[‹ŒŠHOHBˆÜˆY\‹˜Ûİ[
+›Øš™XİÎˆİ˜ÛÛXİ[ÛœÎ’\ÚX\\Ú^™K
+[™K\Ú^™K\Ú^™JO‹ŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\Ù\™]Hš[Üš]K™[[İ˜[ÜˆÚ\™H›Ú™Xİ[ÛˆŠBˆYˆ
+]XÚ˜Ûİ[
+ÛX\ŠHOHHÜˆY\‹˜Ûİ[
+[š]X[
+HOHBˆÜˆY\‹˜Ûİ[
+[\]\Îˆ™XÏ›ÛÛ‹ŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[š]X[[\]Hš\ÚXš[]HÜˆÛX\š[™ÈÜ™\ˆŠBˆİÙY\HİÙY\œ™\XÙJœÙ[‹\˜[YWÚYËš›Ú[™Yœ™[[İ™J	šY
+NÈ‹œÙ[‹š›Ú[™Yœ™[[İ™J	šY
+NÈŠBˆXİX[H™K™š[™[
+]\›‹İÙY\
+BˆYˆ[ŠXİX[
+HOHLÜˆXİX[OH™K™š[™[
+]\›‹]XÚ
+N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈY]Y]H]XÚ\Ü]Ú[™Ü™\ˆŠBˆ™[X\ÙHH™\\ËœÜ]
+™›ˆ™[X\ÙWÜ^[ØYËËËˆ‹JVÌWKœÜ]
+—ŸH‹JVÌBˆX›HHˆˆˆÚ^™\ËœÙ]
+Y
+NÂˆY]Y]K™]XÚ
+ØšŠNÂˆX›\Ëœ\Ú
+Y
+NÈˆˆ‚ˆ[˜İ[ÛˆHˆˆˆÛÜİ\™\ËœÙ]
+Y›Û™JNÂˆY]Y]K™]XÚ
+ØšŠNÂˆ[˜İ[ÛœËœ\Ú
+Y
+NÈˆˆ‚ˆYˆ™[X\ÙK˜Ûİ[
+X›JHOHHÜˆ™[X\ÙK˜Ûİ[
+[˜İ[ÛŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛX[\™Y›Ü™Hœ™YH\İX›XØ][ÛˆŠBˆYˆ[Ù[OHšÜİÜİÚ]Úˆ[™˜[YH[ˆ
+\İØÛİ[‹š\×İ™XYŠN‚ˆ\İH\İœ™\XÙJˆœXŠİ\\ŠH›ˆÛ˜[Y_J‹ˆ™›ˆÛ˜[Y_JŠBˆYˆ˜[YHOHš\×ŞZY[X›H‚ˆØœÙ\™HH•˜[YN›ÛÛ
+Ù[‹™XYËš\×ŞZY[X›JYÙ[‹™\
+JH‚ˆYˆ\İ˜Ûİ[
+ØœÙ\™JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™XYQ[™˜]]™HZY[\ŠBˆYˆ[Ù[OHšÜİÜİÚ]Úˆ[™˜[YH[ˆ
+œİÚ]Ú‹™[\ˆŠN‚ˆÈH™\šYšY\‰ÜÈ^Ú[™ÙH\Ù\ÈHÚXÚÙYİØ\[™™]\›œÈBˆÈ\ÜXÙY˜[YKˆÈ›İÚ[™ÙHİ\ˆØ[ÈÈY[Nœ™\XÙK‚ˆ›ÜˆÚ]H[ˆ
+‰›]]Ù[‹˜İ\œ™[Y‹œİ]K™^‹ˆ‰›]]İ]Kœ\šÙYÛ›ÛZY[X›K›ØÚÙYŠN‚ˆYˆ\İ˜Ûİ[
+ˆœİ›Y[Nœ™\XÙJÜÚ]_JHŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈXYÈİ]H™\XÙ[Y[ŠBˆ\İH\İœ™\XÙJˆœİ›Y[Nœ™\XÙJÜÚ]_JH‹ˆ™^Ú[™ÙJÜÚ]_JHŠBˆYˆ˜[YHOHœİÚ]Ú‚ˆXYÈH
+“ÓÕÈœÜ˜ËÙXYËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆY˜][HœÙ[‹™XYËœ™[[İ™J	šY
+K[Ü˜\ÛÜ—ÙY˜][
+
+H‚ˆ›Ú™Xİ[ÛˆHœÙ[‹™XYËœ™[[İ™J	šY
+K[Ü˜\ÛÜŠXYÔİ]^Ü^[ØYŒ\šÙYÛ›ÛZY[X›N™˜[Ù_JH‚ˆYˆ
+XYË˜Ûİ[
+ˆÖÙ\š]™JY˜][
+WWœXŠİ\\ŠHİXİXYÔİ]HÈŠHOHBˆÜˆXYË˜Ûİ[
+œXŠİ\\ŠH\šÙYÛ›ÛZY[X›Nˆ›ÛÛŠHOHBˆÜˆ\İ˜Ûİ[
+Y˜][
+HOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈY˜][XYÈİ]H[™\šÙYZY[›İ[™\HŠBˆ\İH\İœ™\XÙJY˜][›Ú™Xİ[ÛŠBˆYˆ˜[YHOH›X]™H‚ˆÈ™\\Èš[™ÈH\HY\ˆHÛÛ˜XİË‚ˆÚYÛ˜]\™HH™›ˆX]™J	›]]Ù[‹
+Y™]š[İ\ÊNˆ
+\Ú^™K›ÛÛ
+Kİ]Nˆ	›]]İ\\™XYÎ‘XYÔİ]JHÈ‚ˆİÙ\™YH™›ˆX]™J	›]]Ù[‹Ø]™Yˆ
+\Ú^™K›ÛÛ
+Kİ]Nˆ	›]]İ\\™XYÎ‘XYÔİ]JHOˆ
+
+HÈ‚ˆYˆ\İ˜Ûİ[
+ÚYÛ˜]\™JHOHHÜˆ™\\Ë˜Ûİ[
+›]
+Y™]š[İ\ÊO\Ø]™Y×ˆËÈÕT••TÕŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØ]™YØ[\ˆY[]H[™›YÈ\İXİ\š[™ÈŠBˆ\İH\İœ™\XÙJÚYÛ˜]\™KİÙ\™Y
+BˆYˆ˜[YHOH[˜Ø]H‚ˆÈHÙ\›™[	ÜÈİÛˆÛ™K[[™H›ÛÙˆ[È\™H›İ\ÙˆH›ÙK‚ˆ\İH™KœİXŠˆ—ˆ
+È×ØÙ™×
+™\\×ÚÙY\ÙÚÜİ
+WWˆ
+Ü›ÛÙˆHÈ\ÜÙ\
+×——J—
+NÈH‹ˆ‹\İ
+Bˆ\İH\İœ™\XÙJ™›ˆ[˜Ø]J	›]]Ù[‹[ˆ\Ú^™JHÈ‹ˆ™›ˆ[˜Ø]J	›]]Ù[‹[ˆ\Ú^™JHOˆ
+
+HÈŠBˆYˆ[Ù[OH™œ˜[YHˆ[™˜[YH[ˆ
+›X\šÈ‹™œ˜[YH‹œ™\İÜ™HŠN‚ˆÈH›Ú™Xİ[Ûˆ[Ù[ÈHËZÜİY[˜X›Yœ˜[˜Ú‚ˆšY[H‰×ŠÈJŠH×ØÙ™×
+™X]\™HH˜ËZÜİ—
+WWŠÏWJÎœÙ[—ŠOÚÜİÜİXÚÜÊIÂˆ\İH™KœİXŠšY[ˆ‹\İ›YÜÏ\™K“JBˆYˆ˜[YHOHœ™\İÜ™H‚ˆ\İH\İœ™\XÙJ™›ˆ™\İÜ™J	›]]Ù[‹X\šÎˆX\šÊHÈ‹ˆ™›ˆ™\İÜ™J	›]]Ù[‹X\šÎˆX\šÊHOˆ
+
+HÈŠBˆYˆ˜[YHOH˜[YH‚ˆÈ[œ]È\™H™]Z[™Y›İYÚ]˜[X][Ûˆ[™H[HÛÚË‚ˆÈÛ›HHØ[\‹[İÛ™Y™YÚ\İ\ˆÛÜHX^H™XÛÛYHHXY[\Ü˜\K‚ˆ]]›HH
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÛÜ›İ][™HH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[\Ü˜\HHˆˆˆXŠİ\\ŠH›ˆ[\Ü˜\J	œÙ[‹X\šÎˆX\šË[™^ˆ\Ú^™KÙ[ˆ	”Ûİ
+HOˆ›ÛÛÂˆ˜Îœİ›Û™×ØÛİ[
+Ù[
+HOH‚ˆ	‰ˆX\šÂˆœÛİÂˆ˜ÚXÚÙYØY
+[™^
+Bˆ˜[™İ[Š_Ù[‹œÛİË™Ù]
+JJBˆš\×ÜÛÛYWØ[™
+›Ûİ˜Îœ—Ù\J›ÛİÙ[
+JBˆHˆˆ‚ˆ˜[œÙ™\ˆHˆˆˆ]Ø[\ˆHÙ[‹œ›ÛİË›X\šÊ
+NÂˆÙ[‹œ›ÛİË˜[YJ	˜Ø[YJNÂˆÙ[‹œ›ÛİË˜[Y\Ê	˜\™ÜÊNÂˆ]™\İ[HÙ[‹š[›ÚÙWÙ]˜[X]Y
+Ø[YK\™ÜË›Û™KØ[\ŠNÂˆÙ[‹œ›ÛİËœ™\İÜ™JØ[\ŠNÂˆ™\İ[ˆˆ‚ˆYˆ
+\İ˜Ûİ[
+[\Ü˜\JHOHHÜˆ]]›K˜Ûİ[
+˜[œÙ™\ŠHOHBˆÜˆ]]›K˜Ûİ[
+‹š[›ÚÙWÙ]˜[X]Y
+ŠHOHBˆÜˆ]]›K˜Ûİ[
+‹™[[Y\˜]J
+KœÚÚ\
+š\œİ
+KZÙJ\™ÜË›[Š
+JHŠHOHBˆÜˆ]]›K˜Ûİ[
+›]š\œİH
+˜H
+ÈNÈŠHOHBˆÜˆ]]›K˜Ûİ[
+šYˆ\™]\™H]›Kœ›ÛİË[\Ü˜\JX\šËKÙ[
+H×ˆÛÛ[YNÈŠHOHBˆÜˆ]]›K˜Ûİ[
+šYˆ[[İ™Y	‰ˆ\Ù[‹™\™XİÛXWØØ[
+›K
+˜K\™Ù]
+H×ˆ™]\›ˆ˜[ÙN×ˆWˆÙ[œ™\XÙJ˜[YN“š[
+NÈŠHOHBˆÜˆ]]›K˜Ûİ[
+šYˆ˜[YKš\×ÜÛÛYJ
+HYœ˜[YKœ™[X\ÙWØ\™İ[Y[ÊÙ[‹	˜Ø[YK	˜\™ÜÊHŠHOHBˆÜˆ]]›K˜Ûİ[
+›˜]]™WİZ[Ü™]\›Š	œÙ[‹™[˜İ[Û‹œ›İË˜ÛÙKÙ[‹œËJHŠHOH‚ˆÜˆ]]›K˜Ûİ[
+œÙ[‹š[›ÚÙWİ˜[œÙ™\œ™Y
+Ø[YK\™ÜÊHŠHOHBˆÜˆÛÜ›İ][™K˜Ûİ[
+˜Ø[\‹œ™[X\ÙWØ\™İ[Y[ÊÙ[‹	•˜[YN“˜]]™J˜[YJK	˜\™ÜÊNÈŠHOHBˆÜˆÛÜ›İ][™K˜Ûİ[
+˜Ø[\‹œ™[X\ÙWØ\™İ[Y[ÊÙ[‹	\™Ù]	˜\™ÜÊNÈŠHOHˆÜˆÛÜ›İ][™K˜Ûİ[
+‰‰ˆØ[\‹œ™[X\ÙWØ\™İ[Y[Ê›K	\™Ù]	˜\™ÜÊHŠHOHBˆÜˆÛÜ›İ][™K˜Ûİ[
+›Kš[›ÚÙWİ˜[œÙ™\œ™Y
+\™Ù]˜ÛÛ™J
+K\™ÜÊHŠHOHBˆÜˆÛÜ›İ][™K˜Ûİ[
+œÙ[‹œ›ÛİËœ™\İÜ™JØ[\ŠN×ˆÙ[‹œ›ÛİË˜[YJ	•˜[YN•™XY
+Y
+JNÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È\™XİØ[YH\™İ[Y[[™Ù™ˆ[™š]˜]H™YÚ\İ\ˆİÛ™\œÚ\ŠBˆÈÜİØ[È[™›İXİY[™\œÈİ[™YY[›ÚÙWÜØÛÜY‚ˆ›HH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›İXİYÛXœ˜\WÜØÛÜHHˆˆˆ]
+İ]ÛÛYK[™\ŠHHØÛÜY
+Ù[‹ÛÛYJXİ]™JK›Nˆ	›]]Ù[ŸÂˆYˆ]ÛÛYJ\œ›ÜŠHHİ™\™›İÈÂˆ\œŠ\œ›Ü‹š[Ê
+JBˆH[ÙHYˆ]ÛÛYJØ[\ŠHHØ[\ˆÂˆ›Kœ›ÛİËœ™\İÜ™J
+˜Ø[\ŠNÂˆËÈHXH›İXİ[Ûˆ›İ[™\HØ[ˆ[İ™HY\\ˆİY\İØ[ÈÛÂˆËÈHX\ˆH™]ÈXœ˜\HØ[˜XÚÈ]\İİ[İ^HŞ[˜Ú›Û›İ\Ë‚ˆ]İ]\ˆH›Kœ›İXİYÛXœ˜\WÙ\Âˆ›Kœ›İXİYÛXœ˜\WÙ\H›K›Xœ˜\WÙ\Ü]Ú\ÎÂˆ]™\İ[H›Kš[›ÚÙWİ˜[œÙ™\œ™Y
+š\œİ\™İ[Y[ÊNÂˆ›Kœ›İXİYÛXœ˜\WÙ\Hİ]\Âˆ™\İ[ˆH[ÙHÂˆ›K˜Ø[
+š\œİ\™İ[Y[ÊBˆBˆJNÂˆÙ[‹™XY×Üİ]KœİXÚ×Ù[˜ÈH›İXİYÜÛİÂˆ][™\ˆH[™\‹™›][Š
+NÈˆˆ‚ˆYˆ
+›K˜Ûİ[
+	ÈœØ[ˆØ[ˆOˆÙ[‹›˜]]™WÜ›İXİY
+˜[YK\™ÜËØ[\‹›Û™JK	ÊHOHBˆÜˆ›K˜Ûİ[
+ˆXœ˜\WÚX\ØXİ]™Nˆ˜[ÙKŠHOHBˆÜˆ›K˜Ûİ[
+›İXİYÛXœ˜\WÜØÛÜJHOHBˆÜˆ›K˜Ûİ[
+œÙ[‹™XY×Üİ]Kœ™]Z[—Û˜]]™J\™ÜËš]\Š
+KZÙJŠK˜ÛÛ™Y
+
+JNÈŠHOHBˆÜˆ›K˜Ûİ[
+œÙ[‹˜[œÙ™\—Ü™\İ[YJŠHOH‚ˆÜˆ›K˜Ûİ[
+œÙ[‹›˜]]™WØ]
+˜[YK\™ÜËÛÛYJ	˜Ø[\ŠJHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È›İXİY\™İ[Y[[™Ù™ˆ[™Ø[ÛİÈŠBˆYˆ
+›K˜Ûİ[
+›X\šÈHØ[\ÈŠHOHBˆÜˆ›K˜Ûİ[
+œÙ[‹œ›ÛİËœ™\İÜ™JX\šÊN×ˆX]ÚÙ[‹œ[—Ü›İÊ›İË\™ÜËÛÛYJY
+JOÈÈŠHOHBˆÜˆ›K˜Ûİ[
+›][Z]HÙ[‹™\Ü]ÚÛ[Z]
+	™‹	˜Ø[\ŠNÈŠHOHBˆÜˆ›K˜Ûİ[
+›K™XY×ØØ[
+‹\™ÜË˜[YK˜[ÙKØ[\‹Ø[\ŠHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È]˜[X]YØ[Ü\˜[™›ÛİÛİ™\˜YÙHŠBˆ\İH\İœ™\XÙJ™›ˆ˜[YJ	›]]Ù[‹˜[YNˆ	•˜[YJHÈ‹ˆ™›ˆ˜[YJ	›]]Ù[‹˜[YNˆ	•˜[YJHOˆ
+
+HÈŠBˆYˆ˜[YH[ˆ
+œ\][Ûˆ‹œÛÜÜ˜[™ÙHŠN‚ˆÈÙY\HÛÜÈ[™[^Xİ]X›Hİ][Y[ËˆÛ›H›ÛÙ‚ˆÈ[››İ][ÛœÈ[™HÛİ\˜ÙHÙˆHœ™\Ú]›İÙYYY™™\‹‚ˆ™\\ËÛÜÈH™KœİX›ŠˆˆŠÛJJÛÜÚ[HÈJWˆ
+Ú[˜\šX[×——J×ˆ
+ÙXÜ™X\Ù\È×——J×ˆ
+×È‹ˆˆ—HÈ‹™\\ÊBˆYˆÛÜÈOH‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈX›KœÛÜÛÜ[˜\šX[ÈŠBˆ™\\ÈH™\\Ëœ™\XÙJˆ]ÚÜİ™]š[İ\ÈHN×ˆ‹ˆŠBˆYˆ˜[YHOHœÛÜÜ˜[™ÙH‚ˆ\İH\İœ™\XÙJˆ\ÙHİš\ÚĞZ[\Ú\‹˜[™ÛTİ]_N×ˆ‹ˆŠBˆ\İH\İœ™\XÙJœÙYYH˜[™ÛTİ]N›™]Ê
+Kš\ÚÛÛ™JİM
+H\ÈLÌÈ‹ˆœÙYYHÙ[‹›™^ÜÙYY
+
+NÈŠBˆYˆ˜[YHOHœÙ\]Y[˜ÙWİÜš]H‚ˆÜİHˆˆˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆÙ[‹œY\‹š\×ÜÛÛYJ
+HÂˆËÈXWÜÙ]HÙY\ÈHÛİ\˜ÙHÛİ]™KˆHÛİÈX›H[œÙ\[Û‚ˆËÈ[ÛÈ[˜ÚÜœÈHš[˜[\İ[˜][Û‹Y\ˆ[H™Y\™XİË‚ˆËÈÙ\\˜]H\Ü]ÚÛÈH›İÚ[™È×Û™]Ú[™^Ø[˜XÚÈÙY\ÂˆËÈ]ÈİÛˆœ˜[YH[œİXYÙˆXÜ]Z\š[™È\ÙH[\Ü˜\HÛİË‚ˆ]Ü\˜][ÛˆHÙ[‹˜\ÜÚYÛ—ÛÜ
+İ˜ÛÛ™J
+K˜[YN’[
+ÊK˜[YK˜ÛÛ™J
+JNÂˆYˆÜ\˜][Û‹š\×Ù\œŠ
+Bˆ	‰ˆ]ÛÛYJ[˜ÚÜŠHHÙ[‹œÛİ×ÜÙ]Ø[˜ÚÜŠİ
+BˆÂˆÙ[‹šÜİÙ\œ›Ü—Ùœ˜[YJÂˆ]]]ÛİÈHØ\™ÜË×İ™XÊ
+NÂˆYˆØÛÜYYÂˆÛİËœ\Ú
+˜[YJNÂˆBˆÛİËœ\Ú
+[˜ÚÜŠNÂˆÛİÂˆJOÎÂˆBˆ™]\›ˆÜ\˜][ÛË™š[š\Ú
+Ù[ŠK›X\
+›Ü
+NÂˆBˆˆˆ‚ˆ[˜ÚÜˆHˆˆˆXŠİ\\ŠH›ˆÛİ×ÜÙ]Ø[˜ÚÜŠ	œÙ[‹İˆ	•˜[YJHOˆÜ[Û˜[YOˆÂˆ]]]\™Ù]Hİ˜ÛÛ™J
+NÂˆ›ÜˆÈ[ˆ‹ŒŒÂˆX]ÚÙ[‹›Y][Y]Ù
+	\™Ù]—×Û™]Ú[™^ŠHÂˆÛÛYJ˜[YN“˜]]™JÊH˜[YN‘[˜İ[ÛŠÊJHOˆ™]\›ˆ›Û™KˆÛÛYJ™^
+HOˆ\™Ù]H™^ˆ›Û™HOˆ™]\›ˆX]Ú\ÈJ\™Ù]˜[YN•X›JÊJK[—ÜÛÛYJ\™Ù]
+KˆBˆBˆ›Û™BˆHˆˆ‚ˆ\™XİHˆˆˆ]Ü\˜][ÛˆHÙ[‹˜\ÜÚYÛ—ÛÜ
+X›K˜ÛÛ™J
+KÙ^K˜[YJNÂˆYˆÜ\˜][Û‹š\×Ù\œŠ
+Bˆ	‰ˆ]ÛÛYJ[˜ÚÜŠHHÙ[‹œÛİ×ÜÙ]Ø[˜ÚÜŠ	X›JBˆÂˆË˜[Y\Ëœ\Ú
+[˜ÚÜŠNÂˆBˆÙ[‹šÜİÙš[š\ÚÛÜ\˜]ÜŠËÜ\˜][ÛÊOÎÂˆHˆˆ‚ˆ\HH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ\İ˜Ûİ[
+Üİ
+HOHHÜˆ\İ˜Ûİ[
+[˜ÚÜŠHOHHÜˆ\K˜Ûİ[
+\™Xİ
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È˜Z[YÙ\]Y[˜ÙHÜš]H[˜ÚÜœÈ[™™]Z[™YÜ\˜[™ÈŠBˆ\İH\İœ™\XÙJÜİˆŠBˆYˆ˜[YHOHœÛİÜ™Yš^‚ˆÙ\›™[H
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙœ˜[YKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆÙ\›™[˜Ûİ[
+\ÙHİœ˜Î”˜ÎÈŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ›ÛİÙ[Y[]H]\İ\ÙHİœ˜Î”˜ÈŠBˆYˆ˜[YHOH˜ÛÛ\]H‚ˆÈHÙ\›™[\ÈHœ™YH[˜İ[Û‹ˆHÛÛ[X][Ûˆ[Ù[ÙY\È]\ÈHY]Ù‚ˆœ™YHHœXŠÜ˜]JH›ˆÛÛ\]Jˆ	›]]œ˜[YK\İˆ\İ[˜][Û‹˜[YNˆ˜[YJHOˆ™\İ[
+
+OˆÈ‚ˆ›İ[™H™K™š[™[
+™ˆ—Ü™K™\ØØ\Jœ™YJ_W‹Š×—_I‹\İ™K“H™K”ÊBˆYˆ[Š›İ[™
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™HÛÛ\]HÙ\›™[ŠBˆY]ÙH›İ[™ÌKœ™\XÙJœ™YK™›ˆÛÛ\]J	›]]Ù[‹\İˆ\İ[˜][Û‹˜[YNˆ˜[YJHOˆ™\İ[
+
+OˆÈŠBˆ\İH[™[
+™KœİXŠˆ—œ—ˆ‹œÙ[‹ˆ‹Y]Ù
+KˆŠH
+È—ˆ‚ˆYˆÚ\™Y‚ˆš[
+ˆÛ˜[Y_HØ[Ú]\ÈX]ÚŠBˆ™]\›‚ˆYˆ˜[YH[ˆ
+œÛÜÙÙ]‹œÛÜÜİØ\‹œ\][Ûˆ‹œÛÜÜ˜[™ÙH‹šY[]H‹ˆšÜİÛXWÜİ]\È‹\İØÛİ[‹š\×İ™XY‹œ™\İ[YYÜ™Yš^‹š\×ŞZY[X›H‹™[\ˆ‹›X]™H‹œİÚ]Ú‹ˆ˜[YH‹œÙ\]Y[˜ÙWÜ™XY‹œÙ\]Y[˜ÙWİÜš]H‹˜ÛÜWÚ[™^‹ˆ˜ÛÜÙWÛY][Y]Ù‹œ›İXİYÙ\œ›Üˆ‹œÙ]ÚÜİÚÛÚÈ‹™œ˜[YH‹›X\šÈ‹œ™\İÜ™H‹™š[š\ÚÛX\šÈ‹˜˜]Ú‹œ]\ÙWÚÛÚÈ‹ZÙWÙ\İ[˜][Ûˆ‹ˆ™\ÚÛ‹™YH‹œ™YÚ\İ\—Ûİ™\™›İÈ‹˜Ú\™Ù\×İ[[ÙYH‹™›Ü™Ù]İÜ˜\\ˆ‹[˜Ø]H‹˜XØÙ\‹˜ÛÛ\]HŠN‚ˆY]ÙÈH™K™š[™[
+™ˆ—ˆ
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆÛ˜[Y_W
+Š×ˆ_I‹\İ™K“H™K”ÊBˆYˆ[ŠY]ÙÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİY^XİHÛ™HÛ˜[Y_HY]ÙŠBˆ\İHY[
+Y]ÙÖÌJBˆÈH\İ™]\›ˆ\œ›İÈÛˆHÚYÛ˜]\™H[™H™[Û™ÜÈÈHÙ\›™[‚ˆÈHØ[˜XÚÈ\˜[Y]\ˆİXÚ\È›“Û˜ÙJØš™Xİ
+HOˆ›ÛÛ[ÛÈ\ÈÛ™K‚ˆÚYÛ˜]\™WÛ˜[YHH™K™\ØØ\J˜[YH
+È
+ÎˆÛÜH
+ÈÜ™ˆˆYˆ˜[YH[ˆ
+œÜÛX\šÈ‹™Y™\—İ˜[YHŠH[ÙHˆŠJBˆYˆ˜[YHOH›X]™WÛXœ˜\WÚX\‚ˆÚYÛ˜]\™WÛ˜[YH
+ÏHˆ‚ˆYˆ˜[YHOH›]™Wİ\˜[Y\È‚ˆÚYÛ˜]\™WÛ˜[YH
+ÏH	ØOˆ‚ˆÚYÛ˜]\™\ÈH™K™š[™[
+™ˆ—Š
+ÎœX—
+
+Îœİ\\ŸÜ˜]JW
+H
+OÙ›ˆÜÚYÛ˜]\™WÛ˜[Y_W
+Š×
+HOˆ
+J
+ÎŠÈW
+HOˆ
+V×——JJÏÊHŞ×ŠŠÊW—_I‹\İ™K“H™K”ÊBˆYˆ[ŠÚYÛ˜]\™\ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆÛ˜[Y_H^XİY^XİHÛ™H\İ[˜İ[ÛˆŠBˆXYK›ÙHHÚYÛ˜]\™\ÖÌBˆXYH[™[
+™KœİXŠˆ—œX—
+Ê×
+H‹ˆ‹XY
+KˆŠVÍ—Bˆ]\›ˆH
+ˆ™ˆ—ˆ
+ÎœX—
+Ê×
+H
+OŞÜ™K™\ØØ\JXY
+_W
+ÊÎˆÜ™K™\ØØ\JJ_W
+Wˆ‚ˆˆŠÎŠÈWˆJKŠJ×ˆËÈÕT••TÕˆ‚ˆˆŠŠÊWˆËÈS‘•TÕˆI‚ˆ
+BˆX]Ú\ÈH™K™š[™[
+]\›‹™\\Ë™K”È™K“JBˆYˆ[ŠX]Ú\ÊHOHHÜˆY[
+X]Ú\ÖÌJHOHY[
+›ÙJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆÛ˜[Y_HZ\ÛX]Ú™]ÙY[ˆÜ˜ËŞÛ[Ù[_KœœÈ[™™\šYšXØ][Û‹ŞÛ[Ù[KœœÈŠBˆš[
+ˆÛ˜[Y_HX]Ú\ÈŠB‚‚™YˆÚXÚ×ÚÙ\›™[Ê
+N‚ˆˆˆ”™\]Z\™H]™\HÚ\™YÙ\›™[È™H™XXÚY[™ÚXÚÙYHH™\\È[š]ˆˆˆ‚ˆ[š]ÈHˆ‹š›Ú[Šœ™XYİ^
+[˜ÛÙ[™ÏH]ŠH›Üˆ[ˆ
+“ÓÕÈ™\šYšXØ][ÛˆŠKœ™ÛØŠŠ‹œœÈŠJBˆ›Üˆ][ˆÛÜY
+
+“ÓÕÈœÜ˜ËÚÙ\›™[ÈŠK™ÛØŠŠ‹œœÈŠJN‚ˆ^H]œ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ]›˜[YHOH›[ÙœœÈˆ[™‰ÜÜ˜ËÚÙ\›™[ËŞÜ]›˜[Y_H—IÈ›İ[ˆ[š]Î‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ››È™\\È[š][˜ÛY\ÈÜ]›˜[Y_HŠBˆÈ™\\ÈYÛ›Ü™\ÈH[˜İ[Ûˆ]XÚÜÈH]šX]K‚ˆÈHÛÜİ\™IÜÈÛÛ˜Xİ˜[Y\ÈH\Y™\İ[[™™[Û™ÜÈÈ›È›‹‚ˆÛÛ˜XİÈH[Š™K™š[™[
+ˆˆ×ØÙ™×Ø]—
+™\\×ÚÙY\ÙÚÜİ™\\×ÜÜX×
+
+ÈWÊÎˆ
+H‹^
+JBˆÛÜÈH[Š™K™š[™[
+ˆ—ˆ
+ÊÎ‰×ÊÎˆ
+OÊÎÚ[_ÛÜ›ÜŠWˆ‹^™K“JJBˆ[˜İ[ÛœÈH[Š™K™š[™[
+ˆ—ˆ
+ŠÎœXŠÎ—
+Ê×
+JOÈ
+OÊÎ˜ÛÛœİ
+OÙ›ˆ‹^™K“JJBˆYˆÛÛ˜XİÈOH[˜İ[ÛœÈ
+ÈÛÜÎ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆÜ]›˜[Y_H\ÈH[˜İ[ÛˆÜˆÛÜÚ]İ]HÛÛ˜XİŠBˆÛÙHH™KœİXŠˆ‹ËËŠˆ‹ˆ‹^
+BˆYˆ™KœÙX\˜Ú
+ˆ—ŠÎ™^\›˜[
+Î—Ø›Ù_×ÊÜÜXÚYšXØ][ÛŠOß\Üİ[YWÊŸYZ]
+Wˆ‹ÛÙJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆÜ]›˜[Y_HÛÛZ[œÈ[ˆ[˜ÚXÚÙY\Üİ[\[ÛˆŠBˆš[
+œÚ\™YÙ\›™[ÈØ\œHÛÛ˜XİÈŠB‚‚™YˆÚXÚ×ØØ[[™\Š
+N‚ˆ\İH
+“ÓÕÈœÜ˜ËÛÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[Ù[H
+“ÓÕÈ™\šYšXØ][Û‹ØØ[[™\‹œÛ]ˆŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ˜[YH[ˆ
+‘VH‹š˜[X\H‹›[ÛÛ[™İÈ‹™\Ü^WŞYX\ˆ‹™œ›ÛWİ[YH‹ˆÙYZÈ‹™šY[Û[Z]È‹˜ÚXÚÙYÙšY[‹˜ÛÛœİXİÜˆ‹ˆÙYZ×ÙšY[È‹˜Ù[\HŠN‚ˆ][İYH™K™š[™[
+™ˆ—È‘QÒSˆÛ˜[Y_WŠŠÊWÈS‘Û˜[Y_I‹[Ù[™K“H™K”ÊBˆYˆ[Š][İY
+HOHHÜˆ›İ][İYÌKœİš\
+
+N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİYÛ™HØ[[™\ˆ\š]Y]XÈ^Ù\œ›ÜˆÛ˜[Y_HŠBˆ[™\ÈH][İYÌKœÜ][™\Ê
+BˆYˆ[J[™HOHÈˆ[™›İ[™Kœİ\İÚ]
+ÈŠH›Üˆ[™H[ˆ[™\ÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ[™^XİYÓUÛÛ[X[™[ˆØ[[™\ˆ^Ù\œ›ÜˆÛ˜[Y_HŠBˆ^Ù\œH—ˆ‹š›Ú[Š[™VÌ—H›Üˆ[™H[ˆ[™\ÊBˆYˆ\İ˜Ûİ[
+ˆ—Ù^Ù\œWˆŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈHØ[[™\ˆ\š]Y]XÈ›Ú™Xİ[Ûˆ›ÜˆÛ˜[Y_HŠBˆš[
+‘Ü™YÛÜšX[ˆ[™TÓÈÙYZÈ\š]Y]XÈ^Ù\œÈX]ÚŠB‚‚™YˆÚXÚ×ÙXÚ[X[Ü›İ[™š\
+
+N‚ˆÈ\ÙH\™HHØ[È]ÚXÚH[Y\šXØ[ÛÛ˜Xİ\Üİ[Y\ÈBˆÈ™X\™\İXÚ[X[™\İ[[™H™X\™\İš[˜\M\œÙ\‹™\ÜXİ]™[K‚ˆÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËÙ›Ü›X]œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆİXˆH
+“ÓÕÈœÜ˜ËÜİX‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ^Ûš\][ˆ
+ˆ
+Ûİ\˜ÙKˆˆˆ]Ù[™\˜[HX]Ú\ÈJÚ[™‰ÙÉÈ‰ÑÉÊNÂˆ]XÙ\ÈHYˆÙ[™\˜[Âˆ™XÚ\Ú[Û‹œØ]\˜][™×ÜİXŠJBˆH[ÙHÂˆ™XÚ\Ú[Û‚ˆNÈˆˆŠKˆ
+Ûİ\˜ÙK	Û]^H›Ü›X]JÛ‹œXÙ\É_HŠNÉÊKˆ
+Ûİ\˜ÙKˆˆˆYˆÙ[™\˜[	‰ˆ
+M‹\XÙ\È\ÈLÌŠK˜ÛÛZ[œÊ	œİÙ\ŠHÂˆ]Ûİ[H
+XÙ\È\ÈLÌˆHİÙ\ŠH\È\Ú^™NÂˆ›Ü›X]JÛ‹˜Ûİ[	HŠHˆˆŠKˆ
+Ûİ\˜ÙK	Ù›Üˆ›Ü›H[ˆØˆ‰KŒM™H‹˜\×ÜÛXÙJ
+Kˆ‰HËŒMÙÈ—IÊKˆ
+Ûİ\˜ÙK	Ù›Üˆ›Ü›H[ˆØˆ‰KŒMYH‹˜\×ÜÛXÙJ
+Kˆ‰HËŒM™È—IÊKˆ
+İX‹	ÕÚÙ[‘›Ø]
+[œÚYÛ™Yœ\œÙJ
+K›ÚÊ
+OÊIÊKˆ
+N‚ˆYˆ^˜Ûİ[
+Ûš\]
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈXÚ[X[›İ[™]š\\Üİ[\[ÛœÈŠB‚‚™YˆÚXÚ×Ú^Ù›Ü›X]
+
+N‚ˆÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËÙ›Ü›X]œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[Ù[H
+“ÓÕÈ™\šYšXØ][Û‹Ú^Ù›Ü›X]œÛ]ˆŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ˜[YKY[ˆ
+
+™›Ø]‹ˆŠK
+š^Ù›Ø]‹ˆŠJN‚ˆÛÙHH™K™š[™[
+™ˆ—ÜYY›ˆÛ˜[Y_W
+Š×ÜYW_I‹Ûİ\˜ÙK™K“H™K”ÊBˆ›ØÚÈH™K™š[™[
+™ˆ—È‘QÒSˆÛ˜[Y_WŠŠÊWÈS‘Û˜[Y_I‹[Ù[™K“H™K”ÊBˆYˆ[ŠÛÙJHOHHÜˆ›ØÚÈOHÚ[™[
+ÛÙVÌKÈŠH
+È—ˆ—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]È^YXÚ[X[›Ü›X][™ÈÛÜœ™\ÜÛ™[˜ÙH›ÜˆÛ˜[Y_HŠBˆ][İYHˆˆˆ˜[YN‘›Ø]
+ŠHOˆÂˆ]ÚYÛˆHYˆ‹š\×ÜÚYÛ—Û™YØ]]™J
+HÈ‹HˆH[ÙHÈˆˆNÂˆ]ÈHYˆ‹š\×Û˜[Š
+HÂˆŠÌ
+H‹×ÛİÛ™Y
+
+BˆH[ÙHYˆ‹š\×Ú[™š[š]J
+HÂˆ›Ü›X]JÜÚYÛŸLYNNNNHŠBˆH[ÙHÂˆ›Ü›X]JÜÚYÛŸLßH‹^Ù›Ø]
+‹˜XœÊ
+K›Û™K˜[ÙJJBˆNÂˆÚÊËš[×Ø]\Ê
+JBˆHˆˆ‚ˆYˆÛİ\˜ÙK˜Ûİ[
+][İY
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È][İY[Y\šXÈ]\˜[È[™^YXÚ[X[›Ü›X][™ÈŠBˆ^\ˆH
+“ÓÕÈœÜ˜ËÛ^\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ˜[YH[ˆ
+š^Ù›Ø]‹š^ÛX[\ÜØWÜİ\ŠN‚ˆÛÙHH™K™š[™[
+™ˆ—™›ˆÛ˜[Y_W
+Š×—_I‹^\‹™K“H™K”ÊBˆ›ØÚÈH™K™š[™[
+™ˆ—È‘QÒSˆ^\Û˜[Y_WŠŠÊWÈS‘^\Û˜[Y_I‹[Ù[™K“H™K”ÊBˆYˆ[ŠÛÙJHOHHÜˆ›ØÚÈOHÚ[™[
+ÛÙVÌKÈŠH
+È—ˆ—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈØ[›ÛšXØ[^YXÚ[X[\œÙ\ˆÛÜœ™\ÜÛ™[˜ÙH›ÜˆÛ˜[Y_HŠBˆYˆ
+[Ù[˜Ûİ[
+ŠÚXÚË\Ø]
+HŠHOHM‚ˆÜˆ[Ù[˜Ûİ[
+Š\ÜÙ\
+Ø[›ÛšXØ[ÚYÈJJHŠHOHBˆÜˆ[Ù[˜Ûİ[
+Š\ÜÙ\
+›İ
+[™ØØ[‹\™Yš^™\›Ë\İ\
+JJHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØ[›ÛšXØ[^YXÚ[X[\œÙ\ˆÛİ™\˜YÙHŠBˆ]Y\šY\ÈH™K™š[™[
+ˆ——
+\Ú
+KŠˆ‹[Ù[™K“JBˆYˆ]Y\šY\ÈOHÂˆˆŠ\Ú
+H
+\ÜÙ\
+›İ
+YÜ™Y\È
+ÈÜH
+JJJH
+ÚXÚË\Ø]
+H
+Ü
+H‚ˆ›Üˆ[ˆ˜[™ÙJM
+BˆH
+ÈÈŠ\Ú
+H‹Š\Ú
+H—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™XÚ\Ú[ÛˆÛİ™\˜YÙH›Üˆ^YXÚ[X[›Ü›X][™ÈŠB‚‚™YˆÚXÚ×ÛZ^YÛÜ™\ŠÛİ\˜Ù\Ë[Ù[
+N‚ˆˆˆš[™H[YÙ\ˆ[Ù[È™]šY]ÙYÛÛ\\š\ÛÛˆ]È[™Ø[šH\][ÛœËˆˆˆ‚ˆ›Üˆ[Ù[K˜[YH[ˆ
+ˆ
+›Y]H‹›[Y\šX×Üš[Z]]™HŠKˆ
+›ÜÈ‹™\]X[ŠKˆ
+œİXˆ‹›\ÜÈŠKˆ
+œİXˆ‹™^XİÚ[ŠKˆ
+œİXˆ‹š[YÙ\—Ù›Ø]ÛÜ™\ˆŠKˆ
+œİXˆ‹˜š[˜\MÜ˜[šÈŠKˆ
+N‚ˆÙ^HHˆÛ[Ù[_NÛ˜[Y_H‚ˆÛÙHH™K™š[™[
+ˆ™ˆ—ŠÎœX—
+Ê×
+H
+OÙ›ˆÛ˜[Y_W
+Š×—_I‹Ûİ\˜Ù\ÖÛ[Ù[WK™K“H™K”Âˆ
+Bˆ›ØÚÈH™K™š[™[
+™ˆ—È‘QÒSˆÚÙ^_WŠŠÊWÈS‘ÚÙ^_I‹[Ù[™K“H™K”ÊBˆYˆ[ŠÛÙJHOHHÜˆ›ØÚÈOHÚ[™[
+ÛÙVÌKÈŠH
+È—ˆ—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈZ^YÜ™\š[™ÈÛÜœ™\ÜÛ™[˜ÙH›ÜˆÚÙ^_HŠB‚ˆš[˜\HH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËØš[˜\WÙ˜[˜XÚËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ]]›HH
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÛİ\˜Ù\ÈHÊŠœÛİ\˜Ù\Ë˜š[˜\WÙ˜[˜XÚÈˆš[˜\K˜]]›Hˆ]]›_Bˆ›Üˆ[Ù[K›İ]H[ˆ
+ˆ
+›H‹	È›X]›Z[ˆˆ›X]›X^ˆOˆÙ[‹›X]Ù^™[YJ˜[YK\™ÜËØ[\‹˜ÛÜYY
+
+JK	ÊKˆ
+›Y]H‹ˆˆˆYˆ›İ]HOHš[˜\T›İ]N”š[Z]]™HÂˆ™]\›ˆš[˜\JÜKŠK›X\
+Ü\˜][Û”™XYJNÂˆHˆˆŠKˆ
+˜š[˜\WÙ˜[˜XÚÈ‹ˆˆˆYˆ[Y\šX×Üš[Z]]™JÜKŠBˆ
+
+ÜOHˆÜOHHˆÜOHˆˆÜOHHŠBˆ	‰ˆX]Ú\ÈJ
+KŠK
+˜[YN]\ÊÊK˜[YN]\ÊÊJJJBˆ
+[X]Ú\ÈJ
+KŠK
+˜[YN]\ÊÊKÊH
+Ë˜[YN]\ÊÊJJBˆ	‰ˆ]›Kš\×ÛY]]X›JJBˆ	‰ˆ]›Kš\×ÛY]]X›JŠJBˆÂˆš[˜\T›İ]N”š[Z]]™BˆH[ÙHÂˆš[˜\T›İ]N‘˜[˜XÚÂˆHˆˆŠKˆ
+˜]]›H‹œÙ[‹œ˜]×ÛY]]X›J˜[YJKš\×ÜÛÛYJ
+HŠKˆ
+›ÜÈ‹	ÈOHˆOˆ™]\›ˆÚÊ›ÛÛ
+\]X[
+	˜K	˜ŠJJK	ÊKˆ
+›ÜÈ‹	ÈŸHˆOˆ™]\›ˆÚÊ›ÛÛ
+Y\]X[
+	˜K	˜ŠJJK	ÊKˆ
+›ÜÈ‹	ÈˆHˆOˆ™]\›ˆÚÊ›ÛÛ
+\ÜÊ	˜K	˜ŠOÈ
+ÜOHHˆ	‰ˆ\]X[
+	˜K	˜ŠJJJK	ÊKˆ
+›ÜÈ‹	ÈˆˆHˆOˆ™]\›ˆÚÊ›ÛÛ
+\ÜÊ	˜‹	˜JOÈ
+ÜOHHˆ	‰ˆ\]X[
+	˜K	˜ŠJJJK	ÊKˆ
+N‚ˆYˆÛİ\˜Ù\ÖÛ[Ù[WK˜Ûİ[
+›İ]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÛÛ\\š\ÛÛˆ\Ü]Ú[ˆÛ[Ù[_HŠB‚ˆœ˜Xİ[Û—Øš]ÈHL‚ˆİ]Ù™ˆHLŒÈ
+Èœ˜Xİ[Û—Øš]Âˆİ™\™›İÈHLŒÈ
+Èˆ›Üˆ˜[YKÜ[ˆ
+
+œÛX[‹ŠK
+›\™ÙH‹HŠJN‚ˆ^XİYHˆˆˆˆÖØÙ™ÊØ[šJWBˆÖÚØ[šNœ›ÛÙ—B™›ˆZ^YŞÛ˜[Y_WØš[˜\M
+
+HŞÂˆ]˜]ÈHØ[šN˜[NMŠ
+NÂˆ]HHØ[šN˜[NMŠ
+NÂˆØ[šN˜\Üİ[YJ
+
+˜]ÈˆÙœ˜Xİ[Û—Øš]ßJH	ˆÙ™ŠHÛÜHØİ]Ù™ŸJNÂˆ\ÜÙ\J[YÙ\—Ù›Ø]ÛÜ™\ŠK™œ›ÛWØš]Ê˜]ÊJHOHš[˜\MÜ˜[šÊK˜]ÊJNÂŸ_Hˆˆ‚ˆYˆÛİ\˜Ù\ÖÈœİXˆ—K˜Ûİ[
+^XİY
+HOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÛ˜[Y_Hš[˜\M^Û™[\][ÛˆŠB‚ˆÛ]H™KœİXŠˆÖ×——Jˆ‹ˆ‹[Ù[
+Bˆ[š]ÈHÜİŠHİÙ\ŠH›ÜˆİÙ\ˆ[ˆ˜[™ÙJŒÈHœ˜Xİ[Û—Øš]ÊWBˆYˆ
+™K™š[™[
+ˆ—
+HH
+
+ÊW
+H‹Û]
+HOH[š]ÂˆÜˆ™K™š[™[
+ˆ—
+˜[YH
+
+ÊW
+H‹Û]
+HOH[š]ÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÚYÛ™Y[YÙ\ˆ›İ[™[™È[\˜[Ûİ™\˜YÙHŠBˆ›Üˆ\›H[ˆ
+ˆˆŠYš[™KY[ˆH
+
+H[ÌHœ˜Xİ[Û—Øš]ßJH‹ˆŠYš[™KY[ˆ
+
+H[
+
+ˆˆJJH‹ˆˆŠYš[™KY[ˆ[Z]
+
+H[
+
+ˆİ[š]ÖËLW_H
+JH‹ˆˆŠ^Û™[Øİ]Ù™ŸJH‹ˆˆŠ]H
+H^Û™[
+HØİ]Ù™ˆH_H
+HØİ]Ù™ŸH^Û™[
+JH‹ˆŠ]H
+H^Û™[
+HJH‹ˆŠH
+[ÙHŠHJH‹ˆˆŠ^Û™[Ûİ™\™›İßJH‹ˆˆŠHÛİ™\™›İßH^Û™[
+H‹ˆŠHHÈŒ
+H‹ˆŠHÈMŠH‹ˆŠ^Û™[ŒÊH‹ˆ
+N‚ˆYˆÛ]˜Ûİ[
+\›JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]Èš[˜\M\š]Y]XÈ[Ù[›Üˆİ\›_HŠBˆ›Üˆ\›H[ˆ
+ˆŠ]H
+Hˆ
+
+ˆ[Z]ÊJH
+HJH‹ˆŠ[™
+H
+H
+
+ˆ[Z]ÊJHŠH
+ˆ
+
+ˆ[Z]ÊJH
+Hˆ
+JH‹ˆŠÜˆ
+Hˆ
+H
+
+JH‹ˆŠ\İ[˜İ[[YHÜ˜XÛJH‹ˆŠ\İ[˜İ[[YH
+Û\
+
+ˆHÊHŠJH‹ˆŠ\İ[˜İ
+H[[YJH
+Û\ˆ
+
+ˆHÊJJH‹ˆŠ\İ[˜İ\]X[
+H[[YH
+JH‹ˆŠ\İ[˜İ
+›İ\]X[
+H
+\İ[˜İ[[YH
+JH‹ˆŠ\İ[˜İ
+Üˆ
+H[[YH
+HJJH\]X[
+H
+H[[YH
+JH‹ˆŠ\İ[˜İ
+Üˆ
+H[[YHJH\]X[
+H
+H[[YH
+JH‹ˆ
+N‚ˆYˆÛ]˜Ûİ[
+\›JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]Èš[š]HÛÛ\\š\ÛÛˆÛÛ\ÜÚ][Ûˆ›Üˆİ\›_HŠBˆYˆÛ]˜Ûİ[
+ŠÚXÚË\Ø]
+HŠHOHMÎ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈZ^YÜ™\š[™È›ÛÙˆØ›YØ][ÛœÈŠB‚ˆš]ÈH
+“ÓÕÈ™\šYšXØ][Û‹ÛZ^YØš]ËœÛ]ˆŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆš]ÈH™KœİXŠˆÖ×——Jˆ‹ˆ‹š]ÊBˆ›Üˆ\›H[ˆ
+ˆˆŠ›Úˆ˜]È
+ÈÙœ˜Xİ[Û—Øš]ßH
+JH‹ˆˆŠœİXˆ
+ÈØİ]Ù™ŸH
+H^
+H‹ˆˆŠœİXˆ^
+ÈØİ]Ù™ŸH
+JH‹ˆˆŠ[^
+ÈÛİ™\™›İßH
+JH‹ˆˆŠYİÈ
+ÈÙœ˜Xİ[Û—Øš]ßH
+JH‹ˆˆŠYİˆ
+ÈÛİ™\™›İÈHİ]Ù™ˆH_H
+JH‹ˆˆŠ
+È™\›×Ù^[™Ùœ˜Xİ[Û—Øš]ßJH
+H‹ˆ
+N‚ˆYˆš]Ë˜Ûİ[
+\›JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]Èš[˜\Mš][Ù[›Üˆİ\›_HŠBˆYˆš]Ë˜Ûİ[
+ŠÚXÚË\Ø]
+HŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈZ^YÜ™\š[™Èš]Ø›YØ][ÛœÈŠB‚ˆYYYHH
+“ÓÕÈ™\šYšXØ][Û‹ÛZ^YÙ›Ø]œÛ]ˆŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYYYHH™KœİXŠˆÖ×——Jˆ‹ˆ‹YYYJBˆ›Üˆ\›H[ˆ
+ˆˆŠYš[™K\ÛÜˆ
+
+H
+È›Ø][™ÔÚ[LHÙœ˜Xİ[Û—Øš]È
+È_JJH‹ˆˆŠœİXˆ
+ÈØİ]Ù™ŸH
+HJH‹ˆˆŠYÙHH
+ÈÛİ™\™›İÈH_H
+JH‹ˆŠ[™
+œ™Ù\HİÙ\ŠH
+œ›\\ŠJH‹ˆŠœš\Ö™\›È
+œœİXˆ“‘H
+œœ›İ[™Ò[YÜ˜[•ˆ
+JJH‹ˆŠ
+Èœ×ÜØˆ
+H•ˆ
+H‹ˆš[œÚYWˆ
+œ™\HH
+H‹ˆ
+N‚ˆYˆYYYK˜Ûİ[
+\›JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈQQQHÛÛ™\œÚ[Ûˆ[Ù[›Üˆİ\›_HŠBˆYˆYYYK˜Ûİ[
+ŠÚXÚË\Ø]]\Ú[™ÈŠHOH‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈZ^YQQQHÛÛ™\œÚ[ÛˆØ›YØ][ÛœÈŠB‚ˆØ\İH
+“ÓÕÈ™\šYšXØ][Û‹ÛZ^YØØ\İœÛ]ˆŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆØ\İH™KœİXŠˆÖ×——Jˆ‹ˆ‹Ø\İ
+Bˆ\İHŒÈH
+œ˜Xİ[Û—Øš]È
+ÈJBˆYˆ™K™š[™[
+ˆ—
+š[ˆ
+ÈŠ
+ÊH
+W
+H‹Ø\İ
+HOHÜİŠŠH›Üˆˆ[ˆ˜[™ÙJK\İ
+ÈJWN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[YÙ\ˆØ\İš[˜YHÛİ™\˜YÙHŠBˆ›Üˆ\›H[ˆ
+ˆˆŠ
+È×ÙœLHÙœ˜Xİ[Û—Øš]È
+È_JH“‘HJH‹ˆˆŠœÚ
+˜Y
+ÈØİ]Ù™ŸH
+HÊH
+ÈÙœ˜Xİ[Û—Øš]ßH
+JH‹ˆˆŠ[™
+YÙHÈ
+ÈŒH
+JH
+[HÈ
+ÈÛ\İH
+JJH‹ˆŠ\ÜÙ\
+˜Z[\™HÊJH‹ˆŠ\ÜÙ\
+[HXYÈ
+JH‹ˆŠ\İ[˜İH
+
+Èœ×ÜØˆ
+H•ˆJJH‹ˆ
+N‚ˆYˆØ\İ˜Ûİ[
+\›JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÚYÛ™Y[YÙ\ˆØ\İ[Ù[›Üˆİ\›_HŠBˆYˆØ\İ˜Ûİ[
+ŠÚXÚË\Ø]]\Ú[™ÈŠHOHÎ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈZ^YØ\İØ›YØ][ÛœÈŠB‚ˆ›Üˆ]^™\ÜÚ[ÛœÈ[ˆ
+ˆ
+œÜ˜ËÚÜİØ\KœœÈ‹
+ˆ˜\×Ù›Ø]
+	
+K›X\
+İ\\šÜİÛ[X™\™[˜ÛÙJH‹ˆHOˆ›Ø]
+İ\\šÜİÛ[X™\™XÛÙJŠJK‹ˆ
+JKˆ
+˜ËZÜİØÛY[˜È‹
+ˆ	Ú[İš]ÏTŠÛ[H‹K
+NÉËˆ™İX›HÈ™\İÜ™WÛ[X™\Š	›‹š]ÊNÈ™]\›ˆÈ‹ˆ	ÔŠœ\Ú‹K[X™\—Øš]Ê	›ŠJNÉËˆ
+JKˆ
+N‚ˆÛÙHH
+“ÓÕÈ]
+Kœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ[JÛÙK˜Ûİ[
+^ŠHOHH›Üˆ^ˆ[ˆ^™\ÜÚ[ÛœÊN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÈ[X™\ˆ™\™\Ù[][Ûˆ›İ]H[ˆÜ]HŠB‚‚™YˆÚXÚ×ÛX]ÛÜ™\Š
+N‚ˆ\İH
+“ÓÕÈœÜ˜Ëİ›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[Ù[H
+“ÓÕÈ™\šYšXØ][Û‹ÛX]ÛÜ™\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÛÙHH™K™š[™[
+ˆ—ˆ›ˆX]Ù^™[YW
+Š×ˆI‹\İ™K“H™K”ÊBˆ›ØÚÈH™K™š[™[
+ˆ—‹ËÈ‘QÒSˆX]Ù^™[YWŠŠÊW‹ËÈS‘X]Ù^™[YI‹[Ù[™K“H™K”ÊBˆYˆ[ŠÛÙJHOHHÜˆ[Š›ØÚÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™HÜ™\š[™Èš[Z]]™H[™Û™H™]šY]ÙY^Ù\œŠBˆ^Ù\œH—ˆ‹š›Ú[Š[™Kœ™[[İ™\™Yš^
+‹ËÈŠH›Üˆ[™H[ˆ›ØÚÖÌKœÜ][™\Ê
+JBˆYˆY[
+ÛÙVÌJHOH^Ù\œ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÜ\˜[™Ü™\‹ÛİY™][YH[™Ú[›™\ˆÙ[Xİ[ÛˆŠBˆÛİ\˜Ù\ÈHÂˆ[Ù[Nˆ
+“ÓÕÈˆœÜ˜ËŞÛ[Ù[_KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ[Ù[H[ˆ
+›ÜÈ‹›Y]H‹œİXˆŠBˆBˆÛİ\˜Ù\ÖÈ›H—HH\İˆÚXÚ×ÛZ^YÛÜ™\ŠÛİ\˜Ù\Ë
+“ÓÕÈ™\šYšXØ][Û‹ÛZ^YÛÜ™\‹œÛ]ˆŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠJBˆš[
+›Ü™\š[™Èš[Z]]™HX]Ú\ÈŠB‚‚™YˆÚXÚ×ÛØYÜ™XY\—Ø›İ[™\J
+N‚ˆÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ\Ü]Ú\ˆH™K™š[™[
+ˆ—ˆ›ˆ[—ÜİXÚ×
+Š×ˆI‹Ûİ\˜ÙK™K“H™K”ÊBˆÈÙY\H[\™H[\˜[›İYÚ™\İÜ˜][ÛˆÛÈ[ˆX\›H™\İ[ˆÈ›ÜYØ][ÛˆÜˆHÛÛ™][Û˜[™\İÜ™H[ÛÈ[˜[Y]\ÈHÚXÚË‚ˆ›İ[™\HHˆˆ‹ËÈH™XY\ˆØ]Ú\È\œ›ÜœÈØØ[KˆŞ[˜Ú›Û›İ\ÈXœ˜\B‹ËÈØ[˜XÚÜÈ]\İ[ÛÈ^ÜÙHY]Y˜]]™HÛİÈÂ‹ËÈH™X\™\İ[™\ˆ™Y›Ü™HHØ[˜XÚÈ[Ú[™Ë‚›]™XY\ˆHX]Ú\ÈJ\™Ù]˜[YN“˜]]™J›ØYŠJBˆ	‰ˆX]Ú\ÈJ\™ÜË™š\œİ
+
+KÛÛYJ˜[YN‘[˜İ[ÛŠÊH˜[YN“˜]]™JÊJJNÂ›]Xœ˜\HHX]Ú\ÈJˆ\™Ù]ˆ˜[YN“˜]]™Jˆš\Z\œØ]^‚ˆ›X]›Z[ˆ‚ˆ›X]›X^‚ˆÜİš[™È‚ˆX›K˜ÛÛ˜Ø]‚ˆX›Kš[œÙ\‚ˆX›K›[İ™H‚ˆX›Kœ™[[İ™H‚ˆX›KœÛÜ‚ˆX›K[œXÚÈ‚ˆœİš[™Ë™ÜİXˆ‚ˆ
+BŠNÂ›]Xİ]™HHYˆ™XY\ˆXœ˜\HÂˆ›İXİYÙ\Ü]ÚÙ›ÛÜŠİXÚËÙ[‹œŞ[˜×Ù\Ü]Ú\ÊK˜[™İ[Šˆ
+[™^›ÛÜŠ_Âˆ]Xİ]˜][Û”›İXİY
+[™\‹˜\ÙJHH	œİXÚÖÚ[™^H[ÙHÂˆ™]\›ˆ›Û™NÂˆNÂˆ]XHH˜\ÙKš\×Û›Û™J
+Bˆ	‰ˆ
+Ş[˜Ú›Û›İ\×ÛXœ˜\BˆÙ[‹™XYËZY[Ù\OHÛÛYJÙ[‹™\
+ÈJJNÂˆ]Xİ]™HH[™\‹˜\×Ü™YŠ
+K›X\
+[™\ŸÂˆ]
+˜[YKÛİ
+HH[™\‹œ™\ÛÛ™J
+NÂˆ]]]Xİ]™HHÙ[‹˜Xİ]™WÚ[™\Š˜[YKXJNÂˆËÈ™XÛİ™\HÙˆHZY[X›H›İXİ[Ûˆ[œÈÛˆBˆËÈ™\İ[YHÛÜY\ˆH˜]]™HØ[˜XÚÈ\È[Ûİ[™‚ˆXİ]™K™Y™\—ØÛÜÙ\œÈHXœ˜\Bˆ	‰ˆ\Ş[˜Ú›Û›İ\×ÛXœ˜\Bˆ	‰ˆÙ[‹œİ[™[Û™WÛXœ˜\WØØ[˜XÚÜÊ
+Bˆ	‰ˆÙ[‹™XYËZY[Ù\OHÛÛYJÙ[‹™\
+ÈJBˆ	‰ˆ˜\ÙKš\×Û›Û™J
+NÂˆYˆÛİš\×ÜÛÛYJ
+HÂˆXİ]™KœÛİHÛİÂˆBˆXİ]™BˆJNÂˆÛÛYJ
+Xİ]™K›ÛÜŠJBˆKˆ
+BŸH[ÙHÂˆ›Û™BŸNÂ›]˜XÙWÛXœ˜\HHXœ˜\Bˆ	‰ˆXİ]™Bˆ˜\×Ü™YŠ
+Bˆš\×ÜÛÛYWØ[™
+
+[™\‹Ê_[™\‹š\×ÜÛÛYJ
+JBˆ	‰ˆÙ[‹™XY×Üİ]K™˜Z[Yš\×Û›Û™J
+NÂ›]›İÜÈHÙ[‹™XY×Üİ]KœİXÚË›[Š
+NÂ›]
+™\İ[[œİ[Y
+HHØÛÜY
+Ù[‹Xİ]™K›Nˆ	›]]Ù[ŸÂˆYˆ˜XÙWÛXœ˜\HÂˆ›K™XY×Üİ]K™˜Z[YHÛÛYJ™XÎ›™]Ê
+JNÂˆBˆËÈ]™\Hœ˜[YH\ÈHXYÈÛİˆÛİ[HİÜ˜YÙHÙˆHXİ]˜][ÛœË‚ˆ]™]š[İ\×İ\ØYÙHHYˆ]ÛÛYJY[[ÜJHH	›]]›K\İÚX\ˆ	‰ˆ›K™XYËZY[Ù\OHÛÛYJ›K™\
+ÈJBˆÂˆ]Xİ]™HHY[[ÜK™œ˜[Y\Ë˜Xİ]™NÂˆY[[ÜK™œ˜[Y\Ë˜Xİ]™H
+ÏHİXÚË˜Ø\XÚ]J
+NÂˆÛÛYJXİ]™JBˆH[ÙHÂˆ›Û™BˆNÂˆ]İ]ÛÛYHHYˆ]Z[ˆ	‰ˆ™Y\™XİÈOHˆ	‰ˆ˜[YKš\×Û›Û™J
+Bˆ	‰ˆX]Ú\ÈJˆ\™Ù]ˆ˜[YN“˜]]™Jˆ˜ÛÜ›İ][™Kœ™\İ[YH‚ˆœİš[™Ë™ÜİXˆ‚ˆœİš[™Ë™›Ü›X]‚ˆœš[‚ˆÜİš[™È‚ˆš\Z\œØ]^‚ˆ›X]›Z[ˆ‚ˆ›X]›X^‚ˆX›K˜ÛÛ˜Ø]‚ˆ
+H˜[YN‘[˜İ[ÛŠÊBˆ
+Bˆ	‰ˆ]ÛÛYJXİ]˜][Û“XJØ[\ŠJHHİXÚË›\İ
+
+Bˆ	‰ˆØ[\‹œ™[X\ÙWØ\™İ[Y[Ê›K	\™Ù]	˜\™ÜÊBˆÂˆ›Kš[›ÚÙWİ˜[œÙ™\œ™Y
+\™Ù]˜ÛÛ™J
+K\™ÜÊBˆH[ÙHÂˆ]X™[H˜[YBˆZÙJ
+Bˆ›X\
+
+‹ÊNˆ
+	œİ‹	‰Üİ]XÈİŠ_
+‹˜\×Ø]\Ê
+KÊJNÂˆËÈH›İXİYXİ]˜][Ûˆ\È›ÈØ[\ˆ\™İ[Y[™YÚ\İ\œÂˆËÈÈ[İ™KˆÛÛ˜Ø]™\XÙ\È\ÙH›ÛİÈÚ]]ÈY]X›H›İË‚ˆ›Kš[›ÚÙWÜØÛÜYİÚ]İ˜[œÙ™\Šˆ\™Ù]˜ÛÛ™J
+Kˆ\™ÜËˆX™[ˆ˜[ÙKˆ\™Ù]OH˜[YN“˜]]™JX›K˜ÛÛ˜Ø]ŠKˆ
+BˆNÂˆYˆ]ÚÊ˜[Y\ÊHH	›İ]ÛÛYHÂˆ›Kœ›ÛİË˜[Y\Ê˜[Y\ÊNÂˆBˆYˆ]ÛÛYJ\ØYÙJHH™]š[İ\×İ\ØYÙHÂˆ›K\İÚX\Û]]
+
+K™œ˜[Y\Ë˜Xİ]™HH\ØYÙNÂˆBˆYˆ˜XÙWÛXœ˜\HÂˆ›K™XY×Üİ]K™˜Z[YH›Û™NÂˆBˆİ]ÛÛYBŸJNÂšYˆ]ÛÛYJ
+[™\‹ÊJHH[œİ[YÂˆYˆXœ˜\H	‰ˆ™\İ[š\×Ù\œŠ
+HÂˆ
+œ™\İ[YYÙ\œ›ÜˆH[™\‹˜\×Ü™YŠ
+Kš\×ÜÛÛYWØ[™
+˜[œÙ›Ü›YY
+NÂˆBˆ]Y™\ˆH[™\‹š\×ÜÛÛYWØ[™
+™Y™\—ØÛÜÙ\œÊNÂˆYˆY™\‚ˆ	‰ˆ™\İ[š\×Ù\œŠ
+Bˆ	‰ˆ\Ù[‹™XYË˜ÛÜÚ[™×ÜÙ[Š
+Bˆ	‰ˆ\Ù[‹™XYË[Ûİ[™š\×Ù[\J
+BˆÂˆ]]]œ˜[Y\ÈHİ›Y[NZÙJ	›]]Ù[‹™XYË[Ûİ[™
+NÂˆÙ[‹˜Xİ]˜]WÜİXÚÊ	›]]œ˜[Y\ÊNÂˆ™Z›Ú[—İ[Ûİ[™
+İXÚËœ˜[Y\ÊNÂˆBŸBšYˆİ›Y[NZÙJ	›]]Ù[‹™XY×Üİ]K›˜]]™WŞZY[
+HÈˆˆ‚ˆYˆ[Š\Ü]Ú\ŠHOHHÜˆ\Ü]Ú\–ÌK˜Ûİ[
+[™[
+›İ[™\Kˆˆ
+ˆ
+JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™X\™\İ›İXİY[™\ˆÙ[Xİ[Ûˆ[™™\İÜ˜][Ûˆ›ÜˆØY
+™XY\ŠHŠBˆš[
+›ØY
+™XY\ŠH›İXİY[™\ˆÙ[Xİ[Ûˆ[™™\İÜ˜][ÛˆX]ÚŠB‚‚™YˆÚ]İ]ÙšY[Ê\İ
+N‚ˆÈHÛÛ\[\ˆÚXÚÜÈ\ÙH^]\İ]™HšY[\İËˆ›Ü[H™Y›Ü™BˆÈÛÛ\\š[™ÈH›ÙY\È]™XYHšY[Ë‚ˆ™]\›ˆ™KœİXŠˆŠÛ\ÊJˆ
+‹ËÖ×——J—ŠO×ˆ
+›]Ù[ˆÉŠ×HHÙ[×ˆ‹ˆ‹\İ
+B‚‚™YˆÚXÚ×ÛØYYÛ˜[YJ
+N‚ˆ[Ù[H
+“ÓÕÈ™\šYšXØ][Û‹ÛØYYÛ˜[YKœœÈŠKœ™XYİ^
+
+Bˆ›Üˆ[Ù[KÚYÛ˜]\™H[ˆ
+ˆ
+œİÜ˜YÙH‹ˆXŠİ\\ŠH›ˆ˜[YYÙ[šY\ÈŠKˆ
+˜XÙX˜XÚÈ‹ˆ›ˆØYYÛ˜[YHŠKˆ
+˜XÙX˜XÚÈ‹ˆXŠ[ˆÜ˜]N›JH›ˆ\Ü^WÛ˜[YHŠKˆ
+œİXˆ‹œXŠÜ˜]JH›ˆÜ[Û—Û˜[YHŠKˆ
+N‚ˆ\İH
+“ÓÕÈˆœÜ˜ËŞÛ[Ù[_KœœÈŠKœ™XYİ^
+
+Bˆ˜[YHHÚYÛ˜]\™KœÜ]
+
+VËLWBˆÜXÙ\ÈHˆˆYˆÚYÛ˜]\™Kœİ\İÚ]
+ˆŠH[ÙHˆ‚ˆ]\›ˆH™ˆ—Ü™K™\ØØ\JÚYÛ˜]\™J_JÎ	ØOŠO×
+Š×ÜÜXÙ\ßW_I‚ˆY]ÙÈH™K™š[™[
+]\›‹\İ™K“H™K”ÊBˆ›ØÚÈH™ˆ—‹ËÈ‘QÒSˆÛ˜[Y_WŠŠÊW‹ËÈS‘Û˜[Y_I‚ˆ^Ù\œÈH™K™š[™[
+›ØÚË[Ù[™K“H™K”ÊBˆYˆ[ŠY]ÙÊHOHHÜˆ[Š^Ù\œÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİYÛ™HYš[š][Ûˆ[™[Ù[^Ù\œ›ÜˆÛ˜[Y_HŠBˆ^Ù\œH—ˆ‹š›Ú[Š[™Kœ™[[İ™\™Yš^
+‹ËÈŠH›Üˆ[™H[ˆ^Ù\œÖÌKœÜ][™\Ê
+JBˆYˆY[
+Y]ÙÖÌJHOH^Ù\œ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]ÈÛÚİ\Ü™\‹\[™]H[™[™È[ˆÛ˜[Y_HŠBˆš[
+›ØYYØ[˜XÚÈ˜[YHÙX\˜Ú[™Èİš[™È›İ[™\šY\ÈX]ÚŠB‚‚™YˆÚXÚ×Ü™YÚ\İ\—Ùœ˜YÛY[
+
+N‚ˆ\Ü]ÚH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËØ]]›KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠH
+È\Ü]ÚˆÜÛÙHH
+“ÓÕÈœÜ˜ËÛÜÛÙKœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[Ù[H
+“ÓÕÈ™\šYšXØ][Û‹Ü™YÚ\İ\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆœšYÙWÜ™]\›ˆHˆˆˆ]™\İ[HÙ[‹œ[—Ùœ˜[YJ	›]]œ˜[YJNÂˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆX]Ú\ÈJ™\İ[ÚÊ]Q^]”™]\›ŠÊJJBˆ	‰ˆÙ[‹œÚ\™\×ØØ[İÚ[™İÊ
+Bˆ	‰ˆ]ÛÛYJİÛ™\ŠHHİÛ™\‚ˆ	‰ˆ]Ë‹‹Ø[\‹×HHÙ[‹™XY×Üİ]K›ØØ[Ë˜\×ÜÛXÙJ
+BˆÂˆœ˜[YKœ™\İÜ™WØØ[\ŠİÛ™\‹Ø[\ŠNÂˆHˆˆ‚ˆ™\İÜ™WØØ[\ˆHˆˆˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆXŠİ\\ŠH›ˆ™\İÜ™WØØ[\Š	œÙ[‹İÛ™\ˆ\Ú^™KØ[\ˆ	œİ\\›ØØ[Î“ØØ[ÊHÂˆ]›İÈH	œÙ[‹™[˜İ[Û‹œ›İÎÂˆ]Y[ˆH›İË™›YÜÈ	ˆHOHÂˆ]š^YHYˆY[ˆÂˆ\Ú^™N™œ›ÛJ›İË›[WÜ\˜[\ÊBˆH[ÙHÂˆˆNÂˆÚ]Ù^˜JÙ[‹˜\˜\™ÜË˜\×Ü™YŠ
+K^˜_Âˆ]^˜HHYˆY[ˆÈ^˜HH[ÙHÈ	–×HNÂˆ]Ú[™İÈHİš]\œ™\X]ÛŠ˜[YN“š[š^Y
+Bˆ˜ÚZ[Š^˜Kš]\Š
+K˜ÛÛ™Y
+
+JBˆ˜ÚZ[ŠY[‹[—ÜÛÛYJ˜[YN‘[˜İ[ÛŠİÛ™\ŠJJBˆ˜ÚZ[ŠÙ[‹œ™YÜËš]\Š
+K›X\
+Ù[Ù[˜›Üœ›İÊ
+K˜ÛÛ™J
+JJNÂˆØ[\‹œ™\İÜ™WØØ[İÚ[™İÊİÛ™\‹Ú[™İÊNÂˆJNÂˆHˆˆ‚ˆX\Ü™]\›ˆHˆˆˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆX]Ú\ÈJ^]]Q^]”™]\›ŠÊJBˆ	‰ˆÙ[‹œÚ\™\×ØØ[İÚ[™İÊ
+Bˆ	‰ˆ]ÛÛYJİÛ™\ŠHHœ˜[YK›İÛ™\‚ˆÂˆYˆ]ÛÛYJXİ]˜][Û“XJ\™[
+JHHİXÚË›\İ
+
+Bˆ	‰ˆ]ÛÛYJ
+ËÊJHH\™[›\İÚ[œİXİ[ÛŠ
+BˆÂˆœ˜[YKœ™\İÜ™WØØ[\ŠİÛ™\‹	œ\™[™˜Z[YÛØØ[ÊÊJNÂˆH[ÙHYˆİXÚËš\×Ù[\J
+Bˆ	‰ˆÙ[‹™XYËZY[Ù\OHÛÛYJÙ[‹™\
+ÈJBˆ	‰ˆ]Ë‹‹Ø[\‹×HHÙ[‹™XY×Üİ]K›ØØ[Ë˜\×ÜÛXÙJ
+BˆÂˆœ˜[YKœ™\İÜ™WØØ[\ŠİÛ™\‹Ø[\ŠNÂˆBˆHˆˆ‚ˆÛÚ×İÚ[™İÈHˆˆˆXŠİ\\ŠH›ˆ™\İÜ™WÚÛÚ×İÚ[™İÊ	œÙ[‹İÛ™\ˆ\Ú^™Kœ˜[YNˆ	”Ù[‹[Z]ˆ\Ú^™JHÂˆ]š^YH\Ú^™N™œ›ÛJœ˜[YKšY[—Ùš^Y[Ü˜\ÛÜŠ
+JNÂˆÚ]Ù^˜Jœ˜[YK™^˜K˜\×Ü™YŠ
+K^˜_Âˆ]Y[ˆHœ˜[YKšY[—Ùš^Yš\×ÜÛÛYJ
+NÂˆ]^˜HHYˆY[ˆÈ^˜HH[ÙHÈ	–×HNÂˆ]Ú[™İÈHİš]\œ™\X]ÛŠ˜[YN“š[š^Y
+Bˆ˜ÚZ[Š^˜Kš]\Š
+K˜ÛÛ™Y
+
+JBˆ˜ÚZ[ŠY[‹[—ÜÛÛYJ˜[YN‘[˜İ[ÛŠİÛ™\ŠJJBˆ˜ÚZ[Šˆœ˜[YBˆ˜š[™[™ÜÂˆš]\Š
+BˆZÙJ[Z]
+Bˆ›X\
+
+ËÙ[
+_Ù[˜›Üœ›İÊ
+K˜ÛÛ™J
+JKˆ
+NÂˆÙ[‹œ™\İÜ™WØØ[İÚ[™İÊİÛ™\‹Ú[™İÊNÂˆJNÂˆHˆˆ‚ˆÛÚ×İ˜[œÙ™\ˆHˆˆˆ]™\İ[HÙ[‹šÛÚÊ]™[
+NÂˆYˆ]
+ÛÛYJÛ
+KÛÛYJ
+JHH
+™]š[İ\ËÙ[‹™XY×Üİ]KœÚ]\Ë™Ù]Û]]
+İÛ™\ŠJHÂˆœÜÚ][ÛˆHÛÂˆBˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆYˆ™]\›š[™Âˆ	‰ˆXBˆ	‰ˆ™\İ[š\×ÛÚÊ
+Bˆ	‰ˆÙ[‹œÚ\™\×ØØ[İÚ[™İÊ
+Bˆ	‰ˆ]ÛÛYJ™YÜÊHH™YÚ\İ\œÂˆ	‰ˆ]ÛÛYJ˜[YN‘[˜İ[ÛŠİÛ™\ŠJHHÙ[‹™XY×Üİ]KœİXÚË›\İ
+
+Bˆ	‰ˆ]Ë‹‹Ø[\‹œ˜[YWHHÙ[‹™XY×Üİ]K›ØØ[Ë˜\×ÜÛXÙJ
+BˆÂˆ][Z]H™YÚ\İ\—İÜ[Ü˜\ÛÜŠ˜\ÙH
+ÈÛİ[
+K›Z[Š™YÜË›[Š
+JNÂˆØ[\‹œ™\İÜ™WÚÛÚ×İÚ[™İÊ
+›İÛ™\‹œ˜[YK[Z]
+NÂˆHˆˆ‚ˆYˆ
+
+“ÓÕÈœÜ˜ËÛØØ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠK˜Ûİ[
+ÛÚ×İÚ[™İÊHOHBˆÜˆ
+“ÓÕÈœÜ˜ËÙXYËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠK˜Ûİ[
+ÛÚ×İ˜[œÙ™\ŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØY\ˆ™]\›ˆÛÚÈ›Ú™Xİ[ÛˆŠBˆœšYÙWİÚ[™İÈHˆˆˆXŠİ\\ŠH›ˆ™\İÜ™WØØ[İÚ[™İÊ	œÙ[‹İÛ™\ˆ\Ú^™KÚ[ˆ[\]\˜]Ü][HH˜[YOŠHÂˆ]ÛÛYJšY]ÊHH	œÙ[‹šY]È[ÙHÈ™]\›ˆNÂˆ]ÛÛYJ˜\ÙJHHÙ[‹œ™YÚ\İ\™YØØ[Ø˜\ÙJİÛ™\ŠH[ÙHÂˆ™]\›ÂˆNÂˆ›Üˆ
+İ˜[YJH[ˆšY]Ëœ™YÜÖØ˜\ÙK‹—Kš]\Š
+Kš\
+Ú[
+HÂˆİœ™\XÙJ˜[YJNÂˆBˆB‚ˆÖØÙ™Ê[
+™X]\™HH˜ËZÜİ‹\™Ù]ÛÜÈH›[^ŠJWBˆXŠİ\\ŠH›ˆ™YÚ\İ\™YØØ[Ø˜\ÙJ	œÙ[‹İÛ™\ˆ\Ú^™JHOˆÜ[Û\Ú^™OˆÂˆ\ÙHÜ˜]N›ÜÛÙNÒ[œİXİ[Û‹ÜÛÙ_NÂˆYˆ]ÛÛYJ
+Ø[YK˜\ÙJJHHÙ[‹™\™XİØØ[Âˆ™]\›ˆ
+Ø[YHOHİÛ™\ŠK[—ÜÛÛYJ˜\ÙJNÂˆBˆ]šY]ÈHÙ[‹šY]Ë˜\×Ü™YŠ
+OÎÂˆ][œÈH[œİXİ[ÛŠ
+šY]Ë™[˜İ[Û‹œ›İË˜ÛÙK™Ù]
+šY]ËœÊOÊNÂˆ]HH[œË˜J
+NÂˆ
+X]Ú\ÈJ[œË›ÜÛÙJ
+KÚÊÜÛÙNØ[
+JBˆ	‰ˆHOHšY]Ë›[Z]ˆ	‰ˆšY]Âˆœ™YÜÂˆ™Ù]
+JBˆš\×ÜÛÛYWØ[™
+Ù[X]Ú\ÈJ
+˜Ù[˜›Üœ›İÊ
+K˜[YN‘[˜İ[ÛŠY
+HYˆYOHİÛ™\ŠJJBˆ[—ÜÛÛYJH
+ÈJBˆHˆˆ‚ˆœšYÙWÙ^˜HHˆˆœXŠİ\\ŠH›ˆÚ]Ù^˜OŠ^˜NˆÜ[Û	‘^˜O‹™XYˆ[\›“Û˜ÙJ	–Õ˜[YWJHOˆ
+HOˆÂˆX]Ú^˜HÂˆÛÛYJ˜[Y\ÊHOˆ™XY
+	˜[Y\Ë˜›Üœ›İÊ
+JKˆ›Û™HOˆ™XY
+	–×JKˆBŸHˆˆ‚ˆØØ[×ÜÛİ\˜ÙHH
+“ÓÕÈœÜ˜ËÛØØ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+œšYÙWÜ™]\›ŠHOHHÜˆÛİ\˜ÙK˜Ûİ[
+™\İÜ™WØØ[\ŠHOHBˆÜˆ
+“ÓÕÈœÜ˜ËØÛÜ›İ][™KœœÈŠKœ™XYİ^
+
+K˜Ûİ[
+X\Ü™]\›ŠHOHBˆÜˆØØ[×ÜÛİ\˜ÙK˜Ûİ[
+œšYÙWİÚ[™İÊHOHBˆÜˆØØ[×ÜÛİ\˜ÙK˜Ûİ[
+œšYÙWÙ^˜JHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØY\ˆØ[™YÚ\İ\ˆÚ[™İÈ™\İÜ˜][ÛˆŠBˆÈH[\œ™]\ˆ]\İ™]ÚHİ\œ™[ÛİË[˜ÛY[™ÈÛÚÈY]Ë‚ˆY˜[˜ÙHHˆˆ“ÜÛÙN‘›Ü›ÛÜOˆÂˆ]]]ÛÛ›ÛHÛÛ›Û™œ›ÛWÜÛİÊÜ‹œ™XY
+JOË‹œ™XY
+H
+ÈJOË‹œ™XY
+H
+ÈŠO×JNÂˆYˆÛÛ›Û˜Y˜[˜ÙJ
+OÈÂˆ‹Üš]JKÛÛ›Û˜Ûİ[\ŠOÎÂˆ‹Üš]JH
+È‹ÛÛ›Ûš[™^
+OÎÂˆ‹š[\
+J[œË˜
+
+H\ÈM
+JOÎÂˆBˆHˆˆ‚ˆYˆ\Ü]Ú˜Ûİ[
+Y˜[˜ÙJHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È]™H[Y\šXÈÛÜÛİÜ™\ˆ[™Üš]X˜XÚÈŠBˆÈH[Ù[\Ù\ÈÛ›HHİXœÙ]ÙˆHÜÛÙH[[H[™ÛZ]ÈÛÛœİˆÈ]˜[X][Û‹ˆÛÛ\\™HH\ØÜš[Z[˜[È[™Ü\˜[™Y]Ù›ÙY\Ë‚ˆ˜[Y\ÈH™K™š[™[
+‰×ˆ
+ÊÊHOˆ–ĞKVŒNWJÈ‹		ËÜÛÙK™K“JBˆYÜÈH™K™š[™[
+ˆ—ˆ
+
+ÊHOˆÚ×
+ÜÛÙNŠÊÊW
+K	‹[Ù[™K“JBˆYˆ
+[Š˜[Y\ÊHOHHÜˆ˜[Y\ÖÍWHOHÈ“[Xš[ˆ‹“[Xš[šH‹“[Xš[šÈ—BˆÜˆ˜[Y\ÖÎHOH‘^˜X\™ÈŠN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ›ÜÛÙH\İÚ[™ÙYŠBˆÛÛœİ[ÈH
+“ÓÕÈ™\šYšXØ][Û‹Ùœ˜YÛY[ËØÛÛœİ[ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÚ\™HH™K™š[™[
+ˆŠÊÊHH
+
+ÊH‹ÛÛœİ[ËœÜ]
+™[[HÚ\™HÈ‹JVËLWKœÜ]
+ŸH‹JVÌJBˆYˆÚ\™HOHÊ˜[Y\ÖİY×KİŠYÊJH›ÜˆYÈ[ˆ
+ËMKKÌÌKÌ‹ÍK
+WN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜ÛÛœİ[[™™]\›ˆ›ÛÙˆÚ\™H›Ú™Xİ[ÛˆÚ[™ÙYŠBˆÈXXÚ˜\šX[]\İØØİ\ˆ^XİHÛ˜ÙH[ˆHXÛÙ\ˆÛÛ˜Xİ[™ˆÈÛ˜ÙH[ˆ]È^Xİ]X›H›ÙK]HØ[YHÚ\™H\ØÜš[Z[˜[‚ˆ˜\šX[ÈH™K™š[™[
+ˆ™[[HÜÛÙHÊ×ŸWJÊWH‹[Ù[
+BˆYˆ[Š˜\šX[ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™H™YÚ\İ\ˆ›ÛÙˆÜÛÙH[[HŠBˆ^XİYHÛ˜[YKœİš\
+
+H›Üˆ˜[YH[ˆ˜\šX[ÖÌKœÜ]
+‹ŠHYˆ˜[YKœİš\
+
+WBˆXÛÙYH
+“ÓÕÈ™\šYšXØ][Û‹Ù\Ü]ÚœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÚ\™WÛÜ™\‹H™K™š[™[
+ˆˆ×Ü™\—
+N
+WW™[[HÜÛÙHÊ×ŸWJÊWH‹XÛÙY
+BˆYˆÛ˜[YKœİš\
+
+H›Üˆ˜[YH[ˆÚ\™WÛÜ™\‹œÜ]
+‹ŠHYˆ˜[YKœİš\
+
+WHOH˜[Y\Î‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™\Ü]Ú›ÛÙˆÚ\™HÜÛÙHÜ™\ˆÚ[™ÙYŠBˆYˆÛÜY
+˜[YH›ÜˆË˜[YH[ˆYÜÊHOHÛÜY
+^XİY
+ˆŠN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™YÚ\İ\ˆ›ÛÙˆÚ\™HYÈÛİ™\˜YÙHZ\ÛX]ÚŠBˆš[™[™ÜÈHÈ‘Ù]\˜[‹”Ù]\˜[‹‘Ù]X\‹‘Ù]X›H‹‘Ù]H‹ˆ‘Ù]šY[‹”Ù]X\‹”Ù]X›H‹”Ù]H‹”Ù]šY[—BˆYˆ˜[Y\ÖÎNŒNWHOHš[™[™ÜÈÜˆ˜[Y\ÖÌŒHOH”Ù[“Ü‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜š[™[™È[Ù[Ú\™H[X™\œÈÚ[™ÙYŠBˆYˆ˜[Y\ÖÍÌ×HOHÈØ[‹•Z[Ø[‹”™]\›ˆ‹”™]\›Œ‹”™]\›ŒH—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜Ø[[Ù[Ú\™H[X™\œÈÚ[™ÙYŠBˆYˆ˜[Y\ÖÌŒHOHÈ”İÚÈ‹‘]šÈ—HÜˆ˜[Y\ÖÌÎHOHÈ”İÈ‹‘]ˆ—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ›[Y\šXÈ[Ù[Ú\™H[X™\œÈÚ[™ÙYŠBˆYˆ˜[Y\ÖÍL×HOHÛÛ˜Ø]ˆÜˆ˜[Y\ÖÍÍ—HOH•›Ü˜Ø[‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœİš[™ÈÜˆ]\˜]Üˆ[Ù[Ú\™H[X™\ˆÚ[™ÙYŠBˆYˆ˜[Y\ÖÍÎNHOHÈÛÜİ\™H‹•˜\˜\™È‹‘Ù]˜\™È‹‘\œ››š[‹•˜\˜\™Ü™\—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜ÛÜİ\™HÜˆ˜\šXYXÈÚ\™H[X™\œÈÚ[™ÙYŠBˆÈH˜[˜XÚÈ[Ù[›ÙXÙ\È[ˆ[™^[ÈH[[YH]™[\İ‚ˆš[˜\HH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËØš[˜\WÙ˜[˜XÚËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆİY™š^H
+“ÓÕÈœÜ˜ËÚÙ\›™[ËÙ˜[˜XÚËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[\œÈH™K™š[™[
+ˆ™›ˆ\š]Y]X×Ú[\—ÛÜ\˜][Û—
+Š×—H‹š[˜\K™K“H™K”ÊBˆYˆ[Š[\œÊHOHHÜˆÛİ\˜ÙK˜Ûİ[
+˜\š]Y]X×Ú[\—ÛÜ\˜][ÛŠÙ[‹‹[\ŠHŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™H\š]Y]XÈ[\ˆŠBˆÜ™\ˆH™K™š[™[
+ˆ›]ÜšYÚ[˜[HÊŠÊWNÈ‹[\œÖÌK™K”ÊBˆ]™[ÈHÈŠÈ‹‹H‹Šˆ‹‰H‹—ˆ‹‹È‹‹ËÈ‹‰ˆ‹Ÿ‹Ÿˆ‹‹ˆ—BˆÛÙYÙ[ˆH
+“ÓÕÈœÜ˜ËØÛÙYÙ[‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ˜[Y\ÖÌÍ—HOHÈY‹”İXˆ‹“][‹“[Ù‹”İÈ‹‘]ˆ‹ˆ’Y]ˆ‹˜[™‹›Üˆ‹Üˆ‹”Ú‹”Úˆ—N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜ÛÛ\[\ˆ\š]Y]XÈ]™[Ü™\ˆÚ[™ÙYŠBˆYˆ
+[ŠÜ™\ŠHOHHÜˆ™K™š[™[
+‰ÈŠ×ˆ—JÊH‰ËÜ™\–ÌJHOH]™[ÂˆÜˆ[\œÖÌK˜Ûİ[
+˜\š]Y]X×Ù]™[Ú[™^
+[\‹˜Ê
+JHŠHOHBˆÜˆİY™š^˜Ûİ[
+˜Ë˜ÚXÚÙYÜİXŠŠOÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜\š]Y]XÈ˜[˜XÚÈ]™[Ü™\ˆÚ[™ÙYŠBˆY]HH
+“ÓÕÈœÜ˜ËÛY]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ˜[˜XÚÈH™K™š[™[
+ˆ™›ˆš[˜\WÙ˜[˜XÚ×
+Š×—H‹š[˜\K™K“H™K”ÊBˆY]ÙÈH
+˜Y‹œİXˆ‹›][‹›[Ù‹œİÈ‹™]ˆ‹šY]ˆ‹ˆ˜˜[™‹˜›Üˆ‹˜Üˆ‹œÚ‹œÚˆŠBˆYˆ[Š˜[˜XÚÊHOHHÜˆY]K˜Ûİ[
+˜š[˜\WÙ˜[˜XÚÊÙ[‹ÜKŠHŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ™^XİYÛ™Hš[˜\H˜[˜XÚÈŠBˆ›ÜˆÜY]Ù[ˆš\
+]™[ËY]ÙËİšXİUYJN‚ˆ\›HH‰Ù[ÙHYˆÜOHÛÜHˆŞ×ˆ
+—×ŞÛY]ÙH‹ÛY]ÙHŠWˆ_IÂˆYˆ˜[˜XÚÖÌK˜Ûİ[
+\›JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ˜š[˜\HY]ÙÚ[™ÙY›ÜˆÛÜHŠBˆš[Üš]HHˆˆ›]Y]ÙHX]Ú›K›Y][Y]Ù
+	˜KšY[
+HÂˆÛÛYJŠHOˆÛÛYJŠKˆ›Û™HOˆ›K›Y][Y]Ù
+	˜‹šY[
+KˆNÈˆˆ‚ˆYˆ˜[˜XÚÖÌK˜Ûİ[
+š[Üš]JHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜š[˜\HY][Y]Ùš[Üš]HÚ[™ÙYŠBˆYˆ˜[Y\ÖÌNWHOH“™]İX›HˆÜˆ˜[Y\ÖÍÎHOH”Ù]\İ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ˜ÛÛœİXİÜˆÚ\™H[X™\œÈÚ[™ÙYŠBˆ›ÜˆYË˜[YH[ˆYÜÎ‚ˆYˆ˜[Y\ÖÚ[
+YÊWHOH˜[YN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆÜ›Û™ÈÚ\™HYÈ›ÜˆÛ˜[Y_HŠBˆÜÈH
+“ÓÕÈœÜ˜ËÛÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ^[ˆ
+ÜË[Ù[
+N‚ˆYˆ^˜Ûİ[
+ˆ[X]Ú\ÈJ‹š[›ÛÛ
+˜[ÙJJWˆŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™YÚ\İ\ˆ›ÛÙˆ]\İZ\ÛX]ÚŠBˆ›İÈH
+“ÓÕÈ™\šYšXØ][Û‹Ù›İËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Ú™XİYH™K™š[™[
+ˆ—ˆ
+
+ÊHOˆÚ×
+ÜÛÙNŠÊÊW
+K	‹›İË™K“JBˆ^XİYÙ›İÈH
+’›\‹“[Xš[ˆ‹“[Xš[šH‹“[Xš[šÈ‹Ø[‹•Z[Ø[‹”™]\›ˆ‹ˆ•›Ü›ÛÜ‹”Ù]\İ‹•˜\˜\™È‹•˜\˜\™Ü™\‹‘^˜X\™ÈŠBˆYˆ
+ÛÜY
+˜[YH›ÜˆË˜[YH[ˆ›Ú™XİY
+HOHÛÜY
+^XİYÙ›İÈ
+ˆŠBˆÜˆ[J˜[Y\ÖÚ[
+YÊWHOH˜[YH›ÜˆYË˜[YH[ˆ›Ú™XİY
+JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠ›Ü[‹[\İ›ÛÙˆÚ\™H›Ú™Xİ[ÛˆÚ[™ÙYŠBˆ›ÜˆšY[[ˆ
+˜H‹˜ˆ‹˜È‹˜ˆ‹˜È‹˜‹˜^‹œØ‹œÚˆ‹œØÈ‹œØˆ‹šÈŠN‚ˆ\İH™K™š[™[
+™ˆ—ˆXˆÛÛœİ›ˆÙšY[W
+Ù[—
+HOˆ
+ÊÊHŞ×ŠŠÊWˆ_I‹ÜÛÙK™K“H™K”ÊBˆ›ÛÙˆH™K™š[™[
+™ˆ—ˆ›ˆÙšY[W
+Ù[—
+HOˆ
+ÊÎŠÊÊW
+W‹Š×ˆŞ×ŠŠÊWˆ_I‹[Ù[™K“H™K”ÊBˆYˆ[Š\İ
+HOHHÜˆ\İOH›ÛÙ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™YÚ\İ\ˆ›ÛÙˆÙšY[HZ\ÛX]ÚŠBˆYˆšY[[ˆ
+˜H‹˜ˆ‹˜È‹˜ˆ‹˜‹˜^‹œÚˆŠN‚ˆXØÙ\ÜÛÜˆH™K™š[™[
+™ˆ—ˆ›ˆÙšY[W
+Ù[—
+HOˆ
+ÊÎŠÊÊW
+W‹Š×ˆŞ×ŠŠÊWˆ_I‹›İË™K“H™K”ÊBˆYˆ\İOHXØÙ\ÜÛÜ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™›İÈ›ÛÙˆÙšY[HZ\ÛX]ÚŠB‚ˆÈÛÛ\\™H[Ù[XİYX]Ú\›\ÈY\ˆ™[[İš[™ÈÛÛ[[Ûˆ[™[][Û‹‚ˆÈH›ÛÙˆİ\Y\ÈÚ[\YšYYœ˜[YHXØÙ\ÜÛÜœË›İH˜ËÔ™YÙ[X\‚ˆ›Üˆ˜[YH[ˆ
+“[İ™H‹“ØYH‹“ØYÈ‹“ØYŞ‹“ØY˜[ÙH‹’›\‹•\İ‹•›Ü›ÛÜŠN‚ˆYˆ\›J^ÜXÙ\ÊN‚ˆYHˆˆ
+ˆÜXÙ\Âˆ]\›ˆH™ˆ—ÜYSÜÛÙNÛ˜[Y_W–×——JÏOˆ
+Î—Ş×‹Š×ÜYW__×——JË
+I‚ˆX]Ú\ÈH™K™š[™[
+]\›‹^™K“H™K”ÊBˆYˆ[ŠX]Ú\ÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİYÛ™HÛ˜[Y_H\Ü]Ú\›HŠBˆ™]\›ˆY[
+X]Ú\ÖÌJB‚ˆYˆ\›J\Ü]Ú
+HOH\›J[Ù[
+N‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™YÚ\İ\ˆ›ÛÙˆÛ˜[Y_H\Ü]ÚZ\ÛX]ÚŠBˆ[˜\WØ\›HHˆˆ™›ˆ[˜\J›Nˆ	›]]XKˆ	›]]œ˜[YK˜[YNˆÜÛÙK[œÎˆ[œİXİ[ÛŠHOˆ™\İ[Ü[Ûİ\ˆÂˆ]ÜHX]Ú˜[YHÂˆÜÛÙN•[›HOˆ‹H‹ˆÜÛÙN››İOˆŸˆ‹ˆÜÛÙN“›İOˆ››İ‹ˆÈOˆˆÈ‹ˆNÂˆX]Ú›Kœ™\\™WÜ™YÚ\İ\—İ[˜\JÜ‹œ™XY
+[œË˜Š
+JOÊHÂˆÚÊÜ\˜][ÛŠHOˆš[š\Ú
+›K‹Ü\˜][Û‹\İ[˜][Û”™YÚ\İ\Š[œË˜J
+JK›Û™JKˆ\œŠ\œŠHOˆ\œŠ›Kœ™YÚ\İ\—Ù\œ›ÜŠ‹[œË˜Š
+K\œŠJKˆBŸHˆˆ‚ˆ™\\™Wİ[˜\HHˆˆˆXŠÜ˜]JH›ˆ™\\™Wİ[˜\J	œÙ[‹Üˆ	œİ‹˜[YNˆ˜[YJHOˆ™\İ[Ü\˜][ÛˆÂˆ[˜\WÙ˜[˜XÚÊÙ[‹Ü˜[YJBˆB‚ˆXŠÜ˜]JH›ˆ[˜\WÜš[Z]]™J	œÙ[‹Üˆ	œİ‹˜[YNˆ˜[YJHOˆ™\İ[˜[YOˆÂˆ[˜\JÜ˜[YJBˆB‚ˆXŠÜ˜]JH›ˆ[˜\WÛZ\ÜÚ[™Ê	œÙ[‹Üˆ	œİ‹˜[YNˆ˜[YJHOˆ™\İ[˜[YOˆÂˆX]Ú
+Ü˜[YJHÂˆ
+ˆÈ‹˜[YN•X›JY
+JHOˆÚÊ˜[YN’[
+Ù[‹›[ŠY
+JJKˆ
+‹H‹˜[YN]\ÊÊJHOˆ\œŠ˜][\È\™›Ü›H\š]Y]XÈÛˆHİš[™È˜[YH‹š[Ê
+JKˆ
+Ÿˆ‹˜[YN]\ÊÊJHOˆÂˆ\œŠ˜][\È\™›Ü›Hš]Ú\ÙHÜ\˜][ÛˆÛˆHİš[™È˜[YH‹š[Ê
+JBˆBˆ
+Ëˆ
+˜[YN•X›JÊH˜[YN•\Ù\™]JÊH˜[YN•\˜[YRY
+ÊJJHOˆÂˆ[˜\JÜ‹˜ÛÛ™J
+JK›X\Ù\œŠ\œŸÙ[‹›Ü\˜[™ÛY\ÜØYÙJ\œ‹	ŠJBˆBˆ
+ËŠHOˆ[˜\JÜŠKˆBˆHˆˆ‚ˆ[˜\WÜÙ[Xİ[ÛˆHˆˆœXŠÜ˜]JH›ˆ[˜\WÙ˜[˜XÚÊ›Nˆ	“XKÜˆ	œİ‹˜[YNˆ˜[YJHOˆ™\İ[Ü\˜][ÛˆÂˆYˆÜOH››İˆÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJ˜[YN›ÛÛ
+]]
+	˜[YJJJJNÂˆBˆYˆ
+ÜOHˆÈˆ	‰ˆX]Ú\ÈJ˜[YK˜[YN]\ÊÊJJBˆ
+ÜOH‹Hˆ	‰ˆX]Ú\ÈJ˜[YK˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊJJBˆ
+ÜOHŸˆˆ	‰ˆ[YÙ\—ÛÜ\˜[™
+	˜[YJJBˆÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJ›K[˜\WÜš[Z]]™JÜ˜[YJOÊJNÂˆBˆ]
+šY[]™[
+HHYˆÜOHˆÈˆÂˆ
+—×Û[ˆ‹›[ˆŠBˆH[ÙHYˆÜOH‹HˆÂˆ
+—×İ[›H‹[›HŠBˆH[ÙHYˆÜOHŸˆˆÂˆ
+—×Ø››İ‹˜››İŠBˆH[ÙHÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJ›K[˜\WÜš[Z]]™JÜ˜[YJOÊJNÂˆNÂˆX]Ú›K›Y][Y]Ù
+	˜[YKšY[
+HÂˆÛÛYJY]Ù
+HOˆÚÊÜ\˜][ÛØ[
+Y]Ù™XÈVİ˜[YK˜ÛÛ™J
+K˜[YWK]™[
+JKˆ›Û™HOˆÚÊÜ\˜][Û”™XYJ›K[˜\WÛZ\ÜÚ[™ÊÜ˜[YJOÊJKˆBŸHˆˆ‚ˆ™XYWÜ]HˆˆœXŠÜ˜]JH›ˆš[š\Ú
+ˆ›Nˆ	›]]XKˆˆ	›]]œ˜[YKˆÜ\˜][ÛˆÜ\˜][Û‹ˆ\İˆ\İ[˜][Û‹ˆZ\ˆÜ[Û\Ú^™O‹ŠHOˆ™\İ[Ü[Ûİ\ˆÂˆX]ÚÜ\˜][ÛˆÂˆÜ\˜][Û”™XYJ˜[YJHOˆÂˆÛÛ\]J‹\İ˜[YJOÎÂˆÚÊ›Û™JBˆBˆÜ\˜][ÛØ[
+‹\™ÜË]™[
+HOˆÂˆ]
+Ë[Z]
+HHY][Y]ÙÜÚ]J‹œË‹œÚ^™J
+KZ\ŠNÂˆ›K™^ÜÙJ‹Ë[Z]
+NÂˆ‹œİ\Ü[œÚ[Û‹ØZ][™ÈHÛÛYJ\İ
+NÂˆÚÊÛÛYJİ\Ø[
+‹\™ÜËÛÛYJ
+]™[›Y][Y]ÙŠJJJJBˆBˆBŸHˆˆ‚ˆY]HH
+“ÓÕÈœÜ˜ËÛY]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÜÈH
+“ÓÕÈœÜ˜ËÛÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ˜[Y]HH
+“ÓÕÈœÜ˜Ëİ˜[Y]KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+[˜\WØ\›JHOHHÜˆÛİ\˜ÙK˜Ûİ[
+™XYWÜ]
+HOHBˆÜˆY]K˜Ûİ[
+™\\™Wİ[˜\JHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+˜Ü˜]NšÙ\›™[Î[˜\WÙ˜[˜XÚÎœ™YÚ\İ\—İ[˜\JÙ[‹Ü˜[YJHŠHOHBˆÜˆ
+“ÓÕÈœÜ˜ËÚÙ\›™[Ëİ[˜\WÙ˜[˜XÚËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠK˜Ûİ[
+[˜\WÜÙ[Xİ[ÛŠHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+‘\İ[˜][Û”™YÚ\İ\Š™YÊHOˆ‹Üš]J™YË˜[YJKŠHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+œÙ[‹œ™YÊŠOËœ™\XÙJŠNÈŠHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+“ÚÊÙ[‹œ™YÊŠOË˜›Üœ›İÊ
+K˜ÛÛ™J
+JHŠHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+›][œÈH‹™™]Ú
+
+OÎÈŠHOHBˆÜˆÜË˜Ûİ[
+	Ê››İ‹ŠHOˆÚÊ›ÛÛ
+]]
+	ŠJJK	ÊHOHBˆÜˆÜË˜Ûİ[
+ˆ[X]Ú\ÈJ‹š[›ÛÛ
+˜[ÙJJHŠHOHBˆÜˆ˜[Y]K˜Ûİ[
+“[İ™H[›H››İ›İ[ˆÙ]HOˆ×ˆ™YÊJOÎ×ˆ™YÊŠOÎÈŠHOHBˆÜˆ[Ù[˜Ûİ[
+“ÜÛÙN“›İOˆ‹Üš]JK›ÛÛ
+]]
+	œ‹œ™XY
+ŠOÊJJOËŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆ“Õ˜[Y][Û‹]ÛÛ™\œÚ[Ûˆ[™™XYH™\İ[ŠBˆİXˆH
+“ÓÕÈœÜ˜ËÜİX‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+Y]K˜Ûİ[
+™›ˆ[YÙ\—ÛÜ\˜[™
+ˆ	•˜[YJHOˆ›ÛÛ×ˆX]Úˆ×ˆ˜[YN’[
+ÊHOˆYKŠHOHBˆÜˆÜË˜Ûİ[
+	ÊˆÈ‹]\ÊŠJHOˆÚÊ[
+‹›[Š
+H\ÈM
+JK	ÊHOHBˆÜˆÜË˜Ûİ[
+	ÊŸˆ‹ŠHOˆÚÊ[
+Xš]ÛÜ\˜[™
+	ŠOÊJK	ÊHOHBˆÜˆÜË˜Ûİ[
+	Ê‹H‹[
+
+JHOˆÚÊ[
+Ü˜\[™×Û™YÊ
+JJK	ÊHOHBˆÜˆÜË˜Ûİ[
+™›ˆš]ÛÜ\˜[™
+˜[YNˆ	•˜[YJHOˆ™\İ[Mİš[™Ïˆ×ˆ[YÙ\Š˜[YJK›X\Ù\œŠ\œŸÈŠHOHBˆÜˆİX‹˜Ûİ[
+’[
+ÊH›Ø]
+ÊHOˆÛÛYJ˜[YK˜ÛÛ™J
+JKŠHOHBˆÜˆİX‹˜Ûİ[
+œXŠÜ˜]JH›ˆ[YÙ\Š˜[YNˆ	•˜[YJHOˆ™\İ[Mİš[™Ïˆ×ˆX]Ú[Y\šXÊ˜[YJH×ˆÛÛYJ[
+ŠJHOˆÚÊŠKŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]Èš[Z]]™H™YÚ\İ\ˆS“K““Õ[™SˆŠBˆ\š]Y]X×Ù\Ü]ÚHˆˆ™›ˆØ[İ[]J›Nˆ	›]]XKˆ	›]]œ˜[YK˜[YNˆÜÛÙK[œÎˆ[œİXİ[ÛŠHOˆ™\İ[Ü[Ûİ\ˆÂˆ]ÛÛYJÜ
+HH\š]Y]XÊ˜[YJH[ÙHÂˆ™]\›ˆ\œŠ›K[œİ\ÜY
+˜[YJJNÂˆNÂˆ]ÈH‹œ™XY
+[œË˜Š
+JOÎÂˆ]šÈHX]Ú˜[YHÂˆÜÛÙNYÂˆÜÛÙN”İXšÂˆÜÛÙN“][ÂˆÜÛÙN“[ÙÂˆÜÛÙN”İÚÂˆÜÛÙN‘]šÂˆÜÛÙN’Y]šÂˆÜÛÙN˜[™ÂˆÜÛÙN›ÜšÂˆÜÛÙNÜšÈOˆ‹˜ÛÛœİ[
+[œË˜Ê
+JOËˆÜÛÙNYHÜÛÙN”ÚHÜÛÙN”ÚšHOˆ˜[YN’[
+[œËœØÊ
+JKˆÈOˆ‹œ™XY
+[œË˜Ê
+JOËˆNÂˆ][\ˆH‹š[\Š
+OÎÂˆYˆ]ÛÛYJ˜[YJHHš[Z]]™WÛX]
+˜[YK	›Ë	œšÊHÂˆ‹Üš]J[œË˜J
+K˜[YJOÎÂˆ™]\›ˆÚÊ›Û™JNÂˆBˆËÈXHÚÚ\ÈSP’SˆÛ›HYˆHš[Z]]™HÜÛÙHİXØÙYYY‚ˆËÈHÛİ[ÛÚÈØ[ˆÚ[™ÙHHÜ\˜[™È™Y›Ü™HH[\‹ˆËÈÛÈ™XY[Hœ›ÛH]È™YÚ\İ\ˆšY[ÈYØZ[ˆY\Ø\™Ë‚ˆ]š[Z]]™HH[Y\šX×Üš[Z]]™JÜ	›Ë	œšÊNÂˆ]ÛÚÙYH›KšÛÚÙY
+
+H	‰ˆ\š[Z]]™NÂˆYˆÛÚÙY	‰ˆ›Kš[\—ÚÛÚÊŠOÈÂˆ™]\›ˆÚÊÛÛYJˆ‹œİ\Ü[œÚ[Û‹œ]\ÙWÚÛÚÊ]\ÙN\š]Y]XÊ[\‹[œË˜J
+JJKˆ
+JNÂˆBˆYˆ\š[Z]]™H	‰ˆ
+ÛÚÙY›Kš\×ÛY]]X›J	›ÊH›Kš\×ÛY]]X›J	œšÊJHÂˆÖØÙ™Ê™\\×ÚÙY\ÙÚÜİ
+WBˆ›ÛÙˆHÈ\ÜÙ\
+œ˜[YY
+[İ™Y
+
+›Û
+ŠKÛ
+ŠKœÈ
+ÈJK
+œŠJNÈBˆ™]\›ˆ™]WØ\š]Y]XÊ›K‹[\‹[œË˜J
+JNÂˆBˆ]
+JHHYˆ˜[YHOHÜÛÙN”ÚHÂˆ
+šËÊBˆH[ÙHÂˆ
+ËšÊBˆNÂˆX]Ú›Kœ™\\™WØš[˜\JÜJHÂˆÚÊÜ\˜][ÛŠHOˆš[š\Ú
+›K‹Ü\˜][Û‹\İ[˜][Û”™YÚ\İ\Š[œË˜J
+JK›Û™JKˆ\œŠ\œŠHOˆ\œŠ›K˜\š]Y]X×Ù\œ›ÜŠ‹[\‹\œŠJKˆBŸHˆˆ‚ˆ\š]Y]X×Û˜[Y\ÈHˆˆ™›ˆ\š]Y]XÊÜˆÜÛÙJHOˆÜ[Û	‰Üİ]XÈİˆÂˆÛÛYJX]ÚÜÂˆÜÛÙNYÜÛÙNYHÜÛÙNYÈOˆŠÈ‹ˆÜÛÙN”İXˆÜÛÙN”İXšÈOˆ‹H‹ˆÜÛÙN“][ÜÛÙN“][ÈOˆŠˆ‹ˆÜÛÙN“[ÙÜÛÙN“[ÙÈOˆ‰H‹ˆÜÛÙN”İÈÜÛÙN”İÚÈOˆ—ˆ‹ˆÜÛÙN‘]ˆÜÛÙN‘]šÈOˆ‹È‹ˆÜÛÙN’Y]ˆÜÛÙN’Y]šÈOˆ‹ËÈ‹ˆÜÛÙN˜[™ÜÛÙN˜[™ÈOˆ‰ˆ‹ˆÜÛÙN›ÜˆÜÛÙN›ÜšÈOˆŸ‹ˆÜÛÙNÜˆÜÛÙNÜšÈOˆŸˆ‹ˆÜÛÙN”ÚÜÛÙN”ÚHOˆ‹ˆÜÛÙN”ÚˆÜÛÙN”ÚšHOˆˆ‹ˆÈOˆ™]\›ˆ›Û™KˆJBŸHˆˆ‚ˆ\š]Y]X×Ù˜\İÜ]Hˆˆ™›ˆš[Z]]™WÛX]
+ÜˆÜÛÙKÎˆ	•˜[YKšÎˆ	•˜[YJHOˆÜ[Û˜[YOˆÂˆš[Z]]™WÛX]İÚ]Û][
+ÜËšË\Èİ›ÜÎ“][›][
+BŸB‚‹ËÈÙY\H][\XØ][Ûˆš[Z]]™HÙ\\˜]HÛÈH™\šYšY\ˆØ[ˆÚXÚÂ‹ËÈH“IÜÈÜ\˜[™[™™\İ[˜[œÜÜ›Üˆ[ˆ\˜š]˜\Hš[˜\M›ÙXİ‚ˆÖÚ[›[™WB™›ˆš[Z]]™WÛX]İÚ]Û][
+ˆÜˆÜÛÙKˆÎˆ	•˜[YKˆšÎˆ	•˜[YKˆ][\Nˆ[\›“Û˜ÙJ
+HOˆŠHOˆÜ[Û˜[YOˆÂˆ\ÙHÜÛÙNĞYYKYË][][ËİX‹İXšßNÂˆ\ÙH˜[YNÑ›Ø][NÂˆYˆ]
+[
+
+K[
+JJHH
+ËšÊHÂˆ™]\›ˆš[Z]]™WÚ[YÙ\ŠÜ
+
+JK›X\
+[
+NÂˆBˆ]HÜ˜]NœİXœ›Û[İWÛ[X™\ŠÊOÎÂˆ]HHÜ˜]NœİXœ›Û[İWÛ[X™\ŠšÊOÎÂˆ]Ü\˜]ÜˆHX]ÚÜÂˆYYHYÈOˆŠÈ‹ˆİXˆİXšÈOˆ‹H‹ˆ][][ÈOˆŠˆ‹ˆÈOˆ™]\›ˆ›Û™KˆNÂˆÜ˜]N›ÜÎ˜š[˜\M
+Ü\˜]Ü‹K][\JK›X\
+›Ø]
+BŸHˆˆ‚ˆ\š]Y]X×Ù›Ø]Hˆˆˆ]
+JHH
+\×Ù›Ø]
+	
+OË\×Ù›Ø]
+	JOÊNÂˆš[˜\M
+ÜK\Èİ›ÜÎ“][›][
+Bˆ›X\
+›Ø]
+Bˆ›Ú×ÛÜ—Ù[ÙJ›Ü›X]J[œİ\ÜYÜ\˜]ÜˆÛÜHŠJBŸB‚‹ËÈ›İH™YÚ\İ\ˆ˜\İ][™Hš[Z]]™H\ÙYH›Û[™È[™\™K‚ˆÖÚ[›[™WBœXŠÜ˜]JH›ˆš[˜\M
+ˆÜˆ	œİ‹ˆˆˆNˆˆ][\Nˆ[\›“Û˜ÙJ
+HOˆŠHOˆÜ[ÛˆÂˆÛÛYJX]ÚÜÂˆŠÈˆOˆ
+ÈKˆ‹HˆOˆHKˆŠˆˆOˆ][\JJKˆ‹ÈˆOˆÈKˆ‹ËÈˆOˆ
+ÈJK™›ÛÜŠ
+Kˆ‰HˆOˆÂˆ]ˆH	HNÂˆYˆˆOHŒ	‰ˆ‹š\×ÜÚYÛ—Û™YØ]]™J
+HOHKš\×ÜÚYÛ—Û™YØ]]™J
+HÂˆˆ
+ÈBˆH[ÙHÂˆ‚ˆBˆBˆ—ˆˆOˆœİÙŠJKˆÈOˆ™]\›ˆ›Û™KˆJBŸHˆˆ‚ˆ›ÛØY\\ˆHˆˆœXŠÜ˜]JH›ˆ[Y\šX×ØÛÛœİ[
+	œÙ[ŠHOˆÜ[ÛÛÛœİ[ˆÂˆ›ˆ˜[YJÎˆÛÛœİ[
+HOˆÜ[ÛÜ˜]N•˜[YOˆÂˆX]ÚÈÂˆÛÛœİ[’[
+ŠHOˆÛÛYJÜ˜]N•˜[YN’[
+ŠJKˆÛÛœİ[‘›Ø]
+ŠHOˆÛÛYJÜ˜]N•˜[YN‘›Ø]
+ŠJKˆÈOˆ›Û™KˆBˆBˆ›ˆ[X™\ŠˆÜ˜]N•˜[YJHOˆÜ[ÛÛÛœİ[ˆÂˆX]ÚˆÂˆÜ˜]N•˜[YN’[
+ŠHOˆÛÛYJÛÛœİ[’[
+ŠJKˆÜ˜]N•˜[YN‘›Ø]
+ŠHOˆÛÛYJÛÛœİ[‘›Ø]
+ŠJKˆÈOˆ›Û™KˆBˆBˆÜ˜]NšÙ\›™[Î™›Û[™Î™›ÛÛ[X™\ŠˆÙ[‹ˆ	ŸÜ\™ß[X™\ŠÜ˜]N›ÜÎ[˜\JÜ˜[YJ\™ÊOÊK›ÚÊ
+OÊKˆ	ŸÜËšß[X™\ŠÜ˜]N›ÜÎ˜š[˜\JÜ˜[YJÊOË˜[YJšÊOÊK›ÚÊ
+OÊKˆ
+BˆHˆˆ‚ˆÛÛ\[\ˆH
+“ÓÕÈœÜ˜ËØÛÛ\[\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ
+ÛÛ\[\‹˜Ûİ[
+›ÛØY\\ŠHOHBˆÜˆÛÙYÙ[‹˜Ûİ[
+™›ˆ›ÛYÛ[X™\Š^ˆ	‘^ŠHOˆÜ[ÛÛÛœİ[ˆ×ˆ^‹›[Y\šX×ØÛÛœİ[
+
+WŸHŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈH\Y˜]]™H[X™\œÈš[™[™È\ÙYHHÚ\™Y›ÛØ[ÈŠBˆ\š]Y]X×Û[Y\šXÈHˆˆœXŠÜ˜]JH›ˆ[Y\šX×Üš[Z]]™JÜˆ	œİ‹Nˆ	•˜[YKˆ	•˜[YJHOˆ›ÛÛÂˆYˆX]Ú\ÈJÜ‰ˆˆŸˆŸˆˆˆˆŠHÂˆ[YÙ\—ÛÜ\˜[™
+JH	‰ˆ[YÙ\—ÛÜ\˜[™
+ŠBˆH[ÙHÂˆX]Ú\ÈJK˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊJH	‰ˆX]Ú\ÈJ‹˜[YN’[
+ÊH˜[YN‘›Ø]
+ÊJBˆBŸHˆˆ‚ˆ\š]Y]X×Øš]Ú\ÙHHˆˆˆ™]\›ˆÚÊ[
+X]ÚÜÂˆ‰ˆˆOˆ	ˆKˆŸˆOˆKˆŸˆˆOˆˆKˆˆOˆÚY
+JKˆÈOˆÚY
+KÜ˜\[™×Û™YÊ
+JKˆJJNÂˆHˆˆ‚ˆ\š]Y]X×Ú[YÙ\ˆHˆˆˆ]H[Y\šXÊ	˜JK›Ú×ÛÜ—Ù[ÙJ[˜[Y
+Ü	˜JJOÎÂˆ]HH[Y\šXÊ	˜ŠK›Ú×ÛÜ—Ù[ÙJ[˜[Y
+Ü	˜ŠJOÎÂˆYˆ]
+[
+JK[
+ŠJHH
+		JHÂˆX]ÚÜÂˆŠÈˆOˆ™]\›ˆÚÊ[
+KÜ˜\[™×ØY
+
+šŠJJKˆ‹HˆOˆ™]\›ˆÚÊ[
+KÜ˜\[™×ÜİXŠ
+šŠJJKˆŠˆˆOˆ™]\›ˆÚÊ[
+KÜ˜\[™×Û][
+
+šŠJJKˆ‹ËÈˆOˆ™]\›ˆÚÊ[
+]—Ü™[J
+šK
+šŠOËŒ
+JKˆ‰HˆYˆ
+šˆOHOˆ™]\›ˆ\œŠ˜][\È\™›Ü›H	Û‰L	È‹š[Ê
+JKˆ‰HˆOˆ™]\›ˆÚÊ[
+]—Ü™[J
+šK
+šŠOËŒJJKˆÈOˆßBˆBˆHˆˆ‚ˆ\š]Y]X×Ù]—Ü™[HHˆˆ™›ˆ]—Ü™[JNˆMˆM
+HOˆ™\İ[
+MM
+Kİš[™ÏˆÂˆ›ÛÜ—ÜZ\ŠKŠK›Ú×ÛÜ—Ù[ÙJ˜][\È]šYHH™\›È‹š[Ê
+JBŸHˆˆ‚ˆÈÚXÚ×ÛZ^YÛÜ™\ˆÚXÚÜÈHÚÛHÚ\™Yš[˜\WÜ›İ]H™YXØ]K‚ˆ\š]Y]X×Ü™XYHHˆˆˆYˆ›İ]HOHš[˜\T›İ]N”š[Z]]™HÂˆ™]\›ˆš[˜\JÜKŠK›X\
+Ü\˜][Û”™XYJNÂˆHˆˆ‚ˆ\š]Y]X×İ˜[Y][ÛˆHˆˆˆYHÚHÚšHYÈİXšÈ][È[ÙÈİÚÈ]šÈY]šÈ˜[™È›ÜšÂˆÜšÈYİXˆ][[ÙİÈ]ˆY]ˆ˜[™›ÜˆÜˆÚÚˆOˆÂˆ™YÊJOÎÂˆ™YÊŠOÎÂˆ][\ˆHYˆX]Ú\ÈJ˜[YKYHÚHÚšJHÂˆ™\]Z\™J™^[Xš[šJOÂˆH[ÙHYˆX]Ú\ÈJˆ˜[YKˆYÈİXšÈ][È[ÙÈİÚÈ]šÈY]šÈ˜[™È›ÜšÈÜšÂˆ
+HÂˆËÈXIÜÈÜØš]Ú\ÙRÈ™XYÈH[YÙ\ˆ^[ØY\™XİK‚ˆËÈ]™[ˆ[ˆ[YÜ˜[›Ø]\ÈHÜ›Û™È™\™\Ù[][Û‹‚ˆX]ÚÛÛœİ[
+ÊOÈÂˆÛÛœİ[’[
+ÊHOˆßBˆÛÛœİ[‘›Ø]
+ÊHYˆ[X]Ú\ÈJ˜[YK˜[™È›ÜšÈÜšÊHOˆßBˆÛÛœİ[‘›Ø]
+ÊHOˆ™]\›ˆ\œŠ™^XİY[YÙ\ˆÛÛœİ[‹š[Ê
+JKˆÈOˆ™]\›ˆ\œŠ™^XİY[Y\šXÈÛÛœİ[‹š[Ê
+JKˆBˆ][\ˆH™\]Z\™J™^[Xš[šÊOÎÂˆÛÛœİ[
+[\‹˜Š
+JOÎÂˆ[\‚ˆH[ÙHÂˆ™YÊÊOÎÂˆ][\ˆH™\]Z\™J™^[Xš[ŠOÎÂˆ™YÊ[\‹˜Š
+JOÎÂˆ[\‚ˆNÂˆ™YÊ[\‹˜J
+JOÎÂˆÚXÚ×Ú[\Š˜[YK[œË[\ŠOÎÂˆHˆˆ‚ˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+\š]Y]X×Ù\Ü]Ú
+HOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+\š]Y]X×Û˜[Y\ÊHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+\š]Y]X×Ù˜\İÜ]
+HOHBˆÜˆY]K˜Ûİ[
+\š]Y]X×Û[Y\šXÊHOHBˆÜˆÜË˜Ûİ[
+\š]Y]X×Øš]Ú\ÙJHOHBˆÜˆÜË˜Ûİ[
+\š]Y]X×Ú[YÙ\ŠHOHBˆÜˆÜË˜Ûİ[
+\š]Y]X×Ù›Ø]
+HOHBˆÜˆÜË˜Ûİ[
+\š]Y]X×Ù]—Ü™[JHOHBˆÜˆY]K˜Ûİ[
+\š]Y]X×Ü™XYJHOHHÜˆ˜[Y]K˜Ûİ[
+\š]Y]X×İ˜[Y][ÛŠHOHBˆÜˆÜÛÙK˜Ûİ[
+œXˆÛÛœİ›ˆØÊÙ[ŠHOˆM×ˆÙ[‹˜Ê
+H\ÈMHLÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[YÙ\ˆš[˜\H™YÚ\İ\ˆÙ[Xİ[Û‹[\ˆÛÛœİ[\[Ûˆ[™™\İ[ŠBˆÛÛ™][Û˜[Ù\Ü]ÚHˆˆ™›ˆÛÛ\\™J›Nˆ	›]]XKˆ	›]]œ˜[YK˜[YNˆÜÛÙK[œÎˆ[œİXİ[ÛŠHOˆ™\İ[Ü[Ûİ\ˆÂˆ]ÜHX]Ú˜[YHÂˆÜÛÙN“ÜÛÙN“HOˆ‹ˆÜÛÙN“HÜÛÙN“ZHOˆH‹ˆÜÛÙN‘İHOˆˆ‹ˆÜÛÙN‘ÙZHOˆH‹ˆÈOˆOH‹ˆNÂˆ]šÈHX]Ú˜[YHÂˆÜÛÙN‘\ZÈOˆ‹˜ÛÛœİ[
+[œË˜Š
+JOËˆÜÛÙN‘\HÜÛÙN“ÜÛÙN“HOˆ‹œ™XY
+[œË˜Š
+JOËˆÈYˆ[œË˜Ê
+HOHOˆÚÛWÙ›Ø]
+[œËœØŠ
+JKˆÈOˆ˜[YN’[
+[œËœØŠ
+JKˆNÂˆ]Ü\˜][ÛˆH›Kœ™\\™WØš[˜\JÜ‹œ™XY
+[œË˜J
+JOËšÊOÎÂˆš[š\Ú
+›K‹Ü\˜][Û‹\İ[˜][Û•\İ
+[œËšÊ
+JK›Û™JBŸHˆˆ‚ˆÛÛ™][Û˜[Ù\İ[˜][ÛˆHˆˆˆ\İ[˜][Û•\İ
+^XİY
+HYˆ]
+	˜[YJHOH^XİYOˆ‹š[\
+JKˆ\İ[˜][Û•\İ
+ÊHOˆ‹›™^Ú[\
+
+Kˆˆ‚ˆÛÛ™][Û˜[Ùœ˜[YHHˆˆˆXŠÜ˜]JH›ˆ™^Ú[\
+	›]]Ù[ŠHOˆ™\İ[
+
+OˆÂˆZ\™YÚ[\
+	œÙ[‹™[˜İ[Û‹œ›İË˜ÛÙK	›]]Ù[‹œÊBˆB‚ˆXŠÜ˜]JH›ˆ[\
+	›]]Ù[‹Ù™œÙ]ˆM
+HOˆ™\İ[
+
+OˆÂˆ[\ÜÊ	›]]Ù[‹œËÙ[‹™[˜İ[Û‹œ›İË˜ÛÙK›[Š
+KÙ™œÙ]
+BˆHˆˆ‚ˆÛÛ™][Û˜[İ˜[Y][ÛˆHˆˆˆ\HH\ZÈ\ZHHZHİHÙZH\İ\İÙ]OˆÂˆ™YÊJOÎÂˆYˆX]Ú\ÈJ˜[YK\HH\İÙ]
+HÂˆ™YÊŠOÎÂˆH[ÙHYˆ˜[YHOH\ZÈÂˆÛÛœİ[
+ŠOÎÂˆBˆ™\]Z\™J™^›\
+OÎÂˆHˆˆ‚ˆÛÛ™][Û˜[Ù\]X[]HHˆˆ™›ˆ\]X[
+Nˆ	•˜[YKˆ	•˜[YJHOˆ›ÛÛÂˆX]Ú
+KŠHÂˆ
+[
+ŠK›Ø]
+
+JH
+›Ø]
+
+K[
+ŠJHOˆ^XİÚ[
+
+
+HOHÛÛYJ
+›ŠKˆÈOˆHOH‹ˆBŸHˆˆ‚ˆÛÛ™][Û˜[ÛÜ\˜][ÛœÈHˆˆˆOHˆOˆ™]\›ˆÚÊ›ÛÛ
+\]X[
+	˜K	˜ŠJJKˆŸHˆOˆ™]\›ˆÚÊ›ÛÛ
+Y\]X[
+	˜K	˜ŠJJKˆˆHˆOˆ™]\›ˆÚÊ›ÛÛ
+\ÜÊ	˜K	˜ŠOÈ
+ÜOHHˆ	‰ˆ\]X[
+	˜K	˜ŠJJJKˆˆˆHˆOˆ™]\›ˆÚÊ›ÛÛ
+\ÜÊ	˜‹	˜JOÈ
+ÜOHHˆ	‰ˆ\]X[
+	˜K	˜ŠJJJKˆˆ‚ˆÛÛ™][Û˜[Üš[Z]]™WÙ\HHˆˆˆ]
+šY[]™[
+HHYˆÜOHOHˆÜOHŸHˆÂˆYˆHOH‚ˆ[X]Ú\ÈJˆ
+	˜K	˜ŠKˆ
+˜[YN•X›JÊK˜[YN•X›JÊJH
+˜[YN•\Ù\™]JÊK˜[YN•\Ù\™]JÊJBˆ
+BˆÂˆ™]\›ˆÚÊÜ\˜][Û”™XYJ›K˜š[˜\WÜš[Z]]™JÜKŠOÊJNÂˆHˆˆ‚ˆš[Z]]™WØ›ÙHHˆˆˆXŠÜ˜]JH›ˆš[˜\WÜš[Z]]™J	œÙ[‹Üˆ	œİ‹Nˆ˜[YKˆ˜[YJHOˆ™\İ[˜[YOˆÂˆš[˜\JÜKŠBˆHˆˆ‚ˆİXˆH
+“ÓÕÈœÜ˜ËÜİX‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÛÛ™][Û˜[İ\İHˆˆˆÜÛÙN•\İÜÛÙN•\İÙ]OˆÂˆ]˜[YHH‹œ™XY
+Yˆ˜[YHOHÜÛÙN•\İÈHH[ÙHÈˆJOÎÂˆYˆ]
+	˜[YJHOH[œËšÊ
+HÂˆ‹š[\
+JOÎÂˆH[ÙHÂˆYˆ˜[YHOHÜÛÙN•\İÙ]Âˆ‹Üš]JK˜[YJOÎÂˆBˆ‹›™^Ú[\
+
+OÎÂˆBˆHˆˆ‚ˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+ÛÛ™][Û˜[Ù\Ü]Ú
+HOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+ÛÛ™][Û˜[İ\İ
+HOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+ÛÛ™][Û˜[Ù\İ[˜][ÛŠHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+ÛÛ™][Û˜[Ùœ˜[YJHOHBˆÜˆ˜[Y]K˜Ûİ[
+ÛÛ™][Û˜[İ˜[Y][ÛŠHOHBˆÜˆÜË˜Ûİ[
+ÛÛ™][Û˜[Ù\]X[]JHOHBˆÜˆÜË˜Ûİ[
+ÛÛ™][Û˜[ÛÜ\˜][ÛœÊHOHBˆÜˆš[˜\K˜Ûİ[
+ÛÛ™][Û˜[Üš[Z]]™WÙ\JHOHBˆÜˆY]K˜Ûİ[
+š[Z]]™WØ›ÙJHOHBˆÜˆÜÛÙK˜Ûİ[
+œXˆÛÛœİ›ˆØŠÙ[ŠHOˆM×ˆÙ[‹˜Š
+H\ÈMHLÈŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆÛÛ\\š\ÛÛœÈ[™ÛÛ™][Û˜[“TŠBˆØYÙ\Ü]ÚHˆˆˆÜÛÙN“ØYHOˆ‹Üš]JK˜[YN’[
+[œËœØ
+
+JJOËˆÜÛÙN“ØYˆOˆ‹Üš]JKÚÛWÙ›Ø]
+[œËœØ
+
+JJOËˆÜÛÙN“ØYÈOˆ‹Üš]JK‹˜ÛÛœİ[
+[œË˜
+
+JOÊOËˆÜÛÙN“ØYŞOˆÂˆ]YH‹™^˜J
+OÎÂˆ‹Üš]JK‹˜ÛÛœİ[
+Y
+OÊOÎÂˆBˆÜÛÙN“ØY˜[ÙHÜÛÙN“ØYYHÜÛÙN“˜[Ù\ÚÚ\OˆÂˆ‹Üš]JK˜[YN›ÛÛ
+˜[YHOHÜÛÙN“ØYYJJOÎÂˆYˆ˜[YHOHÜÛÙN“˜[Ù\ÚÚ\Âˆ‹š[\
+JOÎÂˆBˆBˆÜÛÙN“ØYš[OˆÂˆ]]]HHÂˆÖØÙ™×Ø]Š™\\×ÚÙY\ÙÚÜİ™\\×ÜÜXÊˆ[˜\šX[[œ×ÛÚÊ[œÊKHOH[œËœ˜KˆOH[œËœ˜‹HHˆ
+ÈKˆ˜[YHOHÜÛÙN“ØYš[
+›HOH
+›Û
+›JKˆœ˜[YY
+
+›Û
+ŠK
+œŠK‹œ™YÜË›[Š
+HOHÛ
+ŠKœ™YÜË›[Š
+KˆHˆOOˆH
+ÈHH‹œ™YÜË›[Š
+Kˆ›Ü˜[ˆ[Hˆ‹œ™YÜË›[Š
+HOOˆÖİšYÙÙ\—H‹œ™YÜĞÚ—BˆOHYˆHHˆH
+ÈHÈ˜[YN“š[H[ÙHÈÛ
+ŠKœ™YÜĞÚ—HKˆXÜ™X\Ù\Èˆ
+ÈHHKˆ
+JWBˆÚ[HHHˆÂˆ‹Üš]JH
+ÈK˜[YN“š[
+OÎÂˆH
+ÏHNÂˆBˆHˆˆ‚ˆØYÙœ˜[YWÙ^˜HHˆˆˆXŠÜ˜]JH›ˆ^˜J	›]]Ù[ŠHOˆ™\İ[\Ú^™OˆÂˆ™]ÚÙ^˜J	œÙ[‹™[˜İ[Û‹œ›İË˜ÛÙK	›]]Ù[‹œÊBˆHˆˆ‚ˆØYÜÛÛHˆˆˆXŠÜ˜]JH›ˆÛÛœİ[
+	œÙ[‹ˆ\Ú^™JHOˆ™\İ[˜[YOˆÂˆÚÊˆX]ÚÙ[‚ˆ™[˜İ[Û‚ˆœ›İÂˆ˜ÛÛœİ[Âˆ™Ù]
+ŠBˆ›Ú×ÛÜŠš[˜[YÛÛœİ[[™^ŠOÂˆÂˆÛÛœİ[“š[Oˆ˜[YN“š[ˆÛÛœİ[›ÛÛ
+ŠHOˆ˜[YN›ÛÛ
+
+˜ŠKˆÛÛœİ[’[
+JHOˆ˜[YN’[
+
+šJKˆÛÛœİ[‘›Ø]
+ŠHOˆ˜[YN‘›Ø]
+
+™ŠKˆÛÛœİ[]\ÊÊHOˆ˜[YN]\ÊË˜ÛÛ™J
+JKˆKˆ
+BˆHˆˆ‚ˆØYİ˜[Y][ÛˆHˆˆˆØYHØYˆØY˜[ÙHØYYH˜ÈOˆ™YÊJOËˆØYÈOˆÂˆ™YÊJOÎÂˆÛÛœİ[
+[œË˜
+
+JOÎÂˆBˆØYŞOˆÂˆ™YÊJOÎÂˆÛÛœİ[
+™\]Z\™J™^^˜X\™ÊOË˜^
+
+JOÎÂˆBˆØYš[OˆÜ[ŠKˆ
+ÈJOËˆ˜[Ù\ÚÚ\OˆÂˆ™YÊJOÎÂˆYˆ™\]Z\™J™^ØYYJOË˜J
+HOHHÂˆ™]\›ˆ\œŠ˜›ÛÛX[ˆ™\İ[\Ù\ÈY™™\™[™YÚ\İ\œÈ‹š[Ê
+JNÂˆBˆHˆˆ‚ˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+ØYÙ\Ü]Ú
+HOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+ØYÙœ˜[YWÙ^˜JHOHBˆÜˆÛİ\˜ÙK˜Ûİ[
+ØYÜÛÛ
+HOHBˆÜˆ˜[Y]K˜Ûİ[
+ØYİ˜[Y][ÛŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆØYËÛÛÛÛ™\œÚ[Ûˆ[™]\˜[ÈY˜[˜Ù[Y[ŠBˆ[Y\šX×ÛÛÜH
+“ÓÕÈœÜ˜ËÛ[Y\šX×ÛÛÜœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ™YÚ\İ\—ÛÛÜH
+“ÓÕÈœÜ˜ËÜ™YÚ\İ\—ÛÛÜœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Ü—Ü™\\™HHˆˆˆÜÛÙN‘›Üœ™\OˆX]ÚÛÛ›Ûœ™\\™J‹œ™XY
+JOË‹œ™XY
+H
+ÈJOË‹œ™XY
+H
+ÈŠOÊHÂˆÚÊÛÛYJÛÛ›Û
+JHOˆÂˆ‹Üš]JKÛÛ›Û˜Ûİ[\ŠOÎÂˆ‹Üš]JH
+ÈKÛÛ›Ûœİ\
+OÎÂˆ‹Üš]JH
+È‹ÛÛ›Ûš[™^
+OÎÂˆXØÙ[\˜]J›K‹K[œË˜
+
+JOÎÂˆBˆÚÊ›Û™JHOˆ‹š[\
+[œË˜
+
+H\ÈM
+ÈJOËˆ\œŠ\œŠHOˆ™]\›ˆ\œŠ›K›ÛÜÙ\œ›ÜŠ‹\œŠJKˆKˆˆ‚ˆ›Ü—ØÛÛ›ÛHˆˆˆXˆ›ˆœ›ÛWÜÛİÊØÛİ[\‹İ\[™^NˆÕ˜[YNÈ×JHOˆÙ[ˆÂˆÙ[ˆÂˆÛİ[\‹ˆİ\ˆ[™^ˆBˆB‚ˆXˆ›ˆ™\\™Jˆ[š]X[ˆ˜[YKˆ[Z]ˆ˜[YKˆİ\ˆ˜[YKˆ
+HOˆ™\İ[Ü[ÛÙ[‹Ü˜]N›ÜÎ‘›Ü‘\œ›ÜˆÂˆ]
+[™^[Z]İ\
+HHÜ˜]N›ÜÎ›[Y\šX×Ù›ÜŠ[š]X[[Z]İ\
+OÎÂˆ]Ûİ[\ˆHX]Ú
+	š[™^[Z]	œİ\
+HÂˆ
+[
+İ\
+K›İ[™[
+[JJHOˆÂˆ][™HX]Ú›İ[™Âˆ[
+JHOˆKˆ›Ø]
+ŠHOˆÂˆ]ÛÛYJ[™
+HH›Ø]Û[Z]
+‹
+™[Hˆ
+H[ÙHÂˆ™]\›ˆÚÊ›Û™JNÂˆNÂˆ[™ˆBˆÈOˆ™]\›ˆ\œŠÜ˜]N›ÜÎ‘›Ü‘\œ›Ü’[˜[Y[Z]
+KˆNÂˆ]ÛÛYJ™[XZ[š[™ÊHH[YÙ\—Ü™[XZ[š[™Ê
+œİ\[™
+™[JH[ÙHÂˆ™]\›ˆÚÊ›Û™JNÂˆNÂˆ[
+™[XZ[š[™È\ÈM
+BˆBˆ
+›Ø]
+
+K›Ø]
+[™
+K›Ø]
+[JJHOˆÂˆYˆYˆ
+™[HˆŒÈ[™
+H[ÙHÈ
+[™HÂˆ™]\›ˆÚÊ›Û™JNÂˆBˆ›Ø]
+[™
+BˆBˆÈOˆ™]\›ˆ\œŠÜ˜]N›ÜÎ‘›Ü‘\œ›Ü’[˜[YÛÜ
+KˆNÂˆÚÊÛÛYJÙ[ˆÂˆÛİ[\‹ˆİ\ˆ[™^ˆJJBˆHˆˆ‚ˆ›Ü—ØÛÛ›ÛØY˜[˜ÙHHˆˆˆXˆ›ˆY˜[˜ÙJ	›]]Ù[ŠHOˆ™\İ[›ÛÛİš[™ÏˆÂˆX]Ú
+	›]]Ù[‹˜Ûİ[\‹	œÙ[‹œİ\	›]]Ù[‹š[™^
+HÂˆ
+[
+Ûİ[
+K[
+[JK[
+
+JHOˆÂˆ]ÛÛYJ
+™[XZ[š[™Ë™^
+JHH[YÙ\—Û™^
+
+˜Ûİ[\ÈM
+
+™[JH[ÙHÂˆ™]\›ˆÚÊ˜[ÙJNÂˆNÂˆ
+˜Ûİ[H™[XZ[š[™È\ÈMÂˆ
+H™^ÂˆHˆˆ‚ˆ›Ü—Û[Y\šX×ØÛÛ™\œÚ[ÛˆHˆˆˆYˆX]Ú\ÈJ
+	š[š]X[	œİ\
+K
+[
+ÊK[
+ÊJJHÂˆYˆX]Ú\ÈJİ\[
+
+JHÂˆ™]\›ˆ\œŠ›Ü‘\œ›Ü–™\›Ôİ\
+NÂˆBˆ]›İ[™H[X™\Š	›[Z]
+K›Ú×ÛÜŠ›Ü‘\œ›Ü“[Z]
+[Z]
+JOÎÂˆ™]\›ˆÚÊ
+[š]X[›İ[™İ\
+JNÂˆBˆ]›İ[™H×Ù›Ø]
+	›[Z]
+K›Ú×ÛÜŠ›Ü‘\œ›Ü“[Z]
+[Z]
+JOÎÂˆ][HH×Ù›Ø]
+	œİ\
+K›Ú×ÛÜŠ›Ü‘\œ›Ü”İ\
+İ\
+JOÎÈˆˆ‚ˆ›Ü—İ˜[Y]HHˆˆˆ›Üœ™\OˆÂˆÜ[ŠKÊOÎÂˆ]Z[H™\]Z\™J™^
+È[œË˜
+
+K›Ü›ÛÜ
+OÎÂˆYˆ[ÛÜÛX]Ú\Ê[œËZ[˜[ÙJHÂˆ™]\›ˆ\œŠ›[Y\šXÈÛÜ\Ù\ÈY™™\™[™YÚ\İ\œÈ‹š[Ê
+JNÂˆBˆHˆˆ‚ˆ›Ü—İZ[İ˜[Y]HHˆˆˆ›Ü›ÛÜ›Ü›ÛÜOˆÂˆÜ[ŠKYˆ˜[YHOH›Ü›ÛÜÈÈH[ÙHÈJOÎÂˆÛÜÚXY\ŠË[œË˜[YHOH›Ü›ÛÜ
+OÎÈˆˆ‚ˆ›Ü—ØXØÙ[\˜][Û—ÙİX\™HˆˆœXŠÜ˜]JH›ˆXØÙ[\˜]J›Nˆ	›]]XKˆ	‘œ˜[YKNˆ\Ú^™K[ˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆYˆ›K˜YÙ]š\×ÜÛÛYJ
+Bˆ›K™XY×Üİ]KšÛÚ×Ù[˜X›Yˆ›K˜ÛÛXİÜ‹™YJ
+Bˆ›K™\HM‚ˆ›K\İÚX\š\×ÜÛÛYJ
+BˆËÈ›İÜ™[˜\H[™İ\Ü[™X›Hœ˜[Y\È›İÈ]™HÛÜİ\™HİÛ™\œË‚ˆËÈHÜİØ[ˆ[ÛÈ™\İ[YH™XY™\›Ëˆ]ÈZY[\İ^\ÈÙ]‚ˆ›K™XYË˜İ\œ™[OHˆ›K™XYËZY[Ù\š\×ÜÛÛYJ
+Bˆ]›K\˜[YWÚYËš›Ú[™Yš\×Ù[\J
+Bˆ‹Üš\×ÜÛÛYJ
+BˆÂˆ™]\›ˆÚÊ
+
+JNÂˆHˆˆ‚ˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+›Ü—Ü™\\™JHOHBˆÜˆ[Y\šX×ÛÛÜ˜Ûİ[
+›Ü—ØÛÛ›Û
+HOHBˆÜˆ[Y\šX×ÛÛÜ˜Ûİ[
+›Ü—ØÛÛ›ÛØY˜[˜ÙJHOHBˆÜˆÜË˜Ûİ[
+›Ü—Û[Y\šX×ØÛÛ™\œÚ[ÛŠHOHBˆÜˆ˜[Y]K˜Ûİ[
+›Ü—İ˜[Y]JHOHBˆÜˆ˜[Y]K˜Ûİ[
+›Ü—İZ[İ˜[Y]JHOHBˆÜˆ™YÚ\İ\—ÛÛÜ˜Ûİ[
+›Ü—ØXØÙ[\˜][Û—ÙİX\™
+HOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈØØ[\ˆ[Y\šXÈ“Ô”‘T[™“Ô“ÓÔ\Ü]ÚŠBˆ˜×Ù\Ü]ÚHˆˆˆ›ˆ˜XÚ×ØÛÜÙJ	›]]Ù[‹ˆ	›]]œ˜[YK™YÎˆ\Ú^™K˜[YNˆÜ[Û	•˜[YOŠHOˆ™\İ[
+
+OˆÂˆ]ÈH
+‹œÈHJH\ÈLÌÂˆ]XYÈH	œ‹™[˜İ[Û‹œ›İË™XYÎÂˆ]˜[YHHXYÂˆ˜Xİ]™WÛØØ[ÊÊBˆ›
+™YÊBˆ˜[™İ[ŠŸ‹›˜[YK˜\×Ù\™YŠ
+JBˆËÈÛİ\˜ÙHİÙ\š[™ÈÛZ]ÈHŞ[]XÈ]\˜]ÜˆØØ[Ë‚ˆ[Ü˜\ÛÜŠYˆ˜[YKš\×ÜÛÛYJ
+H	‰ˆYXYË›[™WÙ[\Ëš\×Ù[\J
+HÂˆˆŠ›Üˆİ]JH‚ˆH[ÙHÂˆˆŠ[\Ü˜\JH‚ˆJNÂˆ]Ù[H‹œ™YÜË™Ù]
+™YÊK›Ú×ÛÜŠš[˜[Y™YÚ\İ\ˆŠOÎÂˆ]ØØ[Âˆ]˜[YHHX]Ú˜[YHÂˆÛÛYJ˜[YJHOˆ˜[YKˆ›Û™HOˆÂˆØØ[HÙ[˜›Üœ›İÊ
+NÂˆ	›ØØ[ˆBˆNÂˆ‹˜ÛÜÙ\œÂˆ˜Y
+Ù[‹™YËÙ[˜[YK	”İš[™Î™œ›ÛWİ]ÛÜÜŞJ˜[YJJBˆ›X\Ù\œŠ\œŸÙ[‹š[œİXİ[Û—Ù\œ›ÜŠ‹\œŠJBˆB‚ˆXŠÜ˜]JH›ˆ˜XÚ×ÛØØ[
+	›]]Ù[‹ˆ	›]]œ˜[YK™YÎˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆÙ[‹˜XÚ×ØÛÜÙJ‹™YË›Û™JBˆB‚ˆXŠÜ˜]JH›ˆ˜XÚ×Ú]\˜]ÜŠˆ	›]]Ù[‹ˆˆ	›]]œ˜[YKˆ™YÎˆ\Ú^™Kˆ˜[YNˆ	•˜[YKˆ
+HOˆ™\İ[
+
+OˆÂˆÙ[‹˜XÚ×ØÛÜÙJ‹™YËÛÛYJ˜[YJJBˆHˆˆ‚ˆ\œ››š[Ù\Ü]ÚHˆˆˆÜÛÙN‘\œ››š[Yˆ‹œ™XY
+JOÈOH˜[YN“š[OˆÂˆ™]\›ˆ\œŠ›K™ÛØ˜[Ù\œ›ÜŠ‹[œË˜
+
+JJNÂˆBˆÜÛÙN‘\œ››š[OˆßHˆˆ‚ˆ\œ››š[İ˜[Y]HHˆˆˆ\œ››š[OˆÂˆ™YÊJOÎÂˆYˆ[œË˜
+
+HOHÂˆİš[™Ê[œË˜
+
+HHJOÎÂˆBˆHˆˆ‚ˆYˆ
+Ûİ\˜ÙK˜Ûİ[
+˜×Ù\Ü]Ú
+HOHHÜˆÛİ\˜ÙK˜Ûİ[
+\œ››š[Ù\Ü]Ú
+HOHBˆÜˆ˜[Y]K˜Ûİ[
+\œ››š[İ˜[Y]JHOHBˆÜˆ˜[Y]K˜Ûİ[
+“ØYHØYˆØY˜[ÙHØYYH˜ÈOˆ™YÊJOËŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È™YÚ\İ\ˆÛÜÙHYZ\ÜÚ[Ûˆ[™›Û‹[š[\œ›Üˆ\Ü]ÚŠBˆX˜×ØÛÛœİXİÜˆHˆˆˆXŠÜ˜]JH›ˆX˜×ÛÜ
+ÜˆÜÛÙKNˆNˆNÎˆNÎˆ›ÛÛ
+HOˆÙ[ˆÂˆÙ[ŠX˜×Øš]ÊÜ\ÈNK‹ËÊJBˆHˆˆ‚ˆÛÛ\[\ˆH
+“ÓÕÈœÜ˜ËØÛÛ\[\‹œœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ[Y\šX×Ù›ÛÙØ]HHˆˆˆÜ˜]NšÙ\›™[Î™›Û[™Î™›ÛÛ[X™\ŠˆÙ[‹ˆ	ŸÜ\™ß[X™\ŠÜ˜]N›ÜÎ[˜\JÜ˜[YJ\™ÊOÊK›ÚÊ
+OÊKˆ	ŸÜËšß[X™\ŠÜ˜]N›ÜÎ˜š[˜\JÜ˜[YJÊOË˜[YJšÊOÊK›ÚÊ
+OÊKˆ
+Hˆˆ‚ˆYˆÛÛ\[\‹˜Ûİ[
+[Y\šX×Ù›ÛÙØ]JHOHHÜˆÜÛÙK˜Ûİ[
+X˜×ØÛÛœİXİÜŠHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È[Y\šXÈ›Û[™È[™[œİXİ[Ûˆ[Z\ÜÚ[ÛˆŠBˆÛÛ\\š\ÛÛ—İ\˜[YHH“ÜÛÙN‘Ù]\˜[Oˆ‹Üš]JK›K\˜[YJ‹ŠOÊOË‚ˆYˆ
+\Ü]Ú˜Ûİ[
+ÛÛ\\š\ÛÛ—İ\˜[YJHOHBˆÜˆ\Ü]Ú˜Ûİ[
+“ÜÛÙN“[İ™HOˆ‹Üš]JK‹œ™XY
+ŠOÊOËŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛİ\˜ÙHÛÛ\\š\ÛÛˆÙ[Xİ[ÛˆŠBˆÛÜİ\™WÛİÙ\š[™ÈH
+“ÓÕÈœÜ˜ËÚÙ\›™[ËØÛÜİ\™WÛİÙ\š[™ËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆÙÚXØ[Ü™]\›—Ù[Z]HˆˆˆXŠÜ˜]JH›ˆ[Z]Ú[\XÚ]Ü™]\›Š	›]]Ù[‹Y\İY[ˆ\Ú^™JHOˆ™\İ[
+
+OˆÂˆÙ[‹™[Z]ÚÊÜ”™]\›‹Ù[‹ÜKY\İY[YJBˆHˆˆ‚ˆÜÈH
+“ÓÕÈœÜ˜ËÛÜËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ]Ø›ÙHHˆˆœXˆ›ˆ]
+ˆ	•˜[YJHOˆ›ÛÛÂˆ[X]Ú\ÈJ‹š[›ÛÛ
+˜[ÙJJBŸHˆˆ‚ˆš^YÜ™]\›ˆHˆˆ“ÜÛÙN”™]\›ŒHOˆÂˆ]˜[YHH‹œ™XY
+JOÎÂˆ™]\›ˆÚÊÛÛYJİ\‘[™
+]Q^]”™]\›Š™XÈVİ˜[YWJJJJNÂˆHˆˆ‚ˆYˆ
+ÛÜİ\™WÛİÙ\š[™Ë˜Ûİ[
+ÙÚXØ[Ü™]\›—Ù[Z]
+HOHBˆÜˆÛÙYÙ[‹˜Ûİ[
+‹™[Z]Ú[\XÚ]Ü™]\›ŠŠHOH‚ˆÜˆÜË˜Ûİ[
+]Ø›ÙJHOHHÜˆ\Ü]Ú˜Ûİ[
+š^YÜ™]\›ŠHOHJN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÙÚXØ[Ûİ\˜ÙHÙ[Xİ[Ûˆ[™Ú[™ÛK\™\İ[™]\›ˆŠBˆYˆÜË˜Ûİ[
+	Ê››İ‹ŠHOˆÚÊ›ÛÛ
+]]
+	ŠJJIÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]È“Õ]˜[X][ÛˆŠBˆš[
+œ™YÚ\İ\ˆÚ\™HYÜËÜ\˜[™Y]ÙÈ[™Ù[XİY\Ü]Ú\›\ÈX]ÚŠB‚‚™YˆÚXÚ×İ\Ù\™]WÙØÊ
+N‚ˆ[Ù[H
+“ÓÕÈ™\šYšXØ][Û‹İ\Ù\™]WÙØËœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆ›Üˆ˜[YK][ˆ
+ˆ
+\Ù\™]WØÜ™X]H‹˜ËZÜİØÛY[˜ÈŠKˆ
+\Ù\™]WÜX›\Ú‹˜ËZÜİØÛY[˜ÈŠKˆ
+˜[ØØ][Û—Ü™]H‹˜ËZÜİØÚ[Ø[ØËš[˜ÈŠKˆ
+ÛÜšÙ\—İ\Ù\™]H‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+˜[ØØ][Û—ØÚXÚÜÚ[‹œÜ˜ËÚÜİØÛÛ›ÛœœÈŠKˆ
+œ™\Ù\˜][Û—Ü›İØÛÛ‹œÜ˜ËÚÜİØÛÛ›ÛœœÈŠKˆ
+™š[˜[^™WÜ™Y\Ø[‹œÜ˜ËÙØËœœÈŠKˆ
+™Y™\œ™YÜ›Ûİ‹œÜ˜ËÙØËœœÈŠKˆ
+\Ù\™]WÜ™]\™H‹œÜ˜ËÙØËœœÈŠKˆ
+\Ù\™]WÙ[]™\H‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+\Ù\™]Wİ[›[šÈ‹˜ËZÜİØ[ØËš[˜ÈŠKˆ
+\Ù\™]WÜ™Z™Xİ[Ûˆ‹˜ËZÜİØÛY[˜ÈŠKˆ
+\Ù\™]WÙ\ÜÜÙWÜ™\H‹˜ËZÜİØÛY[˜ÈŠKˆ
+ÛÜšÙ\—İX›H‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+™XYÜ™X[ØØ][Ûˆ‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+›ØYÜ™X[ØØ][Ûˆ‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+ÛÜšÙ\—İ™XYÜX›\Ú‹œÜ˜ËØÛÜ›İ][™KœœÈŠKˆ
+˜ÛY[İ™XYØ[ØØ]H‹˜ËZÜİİ™XYËš[˜ÈŠKˆ
+˜ÛY[İ™XYİÜ˜\\ˆ‹˜ËZÜİØÚ[Ø[ØËš[˜ÈŠKˆ
+˜ÛY[ÛØYÙ[\ˆ‹˜ËZÜİØÛY[˜ÈŠKˆ
+˜ÛY[ÛØYÙš[š\Ú‹˜ËZÜİØÛY[˜ÈŠKˆ
+˜ÛY[İX›H‹˜ËZÜİØÛY[˜ÈŠKˆ
+X›WÚY[]WÙXÛÙH‹˜ËZÜİÜ™\WÙœ˜[YKšŠKˆ
+˜ÛY[Üİš[™×Ü\Ú‹˜ËZÜİØÛY[˜ÈŠKˆ
+˜ÛY[Üİš[™×Ù^Ü‹˜ËZÜİØÛY[˜ÈŠKˆ
+ÛÜšÙ\—Üİš[™×Ü\Ú‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+œ™\İÜ™WÛ[X™\ˆ‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+™[Y\™Ù[˜ŞWØÚXÚÜÚ[‹œÜ˜ËÙØËœœÈŠKˆ
+™^\›˜[İÛÜšÙ\—ØÚXÚÜÚ[‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+™^\›˜[ØÛY[ÜX›\Ú‹˜ËZÜİØ[ØËš[˜ÈŠKˆ
+™^\›˜[ØÛY[Ù\ÜÜÙH‹˜ËZÜİØ[ØËš[˜ÈŠKˆ
+›[Y\šX×ØÛÛ™\œÚ[Û—Üİ]H‹˜ËZÜİØÛY[˜ÈŠKˆ
+›[Y\šX×ØÛÛ™\œÚ[Û—Ü™\H‹˜ËZÜİØÛY[˜ÈŠKˆ
+›[Y\šX×ØÛÛ™\œÚ[Û—Ü™\İ[‹˜ËZÜİØÛY[˜ÈŠKˆ
+›[Y\šX×ØÛÛ™\œÚ[Û—ØÛY[‹˜ËZÜİØÛY[˜ÈŠKˆ
+›[Y\šX×ÜİXÚ×ØY™\ÜÈ‹œÜ˜Ëİ\İÜİXÚËœœÈŠKˆ
+›[Y\šX×ÜİXÚ×Ü™\ÛÛ™H‹œÜ˜Ëİ\İÜİXÚËœœÈŠKˆ
+›[Y\šX×ÜİXÚ×Ü]‹œÜ˜Ëİ\İÜİXÚËœœÈŠKˆ
+›[Y\šX×ØÛÛ™\œÚ[Û—Ùœ˜[YH‹˜ËZÜİÜ™\WÙœ˜[YKšŠKˆ
+›[Y\šX×ØÛÛ™\œÚ[Û—İYÈ‹œÜ˜ËÚÜİÜ™\KœœÈŠKˆ
+ÛÜšÙ\—ØÛÜİ\™WØÚXÚÜÚ[‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+˜ÛY[ØÛÜİ\™WØÚXÚÜÚ[‹˜ËZÜİØÛY[˜ÈŠKˆ
+ÛÜšÙ\—ØÛÛ˜Ø]ÙXš]‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+ÛÜšÙ\—ØÛÛ˜Ø]ØÚXÚÜÚ[‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+˜ÛY[Ù›Ü›X]ØÚXÚÜÚ[‹˜ËZÜİØ]^[X\Kš[˜ÈŠKˆ
+˜ÛY[Ù›Ü›X]Ù^Ü‹˜ËZÜİØ]^[X\Kš[˜ÈŠKˆ
+˜ÛÛXİÜ—Ü™\İ\‹œÜ˜ËÙØËœœÈŠKˆ
+œX›\ÚYÜİš[™×ÚY[]H‹œÜ˜ËÚÜİØÛÜY\ËœœÈŠKˆ
+™š[˜[^™\—Ü™\H‹˜ËZÜİØÛY[˜ÈŠKˆ
+˜[ØØ][Û—Ü™\Ù\˜][Û—Ü™\H‹˜ËZÜİØÛY[˜ÈŠKˆ
+˜[ØØ][Û—Ü™[X\ÙWØ›İ[™\H‹œÜ˜ËÚÜİØ\KœœÈŠKˆ
+N‚ˆÛİ\˜ÙHH
+“ÓÕÈ]
+Kœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆX\šÙ\ˆH™ˆ—‹ËÈ‘QÒSˆÛ˜[Y_WŠŠÊW‹ËÈS‘Û˜[Y_I‚ˆ›ØÚÜÈH™K™š[™[
+X\šÙ\‹[Ù[™K“H™K”ÊBˆYˆ[Š›ØÚÜÊHOHN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆ™^XİYÛ™H]]ÛX]XÈĞÈ^Ù\œ›ÜˆÛ˜[Y_HŠBˆ^Ù\œH—ˆ‹š›Ú[Šˆ[™Kœ™[[İ™\™Yš^
+‹ËÈŠHYˆ[™HOH‹ËÈˆ[ÙHˆˆ›Üˆ[™H[ˆ›ØÚÜÖÌKœÜ][™\Ê
+Bˆ
+BˆYˆ›İ[JÛİ\˜ÙK˜Ûİ[
+[™[
+^Ù\œˆˆ
+ˆÚY
+JHOHBˆ›ÜˆÚY[ˆ
+L‹M‹Œ
+JN‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠˆœ™]šY]È]]ÛX]XÈ[ØØ][ÛˆĞÈ›İØÛÛ[ˆÛ˜[Y_HŠBˆ\HH
+“ÓÕÈœÜ˜ËÚÜİØ\KœœÈŠKœ™XYİ^
+[˜ÛÙ[™ÏH]ŠBˆYˆ\K˜Ûİ[
+œÙ[‹šÜİØ[ØØ][Û—Üİ\
+ÊOÎÈŠHOHÎ‚ˆ˜Z\ÙH˜[YQ\œ›ÜŠœ™]šY]ÈÛİ™\˜YÙHÙˆ]]ÛX]XÈĞÈÚ\™YØ[\ˆ[HÚ[ÈŠBˆš[
+˜]]ÛX]XÈ[ØØ][Ûˆ[™\Ù\™]HĞÈ^Ù\œÈX]ÚŠB‚‚šYˆ×Û˜[YW×ÈOH—×ÛXZ[—×È‚ˆÚXÚ×ØØ[[™\Š
+BˆÚXÚ×ÛØYYÛ˜[YJ
+BˆÚXÚ×ÙXÚ[X[Ü›İ[™š\
+
+BˆÚXÚ×Ú^Ù›Ü›X]
+
+BˆÚXÚ×ÛX]ÛÜ™\Š
+BˆÚXÚ×ÛØYÜ™XY\—Ø›İ[™\J
+BˆÚXÚ×İ\Ù\™]WÙØÊ
+BˆÚXÚ×Ü™YÚ\İ\—Ùœ˜YÛY[
+
+BˆÚXÚ×ÚÙ\›™[Ê
+Bˆ›Üˆ[H[ˆÑT“‘SÈ
+ÈÒT‘Q‚ˆÚXÚÊ
+™[JB

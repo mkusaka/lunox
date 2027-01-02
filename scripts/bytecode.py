@@ -55,6 +55,7 @@ VM_CASES = {
     "ipairs-late-return-hook": (ROOT / "tests/lua/ipairs-late-return-hook.lua").read_bytes(),
     "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
     "library-resumed-close-depth": (ROOT / "tests/lua/library-resumed-close-depth.lua").read_bytes(),
+    "pairs-return-hook-resume": (ROOT / "tests/lua/pairs-return-hook-resume.lua").read_bytes(),
     "closure": b"local n=20; local function f(x) return n+x end print(f(22))",
     "library": b"print(string.sub('abcdef', 2, 4))",
 }

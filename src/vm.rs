@@ -23,7 +23,7 @@ pub(super) use crate::kernels::retry::reject_protected_overflow;
 use crate::kernels::scoped::scoped;
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count};
 use crate::kernels::stack_limit::stack_fits;
-use crate::kernels::transitions::exchange;
+use crate::kernels::transitions::{exchange, pairs_results};
 use crate::ops::{binary, render, truth, unary};
 use crate::scope_slot::ScopeSlot;
 use std::cell::{OnceCell, RefCell};
@@ -3537,9 +3537,10 @@ impl Lua {
         let results = slots.call(self, method, vec![first], None, &mut args);
         self.library_dispatches -= 1;
         self.sync_dispatches -= 1;
-        slots.finish(self);
+        let keep_args = results.is_ok() && self.debug_state.return_slots();
+        slots.finish_with_prefix(self, keep_args.then_some(args.len()));
         let mut results = results?;
-        results.resize(4, Value::Nil);
+        pairs_results(&mut results);
         Ok(results)
     }
 

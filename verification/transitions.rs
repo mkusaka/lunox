@@ -158,8 +158,8 @@ impl Frame {
     }
 }
 
-// Opaque bindings and lookup state surround the native-level charge.
-struct PairsSlots((), bool, Option<()>);
+// A binding row identity and opaque lookup state surround the native-level charge.
+struct PairsSlots(u64, bool, Option<()>);
 struct Substitution { charged: bool }
 struct ApiContinuation { close:Vec<Slot> }
 enum ProtectedHandler { Value(Value), Slot(Slot) }
@@ -389,6 +389,52 @@ fn yield_and_resume(stack: Stack, values: Values, args: Values, Ghost(m): Ghost<
     proof { assert(parked_as(state, step(m, Event::Yield).unwrap())); }
     let out = begin_resume(&mut state, args);
     out.unwrap()
+}
+
+// A directly yielding __pairs method has no Lua frame above the pairs row.
+// Resume arguments are the method's reply, and the stopped row still owns
+// its operand bindings when the return route removes it.
+fn directly_yielding_pairs(mut stack: Stack, native: &mut usize, saved_depth: usize,
+    resumer_depth: usize, row: u64, yielded: Values, args: Values)
+    -> (out: (Stack, Values, Values))
+    requires resumer_depth < usize::MAX, stack@.len() > 0,
+        stack@.last() == Activation::Pairs(PairsSlots(row, true, None)),
+    ensures *final(native) == resumer_depth + 1, out.0@.len() == stack@.len() - 1,
+        forall |i: int| 0 <= i < out.0@.len() ==> match stack@[i] {
+            Activation::Pairs(other) => #[trigger] out.0@[i] == Activation::Pairs(PairsSlots(other.0, false, other.2)),
+            a => out.0@[i] == a,
+        },
+        out.1 == yielded, out.2@.len() == 4,
+        forall |i: int| 0 <= i < 4 ==> #[trigger] out.2@[i]
+            == if i < args@.len() { args@[i] } else { Value::Nil },
+{
+    let ghost original = stack@;
+    rebase_pairs(&mut stack, native, saved_depth);
+    let ghost parked = stack@;
+    assert(parked.last() == Activation::Pairs(PairsSlots(row, false, None)));
+    let (mut state, reply) = publish(stack, Ok((yielded, true)));
+    let (mut stack, action) = begin_resume(&mut state, args).unwrap();
+    let ByteExit::Return(mut values) = action else {
+        assert(false);
+        return (stack, Vec::new(), Vec::new());
+    };
+    exchange(native, resumer_depth);
+    enter_resume_level(native);
+    let floor = *native;
+    let route = return_to(kind(stack.last()));
+    assert(route == ReturnTo::Leave);
+    let left = leave_frame(&mut stack, native, floor);
+    assert(left == Some(Activation::Pairs(PairsSlots(row, false, None))));
+    pairs_results(&mut values);
+    proof {
+        assert forall |i: int| 0 <= i < stack@.len() implies (match original[i] {
+            Activation::Pairs(other) => #[trigger] stack@[i] == Activation::Pairs(PairsSlots(other.0, false, other.2)),
+            a => stack@[i] == a,
+        }) by {
+            assert(stack@[i] == parked[i]);
+        }
+    }
+    (stack, reply.ok().unwrap(), values)
 }
 
 // Nested resume saves each caller's guard count independently.
@@ -2091,7 +2137,7 @@ fn move_pairs(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
 {
     let ghost s = stack@;
-    let row = PairsSlots((), charged, None);
+    let row = PairsSlots(0, charged, None);
     enter_pairs(stack, depth, row);
     let ghost took: nat = if charged { 1 } else { 0 };
     proof {
@@ -2718,7 +2764,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
                 let frame = if kind == 0 {
                     Activation::Lua(Frame { closers: CloseStack { registers: Vec::new(), values: Vec::new() }, native_dispatch: true, closing: false })
                 } else if kind == 1 {
-                    Activation::Pairs(PairsSlots((), true, None))
+                    Activation::Pairs(PairsSlots(0, true, None))
                 } else if kind == 2 {
                     Activation::Protected(None, None)
                 } else if kind == 3 {

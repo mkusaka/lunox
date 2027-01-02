@@ -905,7 +905,7 @@ pub(crate) fn catching_boundary(
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(stack)@.len() == old(stack)@.len(),
         forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
-            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            Activation::Pairs(row) => #[trigger] final(stack)@[i] == Activation::Pairs(PairsSlots(row.0, false, row.2)),
             a => final(stack)@[i] == a,
         },
 ))]
@@ -914,7 +914,7 @@ pub(crate) fn forget_pairs(stack: &mut Stack) {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= stack.len(), stack@.len() == old(stack)@.len(),
             forall |j: int| 0 <= j < i ==> match old(stack)@[j] {
-                Activation::Pairs(_) => #[trigger] stack@[j] is Pairs && !stack@[j]->Pairs_0.1,
+                Activation::Pairs(row) => #[trigger] stack@[j] == Activation::Pairs(PairsSlots(row.0, false, row.2)),
                 a => stack@[j] == a,
             },
             forall |j: int| i <= j < stack.len() ==> #[trigger] stack@[j] == old(stack)@[j],
@@ -934,7 +934,7 @@ pub(crate) fn forget_pairs(stack: &mut Stack) {
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures *final(depth) == floor, final(stack)@.len() == old(stack)@.len(),
         forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
-            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            Activation::Pairs(row) => #[trigger] final(stack)@[i] == Activation::Pairs(PairsSlots(row.0, false, row.2)),
             a => final(stack)@[i] == a,
         },
 ))]

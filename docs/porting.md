@@ -77,6 +77,10 @@ the outer `xpcall` handler can enter 195 recursive protected calls, or
 `__pairs` calls themselves overflow, the handler can enter 18 more
 `pcall` calls before receiving `error in error handling`. This holds in
 both the main thread and a coroutine.
+If `__pairs` enables a return hook after editing its caller's native
+arguments, the hook sees the edited arguments followed by exactly four
+results. The differential fixture checks the transfer offsets and edits,
+including an edit made by the resumer while the coroutine is suspended.
 An `xpcall` that reaches the native depth limit runs its message handler
 before returning the overflow, even though its target never started.
 
