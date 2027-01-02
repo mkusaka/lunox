@@ -1543,6 +1543,16 @@ pub(super) proof fn patch_frame(a:Seq<u32>,b:Seq<u32>,pairs:Set<(String,kernels:
     }
 }
 
+pub(super) proof fn patch_keeps_non_jump(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>,pc:int)
+    requires patched_scope(raw,code,pairs), 0<=pc<code.len()<=usize::MAX, tag(code[pc])!=56,
+    ensures raw.len()==code.len(), raw[pc]==code[pc],
+{
+    if owns_site(pairs,pc as usize) {
+        let p=choose |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.1.jumps@.contains(pc as usize);
+        assert(tag(code[pc])==56);
+    }
+}
+
 pub(super) proof fn patch_keeps_closures(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>)
     requires patched_scope(raw,code,pairs), raw.len()<=usize::MAX,
     ensures forall |pc:int| 0<=pc<code.len() && tag(#[trigger] code[pc])==79 ==> code[pc]==raw[pc],

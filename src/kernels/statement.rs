@@ -1514,6 +1514,7 @@ pub(crate) fn statement(
         && grouped_runs(body@,final(layout)@.sites,final(layout)@.runs,old(g)@,layout_image(final(layout)@,old(g)@))
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && layout_image(final(layout)@,old(g)@).code.len()==final(g)@.code.len()
+        && layout_image(final(layout)@,old(g)@).constants==final(g)@.constants
         && layout_image(final(layout)@,old(g)@).exits==final(g)@.exits
         && layout_image(final(layout)@,old(g)@).goto_sites==final(g)@.goto_sites
         && goto_lowering::patched_scope(layout_image(final(layout)@,old(g)@).code,final(g)@.code,final(layout)@.labels)

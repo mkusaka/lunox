@@ -81,6 +81,34 @@ pub(super) proof fn group_image(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Ru
         if groups.len()==0 {a==b} else {groups.last().post==b && 0<=groups.last().from<groups.last().to==sites.len()},
 {}
 
+proof fn group_constants_chain(groups:Seq<RunGroup>,j:int,k:int)
+    requires 0<=j<=k<groups.len(),
+        forall |i:int| 0<i<groups.len() ==> prefix(groups[i-1].post.constants,(#[trigger] groups[i]).post.constants),
+    ensures prefix(groups[j].post.constants,groups[k].post.constants),
+    decreases k-j,
+{
+    reveal(prefix);
+    if j<k {
+        group_constants_chain(groups,j,k-1);
+        assert forall |i:int| 0<=i<groups[j].post.constants.len() implies
+            #[trigger] groups[k].post.constants[i]==groups[j].post.constants[i] by {
+            assert(groups[k].post.constants[i]==groups[k-1].post.constants[i]);
+        }
+    }
+}
+
+pub(crate) proof fn group_pool_prefix(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,j:int)
+    requires grouped_runs(ss,sites,groups,a,b), 0<=j<groups.len(),
+    ensures prefix(groups[j].post.code,b.code), prefix(groups[j].post.constants,b.constants),
+{
+    assert forall |i:int| 0<i<groups.len() implies prefix(groups[i-1].post.constants,(#[trigger] groups[i]).post.constants) by {
+        reveal(entered);
+        assert(groups[i-1].post==groups[i].pre);
+    }
+    assert(groups.last()==groups[groups.len()-1]);
+    group_constants_chain(groups,j,groups.len()-1);
+}
+
 pub(super) proof fn no_groups(ss:Seq<Stmt>,a:Gen)
     ensures grouped_runs(ss,Seq::empty(),Seq::empty(),a,a),
 {}

@@ -56,7 +56,11 @@ pub(crate) fn lower_function_body(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost emitted=g@; }
     #[cfg(verus_keep_ghost)]
-    proof! { entered_sane(entry,emitted); }
+    proof! {
+        assert(emitted.code.len()==g.proto.code.len());
+        assert(layout_image(layout@,entry).constants==emitted.constants);
+        entered_sane(entry,emitted);
+    }
     // Keep the function scope live until RETURN itself handles the exit.
     g.emit_implicit_return(adjustment)?;
     #[cfg(verus_keep_ghost)]

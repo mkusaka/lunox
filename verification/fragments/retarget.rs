@@ -118,6 +118,19 @@ pub(crate) open spec fn result_word(w:u32) -> bool {
         || tag(w)==81 || tag(w)==80 && c_of(w)==2
 }
 
+pub(in crate::bindings::interleave::expression) proof fn retarget_keeps_operand_fields(a:Gen,b:Gen,start:int,from:int,to:int,at:int,pc:int)
+    requires retargeted(a,b,start,from,to), 0<=start<=at, result_suffix(a,from,at), 0<=pc<a.code.len(),
+    ensures a.constants==b.constants, a.code.len()==b.code.len(), tag(b.code[pc])==tag(a.code[pc]),
+        b_of(b.code[pc])==b_of(a.code[pc]), c_of(b.code[pc])==c_of(a.code[pc]),
+        bx_of(b.code[pc])==bx_of(a.code[pc]), b.code[pc]&32768u32==a.code[pc]&32768u32,
+        pc!=at || tag(a.code[pc])==84 ==> b.code[pc]==a.code[pc],
+{
+    reveal(result_suffix);
+    selected_word(a,b,start,at,from,to);
+    assert(tag(a.code[at])!=84);
+    if pc!=at { assert(b.code[pc]==a.code[pc]); }
+}
+
 proof fn same_open_before(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,at:int,top:Option<OpenTop>,n:nat)
     requires 0<=s.3<=at<a.len()==b.len(), result_word(a[at]), result_word(b[at]),
         forall |p:int| 0<=p<at ==> #[trigger] a[p]==b[p],

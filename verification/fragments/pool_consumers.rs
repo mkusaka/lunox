@@ -2,7 +2,7 @@
 //! prototype and the ordinary evaluator. Prototype and jump offsets are not
 //! constant indexes. In particular NEWTABLE's EXTRAARG is not LOADKX's Ax.
 use super::*;
-use super::function_body::{body_returns, body_supported, compiled_block_returns, emitted_body_words, finalized_body_word, function_body_words};
+use super::function_body::{body_returns, body_supported, compiled_block_returns, emitted_body_words, emitted_group, emitted_group_word, finalized_body_word, function_body_words};
 use super::statement::{begins, block_run};
 
 verus! {
@@ -75,7 +75,7 @@ pub(super) proof fn decoded_emission(b:Gen,w:PoolEmission,use_:PoolUse,index:int
 
 pub(crate) closed spec fn selected_at(site:Gen,pc:int,use_:PoolUse,value:Constant) -> bool {
     exists |after:Gen,w:PoolEmission,i:int| #[trigger] operand_emitted(after,w,use_,i)
-        && pc==emission_pc(w) && prefix(after.code,site.code) && prefix(after.constants,site.constants)
+        && pc==emission_pc(w) && pool_index(site.code,pc,use_)==Some(i) && prefix(after.constants,site.constants)
         && 0<=i<after.constants.len() && same_constant(after.constants[i],value)
 }
 
@@ -83,7 +83,9 @@ pub(super) proof fn certify_selection(after:Gen,site:Gen,w:PoolEmission,use_:Poo
     requires operand_emitted(after,w,use_,index), prefix(after.code,site.code), prefix(after.constants,site.constants),
         0<=index<after.constants.len(), same_constant(after.constants[index],value),
     ensures selected_at(site,emission_pc(w),use_,value),
-{}
+{
+    preserve_decoded_operand(after,site,w,use_,index);
+}
 
 pub(super) proof fn certify_load(a:Gen,b:Gen,dest:int,index:int,value:Constant)
     requires index_load(a,b,dest,index), 0<=index<b.constants.len(), same_constant(b.constants[index],value),
@@ -300,11 +302,39 @@ pub(super) proof fn selected_slot(site:Gen,pc:int,use_:PoolUse,k:Constant)
         same_constant(site.constants[pool_index(site.code,pc,use_).unwrap()],k),
 {
     let (after,w,index)=choose |after:Gen,w:PoolEmission,i:int| #[trigger] operand_emitted(after,w,use_,i)
-        && pc==emission_pc(w) && prefix(after.code,site.code) && prefix(after.constants,site.constants)
+        && pc==emission_pc(w) && pool_index(site.code,pc,use_)==Some(i) && prefix(after.constants,site.constants)
         && 0<=i<after.constants.len() && same_constant(after.constants[i],k);
-    preserve_decoded_operand(after,site,w,use_,index);
     reveal(prefix);
     assert(site.constants[index]==after.constants[index]);
+}
+
+proof fn carry_selected(site:Gen,end:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires selected_at(site,pc,use_,k), prefix(site.constants,end.constants),
+        pool_index(site.code,pc,use_)==pool_index(end.code,pc,use_),
+    ensures selected_at(end,pc,use_,k),
+{
+    let (after,w,i)=choose |after:Gen,w:PoolEmission,i:int| #[trigger] operand_emitted(after,w,use_,i)
+        && pc==emission_pc(w) && pool_index(site.code,pc,use_)==Some(i) && prefix(after.constants,site.constants)
+        && 0<=i<after.constants.len() && same_constant(after.constants[i],k);
+    reveal(prefix);
+    assert(prefix(after.constants,end.constants)) by {
+        assert forall |j:int| 0<=j<after.constants.len() implies #[trigger] end.constants[j]==after.constants[j] by {
+            assert(end.constants[j]==site.constants[j]);
+        }
+    }
+}
+
+proof fn carry_group_operand(a:Gen,b:Gen,body:Block,adj:int,main:bool,site:Gen,end:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires emitted_group(a,b,body,adj,main,end,site,pc), selected_at(site,pc,use_,k),
+        pool_index(end.code,pc,use_).is_some(),
+    ensures emitted_body_words(a,b,body,adj,main,end), selected_at(end,pc,use_,k),
+{
+    selected_slot(site,pc,use_,k);
+    emitted_group_word(a,b,body,adj,main,end,site,pc,pc);
+    if use_ is Load && tag(end.code[pc])==4 {
+        emitted_group_word(a,b,body,adj,main,end,site,pc,pc+1);
+    }
+    carry_selected(site,end,pc,use_,k);
 }
 
 proof fn published_key(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,site:Gen,pc:int,bytes:Seq<u8>)
@@ -366,6 +396,74 @@ pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:i
     reveal(starts);
     published_operand(p,b,x,site,pc,use_,e,a.scope,s);
     compiled_block_returns(a,b,body,adj,main,x,c);
+}
+
+// Appending bytes before the group closes cannot change a selected index.
+proof fn carry_appended_operand(site:Gen,group:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires selected_at(site,pc,use_,k), prefix(site.code,group.code), prefix(site.constants,group.constants),
+    ensures selected_at(group,pc,use_,k),
+{
+    selected_slot(site,pc,use_,k);
+    reveal(prefix);
+    assert(site.code[pc]==group.code[pc]);
+    if use_ is Load && tag(site.code[pc])==4 { assert(site.code[pc+1]==group.code[pc+1]); }
+    carry_selected(site,group,pc,use_,k);
+}
+
+// Moving a pending result edits A only, including when the pool index
+// lives in Bx or C and the fallback still uses B for its own pool read.
+proof fn carry_retargeted_operand(site:Gen,group:Gen,start:int,from:int,to:int,at:int,pc:int,use_:PoolUse,e:Expr)
+    requires retargeted(site,group,start,from,to), 0<=start<=at, result_suffix(site,from,at),
+        selected_source_at(site,pc,use_,e),
+    ensures selected_source_at(group,pc,use_,e),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    selected_slot(site,pc,use_,k);
+    retarget::retarget_keeps_operand_fields(site,group,start,from,to,at,pc);
+    if use_ is Load && tag(site.code[pc])==4 {
+        retarget::retarget_keeps_operand_fields(site,group,start,from,to,at,pc+1);
+    }
+    carry_selected(site,group,pc,use_,k);
+    certify_source(group,pc,use_,e,k);
+}
+
+// At a reached pool-reading word the label patch cannot have replaced
+// either its word or its LOADKX suffix with a branch.
+proof fn published_reached_pool(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
+    site:Gen,group:Gen,end:Gen,pc:int,use_:PoolUse,e:Expr,s:Store)
+    requires function_body_words(a,b,body,adj,main), pool_image(p,b), begins(a.code.len() as int,b,x,b.code,c),
+        0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
+        body_supported(body,a.scope,x,store(a,x,c)),
+        emitted_group(a,b,body,adj,main,end,group,pc), pool_index(end.code,pc,use_).is_some(),
+        prefix(site.code,group.code), prefix(site.constants,group.constants),
+        selected_source_at(site,pc,use_,e), eval(e,a.scope,x,s).is_some(),
+    ensures pool_value(p,x.l,pc,use_)==Some(eval(e,a.scope,x,s).unwrap().0),
+        x.l.constants@[pool_index(b.code,pc,use_).unwrap()]==eval(e,a.scope,x,s).unwrap().0,
+        body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    carry_appended_operand(site,group,pc,use_,k);
+    carry_group_operand(a,b,body,adj,main,group,end,pc,use_,k);
+    certify_source(end,pc,use_,e,k);
+    published_pool_composes(a,b,p,body,adj,main,x,c,end,pc,use_,e,s);
+}
+
+// Method and lexical environment names are source bytes rather than
+// separate expression nodes, but use the same transported certificate.
+proof fn published_reached_named_key(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,
+    site:Gen,group:Gen,end:Gen,pc:int,bytes:Seq<u8>)
+    requires pool_image(p,b), serves(x,b),
+        emitted_group(a,b,body,adj,main,end,group,pc), pool_index(end.code,pc,PoolUse::Key).is_some(),
+        prefix(site.code,group.code), prefix(site.constants,group.constants), selected_key_at(site,pc,bytes),
+    ensures pool_value(p,x.l,pc,PoolUse::Key)==Some(text(x.l,bytes)),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Key,k) && constant_key(k)==Key::Bytes(bytes);
+    carry_appended_operand(site,group,pc,PoolUse::Key,k);
+    carry_group_operand(a,b,body,adj,main,group,end,pc,PoolUse::Key,k);
+    certify_key_source(end,pc,bytes,k);
+    published_key(p,a,b,body,adj,main,x,end,pc,bytes);
 }
 
 // A source integer outside LOADI's range, loaded from slot zero.

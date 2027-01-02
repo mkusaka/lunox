@@ -10,7 +10,7 @@ use return_shape::vararg_adjustment;
 use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_return_grows, main_generator, vararg_prep_grows};
 use super::statement::linear_goto::linear_function_cannot_goto;
 use super::statement::source_layout::{LayoutBlock, empty_layout, layout_block, pending_recorded};
-use super::statement::statement_runs::{grouped_runs,layout_image};
+use super::statement::statement_runs::{group_pool_prefix, grouped_runs,layout_image};
 use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane, ended_heap, leave_store_heap,
     function_block_view, function_statement_exit, housed, leave_store_quiet_cut, linear_block_run, runs, statements, steps, stmt_run,
     terminal_entry_goto, terminal_goto_block, upto};
@@ -27,8 +27,9 @@ verus! {
 // The linear body certificate alone cannot recover either after a goto.
 closed spec fn body_layout(a:Gen,b:Gen,body:Block,l:LayoutBlock) -> bool {
     let unpatched=layout_image(l,a);
-    &&& layout_block(body,l) && l.left==a.code.len() && l.right==b.code.len()
+    &&& layout_block(body,l) && l.left==a.code.len() && l.right==b.code.len()<=usize::MAX
     &&& grouped_runs(body@,l.sites,l.runs,a,unpatched) && unpatched.code.len()==b.code.len()
+    &&& unpatched.constants==b.constants
     &&& goto_lowering::patched_scope(unpatched.code,b.code,l.labels)
     &&& goto_lowering::keeps_goto_closes(unpatched.code,b.code,l.labels)
     &&& goto_lowering::scope_sites(l.labels,unpatched.code,a.code.len() as usize)
@@ -57,6 +58,33 @@ pub(crate) closed spec fn function_body_words(a:Gen,b:Gen,body:Block,adj:int,mai
 pub(super) closed spec fn emitted_body_words(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen) -> bool {
     exists |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
         #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+}
+
+pub(super) closed spec fn emitted_group(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,site:Gen,pc:int) -> bool {
+    exists |raw:Gen,special:Seq<u32>,layout:LayoutBlock,j:int|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+        && 0<=j<layout.runs.len() && (#[trigger] layout.runs[j]).post==site
+        && layout.runs[j].pre.code.len()<=pc<site.code.len()
+}
+
+// A reached non-JMP did not come from a label patch. Recover its group
+// word and constant prefix from the same function-body emission witness.
+pub(super) proof fn emitted_group_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,site:Gen,entry:int,pc:int)
+    requires emitted_group(a,b,body,adj,main,emitted,site,entry),
+        0<=pc<site.code.len() && pc<emitted.code.len(), tag(emitted.code[pc])!=56,
+    ensures emitted_body_words(a,b,body,adj,main,emitted),
+        prefix(site.constants,emitted.constants), site.code[pc]==emitted.code[pc],
+{
+    let (raw,special,layout,j)=choose |raw:Gen,special:Seq<u32>,layout:LayoutBlock,j:int|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+        && 0<=j<layout.runs.len() && (#[trigger] layout.runs[j]).post==site
+        && layout.runs[j].pre.code.len()<=entry<site.code.len();
+    reveal(body_pipeline);
+    reveal(body_layout);
+    let unpatched=layout_image(layout,a);
+    group_pool_prefix(body@,layout.sites,layout.runs,a,unpatched,j);
+    goto_lowering::patch_keeps_non_jump(unpatched.code,emitted.code,layout.labels,pc);
+    assert(site.code[pc]==unpatched.code[pc]);
 }
 
 pub(super) proof fn finalized_body_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,pc:int)

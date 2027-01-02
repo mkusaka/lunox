@@ -26,3 +26,13 @@ local function globals(_ENV)
 end
 local beta, alpha = globals(env)
 assert(beta == 'new beta' and alpha == 'new alpha')
+
+local function across_goto(n)
+    local marker = 'before the branch'
+    goto done
+    marker = 'skipped'
+    ::done::
+    return marker, n + 129.5
+end
+local marker_after, sum = across_goto(3)
+assert(marker_after == 'before the branch' and sum == 132.5)
