@@ -1549,6 +1549,7 @@ impl Lua {
     fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
     fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
+            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
             *final(r) == if out is Ok { Frame { closing: Some((0, Some(count))), ..*old(r) } } else { *old(r) },
     {
         self.record(Ghost(Ev::StartReturn(count)));
@@ -2288,6 +2289,7 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
             } else {
                 &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
+                &&& v1 == (Lua { log: v1.log, ..v0 })
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
             }

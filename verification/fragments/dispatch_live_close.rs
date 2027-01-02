@@ -274,5 +274,72 @@ fn live_close(s: &mut Live, offers: &mut Vec<GuestOffer>) -> (out: (LiveCloseEnd
     let (end, visits) = advance_live_closes(s, offers, a, None);
     (end, Ghost(LiveCloseTrace { installed, visits: visits@ }))
 }
+// The first materialization preserves the identities of the existing
+// cells in addition to publishing the spilled values into the live bank.
+spec fn same_materialized_cells(before: Frame, after: Frame) -> bool {
+    let live = Frame { regs: after.regs, spill: after.spill, ..before };
+    &&& materialized_for_close(before, live)
+    &&& stacks::Cells::ids(&ModelCells(after.regs)).take(before.regs.len() as int)
+        =~= stacks::Cells::ids(&ModelCells(before.regs))
+}
+
+proof fn checked_return_commit(installed: LiveView, after: LiveView, offers: Seq<GuestOffer>,
+    left: Seq<GuestOffer>, visits: Seq<LiveVisit>, a: usize, count: usize, result: LiveCloseEnd)
+    requires closed_scope(installed, after, offers, left, 0, Some((a, count)), visits, result),
+    ensures result matches LiveCloseEnd::Committed(step) ==>
+        returns(step, active(next_before(installed, visits, visits.len() as int)).regs@.subrange(a as int, a + count)),
+{
+    reveal(closed_scope);
+}
+
+#[verifier::spinoff_prover]
+fn live_open_return(s: &mut Live, offers: &mut Vec<GuestOffer>) -> (out: (LiveCloseEnd, Ghost<LiveCloseTrace>))
+    requires ({
+        let s = view(*old(s));
+        let r = active(s);
+        let i = r.code@[r.pc as int].1;
+        lua_top(s) && inv(r) && r.pc < r.code.len() && r.code@[r.pc as int].0 == Opcode::Return
+            && i.rb == 0 && !r.no_closers && r.captured is Ok && s.vm.unit is Ok && r.top is Some
+            && i.ra <= r.regs.len() < r.top->0 <= stack(r).len() <= usize::MAX
+            && ordered_slots(s.slots) && s.slots.registers.len() > 0
+    }),
+    ensures ({
+        let before = view(*old(s));
+        let r = active(before);
+        let a = r.code@[r.pc as int].1.ra;
+        let count = (r.top->0 - a) as usize;
+        let visits = out.1@.visits;
+        &&& live_close_result(before, view(*final(s)), old(offers)@, final(offers)@, 0, Some((a, count)), out)
+        &&& stack(active(out.1@.installed)) == stack(r)
+        &&& visits.len() > 0 ==> same_materialized_cells(r, active(visits[0].run.trace@.admission.selected))
+    }),
+{
+    let ghost initial = view(*old(s));
+    let ghost origin = active(initial);
+    let Some(Receiver::Lua(r)) = s.frames.last() else { unreachable!() };
+    let a = r.code[r.pc].1.a();
+    let Some(end) = r.top else { unreachable!() };
+    let count = end - a;
+    let step = selected_live_step(s, CallSource::Word);
+    assert(step == Ok(None));
+    let ghost installed = view(*s);
+    let (finish, visits) = advance_live_closes(s, offers, 0, Some((a, count)));
+    let ghost result = finish;
+    proof {
+        checked_return_commit(installed, view(*s), old(offers)@, offers@, visits@, a, count, result);
+        reveal(closed_scope);
+        reveal(close_visits);
+        reveal(close_visit_live);
+        if visits@.len() > 0 {
+            let first = visits@[0];
+            assert(first.before == installed);
+            let selected = active(first.run.trace@.admission.selected);
+            assert(selected.regs@ == stack(origin) && selected.spill.len() == 0);
+            assert(stacks::Cells::ids(&ModelCells(selected.regs)).take(origin.regs.len() as int)
+                =~= stacks::Cells::ids(&ModelCells(origin.regs)));
+        }
+    }
+    (finish, Ghost(LiveCloseTrace { installed, visits: visits@ }))
+}
 
 }

@@ -1422,8 +1422,17 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   then commits the original interval with the edits in call order. This
   includes formerly spilled slots and repeated writes to one slot.
   `example_spilled_closer_edits` checks that the last write to an initially
-  spilled slot wins, not either closer's return value. Register aliases,
-  callback edits, handler lookup and scheduling are adapter inputs.
+  spilled slot wins, not either closer's return value. `live_open_return`
+  admits those edits through the same live-reply loop as CLOSE, including
+  yields, errors and refusals. The first materialization preserves the
+  logical window and existing model cell identities. On success the
+  shared commit reads saved A and count from the final live bank. On
+  interruption the exact stop and pending normal scope remain in the
+  visit history, and later offers are untouched. The A=8 witness relates
+  the live commit to `closer_edits` for the spilled-slot change 42 → 99;
+  its error counterpart retains the edit and leaves the older closer
+  unvisited. Actual alias projections, callback edits, handler lookup
+  and scheduling are adapter inputs.
   `example_open_return` checks `[7, 42]` after each of three closers (one
   yields) and at commit, with `42` initially in spill. It also checks an
   error, an outstanding yield, overflow and a missing method at the second slot, while the
@@ -1497,7 +1506,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
 | 51 NOT | `register_step` | — | — | — |
 | 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
-| 53 CONCAT | `register_concat_outcome` (`register_step`, `reduce_concat`) | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
+| 53 CONCAT | `live_concat` (`register_step`, `live_reduce_pair`) | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
 | 54 CLOSE | `register_step`, `normal_close_step`, `live_close` | D | `step_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
@@ -1513,8 +1522,8 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
-| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, caller retention, blame |
-| 70 RETURN | `register_step`, `normal_close_step`, `return_with_closers`, `spilled_closer_return` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
+| 69 TAILCALL | `register_step`, `departing_tail_receiver` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, caller retention, blame |
+| 70 RETURN | `register_step`, `normal_close_step`, `live_open_return`, `spilled_closer_return` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
 | 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
 | 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | conditional on the numeric advance: no proof the loop iterates |

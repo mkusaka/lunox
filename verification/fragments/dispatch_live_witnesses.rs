@@ -249,5 +249,68 @@ fn witness_live_close(mut vm: Lua) {
         assert(active(view(s)).closing is None && active(view(s)).pc == 1);
     }
 }
+// witness.lua:136–148: A=8, twelve results crossing the physical bank,
+// and a closer changes the second result from 42 to 99 after a yield.
+#[verifier::spinoff_prover]
+fn witness_live_return(mut vm: Lua) {
+    let t = Value::Table(10);
+    let f = Value::Function(6);
+    vm.unit = Ok(()); vm.methods = vec![(t, "__close", f)];
+    let mut frame = example_frame(vec![t,t,t,t,t,t,t,t,Value::Int(7)], vec![example_word(Opcode::Return, 8, 0, 0)]);
+    frame.no_closers = false; frame.top = Some(20);
+    frame.spill = vec![Value::Int(42),Value::Int(3),Value::Int(4),Value::Int(5),Value::Int(6),Value::Int(7),
+        Value::Int(8),Value::Int(9),Value::Int(10),Value::Int(11),Value::Int(12)];
+    let ghost origin = frame;
+    let mut s = Live { frames: vec![Receiver::Lua(frame)], vm,
+        slots: CloseStack { registers: vec![1usize], values: vec![t] } };
+    let answer = SpillCloser { handler: f, edit: 9, value: Value::Int(99), reply: vec![Value::Int(80)] };
+    let mut update = no_live_edits();
+    update.regs = vec![t,t,t,t,t,t,t,t,Value::Int(7),answer.value];
+    let script = GuestScript {
+        stops: vec![Exchange { yielded: vec![Value::Bytes(9)], resume: Vec::new(), state: no_live_edits() }],
+        end: GuestEnd::Return(copy(&answer.reply), update),
+    };
+    let mut offers = vec![GuestOffer { budget: live_budget(), reply: script }];
+    let (end, Ghost(trace)) = live_open_return(&mut s, &mut offers);
+    proof {
+        reveal_with_fuel(probe, 3);
+        reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
+        reveal_with_fuel(closer_edits, 2);
+        let h = trace.visits;
+        assert(h.len() == 1);
+        let v = h[0];
+        assert(v.run.end is Accepted);
+        assert(active(v.after).regs@[9] == Value::Int(99));
+        assert(end matches LiveCloseEnd::Committed(step)
+            && returns(step, closer_edits(stack(origin).subrange(8,20), 8, seq![answer])));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn witness_live_return_interrupt(mut vm: Lua) {
+    let t = Value::Table(10);
+    vm.unit = Ok(()); vm.methods = vec![(t, "__close", Value::Function(6))];
+    let mut frame = example_frame(vec![t,t,Value::Int(7)], vec![example_word(Opcode::Return, 2, 0, 0)]);
+    frame.no_closers = false; frame.top = Some(4); frame.spill = vec![Value::Int(42)];
+    let mut s = Live { frames: vec![Receiver::Lua(frame)], vm,
+        slots: CloseStack { registers: vec![0usize, 1], values: vec![t,t] } };
+    let mut update = no_live_edits(); update.regs = vec![t,t,Value::Int(7),Value::Int(99)];
+    let error = Error { blame: Blame::Raw, cause: 71, pc: 1 };
+    let older = GuestOffer { budget: live_budget(), reply: guest_terminal(GuestEnd::Return(Vec::new(), no_live_edits())) };
+    let newer = GuestOffer { budget: live_budget(), reply: guest_terminal(GuestEnd::Error(error, update)) };
+    let mut offers = vec![older, newer];
+    let (end, Ghost(trace)) = live_open_return(&mut s, &mut offers);
+    proof {
+        reveal_with_fuel(probe, 3);
+        reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
+        let h = trace.visits;
+        assert(h.len() > 0);
+        assert(h[0].run.end == LiveEnd::Fault(error, None));
+        assert(h.len() == 1 && end is Interrupted && offers@ =~= seq![older]);
+        assert(s.slots.registers@ =~= seq![0usize]);
+        assert(active(view(s)).regs@[3] == Value::Int(99));
+        assert(active(view(s)).closing == Some((0, Some(2))));
+    }
+}
 
 }
