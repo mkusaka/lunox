@@ -77,6 +77,16 @@ for _, prefix in ipairs{'', 'if false then return args end; '} do
   local arithmetic = assert(load('return function(...args) ' .. prefix ..
     'return (args[1] + args[2]) * args[3] + 1 end'))()
   assert(arithmetic('2', 3, 4) == 21)
+  local scope = assert(load('return function(t, ...args) ' .. prefix ..
+    'do local guard <close> = t end; return args[1] end'))()
+  local closer = setmetatable({closed = 0}, {__close = function(h)
+    h.closed = h.closed + 1
+    if h.fail then error('vararg close', 0) end
+  end})
+  assert(scope(closer, 7) == 7 and closer.closed == 1)
+  closer.fail = true
+  local ok, err = pcall(scope, closer, 7)
+  assert(not ok and err == 'vararg close' and closer.closed == 2)
 end
 
 -- Allocating a fresh packed table must not inherit a recycled metatable.

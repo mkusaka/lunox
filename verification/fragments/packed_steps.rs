@@ -192,4 +192,16 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_do(b:Block,
     reveal_with_fuel(step_in,2);
 }
 
+pub(in crate::bindings::interleave::expression) proof fn leave_equation(level:usize,s:Store)
+    requires level<=s.locals.len(),
+    ensures leave_store(level,s)==match drain_scope(level,s.locals,store_heap(s),None) {
+        None=>None,
+        Some((err,h))=>Some((if let Some(v)=err {Outcome::Raised(v)} else {Outcome::Normal},
+            Store{locals:s.locals.take(level as int),outside:h.outside,log:h.log,id:h.id})),
+    },
+{
+    reveal(leave_store);
+    reveal(clip);
+}
+
 } // verus!

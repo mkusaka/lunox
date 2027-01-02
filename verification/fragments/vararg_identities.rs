@@ -2,6 +2,9 @@
 use super::*;
 use super::reply_frame::{empty_heap_frame,inaccessible,private_log,private_write,public_clock,public_heap,public_lookup,public_operands};
 
+#[path = "vararg_closing.rs"]
+mod closing_pair;
+
 verus! {
 
 pub(super) enum Identity {

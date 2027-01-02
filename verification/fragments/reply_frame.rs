@@ -384,6 +384,27 @@ proof fn private_and_public_write(id:usize,h:Heap,next:Heap,e:Entry)
     reveal_with_fuel(Seq::filter,2);
 }
 
+pub(super) proof fn public_close_entry(id:usize,h:Heap,e:Entry)
+    requires inaccessible(id,Seq::empty(),h),
+        e is Closers || e is CloseError && e->CloseError_0!=Value::Table(id),
+    ensures inaccessible(id,Seq::empty(),Heap{log:h.log.push(e),..h}),
+        public_heap(id,Heap{log:h.log.push(e),..h})==(Heap{log:public_heap(id,h).log.push(e),..h}),
+        private_log(id,h.log.push(e))==private_log(id,h.log),
+{
+    let next=Heap{log:h.log.push(e),..h};
+    private_and_public_write(id,h,next,e);
+    reveal(inaccessible);
+    assert forall |i:int| 0<=i<next.log.len() implies match #[trigger] next.log[i] {
+        Entry::Write {at,value} if at.table!=id => at.key!=Value::Table(id) && value!=Value::Table(id),
+        Entry::Metatable {table,meta} if table!=id => meta!=Some(id),
+        Entry::CloseError(value) => value!=Value::Table(id),
+        _ => true,
+    } by {
+        if i<h.log.len() { assert(next.log[i]==h.log[i]); }
+        else { assert(next.log[i]==e); }
+    }
+}
+
 #[verifier::spinoff_prover]
 pub(super) proof fn framed_public_write(id:usize,at:Address,value:Value,l:Layout,other:Layout,h:Heap)
     requires at.table!=id,

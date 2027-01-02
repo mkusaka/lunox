@@ -5271,14 +5271,23 @@ proof fn scope_word(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snaps
     f
 }
 
+pub(crate) open spec fn scope_ending(a:Gen,end:int,b:Gen) -> bool {
+    b.code.len()==end || (b.code.len()==end+1 && word(b.code[end],54,a.top,0,0,false) && !stopped(a,b,end))
+}
+
 // The compiler enters at `a.top`, so only slots introduced since then
 // may end here. An outer slot captured by a new child is not in that cut.
 pub(crate) closed spec fn scope_boundary(a: Gen, inner: Gen, b: Gen, first: usize, children: Seq<Proto>) -> bool {
     &&& entered(a,inner) && b.top == a.top && b.scope == a.scope
-    &&& prefix(inner.code,b.code)
+    &&& prefix(inner.code,b.code) && scope_ending(a,inner.code.len() as int,b)
     &&& (a.top < inner.top && children_capture(children,first as int,children.len() as int,None)
             ==> b.code.len() == inner.code.len()+1 && word(b.code.last(),54,a.top,0,0,false))
 }
+
+pub(super) proof fn emitted_scope_ending(a:Gen,inner:Gen,b:Gen,first:usize,children:Seq<Proto>)
+    requires scope_boundary(a,inner,b,first,children),
+    ensures scope_ending(a,inner.code.len() as int,b),
+{ reveal(scope_boundary); }
 
 // `released` is the Closing premise for detachment, not a condition on
 // which locals may be captured. `held` names the cells the closures hold,
@@ -6361,6 +6370,42 @@ proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: S
     join(x.l,code,c,d,f);
     assert(u.locals =~= f.0.take(a.top));
     f
+}
+
+// A fallthrough runs the scope epilogue; outward gotos still park at
+// their declaring scope, not at this CLOSE.
+#[verifier::spinoff_prover]
+pub(super) proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int)
+    -> (e:Snapshot)
+    requires halts(a,b,x,code,c,to), scope_ending(a,at,b), a.code.len()<=d.3==at,
+        0<=a.top<=t.locals.len()<=x.l.regs.len()<=d.0.len(),
+        d.0.take(t.locals.len() as int)==t.locals, heap(x.l,d)==store_heap(t),
+        leave_store(a.top as usize,t).is_some(), b.code.len()==at ==> !close_pending(t.log,a.top),
+    ensures ({let (o,u)=leave_store(a.top as usize,t).unwrap();
+        &&& reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len()
+        &&& store(a,x,e)==u && u.locals.len()==a.top
+        &&& o is Normal || o is Raised
+        &&& e.3==if o is Normal {b.code.len() as int} else {-1int}
+        &&& o is Raised ==> e.1.len()>0 && e.1.last()==Entry::CloseError(o->Raised_0)
+    }),
+{
+    stay(x.l,code,d);
+    if b.code.len()==at {
+        reveal(leave_store);
+        reveal(drain_scope);
+        reveal(store);
+        assert(t.locals.take(a.top) =~= d.0.take(a.top));
+        d
+    } else {
+        assert(0<=at<code.len() && code[at]==b.code[at]) by {
+            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+        }
+        let e=lexical_close(a,x,code,d,d,t);
+        assert(store(a,x,e).locals.len()==a.top) by { reveal(store); }
+        assert(leave_store(a.top as usize,t).unwrap().0 is Normal
+            || leave_store(a.top as usize,t).unwrap().0 is Raised) by { reveal(leave_store); }
+        e
+    }
 }
 
 // The loop seen from its own frame.
