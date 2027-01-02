@@ -46,6 +46,8 @@ COMPILER_CASES = {
     "array": b"local t={1,2}; print(t[1])",
     "geti-metamethod-reply": (ROOT / "tests/lua/geti-metamethod-reply.lua").read_bytes(),
     "lowering-generic-for": (ROOT / "tests/lua/lowering-generic-for.lua").read_bytes(),
+    "lowering-aliased-assign": (ROOT / "tests/lua/lowering-aliased-assign.lua").read_bytes(),
+    "lowering-aliased-close": (ROOT / "tests/lua/lowering-aliased-close.lua").read_bytes(),
     "yielding-comparisons": (ROOT / "tests/lua/yielding-comparisons.lua").read_bytes(),
     "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_bytes(),
 }
@@ -119,11 +121,15 @@ def run_case(cwd, name, program, tools):
     require_equal(stripped, reference, "debug stripping")
     if name in COMPILER_CASES:
         dest = cwd / "generated.luac"
-        invoke(cwd, tools.lunoxc, "-o", dest.name, source.name)
-        if not dest.read_bytes().startswith(b"\x1bLua\x55"):
-            raise ValueError("lunoxc did not emit a Lua 5.5 chunk")
-        output = invoke(cwd, tools.lua_setup, "-E", dest.name)
-        require_equal(output, expected, "Lua execution of lunoxc output")
+        for flags in ([], ["-s"]):
+            invoke(cwd, tools.lunoxc, *flags, "-o", dest.name, source.name)
+            generated = dest.read_bytes()
+            if not generated.startswith(b"\x1bLua\x55"):
+                raise ValueError("lunoxc did not emit a Lua 5.5 chunk")
+            output = invoke(cwd, tools.lua_setup, "-E", dest.name)
+            require_equal(output, expected, "Lua execution of lunoxc output")
+            output = invoke(cwd, tools.codec, "--run", data=generated)
+            require_equal(output, expected, "Lunox execution of lunoxc output")
 
 
 def main():
