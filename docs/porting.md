@@ -396,7 +396,10 @@ For comparisons with an indexed left operand, a small right numeral stays
 in the comparison instruction. The opcode matrix checks integer and float
 numerals, folded parentheses and line records with only register 254
 available. The runtime fixture round-trips both debug and stripped
-chunks and checks the numeric type passed to the order metamethod.
+chunks and checks the numeric type passed to the order metamethod. Indexed equality
+also uses a short constant-pool index for larger numerals and strings.
+A full pool forces both compilers to use a second register, which fits
+from register 253 and exceeds the frame limit from register 254.
 
 On Unix, `python3 scripts/bench_compile.py` compares compiler process
 time, child CPU time and stripped bytecode size for five upstream files.

@@ -25,6 +25,33 @@ for _, case in ipairs(cases) do
     end
 end
 
+local names = {}
+for i = 1, 260 do names[i] = ('sink("k%d");'):format(i) end
+local full_pool = table.concat(names)
+
+local function last_arg(...)
+    return select(select("#", ...), ...)
+end
+
+local equality = {
+    {"==", "(129)", 129, true}, {"~=", "(129)", 129, false},
+    {"==", "'short'", "short", true}, {"~=", "'short'", "short", false},
+}
+for _, case in ipairs(equality) do
+    for _, exhausted in ipairs{false, true} do
+        local setup = exhausted and full_pool or ""
+        local padding = ("false,"):rep(exhausted and 52 or 53)
+        local source = prefix .. " " .. setup .. " return sink(" .. padding
+            .. "x[1] " .. case[1] .. " " .. case[2] .. ") end"
+        local f = assert(load(source, "=index-pool", "t"))()
+        assert(f({case[3]}, last_arg) == case[4])
+        for _, strip in ipairs{false, true} do
+            local chunk = assert(load(string.dump(f, strip), "=index-pool", "b"))
+            assert(chunk({case[3]}, last_arg) == case[4])
+        end
+    end
+end
+
 local numeric_kind
 local receiver = setmetatable({}, {
     __lt = function(left, right)

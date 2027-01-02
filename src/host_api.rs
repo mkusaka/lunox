@@ -1945,10 +1945,12 @@ impl Lua {
                 let suffix = (current && api_frame == 2 && op == "call")
                     .then(|| self.nested_api_suffix(id, stack, count(a).ok()?))
                     .flatten();
+                let existing_string = op == "tostring" && matches!(stack.get(a), Bytes(_));
                 let windows = &mut self.peer.as_mut().unwrap().windows;
                 if let Some((absolute, local, count)) = suffix {
                     windows.inherit_api_suffix(id, api_frame, absolute, local, count);
                 } else if api_frame > 0
+                    && !existing_string
                     && !matches!(
                         op.as_str(),
                         "top" | "type" | "dbhook" | "callhandler" | "framebytes" | "stackbytes"

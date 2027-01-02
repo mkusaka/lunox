@@ -789,6 +789,8 @@ static void hook_nested_open(lua_State *L, lua_Debug *ar) {
 static int enter_nested_open(lua_State *L) {
     FirstOpen *probe = *(FirstOpen **)lua_getextraspace(L);
     assert(lua_gettop(L) == 2 && lua_isfunction(L, 2));
+    if (lua_type(L, 1) == LUA_TSTRING)
+        assert(!strcmp(luaL_checkstring(L, 1), "hook"));
     if (probe->collect == NESTED_OVERWRITE) {
         lua_pushinteger(L, 51);
         lua_pushinteger(L, 52);
@@ -800,21 +802,30 @@ static int enter_nested_open(lua_State *L) {
     return 0;
 }
 
-static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals) {
+static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
+                            int raw_lookup) {
     FirstOpen probe = {.allocation = {.refusals = refusals}, .collect = mode};
     lua_State *L = lua_newstate(window_alloc, &probe.allocation, 42);
     assert(L);
     *(FirstOpen **)lua_getextraspace(L) = &probe;
     lua_gc(L, LUA_GCSTOP);
-    assert(luaL_loadstring(L,
-        "local c=...; local function target() end; return function() c(18,target) end") == LUA_OK);
+    const char *source = raw_lookup
+        ? "local _ENV=...; local function target() end; return function() c('hook',target) end"
+        : "local c=...; local function target() end; return function() c(18,target) end";
+    assert(luaL_loadstring(L, source) == LUA_OK);
     if (binary) {
         struct chunk chunk = {0};
         assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
         lua_pop(L, 1);
         assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=nested-open", "b") == LUA_OK);
     }
-    lua_pushcfunction(L, enter_nested_open);
+    if (raw_lookup) {
+        lua_newtable(L);
+        lua_pushcfunction(L, enter_nested_open);
+        lua_setfield(L, -2, "c");
+    } else {
+        lua_pushcfunction(L, enter_nested_open);
+    }
     lua_call(L, 1, 1);
     int closure = luaL_ref(L, LUA_REGISTRYINDEX);
     if (automatic) lua_gc(L, LUA_GCRESTART);
@@ -836,8 +847,9 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     } else {
         assert(lua_gettop(L) == 2);
     }
-    printf("nested open binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
-           binary, automatic, mode, refusals, status, probe.allocation.requests,
+    printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
+           raw_lookup ? "lookup" : "open", binary, automatic, mode, refusals, status,
+           probe.allocation.requests,
            probe.allocation.old, probe.allocation.size);
     lua_close(L);
 }
@@ -847,7 +859,10 @@ static void nested_open_matrix(void) {
         for (int automatic = 0; automatic <= 1; ++automatic)
             for (enum nested_open_slots mode = NESTED_RETAIN; mode <= NESTED_OVERWRITE; ++mode)
                 for (int refusals = 0; refusals <= 2; ++refusals)
-                    run_nested_open(binary, automatic, mode, refusals);
+                    run_nested_open(binary, automatic, mode, refusals, 0);
+    for (int binary = 0; binary <= 1; ++binary)
+        for (int refusals = 0; refusals <= 2; ++refusals)
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, 1);
 }
 
 int main(int argc, char **argv) {

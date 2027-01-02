@@ -588,7 +588,7 @@ fn compare_left_literal(
                 grown(first,pool,reserve); grown(first,reserve,read);
                 same(first);
                 rebase_read(start,ready,first,first,**right,reg as int,scratch as int,next as int);
-                late_equality_test(start,first,read,g@,*expr,literal,reg as int,next as int,scratch as int,jump,w);
+                late_equality_test(start,first,read,g@,*expr,literal,true,reg as int,next as int,scratch as int,jump,w);
             }
             return Ok(true);
         }
@@ -616,8 +616,8 @@ fn compare_left_literal(
     Ok(true)
 }
 
-// A lookup supplies the register, while a small right numeral stays
-// in the comparison word. Reserving a second slot can exceed 255 registers.
+// A lookup supplies the register. A small numeral or a short constant
+// index for equality fits in the comparison word without another slot.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= scratch, *expr is Binary, known(expr->Binary_0@),
     ensures out.is_ok() ==> grows(old(g)@,final(g)@) && if out.unwrap() {
@@ -626,7 +626,7 @@ fn compare_left_literal(
     } else { final(g)@ == old(g)@ },
     decreases expr, 0int,
 ))]
-fn compare_index_immediate(
+fn compare_index_literal(
     g: &mut Generator<'_>,
     expr: &Expr,
     jump: bool,
@@ -640,12 +640,20 @@ fn compare_index_immediate(
     if !matches!(unparen(left), Expr::Index(..)) {
         return Ok(false);
     }
-    let Some(literal) = folded_number(right) else {
-        return Ok(false);
+    let equality = *op == "==" || *op == "~=";
+    let literal = match &**right {
+        Expr::Bytes(bytes) if equality => Constant::Bytes(bytes.clone()),
+        _ => match folded_number(right) {
+            Some(number) => number,
+            None => return Ok(false),
+        },
     };
-    let Some((number, float)) = small_number(&literal) else {
+    let small = small_number(&literal);
+    if small.is_none() && !equality {
         return Ok(false);
-    };
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost constant=literal; }
     if let Some((line, _)) = *span {
         g.move_to_line(line);
     }
@@ -658,7 +666,57 @@ fn compare_index_immediate(
     if let Some((_, line)) = *span {
         g.move_to_line(line);
     }
-    let Some(word) = compare_small(op, byte(reg)?, number, float, jump) else {
+    let word = if let Some((number, float)) = small {
+        let word = compare_small(op, byte(reg)?, number, float, jump);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            words(); branch::small_tags(op@);
+            assert(1u32<<15==32768u32) by(bit_vector);
+            if constant is Float {
+                assert(float_result(constant->Float_0.to_bits_spec())==Value::FloatImmediate(number));
+            }
+            if let Some(w)=word { assert(against_encoded(w,g@,op@,reg as int,constant,jump)); }
+        }
+        word
+    } else {
+        let index = match &literal {
+            Constant::Int(i) => g.constant(Constant::Int(*i)),
+            Constant::Float(f) => g.constant(Constant::Float(*f)),
+            Constant::Bytes(bytes) => g.constant(Constant::Bytes(bytes.clone())),
+            _ => return failure("invalid comparison literal"),
+        };
+        if !short_constant(index) {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost pool=g@; }
+            g.register(next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost reserve=g@; }
+            load(g, next, literal)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost read=g@; }
+            let Some(word) = relation(op, byte(reg)?, byte(next)?, jump) else {
+                return failure("invalid comparison");
+            };
+            g.push(word);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                words(); literal_constant(**right,constant);
+                grown(first,pool,reserve); grown(first,reserve,read);
+                same(first);
+                rebase_read(start,ready,first,first,**left,reg as int,scratch as int,next as int);
+                late_equality_test(start,first,read,g@,*expr,constant,false,reg as int,next as int,scratch as int,jump,word);
+            }
+            return Ok(true);
+        }
+        let word = compare_pool(op, byte(reg)?, byte(index)?, jump);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            words(); assert(1u32<<15==32768u32) by(bit_vector);
+            if let Some(w)=word { assert(against_encoded(w,g@,op@,reg as int,constant,jump)); }
+        }
+        word
+    };
+    let Some(word) = word else {
         return failure("invalid comparison");
     };
     #[cfg(verus_keep_ghost)]
@@ -666,15 +724,9 @@ fn compare_index_immediate(
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
-        words(); branch::small_tags(op@);
-        assert(1u32<<15==32768u32) by(bit_vector);
-        if literal is Float {
-            assert(float_result(literal->Float_0.to_bits_spec())==Value::FloatImmediate(number));
-        }
-        assert(against_encoded(word,read,op@,reg as int,literal,jump));
-        literal_constant(**right,literal);
+        literal_constant(**right,constant);
         rebase_read(start,ready,first,read,**left,reg as int,scratch as int,next as int);
-        literal_test(start,read,g@,*expr,op@,**left,**right,false,literal,reg as int,scratch as int,jump,word);
+        literal_test(start,read,g@,*expr,op@,**left,**right,false,constant,reg as int,scratch as int,jump,word);
     }
     Ok(true)
 }
@@ -711,7 +763,7 @@ pub(crate) fn compare(
         (Expr::Var(x), lit) => (x, lit, false),
         (lit, Expr::Var(y)) => (y, lit, true),
         _ => {
-            if compare_index_immediate(g, expr, jump_on_true, scratch)? {
+            if compare_index_literal(g, expr, jump_on_true, scratch)? {
                 return Ok(true);
             }
             return compare_left_literal(g, expr, jump_on_true, scratch);
