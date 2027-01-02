@@ -79,6 +79,14 @@ pub(crate) proof fn selected_local(locals:Seq<(String,usize)>,parent:Seq<String>
     ensures d.in_stack && d.index==at,
 { reveal(selects); }
 
+pub(crate) proof fn selected_stack_index(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,d:Upvalue)
+    requires selects(locals,parent,name,d), d.in_stack,
+    ensures exists |i:int| 0<=i<locals.len() && (#[trigger] locals[i]).1==d.index,
+{
+    reveal(selects);
+    lowering::newest(locals,name,locals.len());
+}
+
 pub(crate) closed spec fn available(locals:Seq<(String,usize)>,before:Seq<String>,outer:&HashSet<String>,name:Seq<char>) -> bool {
     match lowering::lookup(locals,name,locals.len()) {
         Some(reg) => reg<=255,

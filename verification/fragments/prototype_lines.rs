@@ -32,6 +32,12 @@ pub(crate) proof fn published_header(a:Proto,b:Proto)
         a.max_stack==b.max_stack, a.upvalues@==b.upvalues@,
 { reveal(same_executable); }
 
+pub(crate) proof fn published_children(a:Proto,b:Proto)
+    requires same_executable(a,b),
+    ensures a.protos.len()==b.protos.len(),
+        forall |i:int| 0<=i<a.protos.len() ==> same_executable(#[trigger] a.protos@[i],#[trigger] b.protos@[i]),
+{ reveal(same_executable); }
+
 pub(crate) proof fn published_constants(a:Proto,b:Proto)
     requires same_executable(a,b),
     ensures a.constants.len()==b.constants.len(),
@@ -50,26 +56,48 @@ pub(super) proof fn same_children(a:Proto,b:Proto)
     }
 }
 
-// The ordinary machine ignores debug fields. At any descendant reached
-// through a child index, publication preserves the same input program.
-proof fn published_trace(a:Proto,b:Proto,path:Seq<int>,l:Layout,start:Snapshot,fuel:nat)
-    requires same_executable(a,b),
-    ensures trace_at(a,path,l,start,fuel)==trace_at(b,path,l,start,fuel),
+pub(crate) closed spec fn prototype_at(p:Proto,path:Seq<int>) -> Option<Proto>
     decreases path.len(),
 {
-    reveal(same_executable);
-    if path.len()>0 && 0<=path[0]<a.protos@.len() {
-        published_trace(a.protos@[path[0]],b.protos@[path[0]],path.drop_first(),l,start,fuel);
+    if path.len()==0 { Some(p) }
+    else if 0<=path[0]<p.protos.len() { prototype_at(p.protos@[path[0]],path.drop_first()) }
+    else { None }
+}
+
+pub(crate) proof fn prototype_root(p:Proto)
+    ensures prototype_at(p,Seq::empty())==Some(p),
+{}
+
+// Finishing debug records and publishing literal owners preserve the
+// executable projection along every valid child path, not only the root.
+pub(crate) proof fn executable_at(raw:Proto,p:Proto,path:Seq<int>)
+    requires same_executable(raw,p),
+    ensures prototype_at(raw,path).is_some()==prototype_at(p,path).is_some(),
+        prototype_at(raw,path).is_some() ==>
+            same_executable(prototype_at(raw,path).unwrap(),prototype_at(p,path).unwrap()),
+    decreases path.len(),
+{
+    published_children(raw,p);
+    if path.len()>0 && 0<=path[0]<raw.protos.len() {
+        executable_at(raw.protos@[path[0]],p.protos@[path[0]],path.drop_first());
     }
 }
 
-closed spec fn trace_at(p:Proto,path:Seq<int>,l:Layout,start:Snapshot,fuel:nat) -> Option<Snapshot>
-    decreases path.len(),
+closed spec fn trace_at(p:Proto,path:Seq<int>,l:Layout,start:Snapshot,fuel:nat) -> Option<Snapshot> {
+    match prototype_at(p,path) {
+        Some(child) => world_trace(l,start,child.code@,fuel),
+        None => None,
+    }
+}
+
+proof fn published_trace(a:Proto,b:Proto,path:Seq<int>,l:Layout,start:Snapshot,fuel:nat)
+    requires same_executable(a,b),
+    ensures trace_at(a,path,l,start,fuel)==trace_at(b,path,l,start,fuel),
 {
-    if path.len()==0 { world_trace(l,start,p.code@,fuel) }
-    else if 0<=path[0]<p.protos@.len() {
-        trace_at(p.protos@[path[0]],path.drop_first(),l,start,fuel)
-    } else { None }
+    executable_at(a,b,path);
+    if let Some(raw)=prototype_at(a,path) {
+        published_header(raw,prototype_at(b,path).unwrap());
+    }
 }
 
 } // verus!

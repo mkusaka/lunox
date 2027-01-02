@@ -10,6 +10,12 @@ serializes the same lowered form with `chunk`. Binary chunks also run in
 `bytevm`. Test text and binary chunks separately, since their debug metadata
 and ownership differ.
 
+For source text, use `codegen::compile_chunk` to retain the parser's lexical
+checks. The lower-level `codegen::generate` accepts a `Block` directly and
+is not a verifier for hand-built or modified ASTs. The emitter independently
+rejects a goto that would enter a local in the declaring block, even when the
+jumping child has enough live registers to reach that local's slot.
+
 ## Source map
 
 | Lua 5.5.1 | Lunox under `src/` | Current approach |
@@ -252,6 +258,29 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 `scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
+
+An oversized numeric `for` reports a generic bytecode index error instead
+of the parser span diagnostic. Reproduction for the lowering lane:
+
+```lua
+local _, message = load("local x=0; for i=1,1 do " .. ("x=x+1;"):rep(65536) .. " end", "=loop")
+print(message)
+```
+
+Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
+`bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
+propagates the failed 17-bit encoding without the parser location.
+
+Two diagnostic differences to reproduce in the lowering lane:
+
+- `debug.getinfo(assert(load("return function(a, ...)\n\nreturn a end")), "L").activelines[1]`
+  is nil in Lua and true in Lunox. Both have line 3; `luac -l` shows
+  `CLOSURE` at line 3 in Lua and line 1 in Lunox.
+- `print(pcall(assert(load("local q = ''; return (false or q)()", "=name"))))`
+  reports `name:1: attempt to call a string value` in both, but only
+  Lua appends ` (local 'q')`. Lua folds the left operand away, leaving
+  an unconditional `MOVE` from `q`. Lunox emits a `TEST` and jump past
+  that move, so symbolic lookup cannot attribute the conditional write.
 
 `luaL_dofile` on an absolute path reports errors with the file name
 only, where Lua keeps the path as given. The standalone CLI also uses the

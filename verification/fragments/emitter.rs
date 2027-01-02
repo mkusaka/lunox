@@ -20,10 +20,11 @@ pub(crate) mod retarget;
 
 #[path = "line_records.rs"]
 mod line_records;
+pub(crate) use line_records::{line_buffer_ready, records_flushed};
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;
-pub(crate) use prototype_lines::{published_constants, published_header, same_executable};
+pub(crate) use prototype_lines::{executable_at, prototype_at, prototype_root, published_children, published_constants, published_header, same_executable};
 
 verus! {
 pub(crate) enum Op {
@@ -301,29 +302,54 @@ spec fn pending_at(a: Gen, start: int, from: int, pc: int) -> bool {
 
 // Field A of the last instruction after start that is no fallback moves
 // from one register to another. Every other bit of the code stays.
+// The same word relation also applies to trace probes, which are not
+// whole generated functions. The emitter proves frame coverage separately.
 pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: int) -> bool {
     exists |pc: int| #![trigger a.code[pc]] {
         &&& pending_at(a, start, from, pc)
         &&& b == (Gen { code: a.code.update(pc, b.code[pc]), ..a })
         &&& tag(b.code[pc]) == tag(a.code[pc]) && a_of(b.code[pc]) == to && b_of(b.code[pc]) == b_of(a.code[pc])
             && c_of(b.code[pc]) == c_of(a.code[pc]) && bx_of(b.code[pc]) == bx_of(a.code[pc])
-    } && sane(b) && 0 <= to <= 255
+    } && 0 <= to <= 255
+}
+
+pub(super) proof fn retarget_keeps_children(a:Gen,b:Gen,start:int,from:int,to:int)
+    requires retargeted(a,b,start,from,to), 0<=start,
+    ensures b==(Gen {code:b.code,..a}), b.code.len()==a.code.len(),
+        forall |i:int| 0<=i<start && i<b.code.len() ==> #[trigger] b.code[i]==a.code[i],
+        forall |i:int| 0<=i<b.code.len() && tag(#[trigger] b.code[i])==79 ==>
+            tag(a.code[i])==79 && bx_of(b.code[i])==bx_of(a.code[i]),
+{
+    let pc=choose |pc:int| pending_at(a,start,from,pc)
+        && b==(Gen {code:a.code.update(pc,b.code[pc]),..a})
+        && tag(b.code[pc])==tag(a.code[pc]) && a_of(b.code[pc])==to && b_of(b.code[pc])==b_of(a.code[pc])
+        && c_of(b.code[pc])==c_of(a.code[pc]) && bx_of(b.code[pc])==bx_of(a.code[pc]);
+    assert forall |i:int| 0<=i<b.code.len() && tag(#[trigger] b.code[i])==79 implies
+        tag(a.code[i])==79 && bx_of(b.code[i])==bx_of(a.code[i]) by {
+        if i!=pc { assert(b.code[i]==a.code[i]); }
+    }
 }
 
 pub(crate) proof fn moved_field(w: u32, a: u8)
     ensures tag(with_a(w, a)) == tag(w), a_of(with_a(w, a)) == a, b_of(with_a(w, a)) == b_of(w),
         c_of(with_a(w, a)) == c_of(w), bx_of(with_a(w, a)) == bx_of(w),
+        (with_a(w,a)&32768u32)==(w&32768u32),
 {
     let v = with_a(w, a);
+    assert(v&32768u32==w&32768u32) by(bit_vector)
+        requires v==w^(((((w>>7u32)&255u32))^(a as u32))<<7u32);
     assert(v & 127u32 == w & 127u32 && (v >> 7u32) & 255u32 == a as u32 && (v >> 16u32) & 255u32 == (w >> 16u32) & 255u32
         && (v >> 24u32) & 255u32 == (w >> 24u32) & 255u32 && (v >> 15u32) & 131071u32 == (w >> 15u32) & 131071u32) by (bit_vector)
         requires v == w ^ (((((w >> 7u32) & 255u32)) ^ (a as u32)) << 7u32);
 }
 
 pub(crate) proof fn replaced(a: Gen, b: Gen, pc: int, word: u32)
-    requires sane(a), 0 <= pc < a.code.len(), b == (Gen { code: a.code.update(pc, word), ..a }),
-    ensures sane(b), b.code[pc] == word,
+    requires sane(a), 0<=pc<a.code.len(), b==(Gen {code:a.code.update(pc,word),..a}),
+        lowered_frame::fixed_end(word)<=a.stack,
+    ensures sane(b), b.code[pc]==word,
 {
+    reveal(sane);
+    frame_pipeline::frame_replace(a.code,pc,word,a.stack);
 }
 
 pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
@@ -348,7 +374,10 @@ impl Generator<'_> {
 
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int),
+        requires sane(old(self)@), dest<old(self)@.stack,
+        ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int)
+            && super::closure_lowering::closure_range(final(self)@.code,old(self)@.code.len() as int,final(self)@.code.len() as int,
+                old(self).proto.protos.len() as int,final(self).proto.protos.len() as int),
         decreases body, 6int,
     {
         let variadic=match vararg { Some(name)=>Some(name.as_str()),None=>None };

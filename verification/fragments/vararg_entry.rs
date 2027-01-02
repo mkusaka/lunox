@@ -41,7 +41,8 @@ closed spec fn packed_fields(l:&Layout,log:Seq<Entry>,id:usize,values:Seq<Value>
 proof fn pack_is_private(l:&Layout,h:Heap,id:usize,operands:Seq<Value>,values:Seq<Value>)
     requires inaccessible(id,operands,h), values.len()<=i64::MAX,
     ensures ({ let packed=Heap {log:packed_fields(l,h.log,id,values),..h};
-        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h) }),
+        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h)
+        && super::super::super::capture::open_slots(packed.log)==super::super::super::capture::open_slots(h.log) }),
 {
     reveal(packed_fields);
     positional_is_private(h,id,operands,values);
@@ -56,7 +57,8 @@ proof fn pack_is_private(l:&Layout,h:Heap,id:usize,operands:Seq<Value>,values:Se
 proof fn positional_is_private(h:Heap,id:usize,operands:Seq<Value>,values:Seq<Value>)
     requires inaccessible(id,operands,h), values.len()<=i64::MAX,
     ensures ({ let packed=Heap {log:positional_fields(h.log,id,values),..h};
-        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h) }),
+        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h)
+        && super::super::super::capture::open_slots(packed.log)==super::super::super::capture::open_slots(h.log) }),
     decreases values.len(),
 {
     reveal(positional_fields);
@@ -183,7 +185,8 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
 proof fn fresh_packed_index(e:Expr,g:Scope,x:Ctx,initial:Snapshot,s:Store,t:Store,id:usize,k:Value)
     requires e is Index, (*e->Index_0) is Var, g.vararg.is_none(),
         0<=g.fixed<s.locals.len()<=usize::MAX, slot((*e->Index_0)->Var_0@,g)==Some(g.fixed as usize),
-        s.locals[g.fixed]==Value::Table(id), eval(*e->Index_1,g,x,s)==Some((k,t)),
+        s.locals[g.fixed]==Value::Table(id), t.locals[g.fixed]==Value::Table(id),
+        eval(*e->Index_1,g,x,s)==Some((k,t)),
         bind::constructor::fresh(&x.l,initial.0,initial.1,id), x.l.args.len()<=i64::MAX,
         private_log(id,t.log)==private_log(id,packed_fields(&x.l,initial.1,id,x.l.args@)),
     ensures eval(e,g,x,s)==Some((variadic::indexed(&x.l,k),t)),
@@ -199,7 +202,9 @@ proof fn fresh_packed_index(e:Expr,g:Scope,x:Ctx,initial:Snapshot,s:Store,t:Stor
     assert(variable(recv->Var_0@,g.locals,x,s)==Some(Ref::Slot(g.fixed))) by { reveal(variable); }
     assert(place_of(recv,g,x,s)==Some((Ref::Slot(g.fixed),s)));
     assert(eval(recv,g,x,s)==Some((Value::Table(id),s)));
-    assert(!hidden(recv,g) && !pending(recv,key,g,x) && stable_receiver(recv,g,x,s,t));
+    local_operand(recv,g);
+    eval_locals(key,g,x,s);
+    assert(!hidden(recv,g) && !pending(recv,key,g,x));
     assert(place_of(e,g,x,s)==Some((Ref::Field(at),t))) by { reveal(place_of); }
     assert(!needs_field(Request::Index,at,store_heap(t)));
     assert(read_ref(x,Ref::Field(at),t)==Some((variadic::indexed(&x.l,k),t)));
@@ -377,8 +382,9 @@ closed spec fn after_packing(l:&Layout,c:Snapshot,id:usize) -> Snapshot {
 }
 
 proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
-    requires bind::constructor::fresh(l,initial.0,initial.1,id),
+    requires bind::constructor::fresh(l,initial.0,initial.1,id), id<usize::MAX,
         l.fixed<l.regs.len()<=initial.0.len(), l.args.len()<=i64::MAX,
+        super::super::super::capture::open_below(initial.1,l.fixed as int),
     ensures ({
         let h=heap(*l,after_packing(l,initial,id));
         &&& inaccessible(id,Seq::empty(),h) && bind::no_metatable(h.log,id)
@@ -396,6 +402,12 @@ proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
     reveal(packed_fields);
     let d=after_packing(l,initial,id);
     assert(d.0.skip(l.regs.len() as int) =~= initial.0.skip(l.regs.len() as int));
+    use super::super::super::capture;
+    let slots=capture::open_slots(initial.1);
+    capture::published(slots,d.0);
+    capture::published(slots,initial.0);
+    assert forall |r:int| #[trigger] slots.contains(r) implies d.0[r]==initial.0[r] by {}
+    assert(heap(*l,d).open =~= h.open);
     assert(heap(*l,d)==(Heap {log:packed,..h}));
 }
 
@@ -412,8 +424,10 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
         if x.l.hidden {a.scope.flags==1 && c==initial && x.l.args.len()<=i64::MAX} else {
             a.scope.flags==2 && id==initial.2 && id<usize::MAX && c==after_packing(&x.l,initial,id) && x.l.args.len()<=1073741823
             && bind::constructor::fresh(&x.l,initial.0,initial.1,id)
+            && super::super::super::capture::open_below(initial.1,fixed.top)
         },
-        !close_pending(store(a,x,c).log,a.top), super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
+        super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures a.scope.vararg.is_some() ==> confined_block(name,body,None),
         extra_values(a.scope,x.l,store(a,x,c))==Some(extras(args,fixed.top,true)),
         !x.l.hidden ==> inaccessible(id,Seq::empty(),heap(x.l,c)) && bind::no_metatable(c.1,id),

@@ -24,3 +24,25 @@ end
 run('normal')
 run('break')
 print(pcall(run, 'fail'))
+
+local calls = 0
+local function condition()
+  calls = calls + 1
+  return true
+end
+while condition() do
+  local value = calls
+  assert(value == 1)
+  break
+end
+assert(calls == 1)
+
+local escaped
+while true do
+  local value = 'before'
+  local closer <close> = setmetatable({}, {__close = function() value = 'closed' end})
+  escaped = function() return value end
+  goto after_loop
+end
+::after_loop::
+assert(escaped() == 'closed')

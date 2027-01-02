@@ -76,9 +76,11 @@ proof fn live_global_check(a:Gen,read:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
 {
     grown(a,read,b);
     assert(code[c.3]==read.code.last());
-    load_place(b,x,code,c,p,r,dest,store(b,x,c),out);
+    let s=store(b,x,c);
+    assert(reflects(b,x,c,s));
+    load_place(b,x,code,c,p,r,dest,s,out);
+    action_projection(b,x,c,s,out,dest,c.3+1);
     let d=after_value(x,c,out,dest,c.3+1);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
     assert(d.0.skip(x.l.regs.len() as int) =~= out.1.outside);
     assert(code[d.3]==b.code.last());
     assert(d.0.take(x.l.regs.len() as int)[dest]==out.0);
@@ -94,7 +96,7 @@ proof fn live_global_check(a:Gen,read:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
 }
 
 fn lower_global_check(g:&mut Generator<'_>, p:Place, dest:usize, key:usize) -> (out:Result<()>)
-    requires sane(old(g)@), old(g)@.top<=dest<old(g)@.stack,
+    requires sane(old(g)@), old(g)@.top<=dest<old(g)@.stack, lowered_frame::place_frame(p,old(g)@.stack),
     ensures out.is_ok() ==> forall |x:Ctx,code:Seq<u32>,c:Snapshot,r:Ref|
         #![trigger starts(old(g)@.code.len() as int,final(g)@,x,code,c), denotes(x,c.0,p,r)] {
         let a=old(g)@;
@@ -147,7 +149,9 @@ fn lower_plain_globals(g:&mut Generator<'_>, bindings:&mut Vec<Binding>, prefix:
     let st=kernels::plain_globals(bindings,prefix,last);
     let Stmt::Do(body)=&st else { return failure("expected empty declaration"); };
     let mut layout = Ghost(statement::source_layout::empty_layout(0));
-    statement::scope(g,&mut Vec::new(),body,&mut layout)?;
+    let mut labels=Vec::new();
+    proof { super::goto_lowering::empty_label_stack(g@.code.len() as int); assert(labels@ =~= Seq::empty()); }
+    statement::scope(g,&mut labels,body,&mut layout)?;
     proof {
         assert forall |x:Ctx,s:Store| #[trigger] statement::block_run(st->Do_0,old(g)@.scope,x,s)
             ==Some((statement::Outcome::Normal,s)) by {

@@ -77,7 +77,8 @@ pub(crate) fn immediate_pair(value: i64, negate: bool) -> Option<(usize, usize)>
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_some() == encodable(event,flip,value),
-        out.is_some() ==> correct(out.unwrap(),event,flip,value),
+        out.is_some() ==> correct(out.unwrap(),event,flip,value)
+            && (out.unwrap().op==21 || out.unwrap().op==32 || out.unwrap().op==33),
 ))]
 pub(crate) fn immediate(event: usize, flip: bool, value: i64) -> Option<Immediate> {
     let (op, negate) = match (event, flip) {

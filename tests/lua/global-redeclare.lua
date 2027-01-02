@@ -12,5 +12,6 @@ local function redeclare(source, name)
 end
 redeclare("\nglobal print = 10", "print")
 redeclare("local _ENV = {AA = false}\nglobal AA = 10", "AA")
+redeclare("local _ENV = {alpha = 1, beta = 1}\nglobal beta = 10", "beta")
 local long = ("g"):rep(60)
 redeclare("local _ENV = {" .. long .. " = 1}\nglobal " .. long .. " = 2", long)

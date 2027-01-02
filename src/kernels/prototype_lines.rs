@@ -14,6 +14,10 @@ impl Generator<'_> {
         requires forall |name:String| #[trigger] bytes.requires((name,)),
             forall |captures:Vec<String>| #[trigger] names.requires((captures,)),
         ensures same_executable(self.proto, out.proto), out.children@ == self.children@,
+            out.proto.line_defined==self.proto.line_defined,
+            self.lines.is_some() && line_buffer_ready(self.proto.debug,self.proto.line_defined,
+                self.previous_line,self.proto.code.len() as int) ==>
+                records_flushed(self.proto.debug,out.proto.debug,self.proto.line_defined,self.line,self.proto.code.len() as int),
             out.proto.constants@ == self.proto.constants@,
             out.proto.protos@ == self.proto.protos@,
     ))]

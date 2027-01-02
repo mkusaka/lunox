@@ -26,6 +26,7 @@ pub(crate) struct Label {
 pub(crate) struct Labels {
     pub(crate) entries: Vec<(String, Label)>,
     pub(crate) next_mark: usize,
+    pub(crate) frontier: usize,
     #[cfg(verus_keep_ghost)]
     pub(crate) opened: Ghost<usize>,
 }
@@ -98,7 +99,7 @@ fn label_limit(body: &Block, repeat: bool) -> usize {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_ok() ==> label_plan(out.unwrap().entries@,body@,repeat,top as int)
-        && out.unwrap().next_mark==0 && out.unwrap().opened@==opened@
+        && out.unwrap().next_mark==0 && out.unwrap().opened@==opened@ && out.unwrap().frontier==top
         && forall |owner:usize| #[trigger] pending_scope(out.unwrap().entries@,owner,0),
 ))]
 pub(crate) fn collect_labels(
@@ -169,6 +170,7 @@ pub(crate) fn collect_labels(
     Ok(Labels {
         entries: labels,
         next_mark: 0,
+        frontier: top,
         #[cfg(verus_keep_ghost)]
         opened,
     })
@@ -240,7 +242,7 @@ pub(crate) fn goto_site(scopes: &[Labels], name: &str) -> Option<(usize, usize, 
     ensures final(labels).entries.len()==old(labels).entries.len(),
         old(labels).next_mark<=old(labels).entries.len() ==>
             out.is_ok()==has_label(old(labels).entries@.skip(old(labels).next_mark as int),name@),
-        final(labels).opened@==old(labels).opened@,
+        final(labels).opened@==old(labels).opened@, final(labels).frontier==old(labels).frontier,
         out.is_ok() ==> old(labels).next_mark<final(labels).next_mark
             && marked_name(old(labels).entries@,final(labels).entries@,name@,code.len(),final(labels).next_mark as int-1),
         out.is_ok() ==> *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
@@ -266,11 +268,12 @@ pub(crate) fn mark_named_label(
         origin@.scope==scope, origin@.depth==old(scopes).len(), origin@.pc==pc,
         old(scopes)@[scope as int].entries@[index as int].0@==origin@.name,
         old(scopes)@[scope as int].entries@[index as int].1.level==origin@.level,
-        origin@.level<=origin@.top,
+        origin@.level<=origin@.top, origin@.level<=old(scopes)@[scope as int].frontier,
     ensures final(scopes)@.len()==old(scopes)@.len(),
         forall |i:int| 0<=i<old(scopes).len() && i!=scope ==> #[trigger] final(scopes)@[i]==old(scopes)@[i],
         final(scopes)@[scope as int].next_mark==old(scopes)@[scope as int].next_mark,
         final(scopes)@[scope as int].opened@==old(scopes)@[scope as int].opened@,
+        same_outer_frontiers(old(scopes)@,final(scopes)@),
         label_row(old(scopes)@[scope as int],scope,goto_entry(origin@)) ==>
             label_row(final(scopes)@[scope as int],scope,pc+1)
                 && kept_label_row(old(scopes)@[scope as int],final(scopes)@[scope as int]),
@@ -410,7 +413,7 @@ impl Generator<'_> {
             out==Ok(false) ==> final(stack)@==old(stack)@,
             out==Ok(true) ==> final(stack)@==old(stack)@.push(final(stack)@.last())
                 && label_plan(final(stack)@.last().entries@,body@,repeat,self.top as int)
-                && final(stack)@.last().next_mark==0
+                && final(stack)@.last().next_mark==0 && final(stack)@.last().frontier==self.top
                 && final(stack)@.last().opened@==self.proto.code.len()
                 && pending_scope(final(stack)@.last().entries@,old(stack).len(),0),
             out.is_ok() && label_stack(old(stack)@,self.proto.code.len() as int) ==>
@@ -434,8 +437,12 @@ impl Generator<'_> {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(pending_scope(labels.entries@,stack.len(),0));
+                empty_frontier(labels,stack.len());
                 pending_extends(labels.entries@,stack.len(),0,self.proto.code.len() as int);
                 assert(label_row(labels,stack.len(),self.proto.code.len() as int));
+                if label_stack(stack@,self.proto.code.len() as int) {
+                    open_label_row(stack@,labels,self.proto.code.len() as int);
+                }
             }
             stack.push(labels);
         }
@@ -445,6 +452,7 @@ impl Generator<'_> {
     #[cold]
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures final(self)@==old(self)@, final(stack).len()==old(stack).len(),
+            out.is_ok() ==> same_outer_frontiers(old(stack)@,final(stack)@),
             out.is_ok() ==> marked_active(old(stack)@,final(stack)@,name@,old(self).proto.code.len()),
             out.is_ok() ==> forall |j:usize| j<old(stack).len()
                 && pending_scope(old(stack)@[j as int].entries@,j,old(self).proto.code.len() as int)
@@ -492,17 +500,20 @@ impl Generator<'_> {
 
     #[cold]
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires old(stack).len()>0, label_stack(old(stack)@,old(self).proto.code.len() as int),
+        requires sane(old(self)@), old(stack).len()>0, label_stack(old(stack)@,old(self).proto.code.len() as int),
             start==old(stack)@.last().opened@,
             forall |j:int| 0<=j<old(stack)@.last().entries.len() ==>
                 (#[trigger] old(stack)@.last().entries@[j]).1.marked@.is_some(),
-        ensures out.is_ok() ==> final(stack)@==old(stack)@.drop_last()
+        ensures out.is_ok() ==> sane(final(self)@) && final(stack)@==old(stack)@.drop_last()
             && final(self)@==(Gen {code:final(self)@.code,..old(self)@})
             && final(self)@.code.len()==old(self)@.code.len()
             && (forall |j:int| 0<=j<start && j<old(self)@.code.len() ==> #[trigger] final(self)@.code[j]==old(self)@.code[j])
             && patched_scope(old(self)@.code,final(self)@.code,old(stack)@.last().entries@.to_set())
             && scope_sites(old(stack)@.last().entries@.to_set(),old(self)@.code,start)
-            && keeps_goto_closes(old(self)@.code,final(self)@.code,old(stack)@.last().entries@.to_set()),
+            && keeps_goto_closes(old(self)@.code,final(self)@.code,old(stack)@.last().entries@.to_set())
+            && (forall |o:SiteOrigin| #[trigger] stack_holds(final(stack)@,o) ==>
+                final(self)@.code[o.pc as int]==old(self)@.code[o.pc as int]
+                && final(self)@.code[goto_entry(o)]==old(self)@.code[goto_entry(o)]),
     ))]
     pub(crate) fn close_labels(&mut self, stack: &mut Vec<Labels>, start: usize) -> Result<()> {
         let Some(labels) = stack.pop() else {
@@ -520,7 +531,10 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             patch_prefix(labels.entries@,old(self).proto.code@,self.proto.code@,start);
+            reveal(sane);
+            patch_frame(old(self)@.code,self@.code,labels.entries@.to_set(),self@.stack);
             patch_keeps_goto_closes(labels.entries@,old(self).proto.code@,self.proto.code@,start);
+            outer_words_unchanged(old(stack)@,old(self).proto.code@,self.proto.code@);
         }
         Ok(())
     }
@@ -535,7 +549,7 @@ impl Generator<'_> {
             return failure("goto enters a local scope");
         }
         #[cfg(verus_keep_ghost)]
-        proof! { same(self@); }
+        proof! { same(self@); reveal(sane); }
         if level < self.top {
             self.emit(Op::Close, level, 0, 0)?;
         }
@@ -559,6 +573,9 @@ impl Generator<'_> {
             && final(site)@.name==name@ && final(site)@.top==old(self).top
             && final(site)@.scope<final(site)@.depth && stack_holds(final(stack)@,final(site)@)
             && final(self)@.goto_sites==old(self)@.goto_sites.push(final(site)@)
+            && same_outer_frontiers(old(stack)@,final(stack)@)
+            && final(site)@.level<=old(stack)@[final(site)@.scope as int].frontier
+            && jump_ownership(old(self)@,final(self)@)
             && goto_words(old(self)@,final(self)@,final(site)@.level as int,final(site)@.pc as int),
             out.is_ok() && label_stack(old(stack)@,old(self).proto.code.len() as int) ==>
                 label_stack(final(stack)@,final(self).proto.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@),
@@ -572,6 +589,11 @@ impl Generator<'_> {
         let Some((scope, index, level)) = goto_site(stack, name) else {
             return failure("unresolved goto");
         };
+        // A child cannot use its own locals to enter a later local in the
+        // declaring block. Its saved frontier is the lexical cut of the goto.
+        if level > stack[scope].frontier {
+            return failure("goto enters a local scope");
+        }
         let pc = self.reserve_goto(level)?;
         #[cfg(verus_keep_ghost)]
         {
@@ -603,6 +625,7 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             attach_origin(old(self)@,reserved,self@,site@);
+            one_name_owner(old(self)@,self@,site@);
             selected_site(old(self)@,self@,old(stack)@,stack@,name@,scope,index,level,pc);
             holds_recorded(old(stack)@,stack@,index,site@);
             if label_stack(old(stack)@,old(self).proto.code.len() as int) {

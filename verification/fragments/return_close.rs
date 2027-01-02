@@ -71,6 +71,7 @@ pub(super) proof fn close_selected_return(l: Layout,d: Snapshot,code: Seq<u32>,t
     let targets = slots.map_values(|r: usize| regs[r as int]);
     let answer = closing::CloseAnswer { slots:closing::newest_first(slots),targets:closing::newest_first(targets),error:reply.0 };
     if slots.len() == 0 {
+        detached_heap_view(0,h);
         assert(reply.0.is_none()) by { reveal(drain_scope); }
         assert(closing::cut_at(slots,0,0));
     } else if reply.0.is_none() {

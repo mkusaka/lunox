@@ -18,6 +18,12 @@ use local_functions::kernels::local_function;
 #[path = "label_witnesses.rs"]
 mod label_witnesses;
 
+#[path = "reply_witnesses.rs"]
+mod reply_witnesses;
+
+#[path = "assignment_places.rs"]
+pub(super) mod assignment_places;
+
 #[path = "linear_goto.rs"]
 pub(super) mod linear_goto;
 
@@ -32,6 +38,7 @@ pub(super) mod flat_returns;
 use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope,label_stack,label_stack_extends,
     label_stack_kept,label_stack_same,kept_label_stack,marks_match,marks_append,marks_complete};
 use super::goto_lowering::kernels::Labels;
+use super::closure_lowering::{appended_plain_closures,closure_extension,closure_extensions_join,extension_range,kept_closures,loop_closures,patched_closures,unchanged_closures};
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -64,19 +71,21 @@ pub(super) proof fn begins_recode(start:int,a:Gen,b:Gen,x:Ctx,c:Snapshot,old:Seq
 { reveal(begins); }
 
 pub(super) proof fn begins_pc(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
-    requires begins(c.3,a,x,code,c), d.0==c.0, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
+    requires begins(c.3,a,x,code,c), d.0==c.0, d.1==c.1, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
     ensures begins(d.3,a,x,code,d),
 { reveal(begins); reveal(starts); allocation_schedule_reached(x,code,c,d); }
 
 pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store) -> bool {
-    reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
+    reaches(x.l,code,c,d) && d.3==g.code.len() && d.0.len()==c.0.len() && reflects(g,x,d,t)
 }
 
 pub(super) proof fn ended_here(g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
-    requires c.3==g.code.len(),
+    requires c.3==g.code.len(), 0<=g.top<=x.l.regs.len()<=c.0.len(),
+        super::super::super::capture::open_below(c.1,g.top as int),
     ensures ended(g,x,code,c,c,store(g,x,c)),
 {
     stay(x.l,code,c);
+    assert(reflects(g,x,c,store(g,x,c)));
 }
 
 pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store)
@@ -85,10 +94,18 @@ pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Sna
 {
 }
 
+pub(super) proof fn ended_heap(g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store)
+    requires ended(g,x,code,c,d,t),
+    ensures heap(x.l,d)==store_heap(t),
+{
+    reflected_heap(g,x,d,t);
+}
+
 // The simulation theorem for a statement. Scratch registers above the
 // locals are free afterwards.
 pub(crate) closed spec fn performs(a: Gen, b: Gen, act: Act) -> bool {
-    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(a.code.len() as int, b, x, code, c) ==>
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(a.code.len() as int, b, x, code, c)
+        && super::super::super::capture::open_below(c.1,a.top as int) ==>
         match act(x, store(a, x, c)) {
             None => true,
             Some(t) => exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, t),
@@ -99,10 +116,11 @@ proof fn onward(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
     requires
         0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
         moved(x, code, c, d, a.code.len() as int, lo), a.top <= lo,
-    ensures starts(a.code.len() as int, b, x, code, d), d.0.take(b.top) == c.0.take(b.top),
+        super::super::super::capture::open_below(d.1,a.top as int),
+    ensures starts(a.code.len() as int, b, x, code, d),
 {
     allocation_schedule_reached(x,code,c,d);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert(wired(a.code.len() as int,b,x,code,d)) by { reveal(wired); }
 }
 
 proof fn moved_twice(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot, pc: int, end: int, lo: int, high: int)
@@ -110,9 +128,7 @@ proof fn moved_twice(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapsh
     ensures moved(x, code, c, e, end, lo),
 {
     join(x.l, code, c, d, e);
-    assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
-        assert(d.0[i] == c.0[i]);
-    }
+    compose_frame(x,c,d,e,lo,high,lo);
 }
 
 // A value that landed at or above lo is an ordinary move.
@@ -121,6 +137,11 @@ proof fn landed_moved(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, 
     ensures moved(x, code, c, d, g.code.len() as int, lo), d.0[r] == out.0, 0 <= r < x.l.regs.len(),
         out.1 == store(g, x, c) ==> heap(x.l, d) == heap(x.l, c),
 {
+    if out.1==store(g,x,c) {
+        reflected_heap(g,x,d,out.1);
+        assert(reflects(g,x,c,out.1));
+        reflected_heap(g,x,c,out.1);
+    }
 }
 
 // Conditions
@@ -145,10 +166,11 @@ pub(crate) closed spec fn chooses(a: Gen, b: Gen, m: M) -> bool {
         #[trigger] starts(a.code.len() as int, open(b), x, code, c) && jumps(b, code) ==>
         match m(x, store(b, x, c)) {
             None => true,
-            Some(out) => exists |d: Snapshot| #[trigger] forked(b, x, code, c, out.0, d, a.top) && reflects(b, x, c, d, out.1),
+            Some(out) => exists |d: Snapshot| #[trigger] forked(b, x, code, c, out.0, d, a.top) && reflects(b,x,d, out.1),
         }
 }
 
+#[verifier::spinoff_prover]
 proof fn compared_choice(a: Gen, t: Gen, b: Gen, e: Expr)
     requires
         grows(a, t), t.code.len() > a.code.len(), tests(a.code.len() as int, t, meaning(e, a.scope), a.top, false),
@@ -163,7 +185,7 @@ proof fn compared_choice(a: Gen, t: Gen, b: Gen, e: Expr)
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, open(b), x, code, c) && jumps(b, code)
         && m(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] forked(b, x, code, c, m(x, store(b, x, c)).unwrap().0, d, a.top)
-        && reflects(b, x, c, d, m(x, store(b, x, c)).unwrap().1) by {
+        && reflects(b,x,d, m(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         earlier(start, t, o, x, code, c);
 
@@ -173,12 +195,9 @@ proof fn compared_choice(a: Gen, t: Gen, b: Gen, e: Expr)
         let (on, h) = compare_vote(x.l, d, code[d.3]).unwrap();
         let f = compare_step(x, code, d, on, h);
         join(x.l, code, c, d, f);
-        let n = x.l.regs.len() as int;
-        let regs = f.0.take(n);
-        assert forall |j: int| 0 <= j < a.top && j < n implies #[trigger] f.0[j] == c.0[j] by {
-            assert(f.0[j] == regs[j] && regs[j] == d.0.take(n)[j]);
-            assert(d.0.take(n)[j] == d.0[j] && d.0[j] == c.0[j]);
-        }
+        compose_frame(x,c,d,f,a.top,x.l.regs.len() as int,a.top);
+        assert(f.0.take(b.top) =~= out.1.locals);
+        assert(reflects(b,x,f,out.1));
         assert(forked(b, x, code, c, out.0, f, a.top));
     }
 }
@@ -201,7 +220,7 @@ proof fn tested_choice(a: Gen, begin: Gen, read: Gen, t: Gen, b: Gen, e: Expr, r
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, open(b), x, code, c) && jumps(b, code)
         && m(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] forked(b, x, code, c, m(x, store(b, x, c)).unwrap().0, d, a.top)
-        && reflects(b, x, c, d, m(x, store(b, x, c)).unwrap().1) by {
+        && reflects(b,x,d, m(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         earlier(start, read, o, x, code, c);
 
@@ -233,18 +252,18 @@ pub(crate) closed spec fn put(s: Store, r: Ref, v: Value) -> Store {
 pub(crate) closed spec fn put_ref(x: Ctx, s: Store, r: Ref, v: Value) -> Option<Store> {
     if is_index(r) {
         match write_index(x.l,r,v,store_heap(s)) {
-            Some(h)=>Some(Store { outside:h.outside,log:h.log,id:h.id,..s }), None=>None,
+            Some(h)=>Some(reply_store(s,h)), None=>None,
         }
     } else { Some(put(s,r,v)) }
 }
 
 pub(super) proof fn field_put_keeps_frame(x:Ctx,s:Store,r:Ref,v:Value,t:Store)
     requires is_index(r), put_ref(x,s,r,v)==Some(t),
-    ensures t.locals==s.locals, t.outside.len()==s.outside.len(),
+    ensures expression_effect(s,t),
 {
-    reveal(put_ref);
-    reveal(write_index);
-    reveal(ask);
+    let h=write_index(x.l,r,v,store_heap(s)).unwrap();
+    write_keeps_registrations(x.l,r,v,store_heap(s),h);
+    reply_keeps_locals(s,h);
 }
 
 pub(super) proof fn field_put_keeps_registrations(x:Ctx,s:Store,r:Ref,v:Value)
@@ -260,7 +279,7 @@ pub(crate) closed spec fn written(x: Ctx, d: Snapshot, r: Ref, v: Value, pc: int
         Ref::Slot(i) => (d.0.update(i, v), d.1, d.2, pc),
         Ref::Outside(i) => (d.0.update(x.l.regs.len() + i, v), d.1, d.2, pc),
         Ref::Field(_) | Ref::Index(..) => match write_index(x.l,r,v,heap(x.l,d)) {
-            Some(h)=>(d.0.take(x.l.regs.len() as int)+h.outside,h.log,h.id,pc),
+            Some(h)=>(reply_regs(x.l,d,h)+h.outside,h.log,h.id,pc),
             None=>(d.0,d.1,d.2,pc),
         },
     }
@@ -296,6 +315,27 @@ pub(crate) closed spec fn field_of(op: Op, t: usize, k: usize) -> Option<Place> 
         Op::Setfield => Some(Place::Field(t, k)),
         _ => None,
     }
+}
+
+proof fn raw_field_bank(x:Ctx,d:Snapshot,at:Address,v:Value,pc:int)
+    requires x.l.regs.len()<=d.0.len(), !needs_field(Request::NewIndex,at,heap(x.l,d)),
+        write_index(x.l,Ref::Field(at),v,heap(x.l,d)).is_some(),
+    ensures written(x,d,Ref::Field(at),v,pc).0==d.0,
+{
+    use super::super::super::capture;
+    let size=x.l.regs.len() as int;
+    let h=heap(x.l,d);
+    let k=write_index(x.l,Ref::Field(at),v,h).unwrap();
+    let regs=d.0.take(size);
+    assert(k.open==h.open && k.outside==h.outside);
+    capture::published(capture::open_slots(d.1),d.0);
+    capture::refresh_length(regs,k.open);
+    assert(reply_regs(x.l,d,k) =~= regs) by {
+        assert forall |i:int| 0<=i<size implies #[trigger] capture::refresh(regs,k.open)[i]==regs[i] by {
+            capture::refreshed(regs,k.open,i);
+        }
+    }
+    assert(regs+d.0.skip(size) =~= d.0);
 }
 
 #[verifier::spinoff_prover]
@@ -352,18 +392,17 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
         write_value(x, code, d, reg as int, v, d.3 + 1);
     } else {
         store_operands(g,x,code,d,p,r,value,k);
-        let act=bind::decode_spec(w);
-        let f=written(x,d,r,v,d.3+1);
-        if let bind::Action::Store(base,key,src)=act {
-            let (t,key,v0)=(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key),bind::read(&x.l,d.0,src));
-            if needs_index_reply(x.l,d,w) {
-                assert(indexed_answer(x.l,d,code)==Some(f));
-                assert(world_trace(x.l,f,code,0)==Some(f));
-                assert(world_trace(x.l,d,code,1)==Some(f));
-                return;
-            }
-            assert(r is Field && supported_key(key));
-            assert(f.0 =~= d.0);
+        let act = bind::decode_spec(w);
+        let f = written(x, d, r, v, d.3 + 1);
+        if needs_index_reply(x.l,d,w) {
+            assert(indexed_answer(x.l,d,code)==Some(f));
+            assert(world_trace(x.l,f,code,0)==Some(f));
+            assert(world_trace(x.l,d,code,1)==Some(f));
+            return;
+        }
+        if let Ref::Field(at)=r {
+            assert(!needs_field(Request::NewIndex,at,heap(x.l,d)));
+            raw_field_bank(x,d,at,v,d.3+1);
         }
         assert(bind::valid(&x.l,d.0,act));
         once(x.l,code,d);
@@ -373,68 +412,74 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
 
 pub(crate) closed spec fn field_done(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, r: Ref, v: Value, t: Store, pc: int,
                                      lo: int) -> bool {
-    &&& reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false)
+    &&& reaches(x.l, code, c, d) && d.3 == pc && frame(x,c,d, lo, 0, false)
     &&& is_index(r) && write_index(x.l,r,v,store_heap(t))==Some(heap(x.l,d))
+    &&& d.0.take(t.locals.len() as int)==reply_store(t,heap(x.l,d)).locals
 }
 
 proof fn field_committed(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, f: Snapshot, r: Ref, v: Value, t: Store,
                          pc: int, lo: int)
     requires
-        reaches(x.l, code, c, f), frame(x, c.0, d.0, lo, 0, false), x.l.regs.len() <= d.0.len(),
+        reaches(x.l, code, c, f), frame(x,c,d, lo, 0, false), x.l.regs.len() <= d.0.len(),
         is_index(r), heap(x.l,d)==store_heap(t), write_index(x.l,r,v,store_heap(t)).is_some(),
-        f == written(x, d, r, v, pc),
+        t.locals.len()<=x.l.regs.len(), t.locals==d.0.take(t.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
+        f==written(x,d,r,v,pc),
     ensures field_done(x, code, c, f, r, v, t, pc, lo),
 {
-    let n = x.l.regs.len() as int;
+    use super::super::super::capture;
+    let n=x.l.regs.len() as int;
     let h=write_index(x.l,r,v,store_heap(t)).unwrap();
-    assert(h.outside.len() == t.outside.len());
+    write_keeps_registrations(x.l,r,v,store_heap(t),h);
+    let open=capture::open_slots(h.log);
+    capture::published(capture::open_slots(d.1),d.0);
+    capture::refresh_length(d.0.take(n),h.open);
+    assert(d.0.skip(n)==t.outside && d.1==t.log && d.2==t.id);
+    reply_projection(x.l,d,t,h);
+    assert(f.0.take(t.locals.len() as int) =~= reply_store(t,h).locals);
+    assert(f.0.take(n) =~= reply_regs(x.l,d,h));
+    capture::publish_refreshed(open,d.0.take(n),h.open);
+    assert(h.outside.len()==t.outside.len());
     assert(f.0.skip(n) =~= h.outside);
-    assert forall |j: int| 0 <= j < lo && j < n implies #[trigger] f.0[j] == c.0[j] by {
-        assert(d.0[j] == c.0[j]);
+    capture::publish_prefix(open,f.0,n);
+    assert(heap(x.l,f)==h);
+    assert forall |j:int| 0<=j<lo && j<n && !open.contains(j) implies #[trigger] f.0[j]==c.0[j] by {
+        capture::refreshed(d.0.take(n),h.open,j);
+        assert(d.0[j]==c.0[j]);
     }
+    assert(frame(x,c,f,lo,0,false));
 }
 
-// An Upfield reads its receiver at store time. Exclude changes to captured
-// cells that could be providing the receiver of an already located field.
-pub(crate) closed spec fn keeps_receiver(x: Ctx, r: Ref, before: Seq<Value>, after: Seq<Value>) -> bool {
-    forall |i: int| 0 <= i < x.l.up.len() && is_index(r)
-        && before[#[trigger] x.l.up@[i] - x.l.regs.len()] == receiver(r)
-        ==> after[x.l.up@[i] - x.l.regs.len()] == before[x.l.up@[i] - x.l.regs.len()]
+// Keep the source place across the RHS. Resolve its operands in the
+// resulting store, just as the right-to-left store loop does.
+pub(super) closed spec fn field_target_ref(g:Gen,x:Ctx,c:Snapshot,p:Place,t:Store) -> Option<Ref> {
+    assignment_places::resolve(x,t,assignment_places::project_place(x,c.0,g.top,p))
 }
 
-pub(crate) closed spec fn keeps_receivers(x: Ctx, refs: Seq<Ref>, before: Store, after: Store) -> bool {
-    forall |j: int| 0 <= j < refs.len() ==> keeps_receiver(x, #[trigger] refs[j], before.outside, after.outside)
-}
-
-// Evaluate the value above the place's registers, then store it.
-pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr, lo: int) -> bool {
-    forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
+pub(crate) closed spec fn field_stored(a:Gen,b:Gen,p:Place,e:Expr,lo:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot,v:Value,t:Store,r:Ref| #[trigger] starts(a.code.len() as int,b,x,code,c)
         && (table_lowering::table_expr(e) ==> table_lowering::fresh_path(x.l,code,c))
-        && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
-        && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
-        && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
-            eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0).is_some() ==>
-        exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0,
-            eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo)
+        && assignment_places::formed(x,p) && is_index(r)
+        && #[trigger] field_target_ref(b,x,c,p,t)==Some(r)
+        && eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,t))
+        && (#[trigger] put_ref(x,t,r,v)).is_some() ==>
+        exists |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,t,b.code.len() as int,lo)
 }
 
 pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p: Place, r: Ref,
                                      e: Expr, lo: int, v: Value, s: Store) -> (d: Snapshot)
-    requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r),
+    requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c),
+        assignment_places::formed(x,p), is_index(r), field_target_ref(b,x,c,p,s)==Some(r),
         eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,s)),
         table_lowering::table_expr(e) ==> table_lowering::fresh_path(x.l,code,c), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
-        p is Upfield ==> keeps_receiver(x,r,store(b,x,c).outside,s.outside),
-    ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c.0,d.0,lo,0,false),
-        store(b,x,d)==put_ref(x,s,r,v).unwrap(),
+    ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c,d,lo,0,false),
+        reflects(b,x,d,put_ref(x,s,r,v).unwrap()),
 {
     let d=choose |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,s,b.code.len() as int,lo);
     eval_locals(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c));
-    assert(s.locals==c.0.take(b.top));
-    assert(c.0.take(b.top).len()==b.top && d.0.take(b.top).len()==b.top);
-    assert forall |j:int| 0<=j<b.top implies #[trigger] d.0.take(b.top)[j]==s.locals[j] by {
-        assert(d.0[j]==c.0[j]);
-    }
-    assert(d.0.take(b.top) =~= s.locals);
+    let out=put_ref(x,s,r,v).unwrap();
+    field_put_keeps_frame(x,s,r,v,out);
+    assert(s.locals.len()==b.top && d.0.take(b.top)==out.locals);
     d
 }
 
@@ -444,23 +489,28 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
         !table_lowering::table_expr(e),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
     ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
+        field_of(op,t,i).is_some() ==> pool_consumers::selected_source_at(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e),
 {
     grown(a, mid, b);
     if let Some(p) = field_of(op, t, i) {
-        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
-            && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
-            && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
-            && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
-                eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0).is_some() implies
-            exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0,
-                eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
-            assert(code[c.3] == b.code[c.3]);
-            assert(b.constants[at] == mid.constants[at]);
+        reveal(field_of); reveal(emitted); reveal(pushed);
+        assert(b.constants[at]==mid.constants[at]);
+        pool_consumers::certify_abc(mid,b,b,op.number(),t as int,i as int,at,true,pool_consumers::PoolUse::Stored,at,k);
+        pool_consumers::certify_source(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e,k);
+        assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,v:Value,u:Store,r:Ref| #[trigger] starts(a.code.len() as int,b,x,code,c)
+            && assignment_places::formed(x,p) && is_index(r) && #[trigger] field_target_ref(b,x,c,p,u)==Some(r)
+            && eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,u))
+            && (#[trigger] put_ref(x,u,r,v)).is_some() implies
+            exists |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,u,b.code.len() as int,lo) by {
+            assert(code[c.3]==b.code[c.3]);
+            assert(b.constants[at]==mid.constants[at]);
+            assert(v==constant_value(k,x.l) && u==store(b,x,c));
             pool_consumers::read_pool(b,x,code,c.3,pool_consumers::PoolUse::Stored,at,k);
-            store_step(b, x, code, c, p, r, at, true);
-            let d = written(x, c, r, x.l.constants@[at], c.3 + 1);
-            let out = eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap();
-            field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, lo);
+            assignment_places::project_resolves(b,x,c,p,r);
+            reflected_heap(b,x,c,u);
+            store_step(b,x,code,c,p,r,at,true);
+            let d=written(x,c,r,v,c.3+1);
+            field_committed(x,code,c,c,d,r,v,u,b.code.len() as int,lo);
         }
     }
 }
@@ -480,54 +530,29 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
     let low = if next == lo { 255 } else { lo };
     if let Some(p) = field_of(op, t, i) {
         if settled(p, lo) {
-            assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(start, b, x, code, c)
+            assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,v:Value,u:Store,r:Ref| #[trigger] starts(start,b,x,code,c)
                 && (table_lowering::table_expr(e) ==> table_lowering::fresh_path(x.l,code,c))
-                && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
-                && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
-                && put_ref(x, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, r,
-                    eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0).is_some() implies
-                exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().0,
-                    eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
-                let s = store(b, x, c);
-                earlier(start, read, b, x, code, c);
-                let d = table_lowering::run_at_slot(begin,read,e,x,code,c,reg,low,lo);
-                let out = eval(e, table_lowering::at_slot(e,a.scope,lo), x, s).unwrap();
-                assert(code[d.3] == b.code[d.3]);
-                kept_place(x, c.0, d.0, p, r, low);
-                store_step(b, x, code, d, p, r, reg, false);
-                let f = written(x, d, r, out.0, d.3 + 1);
-                join(x.l, code, c, d, f);
-                field_committed(x, code, c, d, f, r, out.0, out.1, b.code.len() as int, lo);
+                && assignment_places::formed(x,p) && is_index(r) && #[trigger] field_target_ref(b,x,c,p,u)==Some(r)
+                && eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,u))
+                && (#[trigger] put_ref(x,u,r,v)).is_some() implies
+                exists |f:Snapshot| #[trigger] field_done(x,code,c,f,r,v,u,b.code.len() as int,lo) by {
+                earlier(start,read,b,x,code,c);
+                let d=table_lowering::run_at_slot(begin,read,e,x,code,c,reg,low,lo);
+                assert(code[d.3]==b.code[d.3]);
+                assignment_places::project_frame_kept(b,x,c,d,p,low);
+                assert(field_target_ref(b,x,d,p,u)==Some(r));
+                assignment_places::project_resolves(b,x,d,p,r);
+                reflected_heap(b,x,d,u);
+                store_step(b,x,code,d,p,r,reg,false);
+                let f=written(x,d,r,v,d.3+1);
+                join(x.l,code,c,d,f);
+                field_committed(x,code,c,d,f,r,v,u,b.code.len() as int,lo);
             }
         }
     }
 }
 
 // Places
-
-// Later temporaries do not disturb a place whose registers are below them.
-proof fn kept_place(x: Ctx, a: Seq<Value>, b: Seq<Value>, p: Place, r: Ref, lo: int)
-    requires
-        frame(x, a, b, lo, 0, false), denotes(x, a, p, r), settled(p, lo), x.l.regs.len() <= a.len(),
-        p is Upfield ==> keeps_receiver(x, r, a.skip(x.l.regs.len() as int), b.skip(x.l.regs.len() as int)),
-        forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < a.len(),
-    ensures denotes(x, b, p, r),
-{
-    match p {
-        Place::Index(t, k) => { assert(b[t as int] == a[t as int] && b[k as int] == a[k as int]); },
-        Place::Integer(t, _) | Place::Field(t, _) => { assert(b[t as int] == a[t as int]); },
-        Place::Upfield(id, _) => {
-            let at = x.l.up@[id as int] - x.l.regs.len();
-            let up = x.l.up@[id as int] as int;
-            assert(x.l.regs.len() <= up < a.len());
-            assert(a.skip(x.l.regs.len() as int)[at] == a[up]);
-            assert(b.skip(x.l.regs.len() as int)[at] == b[up]);
-            assert(a[up]==receiver(r));
-            assert(b.skip(x.l.regs.len() as int)[at] == a.skip(x.l.regs.len() as int)[at]);
-        },
-        _ => {},
-    }
-}
 
 pub(crate) closed spec fn conflicts(earlier: Place, target: Place) -> bool {
     overwritten(table(earlier), target) || overwritten(key(earlier), target)
@@ -539,56 +564,12 @@ pub(crate) closed spec fn apart(places: Seq<Place>, top: int) -> bool {
     &&& forall |j: int, i: int| 0 <= j < i < places.len() ==> !#[trigger] conflicts(places[j], places[i])
 }
 
-pub(crate) closed spec fn places_of(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Ref>, Store)>
-    decreases es.len(),
+proof fn no_targets(a:Gen,b:Gen,targets:Seq<Expr>)
+    requires grows(a,b), a.code==b.code,
+    ensures apart(Seq::empty(),a.top), assignment_places::located_live(a,b,targets.take(0),Seq::empty(),a.top as int),
 {
-    if es.len() == 0 { Some((Seq::empty(), s)) } else {
-        match places_of(es.drop_last(), g, x, s) {
-            Some((refs, t)) => match place_of(es.last(), g, x, t) {
-                Some((r, u)) => if keeps_receivers(x, refs, t, u) { Some((refs.push(r), u)) } else { None },
-                None => None,
-            },
-            None => None,
-        }
-    }
-}
-
-pub(crate) closed spec fn pointed(x: Ctx, cells: Seq<Value>, places: Seq<Place>, refs: Seq<Ref>) -> bool {
-    refs.len() == places.len() && forall |j: int| 0 <= j < places.len() ==> denotes(x, cells, #[trigger] places[j], refs[j])
-}
-
-pub(crate) closed spec fn sighted(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, places: Seq<Place>, refs: Seq<Ref>, pc: int,
-                                  lo: int) -> bool {
-    moved(x, code, c, d, pc, lo) && pointed(x, d.0, places, refs)
-}
-
-pub(crate) closed spec fn located(a: Gen, b: Gen, targets: Seq<Expr>, places: Seq<Place>, next: int) -> bool {
-    &&& apart(places, a.top) && places.len() == targets.len()
-    &&& forall |j: int| 0 <= j < places.len() ==> settled(#[trigger] places[j], next)
-    &&& forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(a.code.len() as int, b, x, code, c) ==>
-        match places_of(targets, a.scope, x, store(b, x, c)) {
-            None => true,
-            Some(out) => exists |d: Snapshot| #[trigger] sighted(x, code, c, d, places, out.0, b.code.len() as int, a.top)
-                && reflects(b, x, c, d, out.1),
-        }
-}
-
-proof fn no_targets(a: Gen, b: Gen, targets: Seq<Expr>)
-    requires grows(a, b), a.code == b.code,
-    ensures located(a, b, targets.take(0), Seq::empty(), a.top),
-{
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(a.code.len() as int, b, x, code, c) implies
-        places_of(targets.take(0), a.scope, x, store(b, x, c)).is_some()
-        && places_of(targets.take(0), a.scope, x, store(b, x, c)).unwrap().1 == store(b, x, c)
-        && exists |d: Snapshot| #[trigger] sighted(x, code, c, d, Seq::empty(),
-            places_of(targets.take(0), a.scope, x, store(b, x, c)).unwrap().0, b.code.len() as int, a.top)
-            && reflects(b, x, c, d, places_of(targets.take(0), a.scope, x, store(b, x, c)).unwrap().1) by {
-        assert(places_of(targets.take(0), a.scope, x, store(b, x, c)).unwrap().0 == Seq::<Ref>::empty());
-        assert(places_of(targets.take(0), a.scope, x, store(b, x, c)) == Some((Seq::<Ref>::empty(), store(b, x, c))));
-        stayed(x, code, c, a.top);
-        assert(sighted(x, code, c, c, Seq::empty(), places_of(targets.take(0), a.scope, x, store(b, x, c)).unwrap().0,
-            b.code.len() as int, a.top));
-    }
+    assert(targets.take(0) =~= Seq::<Expr>::empty());
+    assignment_places::no_live_targets(a,b);
 }
 
 pub(crate) closed spec fn protected(a: Gen, b: Gen, before: Seq<Place>, after: Seq<Place>, p: Place, temp: usize, next: usize) -> bool {
@@ -606,117 +587,18 @@ pub(crate) closed spec fn protected(a: Gen, b: Gen, before: Seq<Place>, after: S
     }
 }
 
-// Saving a target in temp keeps every earlier place pointing where it did.
-proof fn resaved(mid: Gen, b: Gen, x: Ctx, code: Seq<u32>, e: Snapshot, old_places: Seq<Place>, places: Seq<Place>, refs: Seq<Ref>,
-                 p: Place, low: int, temp: usize) -> (f: Snapshot)
-    requires
-        protected(mid, b, old_places, places, p, temp, (temp + 1) as usize), temp < 255, low <= temp, mid.top <= temp,
-        starts(mid.code.len() as int, b, x, code, e), pointed(x, e.0, old_places, refs), homed(p, mid.top),
-        forall |j: int| 0 <= j < old_places.len() ==> settled(#[trigger] old_places[j], low),
-    ensures moved(x, code, e, f, b.code.len() as int, temp as int), pointed(x, f.0, places, refs), heap(x.l, f) == heap(x.l, e),
-{
-    assert(code[e.3] == b.code[e.3]);
-    let v = match p {
-        Place::Local(q) => e.0[q as int],
-        Place::Upvalue(id) => e.0[x.l.up@[id as int] as int],
-        _ => Value::Nil,
-    };
-    match p {
-        Place::Local(q) => { write_value(x, code, e, temp as int, v, e.3 + 1); },
-        Place::Upvalue(id) => {
-            if exists |j: int| 0 <= j < old_places.len() && conflicts(#[trigger] old_places[j], p) {
-                let j = choose |j: int| 0 <= j < old_places.len() && conflicts(#[trigger] old_places[j], p);
-                assert(denotes(x, e.0, old_places[j], refs[j]));
-            }
-            upvalue_step(b, x, code, e, temp as int, id as int);
-        },
-        _ => {},
-    }
-    let f: Snapshot = (e.0.update(temp as int, v), e.1, e.2, b.code.len() as int);
-    assert forall |j: int| 0 <= j < places.len() implies denotes(x, f.0, #[trigger] places[j], refs[j]) by {
-        assert(rewritten(old_places[j], places[j], p, temp));
-        assert(denotes(x, e.0, old_places[j], refs[j]) && settled(old_places[j], low));
-    }
-    assert(f.0.skip(x.l.regs.len() as int) =~= e.0.skip(x.l.regs.len() as int));
-    f
-}
-
-#[verifier::spinoff_prover]
-#[verifier::rlimit(60)]
-proof fn next_found(a: Gen, before: Gen, mid: Gen, b: Gen, targets: Seq<Expr>, i: int, old_places: Seq<Place>, places: Seq<Place>,
-                     p: Place, low: int, temp: usize, next: usize)
-    requires
-        0 <= i < targets.len(), grows(a, before), grows(before, mid), located(a, before, targets.take(i), old_places, low),
-        locates(before.code.len() as int, mid, target(targets[i], a.scope), p, low), settled(p, temp as int), homed(p, a.top),
-        a.top <= low <= temp <= next, protected(mid, b, old_places, places, p, temp, next),
-    ensures
-        ({
-            let list = targets.take(i + 1);
-            forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(a.code.len() as int, b, x, code, c)
-                && places_of(list, a.scope, x, store(b, x, c)).is_some() ==>
-                exists |d: Snapshot| #[trigger] sighted(x, code, c, d, places.push(p),
-                    places_of(list, a.scope, x, store(b, x, c)).unwrap().0, b.code.len() as int, a.top)
-                && reflects(b, x, c, d, places_of(list, a.scope, x, store(b, x, c)).unwrap().1)
-        }),
-{
-    grown(a, before, mid);
-    grown(a, mid, b);
-    grown(before, mid, b);
-    let all = places.push(p);
-    let list = targets.take(i + 1);
-    assert(list.drop_last() =~= targets.take(i));
-    let start = a.code.len() as int;
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start, b, x, code, c)
-        && places_of(list, a.scope, x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] sighted(x, code, c, d, all, places_of(list, a.scope, x, store(b, x, c)).unwrap().0,
-            b.code.len() as int, a.top)
-        && reflects(b, x, c, d, places_of(list, a.scope, x, store(b, x, c)).unwrap().1) by {
-        let s = store(b, x, c);
-        earlier(start, before, b, x, code, c);
-        assert(begins(start, before, x, code, c));
-        assert(list.last() == targets[i]);
-        let (refs, t) = places_of(targets.take(i), a.scope, x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] sighted(x, code, c, d, old_places, refs, before.code.len() as int, a.top)
-            && reflects(before, x, c, d, t);
-        onward(start, before, b, x, code, c, d, a.top);
-        earlier(before.code.len() as int, mid, b, x, code, d);
-        assert(d.0.take(a.top) =~= c.0.take(a.top));
-        assert(store(mid, x, d) == t);
-        let (r, u) = place_of(targets[i], a.scope, x, t).unwrap();
-        assert(target(targets[i], a.scope)(x, store(mid, x, d)) == Some((r, u)));
-        let e = choose |e: Snapshot| #[trigger] moved(x, code, d, e, mid.code.len() as int, low) && denotes(x, e.0, p, r)
-            && reflects(mid, x, d, e, u);
-        moved_twice(x, code, c, d, e, before.code.len() as int, mid.code.len() as int, a.top, low);
-        let all_refs = refs.push(r);
-        assert(places_of(list, a.scope, x, s) == Some((all_refs, u)));
-        assert(keeps_receivers(x, refs, t, u));
-        assert(places_of(list, a.scope, x, store(b, x, c)).unwrap().0 == all_refs);
-        assert forall |j: int| 0 <= j < i implies denotes(x, e.0, #[trigger] old_places[j], refs[j]) by {
-            assert(keeps_receiver(x, refs[j], t.outside, u.outside));
-            kept_place(x, d.0, e.0, old_places[j], refs[j], low);
-        }
-        if next == temp {
-            assert(sighted(x, code, c, e, all, all_refs, b.code.len() as int, a.top));
-        } else {
-            onward(start, mid, b, x, code, c, e, a.top);
-            let f = resaved(mid, b, x, code, e, old_places, places, refs, p, low, temp);
-            moved_twice(x, code, c, e, f, mid.code.len() as int, b.code.len() as int, a.top, temp as int);
-            kept_place(x, e.0, f.0, p, r, temp as int);
-            assert forall |j: int| 0 <= j < all.len() implies denotes(x, f.0, #[trigger] all[j], all_refs[j]) by {
-                if j < i { assert(denotes(x, f.0, places[j], refs[j])); }
-            }
-            assert(sighted(x, code, c, f, all, all_refs, b.code.len() as int, a.top));
-        }
-    }
-}
-
 proof fn next_target(a: Gen, before: Gen, mid: Gen, b: Gen, targets: Seq<Expr>, i: int, old_places: Seq<Place>, places: Seq<Place>,
                      p: Place, low: int, temp: usize, next: usize)
     requires
-        0 <= i < targets.len(), grows(a, before), grows(before, mid), located(a, before, targets.take(i), old_places, low),
-        locates(before.code.len() as int, mid, target(targets[i], a.scope), p, low), settled(p, temp as int), homed(p, a.top),
-        a.top <= low <= temp <= next, protected(mid, b, old_places, places, p, temp, next),
-    ensures grows(a, b), located(a, b, targets.take(i + 1), places.push(p), next as int),
+        0<=i<targets.len(), old_places.len()==i, grows(a,before), grows(before,mid), apart(old_places,a.top),
+        forall |j:int| 0<=j<i ==> settled(#[trigger] old_places[j],low),
+        settled(p,temp as int), homed(p,a.top),
+        assignment_places::located_live(a,before,targets.take(i),old_places,low),
+        assignment_places::target_locates(before,mid,targets[i],p,low),
+        a.top<=low<=temp<=next, temp<usize::MAX, protected(mid,b,old_places,places,p,temp,next),
+    ensures grows(a,b), apart(places.push(p),a.top),
+        assignment_places::located_live(a,b,targets.take(i+1),places.push(p),next as int),
+        forall |j:int| 0<=j<places.push(p).len() ==> settled(#[trigger] places.push(p)[j],next as int),
 {
     grown(a, before, mid);
     grown(a, mid, b);
@@ -738,7 +620,8 @@ proof fn next_target(a: Gen, before: Gen, mid: Gen, b: Gen, targets: Seq<Expr>, 
             assert(homed(old_places[k], a.top));
         }
     }
-    next_found(a, before, mid, b, targets, i, old_places, places, p, low, temp, next);
+    assert(list =~= targets.take(i).push(targets[i]));
+    assignment_places::next_live_target(a,before,mid,b,targets.take(i),targets[i],old_places,places,p,low,temp,next);
 }
 
 // Value lists
@@ -772,20 +655,17 @@ pub(super) proof fn evals_pure(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
 proof fn carried_on(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store, lo: int)
     requires
         0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
-        moved(x, code, c, d, a.code.len() as int, lo), a.top <= lo, reflects(a, x, c, d, t),
+        moved(x, code, c, d, a.code.len() as int, lo), a.top <= lo, reflects(a,x,d, t),
         c.0.len() == d.0.len(),
-    ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == t, store(a, x, c) == store(b, x, c),
+    ensures starts(a.code.len() as int,b,x,code,d), store(b,x,d)==t, store(a,x,c)==store(b,x,c),
 {
-    allocation_schedule_reached(x,code,c,d);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    onward(start,a,b,x,code,c,d,lo);
 }
 
 // A value list as the source means it. An open last item leaves as many
 // values as the context asks, which is not stated here.
 pub(crate) closed spec fn fixed_reply(x: Ctx, vs: Seq<Value>, s: Store, count: int) -> Option<(Seq<Value>, Heap)> {
-    if super::super::calls::external(&x.l, vs[0]) && super::super::capture::detached(&x.l, 0) {
-        ask(Request::Call(count), vs, store_heap(s))
-    } else { None }
+    ask(Request::Call(count),vs,store_heap(s))
 }
 
 pub(crate) closed spec fn fixed_values(e: Expr, count: int, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)> {
@@ -794,7 +674,7 @@ pub(crate) closed spec fn fixed_values(e: Expr, count: int, g: Scope, x: Ctx, s:
     } else {
         match window(e, g, x, s) {
             Some((vs, t)) => match fixed_reply(x, vs, t, count) {
-                Some((out, h)) => Some((padded(out, count), Store { outside: h.outside, log: h.log, id: h.id, ..t })),
+                Some((out, h)) => Some((padded(out,count),reply_store(t,h))),
                 None => None,
             },
             None => None,
@@ -815,13 +695,29 @@ pub(crate) closed spec fn given(es: Seq<Expr>, count: int, g: Scope, x: Ctx, s: 
     } else { evals(es, g, x, s) }
 }
 
-pub(super) proof fn given_locals(es: Seq<Expr>, count: int, g: Scope, x: Ctx, s: Store)
-    ensures given(es, count, g, x, s).is_some() ==> given(es, count, g, x, s).unwrap().1.locals == s.locals,
+proof fn fixed_values_effect(e:Expr,count:int,g:Scope,x:Ctx,s:Store)
+    ensures fixed_values(e,count,g,x,s).is_some() ==> expression_effect(s,fixed_values(e,count,g,x,s).unwrap().1),
+{
+    if !(e is Vararg) {
+        call_window_locals(e,g,x,s);
+        if let Some((args,t))=window(e,g,x,s) {
+            if let Some((_,h))=fixed_reply(x,args,t,count) {
+                reply_keeps_locals(t,h);
+                effect_trans(s,t,reply_store(t,h));
+            }
+        }
+    }
+}
+
+pub(super) proof fn given_locals(es:Seq<Expr>,count:int,g:Scope,x:Ctx,s:Store)
+    ensures given(es,count,g,x,s).is_some() ==> expression_effect(s,given(es,count,g,x,s).unwrap().1),
 {
     if tail_open(es) {
-        evals_locals(es.drop_last(), g, x, s);
-        if let Some((_, t)) = evals(es.drop_last(), g, x, s) { call_window_locals(es.last(), g, x, t); }
-    } else { evals_locals(es, g, x, s); }
+        evals_locals(es.drop_last(),g,x,s);
+        if let Some((head,t))=evals(es.drop_last(),g,x,s) {
+            fixed_values_effect(es.last(),tail_count(count,es.len()-1),g,x,t);
+        }
+    } else { evals_locals(es,g,x,s); }
 }
 
 proof fn one_requested(e: Expr, g: Scope, x: Ctx, s: Store)
@@ -867,7 +763,7 @@ pub(crate) closed spec fn computed(a: Gen, b: Gen, es: Seq<Expr>, base: int) -> 
         match evals(es, a.scope, x, store(b, x, c)) {
             None => true,
             Some(out) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, out.0, base, b.code.len() as int)
-                && reflects(b, x, c, d, out.1),
+                && reflects(b,x,d, out.1),
         }
 }
 
@@ -876,7 +772,7 @@ pub(crate) closed spec fn adjusted(a: Gen, b: Gen, es: Seq<Expr>, base: int, cou
         match given(es, count, a.scope, x, store(b, x, c)) {
             None => true,
             Some(out) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, padded(out.0, count), base, b.code.len() as int)
-                && reflects(b, x, c, d, out.1),
+                && reflects(b,x,d, out.1),
         }
 }
 
@@ -887,11 +783,11 @@ pub(super) proof fn adjusted_result(a:Gen,b:Gen,es:Seq<Expr>,base:int,count:int,
     ensures moved(x,code,c,d,b.code.len() as int,base),
         count>0 ==> base+count<=x.l.regs.len(),
         forall |i:int| 0<=i<count ==> d.0[base+i]==#[trigger] padded(vs,count)[i],
-        reflects(b,x,c,d,t),
+        reflects(b,x,d,t),
 {
     reveal(adjusted);
     let d=choose |d:Snapshot| #[trigger] holds(x,code,c,d,padded(vs,count),base,b.code.len() as int)
-        && reflects(b,x,c,d,t);
+        && reflects(b,x,d,t);
     reveal(holds);
     padded_len(vs,count);
     d
@@ -905,7 +801,7 @@ proof fn no_values(a: Gen, b: Gen, es: Seq<Expr>, base: int)
         evals(es.take(0), a.scope, x, store(b, x, c)).is_some()
         && exists |d: Snapshot| #[trigger] holds(x, code, c, d, evals(es.take(0), a.scope, x, store(b, x, c)).unwrap().0, base,
             b.code.len() as int)
-            && reflects(b, x, c, d, evals(es.take(0), a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, evals(es.take(0), a.scope, x, store(b, x, c)).unwrap().1) by {
         assert(evals(es.take(0), a.scope, x, store(b, x, c)).unwrap().0 == Seq::<Value>::empty());
         assert(evals(es.take(0), a.scope, x, store(b, x, c)) == Some((Seq::<Value>::empty(), store(b, x, c))));
         stayed(x, code, c, base);
@@ -927,13 +823,13 @@ proof fn next_value(a: Gen, before: Gen, begin: Gen, b: Gen, es: Seq<Expr>, i: i
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && evals(list, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d, evals(list, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
-        && reflects(b, x, c, d, evals(list, a.scope, x, store(b, x, c)).unwrap().1) by {
+        && reflects(b,x,d, evals(list, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         earlier(start, before, b, x, code, c);
         evals_len(es.take(i), a.scope, x, s);
         let (vs, t) = evals(es.take(i), a.scope, x, s).unwrap();
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, before.code.len() as int)
-            && reflects(before, x, c, d, t);
+            && reflects(before,x,d, t);
         carried_on(start, before, b, x, code, c, d, t, base);
         let out = eval(es[i], a.scope, x, t).unwrap();
         let e = run(begin.code.len() as int, b, meaning(es[i], a.scope), base + i, base + i, false, x, code, d);
@@ -946,11 +842,11 @@ proof fn next_value(a: Gen, before: Gen, begin: Gen, b: Gen, es: Seq<Expr>, i: i
         }
         assert(evals(list, a.scope, x, store(b, x, c)).unwrap().0 == all);
         assert(holds(x, code, c, e, all, base, b.code.len() as int));
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
-        assert(reflects(b, x, c, e, out.1));
+        assert(reflects(b,x,e, out.1));
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn adjusted_tail(a: Gen, m: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
     requires grows(a, m), grows(m, b), a.top <= base, 0 <= count, tail_open(es),
         computed(a, m, es.drop_last(), base),
@@ -965,15 +861,15 @@ proof fn adjusted_tail(a: Gen, m: Gen, b: Gen, es: Seq<Expr>, base: int, count: 
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && given(es, count, a.scope, x, store(b, x, c)).is_some() implies
         exists |e: Snapshot| #[trigger] holds(x, code, c, e, padded(given(es, count, a.scope, x, store(b, x, c)).unwrap().0, count),
-            base, b.code.len() as int) && reflects(b, x, c, e, given(es, count, a.scope, x, store(b, x, c)).unwrap().1) by {
+            base, b.code.len() as int) && reflects(b,x,e, given(es, count, a.scope, x, store(b, x, c)).unwrap().1) by {
         earlier(start, m, b, x, code, c);
         let s = store(b, x, c);
         let (head, t) = evals(es.drop_last(), a.scope, x, s).unwrap();
         let (tail, u) = fixed_values(es.last(), take, a.scope, x, t).unwrap();
         evals_len(es.drop_last(), a.scope, x, s);
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, head, base, m.code.len() as int) && reflects(m, x, c, d, t);
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, head, base, m.code.len() as int) && reflects(m,x,d, t);
         carried_on(start, m, b, x, code, c, d, t, base);
-        let e = choose |e: Snapshot| #[trigger] holds(x, code, d, e, tail, base+off, b.code.len() as int) && reflects(b, x, d, e, u);
+        let e = choose |e: Snapshot| #[trigger] holds(x, code, d, e, tail, base+off, b.code.len() as int) && reflects(b,x,e, u);
         moved_twice(x, code, c, d, e, m.code.len() as int, b.code.len() as int, base, base+off);
         assert(tail.len() == take);
         assert(holds(x, code, c, e, head + tail, base, b.code.len() as int)) by {
@@ -983,10 +879,9 @@ proof fn adjusted_tail(a: Gen, m: Gen, b: Gen, es: Seq<Expr>, base: int, count: 
             }
         }
         fewer(x, code, c, e, head + tail, count, base, b.code.len() as int);
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
         let out = given(es, count, a.scope, x, s).unwrap();
         assert(out == (head + tail, u));
-        assert(holds(x, code, c, e, padded(out.0, count), base, b.code.len() as int) && reflects(b, x, c, e, out.1));
+        assert(holds(x, code, c, e, padded(out.0, count), base, b.code.len() as int) && reflects(b,x,e, out.1));
     }
 }
 
@@ -1006,15 +901,16 @@ proof fn enough(a: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
         && given(es, count, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d, padded(given(es, count, a.scope, x, store(b, x, c)).unwrap().0, count), base,
             b.code.len() as int)
-            && reflects(b, x, c, d, given(es, count, a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, given(es, count, a.scope, x, store(b, x, c)).unwrap().1) by {
         let (vs, t) = given(es, count, a.scope, x, store(b, x, c)).unwrap();
         evals_len(es, a.scope, x, store(b, x, c));
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, b.code.len() as int)
-            && reflects(b, x, c, d, t);
+            && reflects(b,x,d, t);
         fewer(x, code, c, d, vs, count, base, b.code.len() as int);
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn filled(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
     requires
         grows(a, mid), computed(a, mid, es, base), !tail_open(es), es.len() < count, base + count <= b.stack, a.top <= base,
@@ -1027,12 +923,12 @@ proof fn filled(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
         && given(es, count, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d, padded(given(es, count, a.scope, x, store(b, x, c)).unwrap().0, count), base,
             b.code.len() as int)
-            && reflects(b, x, c, d, given(es, count, a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, given(es, count, a.scope, x, store(b, x, c)).unwrap().1) by {
         let (vs, t) = given(es, count, a.scope, x, store(b, x, c)).unwrap();
         earlier(start, mid, b, x, code, c);
         evals_len(es, a.scope, x, store(b, x, c));
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, mid.code.len() as int)
-            && reflects(mid, x, c, d, t);
+            && reflects(mid,x,d, t);
         assert(code[d.3] == b.code[d.3]);
         let n = x.l.regs.len() as int;
         let from = base + es.len();
@@ -1042,72 +938,33 @@ proof fn filled(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
         scalar_step(x.l, code, d, regs, d.3 + 1);
         let f: Snapshot = (regs + d.0.skip(n), d.1, d.2, b.code.len() as int);
         join(x.l, code, c, d, f);
-        assert forall |i: int| 0 <= i < c.0.len() && i < base && i < n implies #[trigger] f.0[i] == c.0[i] by {
-            if i < n { crate::cleared_cell(d.0.take(n), from, more, i); }
-            assert(d.0[i] == c.0[i]);
-        }
+        assert(frame(x,d,f,base,0,false)) by {
+            assert forall |i:int| 0<=i<base && i<n implies #[trigger] f.0[i]==d.0[i] by {
+                crate::cleared_cell(d.0.take(n),from,more,i);
+            }
+        };
+        compose_frame(x,c,d,f,base,base,base);
         assert forall |i: int| 0 <= i < count implies f.0[base + i] == #[trigger] padded(vs, count)[i] by {
             crate::cleared_cell(d.0.take(n), from, more, base + i);
             if i < vs.len() { assert(d.0[base + i] == vs[i]); }
         }
         assert(f.0.skip(n) =~= d.0.skip(n));
+        assert(f.0.take(b.top) =~= t.locals) by {
+            assert forall |i:int| 0<=i<b.top implies #[trigger] f.0[i]==t.locals[i] by {
+                crate::cleared_cell(d.0.take(n),from,more,i);
+            }
+        };
+        assert(reflects(b,x,f,t));
         assert(holds(x, code, c, f, padded(vs, count), base, b.code.len() as int));
     }
 }
 
 // Assignments
 
-// A reply must keep any captured table that can still be used by an
-// earlier target. Explicit upvalue stores are handled by `protect` instead.
-pub(crate) closed spec fn safe_field_write(x: Ctx, refs: Seq<Ref>, i: int, v: Value, h: Heap) -> bool {
-    if is_index(refs[i]) {
-        match write_index(x.l,refs[i],v,h) {
-            Some(t) => forall |j: int| 0 <= j < i ==> keeps_receiver(x, #[trigger] refs[j], h.outside, t.outside),
-            None => false,
-        }
-    } else { true }
-}
-
-pub(crate) closed spec fn puts(x: Ctx, s: Store, refs: Seq<Ref>, vs: Seq<Value>, i: int) -> Option<Store>
-    decreases refs.len() - i,
-{
-    if i >= refs.len() { Some(s) } else {
-        match puts(x, s, refs, vs, i + 1) {
-            Some(t) => if safe_field_write(x, refs, i, vs[i], store_heap(t)) { put_ref(x, t, refs[i], vs[i]) } else { None },
-            None => None,
-        }
-    }
-}
-
-// A lone indexed store uses the expression path rather than the list adjuster.
-pub(crate) closed spec fn assignment_values(refs: Seq<Ref>, es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
-    -> Option<(Seq<Value>, Store)> {
-    if refs.len()==1 && is_index(refs[0]) && es.len()==1 { evals(es,g,x,s) }
-    else { given(es, refs.len() as int, g, x, s) }
-}
-
-pub(crate) closed spec fn assign_values(x: Ctx, refs: Seq<Ref>, values: Seq<Expr>, g: Scope, s: Store) -> Option<Store> {
-    match assignment_values(refs, values, g, x, s) {
-        Some((vs, t)) => if keeps_receivers(x, refs, s, t) { puts(x, t, refs, padded(vs, refs.len() as int), 0) }
-            else { None },
-        None => None,
-    }
-}
-
-proof fn puts_one(x: Ctx, s: Store, refs: Seq<Ref>, vs: Seq<Value>)
-    requires refs.len() == 1, vs.len() == 1,
-    ensures puts(x, s, refs, vs, 0) == put_ref(x, s, refs[0], vs[0]),
-{
-    assert(puts(x, s, refs, vs, 1) == Some(s));
-}
-
 // Every target and value is computed before the first store, and the
 // stores run from the right.
-pub(crate) closed spec fn assignment(targets: Seq<Expr>, values: Seq<Expr>, g: Scope) -> Act {
-    |x: Ctx, s: Store| match places_of(targets, g, x, s) {
-        Some((refs, t)) => assign_values(x, refs, values, g, t),
-        None => None,
-    }
+pub(crate) closed spec fn assignment(targets:Seq<Expr>,values:Seq<Expr>,g:Scope) -> Act {
+    assignment_places::live_assignment(targets,values,g)
 }
 
 // The registers that the stores read their values from.
@@ -1127,7 +984,7 @@ pub(crate) closed spec fn valued(a: Gen, b: Gen, values: Seq<Expr>, srcs: Seq<in
             None => true,
             Some(out) => exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(out.0, srcs.len() as int), srcs, lo,
                 b.code.len() as int)
-                && reflects(b, x, c, d, out.1),
+                && reflects(b,x,d, out.1),
         }
 }
 
@@ -1140,11 +997,11 @@ proof fn listed(a: Gen, b: Gen, values: Seq<Expr>, next: int, count: int)
         && given(values, count, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(given(values, count, a.scope, x, store(b, x, c)).unwrap().0, count), srcs,
             next, b.code.len() as int)
-            && reflects(b, x, c, d, given(values, count, a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, given(values, count, a.scope, x, store(b, x, c)).unwrap().1) by {
         let vs = padded(given(values, count, a.scope, x, store(b, x, c)).unwrap().0, count);
         let u = given(values, count, a.scope, x, store(b, x, c)).unwrap().1;
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, next, b.code.len() as int)
-            && reflects(b, x, c, d, u);
+            && reflects(b,x,d, u);
         assert forall |i: int| 0 <= i < srcs.len() implies 0 <= #[trigger] srcs[i] < x.l.regs.len() && d.0[srcs[i]] == vs[i] by {
             assert(d.0[next + i] == vs[i]);
         }
@@ -1166,7 +1023,7 @@ proof fn last_local(a: Gen, b: Gen, values: Seq<Expr>, next: int, count: int, re
         && given(values, count, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(given(values, count, a.scope, x, store(b, x, c)).unwrap().0, count), srcs,
             next, b.code.len() as int)
-            && reflects(b, x, c, d, given(values, count, a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, given(values, count, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         let front = values.take(count - 1);
         assert(values.last() == last && front =~= values.drop_last());
@@ -1178,9 +1035,9 @@ proof fn last_local(a: Gen, b: Gen, values: Seq<Expr>, next: int, count: int, re
         assert(eval(last, a.scope, x, t) == Some((t.locals[reg as int], t)));
         let vs = padded(given(values, count, a.scope, x, s).unwrap().0, count);
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, padded(head, count - 1), next, b.code.len() as int)
-            && reflects(b, x, c, d, t);
-        assert(t.locals == c.0.take(b.top));
-        assert(d.0[reg as int] == c.0[reg as int]);
+            && reflects(b,x,d, t);
+        assert(store(b,x,d)==t);
+        assert(d.0[reg as int]==t.locals[reg as int]);
         assert forall |i: int| 0 <= i < srcs.len() implies 0 <= #[trigger] srcs[i] < x.l.regs.len() && d.0[srcs[i]] == vs[i] by {
             if i < count - 1 { assert(d.0[next + i] == padded(head, count - 1)[i]); }
         }
@@ -1188,83 +1045,14 @@ proof fn last_local(a: Gen, b: Gen, values: Seq<Expr>, next: int, count: int, re
     }
 }
 
-pub(crate) closed spec fn aimed(x: Ctx, cells: Seq<Value>, places: Seq<Place>, refs: Seq<Ref>, srcs: Seq<int>) -> bool {
-    pointed(x, cells, places, refs) && srcs.len() == refs.len()
-        && forall |j: int| 0 <= j < srcs.len() ==> 0 <= #[trigger] srcs[j] < x.l.regs.len()
+pub(crate) closed spec fn stores_down(a:Gen,b:Gen,places:Seq<Place>,srcs:Seq<int>,i:int) -> bool {
+    assignment_places::live_stores(a,b,places,srcs,i)
 }
 
-pub(crate) closed spec fn done(x: Ctx, d: Snapshot, refs: Seq<Ref>, srcs: Seq<int>, i: int, pc: int) -> Snapshot
-    decreases refs.len() - i,
+proof fn no_stores(a:Gen,places:Seq<Place>,srcs:Seq<int>)
+    ensures stores_down(a,a,places,srcs,places.len() as int),
 {
-    if i >= refs.len() { (d.0, d.1, d.2, pc) } else {
-        let e = done(x, d, refs, srcs, i + 1, pc);
-        written(x, e, refs[i], e.0[srcs[i]], pc)
-    }
-}
-
-pub(crate) closed spec fn ready_writes(x: Ctx, d: Snapshot, refs: Seq<Ref>, srcs: Seq<int>, i: int) -> bool
-    decreases refs.len() - i,
-{
-    if i >= refs.len() { true } else {
-        let e = done(x, d, refs, srcs, i + 1, d.3);
-        ready_writes(x, d, refs, srcs, i + 1) && safe_field_write(x, refs, i, e.0[srcs[i]], heap(x.l, e))
-    }
-}
-
-pub(crate) closed spec fn stores_down(a: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>, i: int) -> bool {
-    forall |x: Ctx, code: Seq<u32>, d: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, d)
-        && #[trigger] aimed(x, d.0, places, refs, srcs) && ready_writes(x, d, refs, srcs, i)
-        ==> reaches(x.l, code, d, done(x, d, refs, srcs, i, b.code.len() as int))
-}
-
-proof fn no_stores(a: Gen, places: Seq<Place>, srcs: Seq<int>)
-    ensures stores_down(a, a, places, srcs, places.len() as int),
-{
-    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, a, x, code, d)
-        && #[trigger] aimed(x, d.0, places, refs, srcs) && ready_writes(x, d, refs, srcs, places.len() as int) implies
-        reaches(x.l, code, d, done(x, d, refs, srcs, places.len() as int, a.code.len() as int)) by {
-        stay(x.l, code, d);
-    }
-}
-
-// What the stores from the right leave alone.
-proof fn quiet(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place>, refs: Seq<Ref>, srcs: Seq<int>, i: int, pc: int)
-    requires
-        begins(d.3, g, x, code, d), aimed(x, d.0, places, refs, srcs), apart(places, g.top), 0 <= i <= places.len(),
-        forall |j: int| 0 <= j < srcs.len() - 1 ==> g.top <= #[trigger] srcs[j],
-        ready_writes(x, d, refs, srcs, i),
-    ensures ({
-        let e = done(x, d, refs, srcs, i, pc);
-        &&& e.0.len() == d.0.len() && e.3 == pc
-        &&& forall |j: int| 0 <= j < i ==> denotes(x, e.0, #[trigger] places[j], refs[j])
-        &&& forall |j: int| 0 <= j < i ==> e.0[#[trigger] srcs[j]] == d.0[srcs[j]]
-    }),
-    decreases places.len() - i,
-{
-    if i < places.len() {
-        quiet(g, x, code, d, places, refs, srcs, i + 1, pc);
-        let e = done(x, d, refs, srcs, i + 1, pc);
-        let f = done(x, d, refs, srcs, i, pc);
-        other_end(x, d, refs, srcs, i + 1, pc, d.3);
-        assert(safe_field_write(x, refs, i, e.0[srcs[i]], heap(x.l, e)));
-        assert(denotes(x, e.0, places[i], refs[i]));
-        assert(homed(places[i], g.top));
-        assert forall |j: int| 0 <= j < i implies denotes(x, f.0, #[trigger] places[j], refs[j]) by {
-            assert(denotes(x, e.0, places[j], refs[j]));
-            assert(!conflicts(places[j], places[i]));
-            if is_index(refs[i]) {
-                let n = x.l.regs.len() as int;
-                assert(f.0.take(n) =~= e.0.take(n));
-                assert(keeps_receiver(x, refs[j], e.0.skip(n), f.0.skip(n)));
-                assert(0 <= j < i);
-                assert(settled(places[j], n));
-                kept_place(x, e.0, f.0, places[j], refs[j], n);
-            }
-        }
-        assert forall |j: int| 0 <= j < i implies f.0[#[trigger] srcs[j]] == d.0[srcs[j]] by {
-            assert(e.0[srcs[j]] == d.0[srcs[j]]);
-        }
-    }
+    assignment_places::live_no_stores(a,places,srcs);
 }
 
 proof fn next_store(a: Gen, mid: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>, i: int)
@@ -1274,46 +1062,7 @@ proof fn next_store(a: Gen, mid: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>
         forall |j: int| 0 <= j < srcs.len() - 1 ==> a.top <= #[trigger] srcs[j],
     ensures stores_down(a, b, places, srcs, i),
 {
-    grown(a, mid, b);
-    let start = a.code.len() as int;
-    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot, refs: Seq<Ref>| #[trigger] begins(start, b, x, code, d)
-        && #[trigger] aimed(x, d.0, places, refs, srcs) && ready_writes(x, d, refs, srcs, i) implies
-        reaches(x.l, code, d, done(x, d, refs, srcs, i, b.code.len() as int)) by {
-        earlier(start, mid, b, x, code, d);
-        assert(begins(start, mid, x, code, d));
-        quiet(b, x, code, d, places, refs, srcs, i + 1, mid.code.len() as int);
-        let e = done(x, d, refs, srcs, i + 1, mid.code.len() as int);
-        other_end(x, d, refs, srcs, i + 1, mid.code.len() as int, b.code.len() as int);
-        let v = e.0[srcs[i]];
-        assert(i < refs.len());
-        let before = done(x, d, refs, srcs, i + 1, d.3);
-        assert(safe_field_write(x, refs, i, before.0[srcs[i]], heap(x.l,before))) by {
-            reveal_with_fuel(ready_writes, 1);
-        }
-        other_end(x, d, refs, srcs, i + 1, d.3, mid.code.len() as int);
-        assert(before.0 == e.0 && heap(x.l,before) == heap(x.l,e));
-        let f = written(x, e, refs[i], v, b.code.len() as int);
-        assert(denotes(x, e.0, places[i], refs[i]));
-        assert(homed(places[i], a.top));
-        if places[i] == Place::Local(srcs[i] as usize) {
-            assert(e.0.update(srcs[i], v) =~= e.0);
-        } else {
-            assert(code[e.3] == b.code[e.3]);
-            store_step(b, x, code, e, places[i], refs[i], srcs[i], false);
-            join(x.l, code, d, e, f);
-        }
-        assert(f == done(x, d, refs, srcs, i, b.code.len() as int));
-    }
-}
-
-proof fn other_end(x: Ctx, d: Snapshot, refs: Seq<Ref>, srcs: Seq<int>, i: int, pc: int, end: int)
-    ensures ({
-        let (e, f) = (done(x, d, refs, srcs, i, pc), done(x, d, refs, srcs, i, end));
-        e.0 == f.0 && e.1 == f.1 && e.2 == f.2 && e.3 == pc && f.3 == end
-    }),
-    decreases refs.len() - i,
-{
-    if i < refs.len() { other_end(x, d, refs, srcs, i + 1, pc, end); }
+    assignment_places::live_next_store(a,mid,b,places,srcs,i);
 }
 
 proof fn first_store(a: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>)
@@ -1327,102 +1076,22 @@ proof fn first_store(a: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>)
     next_store(a, a, b, places, srcs, places.len() - 1);
 }
 
-// The stores do to the source store what they do to the registers.
-proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place>, refs: Seq<Ref>, srcs: Seq<int>, vs: Seq<Value>,
-                  i: int, pc: int)
-    requires
-        begins(d.3, g, x, code, d), aimed(x, d.0, places, refs, srcs), apart(places, g.top), 0 <= i <= places.len(),
-        0 <= g.top, forall |j: int| 0 <= j < srcs.len() - 1 ==> g.top <= #[trigger] srcs[j], vs.len() == srcs.len(),
-        forall |j: int| 0 <= j < srcs.len() ==> d.0[#[trigger] srcs[j]] == vs[j],
-        puts(x, store(g, x, d), refs, vs, i).is_some(),
-    ensures
-        ready_writes(x, d, refs, srcs, i),
-        puts(x, store(g, x, d), refs, vs, i) == Some(store(g, x, done(x, d, refs, srcs, i, pc))),
-    decreases places.len() - i,
-{
-    if i < places.len() {
-        mirrored(g, x, code, d, places, refs, srcs, vs, i + 1, pc);
-        quiet(g, x, code, d, places, refs, srcs, i + 1, pc);
-        let e = done(x, d, refs, srcs, i + 1, pc);
-        let f = done(x, d, refs, srcs, i, pc);
-        let n = x.l.regs.len() as int;
-        assert(denotes(x, e.0, places[i], refs[i]));
-        assert(homed(places[i], g.top));
-        assert(e.0[srcs[i]] == vs[i]);
-        other_end(x, d, refs, srcs, i + 1, pc, d.3);
-        assert(safe_field_write(x, refs, i, vs[i], heap(x.l, e)));
-        match refs[i] {
-            Ref::Slot(r) => {
-                assert(f.0.take(g.top) =~= e.0.take(g.top).update(r, vs[i]));
-                assert(f.0.skip(n) =~= e.0.skip(n));
-            },
-            Ref::Outside(r) => {
-                assert(places[i] is Upvalue);
-                if let Place::Upvalue(id) = places[i] { assert(n + r == x.l.up@[id as int] < d.0.len()); }
-                assert(f.0 == e.0.update(n + r, vs[i]));
-                assert(g.top <= n <= e.0.len() && 0 <= r);
-                assert(f.0.take(g.top) =~= e.0.take(g.top));
-                assert(f.0.skip(n) =~= e.0.skip(n).update(r, vs[i]));
-            },
-            Ref::Field(_) | Ref::Index(..) => {
-                assert(f.0.take(g.top) =~= e.0.take(g.top));
-                assert(f.0.skip(n) =~= put_ref(x, store(g, x, e), refs[i], vs[i]).unwrap().outside);
-            },
-        }
-    }
-}
-
 // The values and stores of an assignment whose targets are resolved.
-pub(crate) closed spec fn fills(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>) -> bool {
-    forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) ==>
-        match assign_values(x, refs, values, a.scope, store(b, x, c)) {
-            None => true,
-            Some(t) => exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, t),
-        }
+pub(crate) closed spec fn fills(a:Gen,b:Gen,places:Seq<Place>,values:Seq<Expr>) -> bool {
+    assignment_places::fills_live(a,b,places,values)
 }
 
 proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, srcs: Seq<int>, next: int)
     requires
         grows(a, ready), grows(ready, b), valued(a, ready, values, srcs, next), stores_down(ready, b, places, srcs, 0),
         a.top <= next, apart(places, a.top), srcs.len() == places.len(),
-        places.len() == 1 && values.len() == 1 && tail_open(values) ==> places[0] is Local || places[0] is Upvalue,
-        forall |j: int| 0 <= j < places.len() ==> settled(#[trigger] places[j], next),
-        forall |j: int| 0 <= j < srcs.len() - 1 ==> a.top <= #[trigger] srcs[j],
-    ensures grows(a, b), fills(a, b, places, values),
+        places.len()==1 && values.len()==1 && !(places[0] is Local || places[0] is Upvalue)
+            ==> values[0] is Var && reads_local(values[0],a.scope),
+        forall |j:int| 0<=j<places.len() ==> settled(#[trigger] places[j],next),
+    ensures grows(a,b), fills(a,b,places,values),
 {
-    grown(a, ready, b);
-    let start = a.code.len() as int;
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(start, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) && assign_values(x, refs, values, a.scope, store(b, x, c)).is_some()
-        implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, assign_values(x, refs, values, a.scope, store(b, x, c)).unwrap()) by {
-        let s = store(b, x, c);
-        if refs.len()==1 && is_index(refs[0]) && values.len()==1 {
-            assert(denotes(x, c.0, places[0], refs[0]));
-            assert(!tail_open(values));
-            assert(values.last() == values[0]);
-            assert(values.drop_last() =~= Seq::empty());
-        }
-        assert(assignment_values(refs, values, a.scope, x, s) == given(values, refs.len() as int, a.scope, x, s));
-        earlier(start, ready, b, x, code, c);
-        evals_len(values, a.scope, x, s);
-        let u = given(values, srcs.len() as int, a.scope, x, s).unwrap().1;
-        let vs = padded(given(values, srcs.len() as int, a.scope, x, s).unwrap().0, srcs.len() as int);
-        let d = choose |d: Snapshot| #[trigger] carries(x, code, c, d, vs, srcs, next, ready.code.len() as int)
-            && reflects(ready, x, c, d, u);
-        carried_on(start, ready, b, x, code, c, d, u, next);
-        assert forall |j: int| 0 <= j < places.len() implies denotes(x, d.0, #[trigger] places[j], refs[j]) by {
-            assert(keeps_receiver(x, refs[j], s.outside, u.outside));
-            kept_place(x, c.0, d.0, places[j], refs[j], next);
-        }
-        assert(aimed(x, d.0, places, refs, srcs));
-        assert(begins(ready.code.len() as int, b, x, code, d));
-        let e = done(x, d, refs, srcs, 0, b.code.len() as int);
-        mirrored(b, x, code, d, places, refs, srcs, vs, 0, b.code.len() as int);
-        quiet(b, x, code, d, places, refs, srcs, 0, b.code.len() as int);
-        join(x.l, code, c, d, e);
-        assert(ended(b, x, code, c, e, puts(x, u, refs, vs, 0).unwrap()));
-    }
+    grown(a,ready,b);
+    assignment_places::stored_live_all(a,ready,b,places,values,srcs,next);
 }
 
 proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: int)
@@ -1430,54 +1099,15 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: in
         !(places[0] is Local || places[0] is Upvalue),
     ensures fills(a, b, places, values),
 {
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) && assign_values(x, refs, values, a.scope, store(b, x, c)).is_some()
-        implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, assign_values(x, refs, values, a.scope, store(b, x, c)).unwrap()) by {
-        let s = store(b, x, c);
-        assert(values.drop_last() =~= Seq::empty());
-        assert(evals(values.drop_last(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
-        assert(denotes(x, c.0, places[0], refs[0]));
-        assert(values.last() == values[0]);
-        assert(is_index(refs[0]));
-        let (v, u) = eval(values[0], a.scope, x, s).unwrap();
-        let vs = padded(assignment_values(refs, values, a.scope, x, s).unwrap().0, 1);
-        assert(vs[0] == v);
-        assert(keeps_receiver(x, refs[0], s.outside, u.outside));
-        puts_one(x, u, refs, vs);
-        table_lowering::started_fresh(a.code.len() as int,b,x,code,c);
-        let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, u, b.code.len() as int, lo);
-        eval_locals(values[0], a.scope, x, s);
-        assert(d.0.take(b.top) =~= u.locals);
-        assert(ended(b, x, code, c, d, put_ref(x, u, refs[0], v).unwrap()));
-    }
+    assignment_places::one_field_live(a,b,places,values,lo);
 }
 
-proof fn all_assigned(a: Gen, mid: Gen, b: Gen, targets: Seq<Expr>, values: Seq<Expr>, places: Seq<Place>, next: int)
-    requires grows(a, mid), grows(mid, b), located(a, mid, targets, places, next), fills(mid, b, places, values), a.top <= next,
-    ensures performs(a, b, assignment(targets, values, a.scope)),
+proof fn all_assigned(a:Gen,mid:Gen,b:Gen,targets:Seq<Expr>,values:Seq<Expr>,places:Seq<Place>,next:int)
+    requires grows(a,mid), grows(mid,b), fills(mid,b,places,values), a.top<=next,
+        assignment_places::located_live(a,mid,targets,places,next),
+    ensures performs(a,b,assignment(targets,values,a.scope)),
 {
-    grown(a, mid, b);
-    let start = a.code.len() as int;
-    let act = assignment(targets, values, a.scope);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start, b, x, code, c)
-        && act(x, store(a, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
-        earlier(start, mid, b, x, code, c);
-        assert(begins(start, mid, x, code, c));
-        let s = store(b, x, c);
-        let (refs, after_targets) = places_of(targets, a.scope, x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] sighted(x, code, c, d, places, refs, mid.code.len() as int, a.top)
-            && reflects(mid, x, c, d, after_targets);
-        onward(start, mid, b, x, code, c, d, a.top);
-        assert(begins(mid.code.len() as int, b, x, code, d));
-        assert(d.0.take(a.top) =~= c.0.take(a.top));
-        assert(store(b, x, d) == after_targets);
-        assert(pointed(x, d.0, places, refs));
-        let t = act(x, s).unwrap();
-        let e = choose |e: Snapshot| #[trigger] ended(b, x, code, d, e, t);
-        join(x.l, code, c, d, e);
-        assert(ended(b, x, code, c, e, t));
-    }
+    assignment_places::all_live_assigned(a,mid,b,targets,values,places,next);
 }
 
 // A result that is computed straight into a local.
@@ -1534,9 +1164,13 @@ proof fn kept_local(a: Gen, b: Gen, e: Expr, dest: int)
         let s = store(b, x, c);
         let r = target(e, a.scope)(x, s).unwrap().0;
         let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, a.top)
-            && denotes(x, d.0, Place::Local(dest as usize), r) && reflects(b, x, c, d, s);
-        assert(d.0[dest] == c.0[dest]);
-        assert(lands(b, x, code, c, m(x, s).unwrap(), d, dest, a.top, true));
+            && denotes(x, d.0, Place::Local(dest as usize), r) && reflects(b,x,d, s);
+        let out=m(x,s).unwrap();
+        assert(r==Ref::Slot(dest) && out== (s.locals[dest],s));
+        assert(d.0[dest]==s.locals[dest]);
+        assert(s.locals.update(dest,s.locals[dest]) =~= s.locals);
+        assert(frame(x,c,d,a.top,dest,true));
+        assert(lands(b,x,code,c,out,d,dest,a.top,true));
     }
 }
 
@@ -1562,16 +1196,21 @@ proof fn loaded_local(a: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int
         let (r, u) = target(e, a.scope)(x, s).unwrap();
         assert(eval(e, a.scope, x, s) == read_ref(x, r, u));
         let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, a.top) && denotes(x, d.0, p, r)
-            && reflects(located, x, c, d, u);
+            && reflects(located,x,d, u);
         assert(code[d.3] == b.code[d.3]);
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
-        assert(store(b, x, d) == u);
+        assert(reflects(b,x,d,u));
         let out = m(x, s).unwrap();
         load_place(b, x, code, d, p, r, dest, u, out);
         let f = after_value(x, d, out, dest, d.3 + 1);
         join(x.l, code, c, d, f);
-        assert(f.0.skip(x.l.regs.len() as int) =~= out.1.outside);
-        assert(lands(b, x, code, c, m(x, s).unwrap(), f, dest, a.top, true));
+        action_projection(b,x,d,u,out,dest,d.3+1);
+        let open=super::super::super::capture::open_slots(f.1);
+        assert forall |i:int| 0<=i<a.top && i!=dest && !open.contains(i)
+            implies #[trigger] f.0[i]==c.0[i] by {
+            assert(!super::super::super::capture::open_slots(d.1).contains(i));
+            assert(f.0[i]==d.0[i]);
+        }
+        assert(lands(b,x,code,c,out,f,dest,a.top,true));
     }
 }
 
@@ -1588,20 +1227,14 @@ proof fn local_assigned(a: Gen, b: Gen, targets: Seq<Expr>, values: Seq<Expr>, d
         && act(x, store(a, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
         let s = store(b, x, c);
-        assert(targets.drop_last() =~= Seq::empty() && values.drop_last() =~= Seq::empty());
-        assert(places_of(targets.drop_last(), a.scope, x, s) == Some((Seq::<Ref>::empty(), s)));
-        assert(evals(values.drop_last(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
-        assert(place_of(targets[0], a.scope, x, s) == Some((Ref::Slot(dest), s)));
-        let refs = places_of(targets, a.scope, x, s).unwrap().0;
-        let out = eval(values[0], a.scope, x, s).unwrap();
-        let d = run(start, b, meaning(values[0], a.scope), dest, a.top, true, x, code, c);
-        let vs = padded(given(values, 1, a.scope, x, s).unwrap().0, 1);
-        assert(vs[0] == out.0);
-        let u = out.1;
-        assert(u.locals == c.0.take(b.top));
-        puts_one(x, u, refs, vs);
-        assert(puts(x, u, refs, vs, 0) == Some(put(u, Ref::Slot(dest), out.0)));
-        assert(d.0.take(b.top) =~= c.0.take(b.top).update(dest, out.0));
+        assignment_places::assign_one_local(targets,values,a.scope,x,s,dest as usize);
+        assert(values.drop_last() =~= Seq::<Expr>::empty());
+        assert(evals(values.drop_last(),a.scope,x,s)==Some((Seq::<Value>::empty(),s)));
+        let (vs,u)=given(values,1,a.scope,x,s).unwrap();
+        let v=padded(vs,1)[0];
+        assert(eval(values[0],a.scope,x,s)==Some((v,u)));
+        let d=run(start,b,meaning(values[0],a.scope),dest,a.top,true,x,code,c);
+        assert(reflects(b,x,d,put(u,Ref::Slot(dest),v)));
         assert(ended(b, x, code, c, d, act(x, s).unwrap()));
     }
 }
@@ -1624,6 +1257,17 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+proof fn scoped_binding(a:Gen,b:Gen,names:Seq<String>)
+    requires scoped(a,b,names),
+    ensures b.scope==bound(a.scope,names,a.top), b.top==a.top+names.len(),
+{
+    reveal(scoped);
+    reveal(bound);
+    reveal(prefix);
+    let h=bound(a.scope,names,a.top);
+    assert(b.scope.locals =~= h.locals);
+}
+
 pub(crate) closed spec fn close_init(names: Seq<String>, values: Seq<Expr>, g: Scope, i: usize) -> Steps {
     |x: Ctx, s: Store| {
         let slot = s.locals.len() + i;
@@ -1632,7 +1276,7 @@ pub(crate) closed spec fn close_init(names: Seq<String>, values: Seq<Expr>, g: S
                 match admit_closer(slot as usize,t.locals,store_heap(t)) {
                     Some((error,h)) => Some((bound(g,names,s.locals.len() as int),
                         if error.is_none() { Outcome::Normal } else { Outcome::Raised(error.unwrap()) },
-                        Store { outside: h.outside, log: h.log, id: h.id, ..t })),
+                        reply_store(t,h))),
                     None => None,
                 }
             },
@@ -1673,11 +1317,16 @@ proof fn declared_close(a:Gen,mid:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i
         let t = init(x,s).unwrap();
         let d = choose |d: Snapshot| #[trigger] ended(mid,x,code,c,d,t);
         assert(slot < mid.top <= x.l.regs.len() <= d.0.len());
-        assert(heap(x.l,d) == store_heap(t));
-        let regs = d.0.take(x.l.regs.len() as int);
+        reflected_heap(mid,x,d,t);
+        let regs=d.0.take(x.l.regs.len() as int);
         assert(regs.take(t.locals.len() as int) =~= t.locals);
-        let reply = admit_closer(slot as usize,t.locals,store_heap(t)).unwrap();
+        let reply=admit_closer(slot as usize,t.locals,store_heap(t)).unwrap();
+        let slots=super::super::super::capture::open_slots(t.log);
+        super::super::super::capture::published(slots,t.locals);
         admission_prefix(slot as usize,regs,t.locals,store_heap(t),reply);
+        if reply.0.is_none() { super::super::super::capture::refresh_published(slots,t.locals); }
+        else { super::super::super::capture::refresh_empty(t.locals,reply.1.open); }
+        assert(reply_store(t,reply.1).locals==t.locals);
         assert(code[d.3] == b.code[d.3]);
         let z = registered_step(x.l,code,d,slot,reply);
         join(x.l,code,c,d,z);
@@ -1704,7 +1353,7 @@ pub(crate) closed spec fn declared(a: Gen, b: Gen, names: Seq<String>) -> bool {
 proof fn next_name(a: Gen, mid: Gen, b: Gen, names: Seq<String>, i: int)
     requires
         0 <= i < names.len(), declared(a, mid, names.take(i)), b.scope.locals.len() == mid.scope.locals.len() + 1,
-        b.scope.locals.last().0 == names[i], b.scope.locals.last().1 == mid.top,
+        b.scope.locals.last().0 == names[i], b.scope.locals.last().1 == mid.top, b.top<=mid.stack,
         b == (Gen { scope: Scope { locals: mid.scope.locals.push(b.scope.locals.last()), ..mid.scope }, top: mid.top + 1, ..mid }),
     ensures declared(a, b, names.take(i + 1)),
 {
@@ -1725,23 +1374,28 @@ proof fn next_name(a: Gen, mid: Gen, b: Gen, names: Seq<String>, i: int)
 proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Seq<Expr>)
     requires
         sane(a), grows(a, ready), adjusted(a, ready, values, a.top, names.len() as int), declared(ready, b, names),
-    ensures scoped(a, b, names), performs(a, b, declaration(names, values, a.scope)),
+    ensures scoped(a, b, names), entered(a,b), performs(a, b, declaration(names, values, a.scope)),
 {
+    let n=a.scope.locals.len() as int;
+    assert forall |i:int| n<=i<b.scope.locals.len() implies a.top<=(#[trigger] b.scope.locals[i]).1 by {
+        assert(b.scope.locals[n+(i-n)].0==names[i-n]);
+    }
     let start = a.code.len() as int;
     let act = declaration(names, values, a.scope);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start, b, x, code, c)
+        && super::super::super::capture::open_below(c.1,a.top as int)
         && act(x, store(a, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
         assert(starts(start, ready, x, code, c));
         let s = store(a, x, c);
         let (given_values, t) = given(values, names.len() as int, a.scope, x, s).unwrap();
         let vs = padded(given_values, names.len() as int);
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, a.top, ready.code.len() as int) && reflects(ready, x, c, d, t);
-        assert(t.locals == s.locals);
-        assert forall |i: int| 0 <= i < b.top implies d.0.take(b.top)[i] == #[trigger] (s.locals + vs)[i] by {
-            if i < a.top { assert(d.0[i] == c.0[i]); } else { assert(d.0[a.top + (i - a.top)] == vs[i - a.top]); }
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, a.top, ready.code.len() as int) && reflects(ready,x,d, t);
+        assert(d.0.take(a.top)==t.locals);
+        assert forall |i:int| 0<=i<b.top implies d.0.take(b.top)[i]==#[trigger] (t.locals+vs)[i] by {
+            if i<a.top { assert(d.0[i]==t.locals[i]); } else { assert(d.0[a.top+(i-a.top)]==vs[i-a.top]); }
         }
-        assert(d.0.take(b.top) =~= s.locals + vs);
+        assert(d.0.take(b.top) =~= t.locals+vs);
         assert(ended(b, x, code, c, d, act(x, s).unwrap()));
     }
 }
@@ -1795,7 +1449,7 @@ pub(crate) closed spec fn selected(a: Gen, b: Gen, obj: Expr, name: Seq<char>, a
         match method_values(obj, name, args, a.scope, x, store(b, x, c)) {
             None => true,
             Some(out) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, out.0, base, b.code.len() as int)
-                && reflects(b, x, c, d, out.1),
+                && reflects(b,x,d, out.1),
         }
 }
 
@@ -1812,86 +1466,146 @@ proof fn reselected(a: Gen, e: Gen, m: Gen, obj: Expr, name: Seq<char>, args: Se
         && method_values(obj, name, args, a.scope, x, store(m, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
             method_values(obj, name, args, a.scope, x, store(m, x, c)).unwrap().0, base, m.code.len() as int)
-            && reflects(m, x, c, d, method_values(obj, name, args, a.scope, x, store(m, x, c)).unwrap().1) by {
+            && reflects(m,x,d, method_values(obj, name, args, a.scope, x, store(m, x, c)).unwrap().1) by {
         assert(starts(e.code.len() as int, m, x, code, c));
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn method_projection(g:Gen,x:Ctx,d:Snapshot,f:Snapshot,s:Store,out:(Value,Store),base:int,receiver:Value)
+    requires reflects(g,x,d,s), expression_effect(s,out.1), g.top<=base, base+1<x.l.regs.len(),
+        f.0.take(x.l.regs.len() as int)==reply_regs(x.l,d,store_heap(out.1)).update(base+1,receiver).update(base,out.0),
+        f.0.len()==d.0.len(), f.0.skip(x.l.regs.len() as int)==out.1.outside, f.1==out.1.log, f.2==out.1.id,
+    ensures reflects(g,x,f,out.1), frame(x,d,f,base,0,false), f.0[base]==out.0, f.0[base+1]==receiver,
+{
+    let n=x.l.regs.len() as int;
+    let regs=d.0.take(n);
+    let bank=store_heap(out.1).open;
+    let open=super::super::super::capture::open_slots(out.1.log);
+    let projected=reply_regs(x.l,d,store_heap(out.1));
+    super::super::super::capture::published(open,out.1.locals);
+    super::super::super::capture::refresh_length(regs,bank);
+    assert(projected.len()==n && f.0.len()>=n && out.1.locals.len()==g.top);
+    let result=projected.update(base+1,receiver).update(base,out.0);
+    assert(f.0.take(n)==result && result.len()==n);
+    assert(f.0[base]==result[base] && f.0[base+1]==result[base+1]);
+    assert forall |i:int| 0<=i<base implies #[trigger] f.0[i]==if open.contains(i) {bank[i]} else {d.0[i]} by {
+        assert(f.0[i]==result[i] && result[i]==projected[i]);
+        super::super::super::capture::refreshed(regs,bank,i);
+    }
+    assert(f.0.take(g.top) =~= out.1.locals);
+}
+
 // SELF copies the receiver above the method it finds under the key.
-proof fn self_word(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, k: int, s: Store, out: (Value, Store))
+proof fn self_word(g:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,base:int,r:int,k:int,s:Store,out:(Value,Store))
     -> (f: Snapshot)
     requires
         0 <= d.3 < code.len(), word(code[d.3], 20, base, r, k, false), x.l.regs.len() <= d.0.len(),
-        0 <= base, base + 1 < x.l.regs.len(), 0 <= r < x.l.regs.len(), 0 <= k < x.l.constants.len(),
+        g.top<=base, base+1<x.l.regs.len(), 0<=r<x.l.regs.len(), 0<=k<x.l.constants.len(),
         x.l.regs@[base] == base, x.l.regs@[base + 1] == base + 1, x.l.regs@[r] == r,
-        x.l.constants@[k] is Text, heap(x.l,d)==store_heap(s),
+        x.l.constants@[k] is Text, reflects(g,x,d,s),
         read_ref(x,field(d.0[r],x.l.constants@[k]).unwrap(),s)==Some(out),
-    ensures reaches(x.l, code, d, f), f.3 == d.3 + 1, f.0.len() == d.0.len(),
-        f.0.take(x.l.regs.len() as int) == d.0.take(x.l.regs.len() as int).update(base + 1, d.0[r]).update(base, out.0),
-        heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
+    ensures reaches(x.l,code,d,f), f.3==d.3+1, reflects(g,x,f,out.1), frame(x,d,f,base,0,false),
+        f.0[base]==out.0, f.0[base+1]==d.0[r],
 {
     let w = code[d.3];
     assert(((w >> 7) & 255u32) as usize == base && ((w >> 16) & 255u32) as usize == r
         && ((w >> 24) & 255u32) as usize == k);
-    read_binding(x,code,d,base as usize,d.0[r],x.l.constants@[k],true,s,out)
+    reflected_heap(g,x,d,s);
+    let f=read_binding(x,code,d,base as usize,d.0[r],x.l.constants@[k],true,s,out);
+    method_projection(g,x,d,f,s,out,base,d.0[r]);
+    f
 }
 
 // MOVE the receiver up, then GETTABLE the method from it.
-proof fn split_words(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, s: Store, out: (Value, Store))
+proof fn split_words(g:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,base:int,r:int,s:Store,out:(Value,Store))
     -> (f: Snapshot)
     requires
         0 <= d.3 && d.3 + 1 < code.len(), x.l.regs.len() <= d.0.len(),
         word(code[d.3], 0, base + 1, r, 0, false), word(code[d.3 + 1], 12, base, r, base + 2, false),
-        0 <= base, base + 2 < x.l.regs.len(), 0 <= r <= base,
-        x.l.regs@[base] == base, x.l.regs@[r] == r, x.l.regs@[base + 2] == base + 2,
-        d.0[base+2] is Text, heap(x.l,d)==store_heap(s),
+        g.top<=base, base+2<x.l.regs.len(), 0<=r<=base,
+        x.l.regs@[base]==base, x.l.regs@[r]==r, x.l.regs@[base+2]==base+2,
+        d.0[base+2] is Text, reflects(g,x,d,s),
         read_ref(x,field(d.0[r],d.0[base+2]).unwrap(),s)==Some(out),
-    ensures reaches(x.l, code, d, f), f.3 == d.3 + 2, f.0.len() == d.0.len(),
-        f.0.take(x.l.regs.len() as int) == d.0.take(x.l.regs.len() as int).update(base + 1, d.0[r]).update(base, out.0),
-        heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
+    ensures reaches(x.l,code,d,f), f.3==d.3+2, reflects(g,x,f,out.1), frame(x,d,f,base,0,false),
+        f.0[base]==out.0, f.0[base+1]==d.0[r],
 {
     write_value(x, code, d, base + 1, d.0[r], d.3 + 1);
     let h: Snapshot = (d.0.update(base + 1, d.0[r]), d.1, d.2, d.3 + 1);
     let w = code[h.3];
     assert(((w >> 7) & 255u32) as usize == base && ((w >> 16) & 255u32) as usize == r
         && ((w >> 24) & 255u32) as usize == base + 2);
-    assert(heap(x.l, h) == heap(x.l, d)) by { assert(h.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int)); }
+    let n=x.l.regs.len() as int;
+    assert(h.0.take(g.top) =~= s.locals && h.0.skip(n) =~= s.outside);
+    assert(reflects(g,x,h,s));
+    reflected_heap(g,x,h,s);
     let f=read_binding(x,code,h,base as usize,d.0[r],d.0[base+2],false,s,out);
-    assert(h.0.take(x.l.regs.len() as int) =~= d.0.take(x.l.regs.len() as int).update(base + 1, d.0[r]));
-    join(x.l, code, d, h, f);
+    let bank=store_heap(out.1).open;
+    let open=super::super::super::capture::open_slots(s.log);
+    super::super::super::capture::published(open,out.1.locals);
+    assert(!bank.dom().contains(base+1));
+    super::super::super::capture::refresh_length(d.0.take(n),bank);
+    super::super::super::capture::refresh_length(h.0.take(n),bank);
+    let saved=reply_regs(x.l,d,store_heap(out.1)).update(base+1,d.0[r]);
+    assert forall |i:int| 0<=i<n implies #[trigger] reply_regs(x.l,h,store_heap(out.1))[i]==saved[i] by {
+        super::super::super::capture::refreshed(h.0.take(n),bank,i);
+        super::super::super::capture::refreshed(d.0.take(n),bank,i);
+        if i!=base+1 { assert(h.0[i]==d.0[i]); }
+    }
+    assert(reply_regs(x.l,h,store_heap(out.1)) =~= saved);
+    method_projection(g,x,d,f,s,out,base,d.0[r]);
+    join(x.l,code,d,h,f);
     f
 }
 
 // SELF, or the key load, MOVE and GETTABLE that stand for it.
 #[verifier::spinoff_prover]
+proof fn method_key(a:Gen,b:Gen,name:Seq<char>,base:int,receiver:int,i:int)
+    requires emitted(a,b,20,base,receiver,i,false), 0<=i<a.constants.len(),
+        a.constants[i] is Bytes, a.constants[i]->Bytes_0@==vstd::utf8::encode_utf8(name),
+    ensures pool_consumers::selected_key_at(b,a.code.len() as int,vstd::utf8::encode_utf8(name)),
+{
+    reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant); reveal(constant_key);
+    assert(b.constants[i]==a.constants[i]);
+    pool_consumers::certify_abc(a,b,b,20,base,receiver,i,false,pool_consumers::PoolUse::Key,i,a.constants[i]);
+    pool_consumers::certify_key_source(b,a.code.len() as int,vstd::utf8::encode_utf8(name),a.constants[i]);
+}
+
 #[verifier::rlimit(60)]
 proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<char>, r: int, base: int,
                      next: int, k: int, direct: bool, sized: Gen, loaded: Gen, copied: Gen)
     requires
-        sane(a), a.top <= base, grows(a, m1), placed(a, m1, obj, r, base, next), extended(m1, m3), later(0, m3, ready),
+        sane(a), a.top <= base, grows(a, m1), placed(a, m1, obj, r, base, next), extended(m1, m3),
         0 <= k < m3.constants.len(), m3.constants[k] is Bytes,
         m3.constants[k]->Bytes_0@ == vstd::utf8::encode_utf8(name),
         0 <= base, base + 1 < m3.stack,
         direct ==> emitted(m3, ready, 20, base, r, k, false),
         !direct ==> extended(m3, sized) && base + 2 < sized.stack && index_load(sized, loaded, base + 2, k)
             && emitted(loaded, copied, 0, base + 1, r, 0, false) && emitted(copied, ready, 12, base, r, base + 2, false),
-    ensures looked_up(a, ready, obj, name, base),
+    ensures grows(a,ready), looked_up(a, ready, obj, name, base),
 {
+    if !direct {
+        grown(loaded,copied,ready);
+        grown(sized,loaded,ready);
+        grown(m3,sized,ready);
+    }
+    grown(m1,m3,ready);
+    grown(a,m1,ready);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, ready, x, code, c)
         && method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
             method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).unwrap().0, base,
             ready.code.len() as int)
-            && reflects(ready, x, c, d, method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).unwrap().1) by {
+            && reflects(ready,x,d, method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).unwrap().1) by {
         let so = store(ready, x, c);
-        grown(m1, m3, ready);
         earlier(a.code.len() as int, m1, ready, x, code, c);
         let (t, u) = eval(obj, a.scope, x, so).unwrap();
         let key = text(x.l, vstd::utf8::encode_utf8(name));
         let out = read_ref(x, field(t, key).unwrap(), u).unwrap();
         assert(evals(Seq::<Expr>::empty(), a.scope, x, out.1) == Some((Seq::<Value>::empty(), out.1)));
         let lo = if next == base { 255int } else { base };
-        let d = run(a.code.len() as int, m1, meaning(obj, a.scope), r, lo, false, x, code, c);
+        let d=run(a.code.len() as int,m1,meaning(obj,a.scope),r,lo,false,x,code,c);
+        assert(reflects(m1,x,d,u) && d.0[r]==t);
         assert(ready.constants[k] == m3.constants[k]);
         assert(x.l.constants@[k] == key);
         let v = out.0;
@@ -1901,50 +1615,59 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
         let end = if direct {
             assert(code[d.3] == ready.code[d.3]);
             pool_consumers::read_pool(ready,x,code,d.3,pool_consumers::PoolUse::Key,k,m3.constants[k]);
-            self_word(x, code, d, base, r, k, u, out)
+            self_word(m1,x,code,d,base,r,k,u,out)
         } else {
-            grown(sized, loaded, ready);
-            grown(loaded, copied, ready);
             served(x, loaded, ready);
             assert forall |i: int| sized.code.len() <= i < loaded.code.len() implies #[trigger] code[i] == loaded.code[i] by {
                 assert(ready.code[i] == copied.code[i] && copied.code[i] == loaded.code[i]);
             }
+            allocation_schedule_reached(x,code,c,d);
             assert(starts(sized.code.len() as int, loaded, x, code, d));
             load_step(sized, loaded, x, code, d, base + 2, k);
             let f: Snapshot = (d.0.update(base + 2, key), d.1, d.2, loaded.code.len() as int);
             assert(code[f.3] == ready.code[f.3] && ready.code[f.3] == copied.code[f.3]);
             assert(code[f.3 + 1] == ready.code[f.3 + 1]);
             assert(x.l.regs@[base + 2] == base + 2);
-            assert(heap(x.l, f) == store_heap(u)) by { assert(f.0.skip(n) =~= d.0.skip(n)); }
-            let end = split_words(x, code, f, base, r, u, out);
-            assert(f.0.take(n) =~= d.0.take(n).update(base + 2, key));
-            join(x.l, code, d, f, end);
+            assert(f.0.take(m1.top) =~= u.locals && f.0.skip(n) =~= u.outside);
+            assert(reflects(m1,x,f,u) && frame(x,d,f,base,0,false));
+            let end=split_words(m1,x,code,f,base,r,u,out);
+            join(x.l,code,d,f,end);
+            compose_frame(x,d,f,end,base,base,base);
             end
         };
         join(x.l, code, c, d, end);
-        assert forall |j: int| 0 <= j < base && j < n implies #[trigger] end.0[j] == c.0[j] by {
-            assert(d.0[j] == c.0[j]);
-            assert(end.0[j] == end.0.take(n)[j]);
-        }
+        compose_frame(x,c,d,end,base,base,base);
         let vs = seq![v, t] + Seq::<Value>::empty();
         assert(vs =~= method_values(obj, name, Seq::empty(), a.scope, x, so).unwrap().0);
-        assert(reflects(ready, x, c, end, out.1));
-        assert(frame(x, c.0, end.0, base, 0, false));
+        assert(reflects(ready,x,end, out.1));
+        assert(frame(x,c,end, base, 0, false));
         assert(end.3 == ready.code.len());
         assert(moved(x, code, c, end, ready.code.len() as int, base));
         assert(base + vs.len() <= x.l.regs.len());
-        assert forall |i: int| 0 <= i < vs.len() implies end.0[base + i] == #[trigger] vs[i] by {
-            assert(end.0[base + i] == end.0.take(n)[base + i]);
-            if i == 0 { assert(end.0.take(n)[base] == v); }
-            else { assert(i == 1 && end.0.take(n)[base + 1] == t); }
+        assert forall |i:int| 0<=i<vs.len() implies end.0[base+i]==#[trigger] vs[i] by {
+            assert(i==0 || i==1);
         }
         assert(holds(x, code, c, end, vs, base, ready.code.len() as int));
     }
 }
 
+proof fn method_window_parts(obj:Expr,name:Seq<char>,args:Seq<Expr>,g:Scope,x:Ctx,s:Store)
+    requires method_values(obj,name,args,g,x,s).is_some(),
+    ensures ({
+        let head=method_values(obj,name,Seq::empty(),g,x,s);
+        &&& head.is_some() && head.unwrap().0.len()==2
+        &&& evals(args,g,x,head.unwrap().1).is_some()
+        &&& method_values(obj,name,args,g,x,s)==Some((head.unwrap().0+evals(args,g,x,head.unwrap().1).unwrap().0,
+            evals(args,g,x,head.unwrap().1).unwrap().1))
+    }),
+{
+    let (t,u)=eval(obj,g,x,s).unwrap();
+    let (_,h)=read_ref(x,field(t,text(x.l,vstd::utf8::encode_utf8(name))).unwrap(),u).unwrap();
+    assert(evals(Seq::<Expr>::empty(),g,x,h)==Some((Seq::<Value>::empty(),h)));
+}
+
 // The arguments follow the method and the receiver.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(30)]
 proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
     requires
         sane(a), a.top <= base, looked_up(a, ready, obj, name, base), later(0, ready, b),
@@ -1952,30 +1675,28 @@ proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, a
         computed(ready, b, args, base + 2),
     ensures selected(a, b, obj, name, args, base),
 {
+    hide(method_values);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && method_values(obj, name, args, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
             method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
-            && reflects(b, x, c, d, method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
-        let (t, before) = eval(obj, a.scope, x, s).unwrap();
-        let u = read_ref(x, field(t, text(x.l, vstd::utf8::encode_utf8(name))).unwrap(), before).unwrap().1;
-        assert(evals(Seq::<Expr>::empty(), a.scope, x, u) == Some((Seq::<Value>::empty(), u)));
+        method_window_parts(obj,name,args,a.scope,x,s);
+        let (head,u)=method_values(obj,name,Seq::empty(),a.scope,x,s).unwrap();
         earlier(a.code.len() as int, ready, b, x, code, c);
-        let head = method_values(obj, name, Seq::empty(), a.scope, x, s).unwrap().0;
         let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, head, base, ready.code.len() as int)
-            && reflects(ready, x, c, d, u);
+            && reflects(ready,x,d, u);
         carried_on(a.code.len() as int, ready, b, x, code, c, d, u, base);
         let (vs, w) = evals(args, a.scope, x, u).unwrap();
         let e = choose|e: Snapshot| #[trigger] holds(x, code, d, e, vs, base + 2, b.code.len() as int)
-            && reflects(b, x, d, e, w);
+            && reflects(b,x,e, w);
         moved_twice(x, code, c, d, e, ready.code.len() as int, b.code.len() as int, base, base + 2);
         assert(e.0[base] == d.0[base] && e.0[base + 1] == d.0[base + 1]);
         assert(head =~= seq![head[0], head[1]]);
         assert(holds(x, code, c, e, head + vs, base, b.code.len() as int));
         assert(head + vs =~= method_values(obj, name, args, a.scope, x, s).unwrap().0);
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
-        assert(reflects(b, x, c, e, w));
+        assert(reflects(b,x,e, w));
     }
 }
 
@@ -1987,10 +1708,10 @@ pub(crate) closed spec fn open_lands(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot
                                    out: (Seq<Value>, Store), base: int) -> bool {
     &&& n > 0 && reaches(x.l, code, c, first)
     &&& open_run(x.l, first, code, None, n) == Some((d, Some(written_top(base,x.l.regs.len() as int,out.0))))
-    &&& d.3 == b.code.len() && frame(x, c.0, d.0, base, 0, false)
+    &&& d.3 == b.code.len() && frame(x,c,d, base, 0, false)
     &&& 0 <= base < x.l.regs.len()
     &&& open_values(x.l,d,base,written_top(base,x.l.regs.len() as int,out.0))==out.0
-    &&& reflects(b, x, c, d, out.1)
+    &&& reflects(b,x,d, out.1)
 }
 
 pub(crate) closed spec fn open_yields(start: int, b: Gen, m: ValuesMeaning, base: int) -> bool {
@@ -2009,9 +1730,9 @@ pub(super) proof fn open_yields_at(start:int,b:Gen,m:ValuesMeaning,base:int,x:Ct
         let (values,t)=m(x,store(b,x,c)).unwrap();
         &&& n>0 && reaches(x.l,code,c,first)
         &&& open_run(x.l,first,code,None,n)==Some((d,Some(written_top(base,x.l.regs.len() as int,values))))
-        &&& d.3==b.code.len() && frame(x,c.0,d.0,base,0,false)
+        &&& d.3==b.code.len() && frame(x,c,d,base,0,false)
         &&& 0<=base<x.l.regs.len() && open_values(x.l,d,base,written_top(base,x.l.regs.len() as int,values))==values
-        &&& reflects(b,x,c,d,t)
+        &&& reflects(b,x,d,t)
     }),
 {
     let v=m(x,store(b,x,c)).unwrap();
@@ -2051,7 +1772,7 @@ pub(crate) closed spec fn closed_values(start: int, b: Gen, m: ValuesMeaning, ba
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) ==>
         match m(x, store(b, x, c)) {
             Some((vs, t)) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, b.code.len() as int)
-                && reflects(b, x, c, d, t),
+                && reflects(b,x,d, t),
             None => true,
         }
 }
@@ -2067,7 +1788,7 @@ proof fn fixed_varargs_emitted(a: Gen, m: Gen, b: Gen, base: int, count: int)
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && meaning(x, store(b, x, c)).is_some() implies exists |d: Snapshot| #[trigger] holds(x, code, c, d,
             meaning(x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
-            && reflects(b, x, c, d, meaning(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, meaning(x, store(b, x, c)).unwrap().1) by {
         let w = code[c.3];
         let s = store(b, x, c);
         let args = extra_values(a.scope, x.l, s).unwrap();
@@ -2079,11 +1800,13 @@ proof fn fixed_varargs_emitted(a: Gen, m: Gen, b: Gen, base: int, count: int)
         once(x.l, code, c);
         let d = transition(&x.l, c.0, c.1, c.2, c.3, code);
         super::super::variadic::fixed_window(&x.l, c.0, c.1, w, args);
+        assert(d.1==c.1 && d.2==c.2);
+        assert(d.0.take(b.top) =~= s.locals);
         assert(d.0.skip(x.l.regs.len() as int) =~= s.outside);
         let out = meaning(x, s).unwrap();
         assert(out == (padded(args, count), s));
         assert(holds(x, code, c, d, out.0, base, b.code.len() as int));
-        assert(reflects(b, x, c, d, out.1));
+        assert(reflects(b,x,d, out.1));
     }
 }
 
@@ -2113,7 +1836,7 @@ proof fn join_open(a: Gen, m: Gen, b: Gen, prefix: ValuesMeaning, tail: ValuesMe
         let s = store(b, x, c);
         let (vs, t) = prefix(x, s).unwrap();
         let (ws, u) = tail(x, t).unwrap();
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m, x, c, d, t);
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m,x,d, t);
         carried_on(start, m, b, x, code, c, d, t, base);
         let (first, f, n) = choose |p: Snapshot, f: Snapshot, n: nat|
             #[trigger] open_lands(b, x, code, d, p, f, n, (ws, u), base + size);
@@ -2124,10 +1847,7 @@ proof fn join_open(a: Gen, m: Gen, b: Gen, prefix: ValuesMeaning, tail: ValuesMe
             }
         }
         join_top(x.l,f,base,vs,ws);
-        assert forall |j: int| 0 <= j < base && j < x.l.regs.len() implies #[trigger] f.0[j] == c.0[j] by {
-            assert(f.0[j] == d.0[j]);
-        }
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
+        compose_frame(x,c,d,f,base,base+size,base);
         assert(open_lands(b, x, code, c, first, f, n, whole(x, s).unwrap(), base));
     }
 }
@@ -2235,12 +1955,122 @@ pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     }
 }
 
+// A reached TAILCALL selects its callee and arguments from A/B, then the
+// reply crosses the caller's boundary rather than falling through to RETURN.
+closed spec fn tail_reply(l: Layout,code: Seq<u32>,c: Snapshot,d: Snapshot,args: Seq<Value>,vs: Seq<Value>,h: Heap) -> bool {
+    &&& 0 <= d.3 < code.len() && tag(code[d.3]) == 69
+    &&& d.0.len() == c.0.len()
+    &&& exists |first: Snapshot,top: Option<OpenTop>,n: nat| #![trigger open_run(l,first,code,None,n), return_at(l,d,code,top)]
+        reaches(l,code,c,first) && open_run(l,first,code,None,n) == Some((d,top))
+        && call_args(l,d,code,top) == Some(args)
+        && return_at(l,d,code,top) == Some((vs,h))
+}
+
+pub(crate) closed spec fn tail_returned(a: Gen,b: Gen,e: Expr) -> bool {
+    forall |x: Ctx,code: Seq<u32>,c: Snapshot|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && eval_all(e,a.scope,x,store(a,x,c)).is_some() ==>
+        ({ let s = store(a,x,c);
+            let (values,t) = eval_all(e,a.scope,x,s).unwrap();
+            let args = window(e,a.scope,x,s).unwrap().0;
+            exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,values,store_heap(t))
+                && a.code.len() <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+        })
+}
+
+pub(crate) closed spec fn tail_block_result(a: Gen,b: Gen,e: Expr) -> bool {
+    forall |x: Ctx,code: Seq<u32>,c: Snapshot,body: Block|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && body@.len() == 1
+        && body@[0] is Return && body@[0]->Return_0@ == seq![e]
+        && (#[trigger] block_run(body,a.scope,x,store(a,x,c))).is_some() ==> ({
+            let s = store(a,x,c);
+            let (o,t) = block_run(body,a.scope,x,s).unwrap();
+            &&& o is Returned
+            &&& exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,window(e,a.scope,x,s).unwrap().0,
+                o->Returned_0,store_heap(t)) && a.code.len() <= d.3 < b.code.len()
+        })
+}
+
+#[verifier::spinoff_prover]
+proof fn singleton_return(body: Block,g: Scope,x: Ctx,s: Store,es: Seq<Expr>) -> (out: (Seq<Value>,Store))
+    requires body@.len() == 1 && body@[0] is Return && body@[0]->Return_0@ == es, block_run(body,g,x,s).is_some(),
+    ensures argument_values(es,g,x,s) == Some(out),
+        block_run(body,g,x,s) == Some((Outcome::Returned(out.0,out.1.locals),out.1)),
+{
+    let st = body@[0];
+    assert(body@ =~= seq![st]);
+    assert(step_in(st,g,x,s,true) == match argument_values(es,g,x,s) {
+        Some((vs,t)) => Some((g,Outcome::Returned(vs,t.locals),t)),
+        None => None,
+    });
+    singleton_source(body,st,g,x,s);
+    ordinary_has_steps(body,g,x,s);
+    let (vs,t) = argument_values(es,g,x,s).unwrap();
+    args_locals(es,g,x,s);
+    assert(clip(t,s.locals.len() as int).locals =~= t.locals);
+    ordinary_exit(body,g,x,s,g,Outcome::Returned(vs,t.locals),t);
+    (vs,t)
+}
+
+proof fn bare_tail_inputs(e: Expr,g: Scope,x: Ctx,s: Store)
+    requires e is Call || e is Method,
+    ensures argument_values(seq![e],g,x,s) == eval_all(e,g,x,s),
+{
+    let es = seq![e];
+    assert(es.drop_last() =~= Seq::<Expr>::empty() && es.last() == e);
+}
+
+proof fn selected_tail(a: Gen,b: Gen,e: Expr,x: Ctx,code: Seq<u32>,c: Snapshot,vs: Seq<Value>,t: Store) -> (d: Snapshot)
+    requires tail_returned(a,b,e), starts(a.code.len() as int,b,x,code,c),
+        eval_all(e,a.scope,x,store(a,x,c)) == Some((vs,t)),
+    ensures a.code.len() <= d.3 < b.code.len() && a_of(code[d.3]) == a.top,
+        tail_reply(x.l,code,c,d,window(e,a.scope,x,store(a,x,c)).unwrap().0,vs,store_heap(t)),
+{
+    let args = window(e,a.scope,x,store(a,x,c)).unwrap().0;
+    choose |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
+        && a.code.len() <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+}
+
+#[verifier::spinoff_prover]
+proof fn tail_block(a: Gen,b: Gen,e: Expr)
+    requires grows(a,b), e is Call || e is Method, tail_returned(a,b,e),
+    ensures tail_block_result(a,b,e),
+{
+    hide(tail_returned);
+    hide(tail_reply);
+    hide(block_run);
+    hide(eval_all);
+    assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,body: Block|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && body@.len() == 1
+        && body@[0] is Return && body@[0]->Return_0@ == seq![e]
+        && (#[trigger] block_run(body,a.scope,x,store(a,x,c))).is_some() implies ({
+            let s = store(a,x,c);
+            let (o,t) = block_run(body,a.scope,x,s).unwrap();
+            &&& o is Returned
+            &&& exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,window(e,a.scope,x,s).unwrap().0,
+                o->Returned_0,store_heap(t)) && a.code.len() <= d.3 < b.code.len()
+        }) by {
+        let s = store(a,x,c);
+        let (vs,t) = singleton_return(body,a.scope,x,s,seq![e]);
+        bare_tail_inputs(e,a.scope,x,s);
+        let d = selected_tail(a,b,e,x,code,c,vs,t);
+        let (o,after) = block_run(body,a.scope,x,s).unwrap();
+        assert(o is Returned && o->Returned_0 == vs && after == t);
+        assert(tail_reply(x.l,code,c,d,window(e,a.scope,x,s).unwrap().0,o->Returned_0,store_heap(after)));
+    }
+}
+
+// A tail reply has returned without another instruction in the original frame.
+closed spec fn return_bank(l:Layout,code:Seq<u32>,d:Snapshot,h:Heap) -> Seq<Value> {
+    if tag(code[d.3])==69 { reply_regs(l,d,h) } else { d.0 }
+}
+
 // The return site and its selected window, not a fallthrough PC.
 pub(crate) closed spec fn returned_values(a: Gen, b: Gen, es: Seq<Expr>,closing:bool) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) ==>
         match argument_values(es, a.scope, x, store(b, x, c)) {
             Some((vs, t)) => exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
-                && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len() && d.0.take(a.top) == t.locals
+                && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
+                && return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals
                 && (closing ==> return_k(code[d.3])),
             None => true,
         }
@@ -2250,7 +2080,7 @@ pub(crate) closed spec fn returned_values(a: Gen, b: Gen, es: Seq<Expr>,closing:
 // Lexical scopes passed it through without running an unreachable CLOSE.
 closed spec fn finish_block_return(run: Run) -> Option<(Option<Value>,Option<Seq<Value>>,Heap)> {
     match run {
-        Some((Outcome::Returned(vs,regs),t)) => match drain_scope(0,regs,store_heap(t),None) {
+        Some((Outcome::Returned(vs,regs),t)) => match drain_scope(0,regs,store_heap(Store {locals:regs,..t}),None) {
             Some((error,h)) => Some((error,if error.is_none() { Some(vs) } else { None },h)),
             None => None,
         },
@@ -2265,7 +2095,7 @@ proof fn complete_block_exit(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: 
     ensures return_completion(x.l,code,c,d,finish_block_return(Some((o,t))).unwrap()),
 {
     let (vs,regs) = (o->Returned_0,o->Returned_1);
-    let h = store_heap(t);
+    let h = store_heap(Store {locals:regs,..t});
     let reply = drain_scope(0,regs,h,None).unwrap();
     let (first,top,n) = choose |p: Snapshot,top: Option<OpenTop>,n: nat|
         #![trigger open_run(x.l,p,code,None,n), return_at(x.l,d,code,top)]
@@ -2301,25 +2131,12 @@ proof fn closing_executes(a: Gen,b: Gen,es: Seq<Expr>)
             finish_block_return(block_run(body,a.scope,x,store(a,x,c))).unwrap())
             && a.code.len() <= d.3 < b.code.len() by {
         let s = store(a,x,c);
-        let st=body@[0];
-        assert(body@ =~= seq![st]);
-        assert(step_in(st,a.scope,x,s,true)==match argument_values(es,a.scope,x,s) {
-            Some((vs,t)) => Some((a.scope,Outcome::Returned(vs,t.locals),t)),
-            None => None,
-        });
-        singleton_source(body,st,a.scope,x,s);
-        assert(block_steps(body,a.scope,x,s,false).is_some()) by { reveal(block_run); reveal(run_block); }
-        let (vs,t) = argument_values(es,a.scope,x,s).unwrap();
+        let (vs,t) = singleton_return(body,a.scope,x,s,es);
         let run = Some((Outcome::Returned(vs,t.locals),t));
-        assert(block_run(body,a.scope,x,s) == run) by {
-            evals_locals(es,a.scope,x,s);
-            args_locals(es,a.scope,x,s);
-            assert(clip(t,a.top).locals =~= t.locals);
-        }
         let h = store_heap(t);
         let d = choose |d: Snapshot| #[trigger] return_trace(x.l,code,c,d,vs,h)
             && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
-            && d.0.take(a.top) == t.locals && return_k(code[d.3]);
+            && return_bank(x.l,code,d,h).take(a.top)==t.locals && return_k(code[d.3]);
         let o = run.unwrap().0;
         assert(clip(t,a.top).locals =~= t.locals);
         assert(arrived(a,b,x,code,c,d,o,t,0));
@@ -2332,6 +2149,7 @@ proof fn closing_executes(a: Gen,b: Gen,es: Seq<Expr>)
 proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     requires sane(a), returned(a, b, es, closing),
     ensures grows(a,b), returned_values(a,b,es,closing), closing ==> closing_returned(a,b,es),
+        !closing && es.len()==1 && (es[0] is Call || es[0] is Method) ==> tail_block_result(a,b,es[0]),
 {
     let start = a.code.len() as int;
     if es.len() == 1 && bare(es[0]) is Var && slot(bare(es[0])->Var_0@, a.scope).is_some() {
@@ -2347,7 +2165,8 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
                 store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
                 && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
-                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals
+                && return_bank(x.l,code,d,store_heap(argument_values(es,a.scope,x,store(b,x,c)).unwrap().1)).take(a.top)
+                    ==argument_values(es,a.scope,x,store(b,x,c)).unwrap().1.locals
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             assert(eval(es[0], a.scope, x, s) == eval(var, a.scope, x, s));
@@ -2356,13 +2175,15 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(argument_values(es, a.scope, x, s) == Some((vs, s)));
             assert(code[c.3] == b.code[c.3] && b.code[c.3] == b.code.last());
             assert(c.0.subrange(r, r + 1) =~= vs);
+            reflected_heap(b,x,c,s);
             assert(return_at(x.l, c, code, None) == Some((vs, store_heap(s))));
             stay(x.l, code, c);
             assert(open_run(x.l, c, code, None, 0) == Some((c, None)));
             assert(return_trace(x.l, code, c, c, vs, store_heap(s)));
             assert(start <= c.3 < b.code.len() && c.0.take(a.top) == s.locals);
             let out = argument_values(es, a.scope, x, store(b, x, c)).unwrap();
-            assert(return_trace(x.l, code, c, c, out.0, store_heap(out.1)) && c.0.take(a.top) == out.1.locals);
+            assert(return_trace(x.l,code,c,c,out.0,store_heap(out.1)));
+            assert(return_bank(x.l,code,c,store_heap(out.1)).take(a.top)==out.1.locals);
         }
     } else if !closing && es.len() == 1 && (es[0] is Call || es[0] is Method) {
         let expr = es[0];
@@ -2374,27 +2195,58 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
         grown(a, m, end);
         grown(m, end, b);
         grown(a, end, b);
+        assert forall |x: Ctx,code: Seq<u32>,c: Snapshot|
+            #[trigger] starts(start,b,x,code,c) && eval_all(expr,a.scope,x,store(a,x,c)).is_some() implies
+            ({ let s = store(a,x,c);
+                let (vs,t) = eval_all(expr,a.scope,x,s).unwrap();
+                let args = window(expr,a.scope,x,s).unwrap().0;
+                exists |d: Snapshot| #[trigger] tail_reply(x.l,code,c,d,args,vs,store_heap(t))
+                    && start <= d.3 < b.code.len() && a_of(code[d.3]) == a.top
+            }) by {
+            let s = store(a,x,c);
+            let (vs,t) = eval_all(expr,a.scope,x,s).unwrap();
+            let (args,u) = window(expr,a.scope,x,s).unwrap();
+            earlier(start,m,b,x,code,c);
+            let (first,d,top,n) = prepare_input(a,m,expr,a.top,argc,x,code,c);
+            assert(code[d.3] == b.code[d.3] && b.code[d.3] == end.code.last());
+            assert(d.0[a.top] == args[0]);
+            assert(d.0.take(a.top)==u.locals);
+            reflected_heap(m,x,d,u);
+            assert(call_args(x.l,d,code,top) == Some(args));
+            let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
+            assert(t==reply_store(u,h));
+            republish_reply(u,h);
+            assert(return_at(x.l,d,code,top) == Some((vs,store_heap(t))));
+            assert(tail_reply(x.l,code,c,d,args,vs,store_heap(t)));
+        }
+        assert(tail_returned(a,b,expr));
+        tail_block(a,b,expr);
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
             && argument_values(es, a.scope, x, store(b, x, c)).is_some() implies
             exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d,
                 argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
                 store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
                 && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
-                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals
+                && return_bank(x.l,code,d,store_heap(argument_values(es,a.scope,x,store(b,x,c)).unwrap().1)).take(a.top)
+                    ==argument_values(es,a.scope,x,store(b,x,c)).unwrap().1.locals
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             assert(es.drop_last() =~= Seq::empty() && es.last() == expr);
             let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
             assert(eval_all(expr, a.scope, x, s) == Some((vs, t)));
-            let (args, u) = window(expr, a.scope, x, s).unwrap();
-            earlier(start, m, b, x, code, c);
-            let (first, d, top, n) = prepare_input(a, m, expr, a.top, argc, x, code, c);
-            assert(code[d.3] == b.code[d.3] && b.code[d.3] == end.code.last());
-            assert(d.0[a.top] == args[0]);
-            assert(d.0.skip(x.l.regs.len() as int) =~= u.outside);
-            assert(d.0.take(a.top) =~= c.0.take(a.top));
-            assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
-            assert(return_trace(x.l, code, c, d, vs, store_heap(t)));
+            let (args,u)=window(expr,a.scope,x,s).unwrap();
+            earlier(start,m,b,x,code,c);
+            let (first,d,top,n)=prepare_input(a,m,expr,a.top,argc,x,code,c);
+            reflected_heap(m,x,d,u);
+            assert(code[d.3]==end.code.last() && call_args(x.l,d,code,top)==Some(args));
+            let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
+            assert(t==reply_store(u,h));
+            republish_reply(u,h);
+            assert(return_at(x.l,d,code,top)==Some((vs,h)));
+            super::super::super::capture::refresh_prefix(d.0.take(x.l.regs.len() as int),h.open,a.top);
+            assert(d.0.take(x.l.regs.len() as int).take(a.top) =~= u.locals);
+            assert(return_bank(x.l,code,d,h).take(a.top)==t.locals);
+            assert(return_trace(x.l,code,c,d,vs,store_heap(t)));
         }
     } else {
         let (m, argc, adj) = choose |m: Gen, n: int, adj: int|
@@ -2407,7 +2259,8 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
                 store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
                 && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
-                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals
+                && return_bank(x.l,code,d,store_heap(argument_values(es,a.scope,x,store(b,x,c)).unwrap().1)).take(a.top)
+                    ==argument_values(es,a.scope,x,store(b,x,c)).unwrap().1.locals
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
@@ -2420,13 +2273,14 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 assert(!tail_open(es));
                 evals_len(es, a.scope, x, s);
                 let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, a.top, m.code.len() as int)
-                    && reflects(m, x, c, d, t);
+                    && reflects(m,x,d, t);
                 assert(d.0.subrange(a.top, a.top + vs.len()) =~= vs);
                 (d, d, None, 0nat)
             };
             assert(code[d.3] == b.code[d.3] && b.code[d.3] == b.code.last());
             assert(d.0.skip(x.l.regs.len() as int) =~= t.outside);
-            assert(d.0.take(a.top) =~= c.0.take(a.top));
+            assert(return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals);
+            reflected_heap(m,x,d,t);
             assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
             assert(open_run(x.l, first, code, None, n) == Some((d, top)));
             assert(return_trace(x.l, code, c, d, vs, store_heap(t)));
@@ -2453,19 +2307,15 @@ proof fn concat_computed(a: Gen, m: Gen, b: Gen, parts: Seq<Expr>, dest: int)
         evals_len(parts, a.scope, x, s);
         earlier(start, m, b, x, code, c);
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, dest, m.code.len() as int)
-            && reflects(m, x, c, d, t);
+            && reflects(m,x,d, t);
         carried_on(start, m, b, x, code, c, d, t, dest);
         assert(code[d.3] == b.code[d.3]);
         let w = code[d.3];
         assert(dest == a_of(w) && dest + vs.len() <= x.l.regs.len() <= d.0.len());
         let out = f(x, s).unwrap();
-        let e = execute_concat(x, code, d, vs, t, out, dest);
-        join(x.l, code, c, d, e);
-        assert(e.0[dest] == out.0);
-        assert(t.locals == c.0.take(b.top));
-        assert forall |i: int| 0 <= i < dest && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
-            assert(d.0[i] == c.0[i]);
-        }
+        let e=execute_concat(m,x,code,d,vs,t,out,dest);
+        join(x.l,code,c,d,e);
+        compose_frame(x,c,d,e,dest,dest,dest);
         assert(lands(b, x, code, c, f(x, s).unwrap(), e, dest, dest, false));
     }
 }
@@ -2496,9 +2346,10 @@ proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx
             &&& #[trigger] holds(x, code, c, d,
                     evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().0,
                     base, b.code.len() - 1)
-            &&& reflects(b, x, c, d, evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().1)
+            &&& reflects(b,x,d, evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().1)
             &&& quiet_list(seq![*expr->Call_0] + expr->Call_1@, a.scope, x) ==> heap(x.l, d) == heap(x.l, c)
-            &&& super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
+            &&& asks(x.l,d,code) ==> reaches(x.l,code,c,answered(x.l,d,code))
+            &&& !asks(x.l,d,code) && super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
                     (super::super::calls::writes(&x.l, d.0, code[d.3]), d.1, d.2, b.code.len() as int))
         },
 {
@@ -2510,14 +2361,20 @@ proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx
     let s = store(m, x, c);
     let (vs, t) = evals(es, a.scope, x, s).unwrap();
     let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int)
-        && reflects(m, x, c, d, t);
-    assert(reflects(b, x, c, d, t));
+        && reflects(m,x,d, t);
+    assert(reflects(b,x,d, t));
     if quiet_list(es, a.scope, x) {
         evals_pure(es, a.scope, x, s);
+        reflected_heap(m,x,c,s);
+        reflected_heap(m,x,d,t);
         assert(heap(x.l, d) == heap(x.l, c));
     }
     assert(code[d.3] == b.code[d.3]);
-    if super::super::calls::valid(&x.l, d.0, code[d.3]) {
+    if asks(x.l,d,code) {
+        let f=answered(x.l,d,code);
+        assert(world_trace(x.l,d,code,1)==Some(f)) by { reveal_with_fuel(world_trace,2); }
+        join(x.l,code,c,d,f);
+    } else if super::super::calls::valid(&x.l, d.0, code[d.3]) {
         let w = code[d.3];
         assert(tag(w) == 68);
         assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
@@ -2619,7 +2476,7 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && evals(list, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d, evals(list, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
-        && reflects(b, x, c, d, evals(list, a.scope, x, store(b, x, c)).unwrap().1) by {
+        && reflects(b,x,d, evals(list, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         evals_split(es1, es2, a.scope, x, s);
         evals_len(es1, a.scope, x, s);
@@ -2627,10 +2484,10 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
         let (v1, t) = evals(es1, a.scope, x, s).unwrap();
         evals_len(es2, a.scope, x, t);
         let (v2, u) = evals(es2, a.scope, x, t).unwrap();
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, v1, base, m.code.len() as int) && reflects(m, x, c, d, t);
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, v1, base, m.code.len() as int) && reflects(m,x,d, t);
         carried_on(start, m, b, x, code, c, d, t, base);
         let e = choose |e: Snapshot| #[trigger] holds(x, code, d, e, v2, base + es1.len(), b.code.len() as int)
-            && reflects(b, x, d, e, u);
+            && reflects(b,x,e, u);
         moved_twice(x, code, c, d, e, m.code.len() as int, b.code.len() as int, base, base + es1.len());
         let all = v1 + v2;
         assert forall |i: int| 0 <= i < all.len() implies e.0[base + i] == #[trigger] all[i] by {
@@ -2642,12 +2499,10 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
             }
         }
         assert(holds(x, code, c, e, all, base, b.code.len() as int));
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
         assert(evals(list, a.scope, x, s) == Some((all, u)));
-        assert(u.locals == c.0.take(b.top));
-        assert(reflects(b, x, c, e, u));
+        assert(reflects(b,x,e, u));
         assert(holds(x, code, c, e, evals(list, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int));
-        assert(reflects(b, x, c, e, evals(list, a.scope, x, store(b, x, c)).unwrap().1));
+        assert(reflects(b,x,e, evals(list, a.scope, x, store(b, x, c)).unwrap().1));
     }
 }
 
@@ -2752,17 +2607,13 @@ pub(crate) closed spec fn window(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<
     call_window(e, g, x, s)
 }
 
-// A call statement that the world answers: one request for no results, after
-// the window. Open argument lists, callees of the fixed-call model and
-// unanswered calls have no meaning.
+// A call statement requests no results after evaluating its arguments.
 pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<Store> {
     match window(e, g, x, s) {
-        Some((vs, t)) => if super::super::calls::external(&x.l, vs[0]) && super::super::capture::detached(&x.l, 0) {
-            match ask(Request::Call(0), vs, Heap { outside: t.outside, log: t.log, id: t.id }) {
-                Some((_, h)) => Some(Store { locals: t.locals, outside: h.outside, log: h.log, id: h.id }),
-                None => None,
-            }
-        } else { None },
+        Some((vs, t)) => match fixed_reply(x,vs,t,0) {
+            Some((_,h)) => Some(reply_store(t,h)),
+            None => None,
+        },
         None => None,
     }
 }
@@ -2894,7 +2745,7 @@ proof fn body_keeps_registrations(ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store, h: 
 pub(crate) closed spec fn body_meaning(b: Block, g: Scope) -> Blocks {
     |x: Ctx, s: Store| if declares_label(b@) { None } else {
         match stmt_run(b@, g, x, s) {
-            Some((_, o, t)) => Some((o, clip(t, s.locals.len() as int))),
+            Some((_, o, t)) => Some((o, t)),
             None => None,
         }
     }
@@ -2903,10 +2754,58 @@ pub(crate) closed spec fn body_meaning(b: Block, g: Scope) -> Blocks {
 // A normal exit closes the live suffix before dropping its local slots.
 pub(super) closed spec fn leave_store(level: usize, t: Store) -> Run {
     match drain_scope(level, t.locals, store_heap(t), None) {
-        Some((error, h)) => Some((if error.is_none() { Outcome::Normal } else { Outcome::Raised(error.unwrap()) },
-            Store { locals: clip(t, level as int).locals, outside: h.outside, log: h.log, id: h.id })),
+        Some((error,h)) => Some((if error.is_none() {Outcome::Normal} else {Outcome::Raised(error.unwrap())},
+            clip(reply_store(t,h),level as int))),
         None => None,
     }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn leave_store_quiet_cut(t:Store,n:int)
+    requires 0<=n<=t.locals.len()<=usize::MAX, !close_pending(t.log,n),
+        super::super::super::capture::open_below(t.log,n),
+    ensures leave_store(n as usize,t)==Some((Outcome::Normal,clip(t,n))),
+        drain_scope(n as usize,t.locals,store_heap(t),None)==Some((None,store_heap(t))),
+{
+    use super::super::super::capture;
+    let h=store_heap(t);
+    let slots=capture::open_slots(t.log);
+    assert(slots.filter(|i:int| 0<=i<n) =~= slots);
+    assert(detached_heap(n as usize,h)==h);
+    assert(drain_scope(n as usize,t.locals,h,None)==Some((None,h))) by { reveal(drain_scope); }
+    capture::published(slots,t.locals);
+    capture::refresh_length(t.locals,h.open);
+    assert(reply_store(t,h).locals =~= t.locals) by {
+        assert forall |i:int| 0<=i<t.locals.len() implies #[trigger] reply_store(t,h).locals[i]==t.locals[i] by {
+            reply_local(t,h,i);
+        }
+    };
+}
+
+proof fn leave_store_idle(t:Store)
+    requires t.locals.len()<=usize::MAX, !close_pending(t.log,t.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
+    ensures leave_store(t.locals.len() as usize,t)==Some((Outcome::Normal,t)),
+{
+    let n=t.locals.len() as int;
+    leave_store_quiet_cut(t,n);
+    assert(clip(t,n).locals =~= t.locals);
+}
+
+pub(super) proof fn leave_store_heap(level:usize,t:Store,reply:(Option<Value>,Heap))
+    requires level<=t.locals.len(), drain_scope(level,t.locals,store_heap(t),None)==Some(reply),
+    ensures leave_store(level,t).is_some(), store_heap(leave_store(level,t).unwrap().1)==reply.1,
+        leave_store(level,t).unwrap().0==if reply.0.is_none() {Outcome::Normal} else {Outcome::Raised(reply.0.unwrap())},
+{
+    use super::super::super::capture;
+    let h=store_heap(t);
+    capture::published(capture::open_slots(t.log),t.locals);
+    assert(t.locals.take(t.locals.len() as int) =~= t.locals);
+    drain_prefix(level,t.locals,t.locals,h,None,reply);
+    let slots=capture::open_slots(reply.1.log);
+    capture::publish_refreshed(slots,t.locals,reply.1.open);
+    capture::refresh_length(t.locals,reply.1.open);
+    capture::publish_prefix(slots,reply_store(t,reply.1).locals,level as int);
 }
 
 // Only labels directly declared by this block are visible to its jump
@@ -2945,7 +2844,7 @@ pub(super) proof fn label_index_view(ss:Seq<Stmt>,name:Seq<char>)
     }
 }
 
-pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
+pub(crate) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
     decreases i,
 {
     if i==0 { g } else {
@@ -2958,6 +2857,28 @@ pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) ->
         }
     }
 }
+
+pub(crate) open spec fn lexical_at(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen) -> bool {
+    b.scope==lexical_prefix(ss,i,a.scope,a.top) && b.top==a.top+goto_lowering::declared_slots(ss,i)
+}
+
+pub(crate) open spec fn lexical_step(st:Stmt,a:Gen,b:Gen) -> bool {
+    match st {
+        Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) =>
+            b.scope==bound(a.scope,names@,a.top) && b.top==a.top+names.len(),
+        Stmt::LocalFunction(name,_) => b.scope==bound(a.scope,seq![name],a.top) && b.top==a.top+1,
+        _ => b.scope==a.scope && b.top==a.top,
+    }
+}
+
+pub(super) proof fn lexical_start(ss:Seq<Stmt>,a:Gen)
+    ensures lexical_at(ss,0,a,a),
+{ reveal(lexical_prefix); goto_lowering::no_declared_slots(ss); }
+
+pub(super) proof fn lexical_append(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen,c:Gen)
+    requires i<ss.len(), lexical_at(ss,i,a,b), lexical_step(ss[i as int],b,c),
+    ensures lexical_at(ss,i+1,a,c),
+{ reveal_with_fuel(lexical_prefix,1); goto_lowering::next_declared_slots(ss,i); }
 
 // A trailing label is outside the local scope being left, except in a
 // repeat body: its test still runs in the body's scope.
@@ -2978,10 +2899,29 @@ pub(super) proof fn leave_jump_view(level:usize,s:Store)
         else if level==s.locals.len() { Some((Outcome::Normal,s)) }
         else { match drain_scope(level,s.locals,store_heap(s),None) {
             Some((error,h)) => Some((if error.is_none() {Outcome::Normal} else {Outcome::Raised(error.unwrap())},
-                Store { locals:s.locals.take(level as int),outside:h.outside,log:h.log,id:h.id })),
+                clip(reply_store(s,h),level as int))),
             None => None,
         } },
 {
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn jump_keeps_owners(level:usize,s:Store,owners:Seq<bool>,out:(Outcome,Store))
+    requires owners.len()==s.locals.len(), super::super::super::capture::cells_owned(s.log,owners),
+        leave_jump(level as int,s)==Some(out),
+    ensures super::super::super::capture::cells_owned(out.1.log,owners.take(level as int)),
+{
+    use super::super::super::capture;
+    leave_jump_view(level,s);
+    if level<s.locals.len() {
+        let h=store_heap(s);
+        let reply=drain_scope(level,s.locals,h,None).unwrap();
+        assert(s.locals.take(s.locals.len() as int) =~= s.locals);
+        drain_prefix(level,s.locals,s.locals,h,None,reply);
+        capture::owners_project(s.log,out.1.log,owners,level as int);
+    } else {
+        assert(owners.take(level as int) =~= owners);
+    }
 }
 
 #[verifier::opaque]
@@ -3547,37 +3487,47 @@ proof fn global_step_view(names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
 
 proof fn quiet_leave(s:Store,t:Store)
     requires s.locals.len()==t.locals.len()<=usize::MAX, no_live_exit(s,t), !close_pending(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures leave_store(s.locals.len() as usize,t)==Some((Outcome::Normal,t)),
 {
     reveal(no_live_exit);
-    reveal(leave_store);
-    reveal(drain_scope);
-    assert(!close_pending(t.log,s.locals.len() as int));
-    assert(t.locals.take(s.locals.len() as int) =~= t.locals);
-    reveal(clip);
+    leave_store_idle(t);
 }
 
 pub(super) open spec fn terminal_entry_goto(b:Block) -> bool {
     b.len()>1 && b@[0] is Goto && label_index(b@,b@[0]->Goto_0@)==Some((b.len()-1) as int)
 }
 
-pub(super) proof fn terminal_goto_block(b:Block,g:Scope,x:Ctx,s:Store)
-    requires terminal_entry_goto(b), s.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
-    ensures block_run(b,g,x,s)==Some((Outcome::Normal,s)),
+#[verifier::spinoff_prover]
+proof fn terminal_goto_result(b:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
+    requires b.len()>1, label_index(b@,name)==Some((b.len()-1) as int),
+        step_in(b@[0],g,x,s,true)==Some((g,Outcome::Goto(name,t),t)),
+        s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
+    ensures block_run(b,g,x,s)==Some((Outcome::Normal,t)),
 {
-    let base=s.locals.len() as usize;
+    hide(step_in);
+    let base=s.locals.len() as int;
     let to=(b.len()-1) as int;
-    let name=b@[0]->Goto_0@;
-    source_goto(b,g,base as int,false,0,g,x,s,1,name,to);
     assert(label_frontier(b@,to,false)==0);
     goto_lowering::no_declared_slots(b@);
-    leave_jump_view(base,s);
-    walk_end(b,g,base as int,false,g,x,s,0);
-    assert(label_walk(b,g,base as int,false,0,g,x,s,1)==Some((g,Outcome::Normal,s)));
+    leave_jump_view(base as usize,t);
+    walk_end(b,g,base,false,g,x,t,0);
+    walk_jump(b,g,base,false,0,g,x,s,1,g,name,t,t,to);
+    assert(label_walk(b,g,base,false,0,g,x,s,1)==Some((g,Outcome::Normal,t)));
     completed_walk(b,g,x,s,false,1);
-    ordinary_exit(b,g,x,s,g,Outcome::Normal,s);
+    ordinary_exit(b,g,x,s,g,Outcome::Normal,t);
+    quiet_leave(s,t);
+}
+
+pub(super) proof fn terminal_goto_block(b:Block,g:Scope,x:Ctx,s:Store)
+    requires terminal_entry_goto(b), s.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(s.log,s.locals.len() as int),
+    ensures block_run(b,g,x,s)==Some((Outcome::Normal,s)),
+{
+    direct_goto(b@[0],g,x,s);
     assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
-    quiet_leave(s,s);
+    terminal_goto_result(b,g,x,s,s,b@[0]->Goto_0@);
 }
 
 #[verifier::spinoff_prover]
@@ -3601,6 +3551,7 @@ proof fn singleton_source(body:Block,st:Stmt,g:Scope,x:Ctx,s:Store)
 
 pub(super) proof fn global_block_view(body:Block,names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     requires body@==seq![Stmt::Global(names,es)], s.locals.len()<=usize::MAX, block_run(body,g,x,s).is_some(),
+        super::super::super::capture::open_below(s.log,s.locals.len() as int),
     ensures ({ let out=block_run(body,g,x,s).unwrap();
         super::global_declaration::globals(names@,es@,g,x,s)==Some((g,out.0,out.1)) }),
 {
@@ -3717,34 +3668,23 @@ pub(super) proof fn linear_agrees(body:Block,g:Scope,x:Ctx,s:Store)
     }
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn function_block_view(body:Block,g:Scope,x:Ctx,s:Store)
     requires linear_block_run(body,g,x,s).is_some(), s.locals.len()<=usize::MAX,
-        !close_pending(s.log,s.locals.len() as int),
+        !close_pending(s.log,s.locals.len() as int), super::super::super::capture::open_below(s.log,s.locals.len() as int),
     ensures !declares_label(body@), stmt_run(body@,g,x,s).is_some(),
         ({ let (_,o,t)=stmt_run(body@,g,x,s).unwrap();
-            if o is Normal {
-                let drained=drain_scope(s.locals.len() as usize,t.locals,store_heap(t),None);
-                &&& drained.is_some()
-                &&& block_run(body,g,x,s)==Some((
-                    if drained.unwrap().0.is_none() { Outcome::Normal } else { Outcome::Raised(drained.unwrap().0.unwrap()) },
-                    Store { locals:clip(t,s.locals.len() as int).locals, outside:drained.unwrap().1.outside,
-                        log:drained.unwrap().1.log, id:drained.unwrap().1.id }))
-            } else { block_run(body,g,x,s)==Some((o,clip(t,s.locals.len() as int))) }
+            block_run(body,g,x,s)==if o is Normal { leave_store(s.locals.len() as usize,t) }
+                else { Some((o,clip(t,s.locals.len() as int))) }
         }),
 {
     linear_agrees(body,g,x,s);
-    reveal(linear_block_run);
-    reveal(run_block);
-    reveal(leave_store);
     if body@.len()==0 {
+        reveal(linear_block_run);
+        reveal(run_block);
         reveal(stmt_run);
-        reveal(drain_scope);
-        assert(drain_scope(s.locals.len() as usize,s.locals,store_heap(s),None)==Some((None,store_heap(s))));
-        assert(clip(s,s.locals.len() as int)==s) by {
-            reveal(clip);
-            assert(s.locals.take(s.locals.len() as int) =~= s.locals);
-        }
-    }
+        leave_store_idle(s);
+    } else { linear_outcome(body,g,x,s); }
 }
 
 pub(crate) closed spec fn block_meaning(b:Block,g:Scope) -> Blocks { |x:Ctx,s:Store| linear_block_run(b,g,x,s) }
@@ -3769,6 +3709,26 @@ pub(crate) closed spec fn stopped(a: Gen, b: Gen, i: int) -> bool {
     exists|j: int| a.exits.len() <= j < b.exits.len() && #[trigger] b.exits[j] == i
 }
 
+pub(super) proof fn no_break_in_span(a:Gen,b:Gen,lo:int,hi:int)
+    requires lo<=hi, forall |i:int| a.exits.len()<=i<b.exits.len() ==> !(lo<=#[trigger] b.exits[i]<=hi),
+    ensures !stopped(a,b,lo), !stopped(a,b,hi),
+{}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn finish_loop_parks(body:Block,l:LayoutBlock,a:Gen,raw:Gen,done:Gen)
+    requires layout_block(body,l), pending_parks(l,raw.code), l.right<=raw.code.len()<=done.code.len(),
+        a.exits==l.image.unwrap().entry.exits && raw.exits==layout_image(l,l.image.unwrap().entry).exits,
+        forall |i:int| l.left<=i<l.right && !stopped(a,raw,i) ==> #[trigger] done.code[i]==raw.code[i],
+    ensures pending_parks(l,done.code),
+{
+    let p=l.image.unwrap().entry;
+    let q=layout_image(l,p);
+    assert forall |i:int| l.left<=i<l.right && !stopped(p,q,i) implies #[trigger] done.code[i]==raw.code[i] by {
+        assert(stopped(p,q,i)==stopped(a,raw,i));
+    }
+    pending_parks_after_breaks(body,l,raw.code,done.code);
+}
+
 // b with the pending jumps as `code` has them.
 pub(crate) closed spec fn aim(a: Gen, b: Gen, code: Seq<u32>) -> Gen {
     if b.exits.len() <= a.exits.len() { b } else {
@@ -3783,6 +3743,7 @@ pub(crate) closed spec fn jumps_to(code: Seq<u32>, at: int, to: int) -> bool {
 // About to run the words from a to b, once every break in them jumps to `to`.
 pub(crate) closed spec fn halts(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, to: int) -> bool {
     &&& begins(a.code.len() as int, aim(a, b, code), x, code, c)
+    &&& super::super::super::capture::open_below(c.1,a.top as int)
     &&& forall|j: int| a.exits.len() <= j < b.exits.len() ==> jumps_to(code, #[trigger] b.exits[j] as int, to)
     &&& a.exits.len() < b.exits.len() ==> b.code.len() <= to < code.len()
 }
@@ -3796,10 +3757,14 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Broke(regs) => a.exits.len() < b.exits.len() && d.3 == to
             && reached_with_locals(a,x,code,c,d,t,regs),
         Outcome::LoopDone(_) => false,
-        Outcome::Returned(vs,regs) => return_trace(x.l,code,c,d,vs,store_heap(t))
-            && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
-            && d.0.take(a.top) == clip(t,a.top).locals
-            && a.top <= regs.len() <= x.l.regs.len() && d.0.take(regs.len() as int) == regs,
+        Outcome::Returned(vs,regs) => {
+            let h=store_heap(Store {locals:regs,..t});
+            let bank=return_bank(x.l,code,d,h);
+            &&& return_trace(x.l,code,c,d,vs,h)
+            &&& a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
+            &&& bank.take(a.top)==clip(t,a.top).locals
+            &&& a.top<=regs.len()<=x.l.regs.len() && bank.take(regs.len() as int)==regs
+        },
         Outcome::Raised(err) => reaches(x.l, code, c, d) && d.3 == -1
             && d.1.len() > 0 && d.1.last() == Entry::CloseError(err)
             && d.0.len() == c.0.len() && store(a, x, d) == clip(t, a.top),
@@ -3824,6 +3789,7 @@ proof fn paused_origin(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,o:O
         a.code.len()<=d.3<b.code.len() && goto_lowering::goto_entry(site)==d.3 && reaches(x.l,code,c,d),
         a.top<=site.top<=x.l.regs.len()<=d.0.len() && d.0.len()==c.0.len(),
         d.0.take(site.top as int)==o->Goto_1.locals && heap(x.l,d)==store_heap(o->Goto_1),
+        super::super::super::capture::open_below(d.1,site.top as int),
 {
     let i=choose |i:int| a.goto_sites.len()<=i<b.goto_sites.len() && ({
         let o0=#[trigger] b.goto_sites[i];
@@ -3848,6 +3814,15 @@ proof fn widen_pause(a:Gen,b:Gen,entry:Gen,exit:Gen,d:Snapshot,o:Outcome)
 closed spec fn reached_with_locals(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: Store,regs: Seq<Value>) -> bool {
     &&& reaches(x.l,code,c,d) && d.0.len() == c.0.len() && store(a,x,d) == clip(t,a.top)
     &&& a.top <= regs.len() <= x.l.regs.len() && d.0.take(regs.len() as int) == regs
+    &&& super::super::super::capture::open_below(d.1,regs.len() as int)
+}
+
+proof fn reached_live_heap(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,regs:Seq<Value>)
+    requires reached_with_locals(a,x,code,c,d,t,regs), x.l.regs.len()<=d.0.len(),
+    ensures heap(x.l,d)==store_heap(Store {locals:regs,..t}),
+{
+    use super::super::super::capture;
+    capture::publish_prefix(capture::open_slots(d.1),d.0,regs.len() as int);
 }
 
 // Extend the already-consumed prefix of a run that has the same exit.
@@ -3856,8 +3831,8 @@ proof fn prepend_arrival(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p:
     requires reaches(x.l, code, c, p), c.0.len() == p.0.len(), arrived(a, b, x, code, p, d, o, t, to),
     ensures arrived(a, b, x, code, c, d, o, t, to),
 {
-    if let Outcome::Returned(vs,_) = o {
-        return_prepend(x.l, code, c, p, d, vs, store_heap(t));
+    if let Outcome::Returned(vs,regs) = o {
+        return_prepend(x.l,code,c,p,d,vs,store_heap(Store {locals:regs,..t}));
     } else { join(x.l, code, c, p, d); }
 }
 
@@ -3891,13 +3866,14 @@ pub(crate) closed spec fn steps(a: Gen, b: Gen, act: Steps) -> bool {
 pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot)
     -> (d:Snapshot)
     requires steps(a,b,upto(body@,a.scope,body@.len() as int)), a.exits==b.exits,
-        begins(a.code.len() as int,b,x,code,c), stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
+        begins(a.code.len() as int,b,x,code,c), super::super::super::capture::open_below(c.1,a.top),
+        stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
         !(stmt_run(body@,a.scope,x,store(a,x,c)).unwrap().1 is Goto),
     ensures ({ let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
         &&& arrived(a,b,x,code,c,d,o,t,b.code.len() as int)
         &&& !(o is Broke) && !(o is Goto)
         &&& o is Normal ==> ended(b,x,code,c,d,t)
-        &&& o is Returned ==> return_trace(x.l,code,c,d,o->Returned_0,store_heap(t))
+        &&& o is Returned ==> return_trace(x.l,code,c,d,o->Returned_0,store_heap(Store {locals:o->Returned_1,..t}))
             && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
         &&& o is Raised ==> reaches(x.l,code,c,d) && d.3 == -1
             && d.1.len()>0 && d.1.last()==Entry::CloseError(o->Raised_0) && store(a,x,d)==clip(t,a.top)
@@ -3940,6 +3916,34 @@ pub(super) proof fn housed_top(a:Gen,b:Gen,n:int)
     ensures b.top<=n,
 { reveal(housed); }
 
+#[verifier::spinoff_prover]
+proof fn arrival_from_suffix(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e:Snapshot,o:Outcome,u:Store,to:int)
+    requires arrived(m,b,x,code,c,e,o,u,to), 0<=a.top<=m.top<=x.l.regs.len()<=c.0.len(),
+        a.code.len()<=m.code.len(), a.exits.len()<=m.exits.len(), a.goto_sites.len()<=m.goto_sites.len(),
+    ensures arrived(a,b,x,code,c,e,o,u,to),
+{
+    if let Outcome::Returned(vs,regs)=o {
+        let h=store_heap(Store {locals:regs,..u});
+        let bank=return_bank(x.l,code,e,h);
+        super::super::super::capture::refresh_length(e.0.take(x.l.regs.len() as int),h.open);
+        assert(m.top<=bank.len());
+        assert(bank.take(m.top).len()==m.top && clip(u,m.top).locals.len()==m.top);
+        assert(m.top<=u.locals.len());
+        assert(bank.take(m.top).take(a.top) =~= bank.take(a.top));
+        assert(clip(u,m.top).locals.take(a.top) =~= clip(u,a.top).locals);
+    } else if o is Raised || o is Broke || o is Goto {
+        assert(e.0.len()==c.0.len() && store(m,x,e)==clip(u,m.top));
+        assert(clip(store(m,x,e),a.top)==store(a,x,e)) by {
+            assert(e.0.take(m.top).take(a.top) =~= e.0.take(a.top));
+        }
+        assert(clip(clip(u,m.top),a.top)==clip(u,a.top)) by {
+            assert(u.locals.take(m.top).take(a.top) =~= u.locals.take(a.top));
+        }
+        if o is Goto { widen_pause(m,b,a,b,e,o); }
+    }
+}
+
+#[verifier::spinoff_prover]
 proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> Steps)
     requires
         sane(a), entered(a, m), entered(m, b), steps(a, m, first), steps(m, b, then(m.scope)),
@@ -3964,21 +3968,10 @@ proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> S
             assert(then(m.scope)(x, store(m, x, d)).is_some());
             let (k, o2, u) = then(h)(x, t).unwrap();
             let e = choose |e: Snapshot| #[trigger] arrived(m, b, x, code, d, e, o2, u, to);
-            prepend_arrival(m, b, x, code, c, d, e, o2, u, to);
-            if !(o2 is Normal) {
-                assert(b.top <= c.0.len() && e.0.len() == c.0.len());
-                assert(store(m, x, e).locals.len() == m.top);
-                assert(m.top <= u.locals.len());
-                assert(store(m, x, e).locals == clip(u, m.top).locals);
-                assert(clip(u, m.top).locals =~= u.locals.take(m.top));
-                assert forall |i: int| 0 <= i < a.top implies e.0[i] == u.locals[i] by {
-                    assert(store(m, x, e).locals[i] == u.locals.take(m.top)[i]);
-                }
-                assert(store(a, x, e).locals =~= clip(u, a.top).locals);
-                if o2 is Broke || o2 is Goto { assert(store(a, x, e) == clip(u, a.top)); }
-                if o2 is Goto { widen_pause(m,b,a,b,e,o2); }
-            }
-            assert(arrived(a, b, x, code, c, e, o2, u, to));
+            ended_at(m,x,code,c,d,t);
+            prepend_arrival(m,b,x,code,c,d,e,o2,u,to);
+            assert(m.top<=x.l.regs.len()<=c.0.len());
+            arrival_from_suffix(a,m,b,x,code,c,e,o2,u,to);
         }
     }
 }
@@ -3992,6 +3985,12 @@ proof fn joined(a: Gen, m: Gen, b: Gen)
     }
     assert forall |i: int| 0 <= i < a.exits.len() implies #[trigger] b.exits[i] == a.exits[i] by {
         assert(m.exits[i] == a.exits[i]);
+    }
+    assert forall |i:int| a.scope.locals.len()<=i<b.scope.locals.len() implies a.top<=(#[trigger] b.scope.locals[i]).1 by {
+        if i<m.scope.locals.len() { assert(b.scope.locals[i]==m.scope.locals[i]); }
+    }
+    assert forall |i:int| 0<=i<a.children.len() implies #[trigger] b.children[i]==a.children[i] by {
+        assert(b.children[i]==m.children[i]);
     }
     assert forall |i:int| 0<=i<a.goto_sites.len() implies #[trigger] b.goto_sites[i]==a.goto_sites[i] by {
         assert(m.goto_sites[i]==a.goto_sites[i]);
@@ -4038,6 +4037,32 @@ proof fn marked_statement(a:Gen,st:Stmt)
 
 // The linear certificate stops before the goto's CLOSE or JMP. The
 // enclosing layout resolves the recorded site with its full jumping store.
+#[verifier::spinoff_prover]
+proof fn park_goto(a:Gen,b:Gen,site:goto_lowering::SiteOrigin,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires halts(a,b,x,code,c,to), goto_lowering::goto_words(a,b,site.level as int,site.pc as int),
+        site.top==a.top, b.goto_sites==a.goto_sites.push(site),
+    ensures ran(a,b,x,code,c,to,Outcome::Goto(site.name,store(a,x,c)),store(a,x,c)),
+{
+    reveal(halts);
+    reveal(aim);
+    reveal(starts);
+    reveal(wired);
+    goto_lowering::goto_word_view(a,b,site.level as int,site.pc as int);
+    assert(a.exits==b.exits) by { reveal(grows); reveal(later); }
+    assert(a.top==b.top) by { reveal(grows); reveal(later); }
+    let s=store(a,x,c);
+    let o=Outcome::Goto(site.name,s);
+    assert(code[site.pc as int]==b.code[site.pc as int]);
+    if site.level<a.top { assert(code[c.3]==b.code[c.3] && tag(code[c.3])==54); }
+    stay(x.l,code,c);
+    assert(clip(s,a.top).locals =~= s.locals);
+    assert(reached_with_locals(a,x,code,c,c,s,s.locals));
+    reached_live_heap(a,x,code,c,c,s,s.locals);
+    assert(b.goto_sites[a.goto_sites.len() as int]==site && goto_lowering::goto_entry(site)==c.3);
+    witness(a,b,x,code,c,c,o,s,to);
+}
+
+#[verifier::spinoff_prover]
 proof fn goto_statement(a:Gen,b:Gen,st:Stmt,site:goto_lowering::SiteOrigin)
     requires sane(a), st is Goto, st->Goto_0@==site.name,
         goto_lowering::goto_words(a,b,site.level as int,site.pc as int),
@@ -4049,14 +4074,10 @@ proof fn goto_statement(a:Gen,b:Gen,st:Stmt,site:goto_lowering::SiteOrigin)
         stepped(a,b,x,code,c,to,one(st,a.scope)(x,store(a,x,c)).unwrap()) by {
         let s=store(a,x,c);
         let o=Outcome::Goto(site.name,s);
-        assert(one(st,a.scope)(x,s)==Some((a.scope,o,s)));
-        assert(aim(a,b,code)==b && code[site.pc as int]==b.code[site.pc as int]);
-        if site.level<a.top { assert(code[c.3]==b.code[c.3]); }
-        assert(b.goto_sites[a.goto_sites.len() as int]==site && goto_lowering::goto_entry(site)==c.3);
-        stay(x.l,code,c);
-        assert(clip(s,a.top).locals =~= s.locals);
-        assert(arrived(a,b,x,code,c,c,o,s,to));
-        witness(a,b,x,code,c,c,o,s,to);
+        assert(one(st,a.scope)(x,s)==Some((a.scope,o,s))) by {
+            reveal(one); reveal(stmt_step); reveal_with_fuel(step_in,1);
+        }
+        park_goto(a,b,site,x,code,c,to);
     }
 }
 
@@ -4080,30 +4101,17 @@ proof fn one_more(a: Gen, m: Gen, b: Gen, ss: Seq<Stmt>, i: int)
 proof fn finished(a: Gen, b: Gen, body: Block)
     requires
         sane(a), entered(a, b), housed(a, b), steps(a, b, upto(body@, a.scope, body@.len() as int)),
-    ensures runs(a, Gen { top: a.top, ..b }, body_meaning(body, a.scope)),
+    ensures runs(a,b,body_meaning(body,a.scope)),
 {
-    let f = Gen { top: a.top, ..b };
-    let act = body_meaning(body, a.scope);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
-        #[trigger] halts(a, f, x, code, c, to)
-            && act(x, store(a, x, c)).is_some() implies
-        ran(a, f, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
+    let act=body_meaning(body,a.scope);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
+        && act(x,store(a,x,c)).is_some() implies
+        ran(a,b,x,code,c,to,act(x,store(a,x,c)).unwrap().0,act(x,store(a,x,c)).unwrap().1) by {
         assert(body@.take(body@.len() as int) =~= body@);
-        assert(aim(a, f, code).code =~= aim(a, b, code).code);
-        assert(halts(a, b, x, code, c, to));
-        let s = store(a, x, c);
-        let (h, o, u) = upto(body@, a.scope, body@.len() as int)(x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] arrived(a, b, x, code, c, d, o, u, to);
-        let v = clip(u, a.top);
-        assert(act(x, s) == Some((o, v)));
-        if o is Normal {
-            assert(u.locals == d.0.take(b.top));
-            assert(v.locals =~= d.0.take(a.top));
-            assert(ended(f, x, code, c, d, v));
-        } else {
-            assert(clip(v, a.top).locals =~= v.locals);
-        }
-        assert(arrived(a, f, x, code, c, d, o, v, to));
+        let s=store(a,x,c);
+        let (_,o,t)=upto(body@,a.scope,body@.len() as int)(x,s).unwrap();
+        assert(stepped(a,b,x,code,c,to,upto(body@,a.scope,body@.len() as int)(x,s).unwrap()));
+        assert(act(x,s)==Some((o,t)));
     }
 }
 
@@ -4224,6 +4232,26 @@ proof fn constructor_local_returned(body:Block,names:Vec<String>,es:Vec<Expr>,re
     linear_agrees(body,g,x,s);
 }
 
+#[verifier::spinoff_prover]
+proof fn return_arrival(a:Gen,b:Gen,es:Seq<Expr>,closing:bool,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,vs:Seq<Value>,t:Store)
+    requires grows(a,b), halts(a,b,x,code,c,to), returned_values(a,b,es,closing),
+        argument_values(es,a.scope,x,store(a,x,c))==Some((vs,t)),
+    ensures ran(a,b,x,code,c,to,Outcome::Returned(vs,t.locals),t),
+{
+    plain(a,b,x,code,c,to);
+    begins_frame(a.code.len() as int,b,x,code,c);
+    let s=store(a,x,c);
+    assert(s==store(b,x,c));
+    args_locals(es,a.scope,x,s);
+    let h=store_heap(t);
+    let d=choose |d:Snapshot| #[trigger] return_trace(x.l,code,c,d,vs,h)
+        && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
+        && return_bank(x.l,code,d,h).take(a.top)==t.locals;
+    assert(t.locals.take(a.top) =~= t.locals);
+    witness(a,b,x,code,c,d,Outcome::Returned(vs,t.locals),t,to);
+}
+
+#[verifier::spinoff_prover]
 proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     requires sane(a), st == Stmt::Return(es), grows(a, b), returned_values(a,b,es@,closing),
     ensures entered(a, b), steps(a, b, one(st, a.scope)),
@@ -4233,17 +4261,19 @@ proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
         #[trigger] halts(a, b, x, code, c, to)
             && act(x, store(a, x, c)).is_some() implies
         stepped(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap()) by {
-        plain(a, b, x, code, c, to);
-        let s = store(a, x, c);
-        let (vs, t) = argument_values(es@, a.scope, x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
-            && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len() && d.0.take(a.top) == t.locals;
-        let o = Outcome::Returned(vs,t.locals);
-        assert(t.locals.len() == a.top);
-        assert(clip(t, a.top).locals =~= t.locals);
-        assert(arrived(a, b, x, code, c, d, o, t, to));
-        witness(a, b, x, code, c, d, o, t, to);
+        let s=store(a,x,c);
+        assert(act(x,s)==stmt_step(st,a.scope,x,s));
+        let (vs,t)=argument_values(es@,a.scope,x,s).unwrap();
+        assert(act(x,s)==Some((a.scope,Outcome::Returned(vs,t.locals),t))) by {
+            reveal(stmt_step); reveal_with_fuel(step_in,1);
+        }
+        return_arrival(a,b,es@,closing,x,code,c,to,vs,t);
     }
+}
+
+pub(super) open spec fn table_before_return(s:Store) -> Store {
+    Store { id:(s.id+1) as usize,
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s }
 }
 
 pub(super) proof fn return_with_values(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,values:Seq<Value>,t:Store)
@@ -4268,18 +4298,15 @@ pub(super) proof fn return_allocations(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:S
     requires body@==seq![Stmt::Return(es)], es@.len()==2,
         es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
         s.id+1<usize::MAX, s.log.len()<usize::MAX, !close_pending(s.log,s.locals.len() as int),
+        child_prototype::make_source_closure(x,table_before_return(s)).is_some(),
     ensures ({
-        let v=Value::Closure((s.id+1) as usize,child_prototype::child_index(x,(s.id+1) as usize));
-        let t=Store {id:(s.id+2) as usize,
-            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s};
+        let (v,t)=child_prototype::make_source_closure(x,table_before_return(s)).unwrap();
         let out=Some((Outcome::Returned(seq![Value::Table(s.id),v],s.locals),t));
         linear_block_run(body,g,x,s)==out && block_run(body,g,x,s)==out
     }),
 {
     let v=Value::Table(s.id);
-    let field=Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)};
-    let u=Store {id:(s.id+1) as usize,log:s.log.push(field),..s};
-    let (f,t)=child_prototype::make_source_closure(x,u).unwrap();
+    let (f,t)=child_prototype::make_source_closure(x,table_before_return(s)).unwrap();
     let vs=seq![v,f];
     table_lowering::singleton_table_value(es@[0]->Table_0@,g,x,s,1);
     assert(es@.drop_last() =~= seq![es@[0]] && es@.last()==es@[1]);
@@ -4315,12 +4342,14 @@ proof fn assigned_step(a: Gen, b: Gen, st: Stmt, targets: Vec<Expr>, values: Vec
 #[verifier::spinoff_prover]
 proof fn constructor_written(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,at:Address)
     requires body@==seq![Stmt::Assign(targets,es)], s.locals.len()<=usize::MAX,
-        !close_pending(s.log,s.locals.len() as int), places_of(targets@,g,x,s)==Some((seq![Ref::Field(at)],s)),
+        !close_pending(s.log,s.locals.len() as int), super::super::super::capture::open_below(s.log,s.locals.len() as int),
+        assignment_places::target_places(targets@,g,x,s)==Some((seq![assignment_places::TargetPlace::Index(
+            assignment_places::Operand::Saved(Value::Table(at.table)),assignment_places::Operand::Saved(at.key))],s)),
         targets@.len()==1,
         es@.len()==1, es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))],
         s.id<usize::MAX, s.log.len()+1<usize::MAX, supported_key(at.key),
-        !needs_field(Request::NewIndex,at,Heap {outside:s.outside,id:(s.id+1) as usize,
-            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)})}),
+        !needs_field(Request::NewIndex,at,store_heap(Store {id:(s.id+1) as usize,
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s})),
     ensures block_run(body,g,x,s)==Some((Outcome::Normal,Store {
         id:(s.id+1) as usize,
         log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)})
@@ -4331,34 +4360,44 @@ proof fn constructor_written(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x
     let u=Store {id:(s.id+1) as usize,
         log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s};
     let r=Ref::Field(at);
-    constructor_single_value(es@,g,x,s);
-    assert(padded(seq![v],1) =~= seq![v]) by { reveal(padded); }
-    assert(keeps_receivers(x,seq![r],s,u));
-    puts_one(x,u,seq![r],seq![v]);
-    reveal(put_ref);
-    reveal(write_index);
-    reveal(assign_values);
-    reveal(assignment_values);
-    reveal(assignment);
+    table_lowering::singleton_table_value(es@[0]->Table_0@,g,x,s,1);
+    assert(eval(es@[0],g,x,s)==Some((v,u))) by { reveal_with_fuel(eval,1); }
+    let q=assignment_places::TargetPlace::Index(assignment_places::Operand::Saved(Value::Table(at.table)),
+        assignment_places::Operand::Saved(at.key));
+    assignment_places::saved_index_resolves(x,u,at);
+    assignment_places::assign_one_index(g,x,s,q,es@);
+    let stamp=Entry::Write {at,value:v};
+    let t=Store {log:u.log.push(stamp),..u};
+    let h=write_index(x.l,Ref::Field(at),v,store_heap(u)).unwrap();
+    let slots=super::super::super::capture::open_slots(u.log);
+    super::super::super::capture::published(slots,u.locals);
+    super::super::super::capture::refresh_published(slots,u.locals);
+    assert(reply_store(u,h)==t);
+    assert(put_ref(x,u,r,v)==Some(t));
+    assignment_places::assignment_prepared(targets@,es@,g,x,s,seq![q],s);
+    assert(assignment(targets@,es@,g)(x,s)==Some(t));
     bind::close_slots_after(s.log,u.log.last());
-    bind::close_slots_after(u.log,Entry::Write {at,value:v});
-    let t=Store {log:u.log.push(Entry::Write {at,value:v}),..u};
-    assert(stmt_step(Stmt::Assign(targets,es),g,x,s)==Some((g,Outcome::Normal,t))) by {
+    bind::close_slots_after(u.log,stamp);
+    assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
+    assert(stmt_step(Stmt::Assign(targets,es),g,x,s)==kept(g,normal(Some(t)))) by {
         reveal(stmt_step);
-        reveal(step_in);
-        reveal(no_live_exit);
+        reveal_with_fuel(step_in,1);
     }
+    super::super::super::capture::open_after(s.log,u.log.last());
+    super::super::super::capture::open_after(u.log,stamp);
     constructor_assignment_block(body,targets,es,g,x,s,t);
 }
 
+#[verifier::spinoff_prover]
 proof fn constructor_assignment_block(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,t:Store)
     requires body@==seq![Stmt::Assign(targets,es)],
         stmt_step(Stmt::Assign(targets,es),g,x,s)==Some((g,Outcome::Normal,t)),
         s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
 {
     let st=Stmt::Assign(targets,es);
-    assert(step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)));
+    linear_step_agrees(st,g,x,s);
     singleton_source(body,st,g,x,s);
     ordinary_exit(body,g,x,s,g,Outcome::Normal,t);
     assert(no_live_exit(s,t)) by { reveal(step_in); reveal(stmt_step); }
@@ -4375,7 +4414,7 @@ proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, co
     ensures
         ({
             let (vs, t) = window(expr, a.scope, x, store(m, x, c)).unwrap();
-            argc == vs.len() && argc > 0 && holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m, x, c, d, t)
+            argc == vs.len() && argc > 0 && holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m,x,d, t)
         }),
 {
     let s = store(m, x, c);
@@ -4396,7 +4435,7 @@ proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, co
         },
         _ => {},
     }
-    choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m, x, c, d, t)
+    choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m,x,d, t)
 }
 
 proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, code: Seq<u32>, c: Snapshot)
@@ -4413,9 +4452,9 @@ proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx,
         } else {
             n==0 && top.is_none() && argc==vs.len() && base+argc<=x.l.regs.len() && d.0.subrange(base,base+argc)==vs
         }
-        &&& d.3 == m.code.len() && frame(x, c.0, d.0, base, 0, false)
+        &&& d.3 == m.code.len() && frame(x,c,d, base, 0, false)
         &&& 0<=base<x.l.regs.len() && vs.len()>0 && d.0[base]==vs[0]
-        &&& reflects(m, x, c, d, t)
+        &&& reflects(m,x,d, t)
     }),
 {
     let s = store(m, x, c);
@@ -4441,25 +4480,23 @@ proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, c
                       results: Seq<Value>, h: Heap) -> (e: Snapshot)
     requires
         grows(a, m), operands(a, m, expr, base, argc), appended_word(m, b, 68, base, argc, count + 1, false), 0 <= count,
-        starts(a.code.len() as int, b, x, code, c), 0 <= base, count > 1 ==> base + count <= x.l.regs.len(),
-        window(expr, a.scope, x, store(b, x, c)).is_some(),
-        ({
-            let (vs, t) = window(expr, a.scope, x, store(b, x, c)).unwrap();
-            super::super::calls::external(&x.l, vs[0]) && ask(Request::Call(count), vs, store_heap(t)) == Some((results, h))
-        }),
+        starts(a.code.len() as int,b,x,code,c), a.top<=base, count>1 ==> base+count<=x.l.regs.len(),
+        window(expr,a.scope,x,store(b,x,c)).is_some(),
+        ({ let (vs,t)=window(expr,a.scope,x,store(b,x,c)).unwrap();
+            ask(Request::Call(count),vs,store_heap(t))==Some((results,h)) }),
     ensures
-        moved(x, code, c, e, b.code.len() as int, base), heap(x.l, e) == h, base + count <= x.l.regs.len() <= e.0.len(),
+        moved(x,code,c,e,b.code.len() as int,base), heap(x.l,e)==h, base+count<=x.l.regs.len()<=e.0.len(),
+        reflects(b,x,e,reply_store(window(expr,a.scope,x,store(b,x,c)).unwrap().1,h)),
         forall |i: int| 0 <= i < count ==> #[trigger] e.0[base + i] == padded(results, count)[i],
 {
     let s = store(b, x, c);
     earlier(a.code.len() as int, m, b, x, code, c);
     let (vs, t) = window(expr, a.scope, x, s).unwrap();
     let (first, d, top, n) = prepare_input(a, m, expr, base, argc, x, code, c);
-    let end = b.code.len() as int;
-    let k = x.l.regs.len() as int;
-    assert(code[d.3] == b.code[d.3]);
-    assert(d.0[base] == vs[0]);
-    assert(d.0.skip(k) =~= t.outside);
+    let end=b.code.len() as int;
+    assert(code[d.3]==b.code[d.3]);
+    assert(call_args(x.l,d,code,top)==Some(vs));
+    reflected_heap(m,x,d,t);
     let e = if argc == 0 {
         let hi = top.unwrap();
         assert(close_open(x.l, d, code, hi).is_some());
@@ -4471,12 +4508,12 @@ proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, c
         answers(x.l, code, d);
         answered(x.l, d, code)
     };
-    join(x.l, code, c, first, e);
-    assert(e.0.skip(k) =~= h.outside);
-    assert forall |i: int| 0 <= i < base && i < k implies #[trigger] e.0[i] == c.0[i] by {
-        assert(e.0[i] == d.0[i]);
-    }
-    assert(moved(x, code, c, e, end, base));
+    join(x.l,code,c,first,e);
+    let dead=if let Some(hi)=top {hi.end} else {base+argc};
+    assert(e==place_reply(x.l,d,base,count,dead,results,h));
+    place_reply_current(m,x,d,t,base,count,dead,results,h);
+    compose_frame(x,c,d,e,base,base,base);
+    assert(moved(x,code,c,e,end,base));
     e
 }
 
@@ -4492,15 +4529,14 @@ proof fn fixed_call_emitted(a: Gen, b: Gen, expr: Expr, base: int, count: int)
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && meaning(x, store(b, x, c)).is_some() implies exists |e: Snapshot| #[trigger] holds(x, code, c, e,
             meaning(x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
-            && reflects(b, x, c, e, meaning(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,e, meaning(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         let (in_args, t) = window(expr, a.scope, x, s).unwrap();
         let (vs, h) = fixed_reply(x, in_args, t, count).unwrap();
-        let e = finish_call(a, m, b, expr, base, argc, count, x, code, c, vs, h);
-        call_window_locals(expr, a.scope, x, s);
+        let e = finish_call(a,m,b,expr,base,argc,count,x,code,c,vs,h);
         let out = meaning(x, s).unwrap();
         assert(holds(x, code, c, e, out.0, base, b.code.len() as int));
-        assert(reflects(b, x, c, e, out.1));
+        assert(reflects(b,x,e, out.1));
     }
 }
 
@@ -4508,18 +4544,16 @@ proof fn fixed_call_emitted(a: Gen, b: Gen, expr: Expr, base: int, count: int)
 // inside the fixed window. The enclosing open consumer chooses its model.
 pub(super) proof fn open_call_input(a:Gen,b:Gen,e:Expr,base:int,x:Ctx,code:Seq<u32>,c:Snapshot)
     -> (r:(Snapshot,Snapshot,Option<OpenTop>,nat))
-    requires 0<=base, calls_with(a,b,e,base,68,0,false), starts(a.code.len() as int,b,x,code,c),
+    requires a.top<=base, calls_with(a,b,e,base,68,0,false), starts(a.code.len() as int,b,x,code,c),
         call_window(e,a.scope,x,store(a,x,c)).is_some(),
-        super::super::calls::external(&x.l,call_window(e,a.scope,x,store(a,x,c)).unwrap().0[0]),
     ensures ({
         let (first,d,top,n)=r;
         let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
         &&& reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
         &&& d.3==b.code.len()-1 && a_of(code[d.3])==base && c_of(code[d.3])==0
         &&& call_args(x.l,d,code,top)==Some(args)
-        &&& heap(x.l,d)==store_heap(s)
-        &&& s.locals==store(a,x,c).locals
-        &&& frame(x,c.0,d.0,base,0,false)
+        &&& heap(x.l,d)==store_heap(s) && reflects(b,x,d,s)
+        &&& frame(x,c,d,base,0,false)
     }),
 {
     let start=a.code.len() as int;
@@ -4530,7 +4564,8 @@ pub(super) proof fn open_call_input(a:Gen,b:Gen,e:Expr,base:int,x:Ctx,code:Seq<u
     let (first,d,top,n)=prepare_input(a,m,e,base,k,x,code,c);
     assert(code[d.3]==b.code[d.3]);
     let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
-    assert(d.0[base]==args[0]);
+    reflected_heap(m,x,d,s);
+    assert(call_args(x.l,d,code,top)==Some(args));
     (first,d,top,n)
 }
 
@@ -4551,17 +4586,14 @@ proof fn open_call_emitted(a: Gen, b: Gen, expr: Expr, base: int)
         earlier(start, m, b, x, code, c);
         let (first, d, top, n) = prepare_input(a, m, expr, base, argc, x, code, c);
         assert(code[d.3] == b.code[d.3]);
-        let k = x.l.regs.len() as int;
-        assert(d.0[base] == vs[0]);
-        assert(d.0.skip(k) =~= t.outside);
-        assert(open_step(x.l, d, code, top).is_some());
-        let (f, hi) = open_step(x.l, d, code, top).unwrap();
-        open_run_extend(x.l, first, code, None, n, d, top, f, hi);
-        assert(f.0.skip(k) =~= out.1.outside);
+        assert(call_args(x.l,d,code,top)==Some(vs));
+        reflected_heap(m,x,d,t);
+        let (_,h)=ask(Request::CallAll,vs,store_heap(t)).unwrap();
+        let (f,hi)=open_step(x.l,d,code,top).unwrap();
+        open_run_extend(x.l,first,code,None,n,d,top,f,hi);
+        place_reply_current(m,x,d,t,base,out.0.len() as int,base,out.0,h);
         open_reconstruct(x.l,f,base,out.0);
-        assert forall |j: int| 0 <= j < base && j < k implies #[trigger] f.0[j] == c.0[j] by {
-            assert(f.0[j] == d.0[j]);
-        }
+        compose_frame(x,c,d,f,base,base,base);
         assert(open_lands(b, x, code, c, first, f, (n + 1) as nat, out, base));
     }
 }
@@ -4589,14 +4621,8 @@ proof fn call_step(a: Gen, b: Gen, st: Stmt, expr: Expr)
         let (vs, u) = window(expr, a.scope, x, s).unwrap();
         let (results, h) = ask(Request::Call(0), vs, store_heap(u)).unwrap();
         let e = finish_call(a, m, b, expr, base, argc, 0, x, code, c, results, h);
-        let n = x.l.regs.len() as int;
-        let t = called(expr, a.scope, x, s).unwrap();
-        call_window_locals(expr, a.scope, x, s);
-        assert(t.locals == c.0.take(b.top));
-        assert(e.0.take(b.top) =~= t.locals) by {
-            assert forall |j: int| 0 <= j < b.top implies #[trigger] e.0[j] == c.0[j] by {}
-        }
-        assert(e.0.skip(n) =~= t.outside);
+        let t=called(expr,a.scope,x,s).unwrap();
+        assert(reflects(b,x,e,t));
         assert(ended(b, x, code, c, e, t));
         assert(arrived(a, b, x, code, c, e, Outcome::Normal, t, to));
         witness(a, b, x, code, c, e, Outcome::Normal, t, to);
@@ -4670,9 +4696,7 @@ proof fn call_value(a: Gen, b: Gen, expr: Expr, base: int)
         assert(padded(results, 1)[0] == out.0);
         assert(e.0[base + 0] == padded(results, 1)[0]);
         assert(e.0[base] == out.0);
-        eval_locals(expr, a.scope, x, s);
-        assert(out.1.locals == c.0.take(b.top));
-        assert(heap(x.l, e) == store_heap(out.1));
+        assert(reflects(b,x,e,out.1));
         assert(lands(b, x, code, c, out, e, base, base, false));
     }
 }
@@ -4703,25 +4727,24 @@ proof fn two_values(a: Gen, m: Gen, b: Gen, first: Expr, second: Expr, base: int
 }
 
 // `1(2); 3(4)` computed: the second request sees the heap the first one left.
+#[verifier::spinoff_prover]
 proof fn two_requests(first: Stmt, second: Stmt, ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store,
                       two: Vec<Expr>, four: Vec<Expr>, h: Heap, k: Heap)
     requires
         first == Stmt::Call(Expr::Call(Box::new(Expr::Int(1)), two, 1)), two@ == seq![Expr::Int(2)],
         second == Stmt::Call(Expr::Call(Box::new(Expr::Int(3)), four, 1)), four@ == seq![Expr::Int(4)],
         ss == seq![first, second],
-        ask(Request::Call(0), seq![Value::Int(1), Value::Int(2)],
-              Heap { outside: s.outside, log: s.log, id: s.id }) == Some((Seq::<Value>::empty(), h)),
+        ask(Request::Call(0),seq![Value::Int(1),Value::Int(2)],store_heap(s))==Some((Seq::<Value>::empty(),h)),
         ask(Request::Call(0), seq![Value::Int(3), Value::Int(4)], h) == Some((Seq::<Value>::empty(), k)),
-        h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
-        super::super::capture::detached(&x.l, 0),
-    ensures stmt_run(ss, g, x, s)
-        == Some((g, Outcome::Normal, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })),
+        super::super::capture::open_below(s.log,s.locals.len() as int),
+    ensures stmt_run(ss, g, x, s)==Some((g,Outcome::Normal,reply_store(reply_store(s,h),k))),
 {
-    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
+    let t=reply_store(s,h);
+    republish_reply(s,h);
     one_request(1, 2, two, g, x, s, h);
     one_request(3, 4, four, g, x, t, k);
     assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
-    assert(no_live_exit(t,Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })) by {
+    assert(no_live_exit(t,reply_store(t,k))) by {
         reveal(no_live_exit);
     }
     assert(ss.drop_last() =~= seq![first]);
@@ -4731,17 +4754,14 @@ proof fn two_requests(first: Stmt, second: Stmt, ss: Seq<Stmt>, g: Scope, x: Ctx
     assert(stmt_step(first, g, x, s) == Some((g, Outcome::Normal, t)));
     assert(stmt_run(seq![first], g, x, s) == Some((g, Outcome::Normal, t)));
     assert(ss.last() == second);
-    assert(stmt_step(second, g, x, t)
-        == Some((g, Outcome::Normal, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })));
+    assert(stmt_step(second,g,x,t)==Some((g,Outcome::Normal,reply_store(t,k))));
 }
 
 proof fn one_request(f: i64, v: i64, args: Vec<Expr>, g: Scope, x: Ctx, s: Store, h: Heap)
     requires
-        args@ == seq![Expr::Int(v)], h.outside.len() == s.outside.len(), super::super::capture::detached(&x.l, 0),
-        ask(Request::Call(0), seq![Value::Int(f), Value::Int(v)],
-              Heap { outside: s.outside, log: s.log, id: s.id }) == Some((Seq::<Value>::empty(), h)),
-    ensures called(Expr::Call(Box::new(Expr::Int(f)), args, 1), g, x, s)
-        == Some(Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id }),
+        args@ == seq![Expr::Int(v)],
+        ask(Request::Call(0),seq![Value::Int(f),Value::Int(v)],store_heap(s))==Some((Seq::<Value>::empty(),h)),
+    ensures called(Expr::Call(Box::new(Expr::Int(f)),args,1),g,x,s)==Some(reply_store(s,h)),
 {
     let es = seq![Expr::Int(f)] + args@;
     assert(es.drop_last() =~= seq![Expr::Int(f)]);
@@ -4762,10 +4782,8 @@ proof fn one_request(f: i64, v: i64, args: Vec<Expr>, g: Scope, x: Ctx, s: Store
 proof fn answered_call(f: i64, e: Expr, args: Vec<Expr>, g: Scope, x: Ctx, s: Store, h: Heap, v: Value)
     requires
         e == Expr::Call(Box::new(Expr::Int(f)), args, 1), args@ == Seq::<Expr>::empty(),
-        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
-        ask(Request::Call(1), seq![Value::Int(f)], Heap { outside: s.outside, log: s.log, id: s.id })
-            == Some((seq![v], h)),
-    ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+        ask(Request::Call(1),seq![Value::Int(f)],store_heap(s))==Some((seq![v],h)),
+    ensures eval(e,g,x,s)==Some((v,reply_store(s,h))),
 {
     assert(eval(Expr::Int(f), g, x, s) == Some((Value::Int(f), s)));
     assert(argument_values(args@, g, x, s) == Some((Seq::<Value>::empty(), s)));
@@ -4785,39 +4803,34 @@ proof fn two_operands(op: &'static str, e: Expr, first: Expr, second: Expr, none
         e == Expr::Binary(op, Box::new(first), Box::new(second), None), !logical(op@), operate(op@, v, w).is_some(),
         targets.len() == 1, targets[0] is Var, slot(targets[0]->Var_0@, g) == Some(0usize), s.locals.len() > 0,
         values == seq![e],
-        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
-        ask(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
-            == Some((seq![v], h)),
-        ask(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![w], k)),
-    ensures assignment(targets, values, g)(x, s) == Some(Store {
-        locals: s.locals.update(0, operate(op@, v, w).unwrap()), outside: k.outside, log: k.log, id: k.id }),
+        super::super::capture::open_below(s.log,s.locals.len() as int),
+        ask(Request::Call(1),seq![Value::Int(1)],store_heap(s))==Some((seq![v],h)),
+        ask(Request::Call(1),seq![Value::Int(2)],h)==Some((seq![w],k)),
+    ensures assignment(targets,values,g)(x,s)==Some(put(reply_store(reply_store(s,h),k),Ref::Slot(0),operate(op@,v,w).unwrap())),
 {
-    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
-    let u = Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id };
+    let t=reply_store(s,h);
+    let u=reply_store(t,k);
+    republish_reply(s,h);
     let r = operate(op@, v, w).unwrap();
     answered_call(1, first, none, g, x, s, h, v);
     answered_call(2, second, no, g, x, t, k, w);
     folding::unfolded_atom(second);
-    assert(eval(e, g, x, s) == combine(op@, v, second, g, x, t));
-    assert(eval(e, g, x, s) == Some((r, u)));
-    assert(targets.drop_last() =~= Seq::empty() && values.drop_last() =~= Seq::empty());
-    assert(places_of(targets.drop_last(), g, x, s) == Some((Seq::<Ref>::empty(), s)));
-    assert(place_of(targets[0], g, x, s) == Some((Ref::Slot(0), s)));
-    let refs = Seq::<Ref>::empty().push(Ref::Slot(0));
-    assert(places_of(targets, g, x, s) == Some((refs, s)));
-    assert(evals(values.drop_last(), g, x, s) == Some((Seq::<Value>::empty(), s)));
-    assert(values.last() == e);
-    assert(given(values, 1, g, x, s) == Some((Seq::<Value>::empty().push(r), u)));
-    let vs = padded(Seq::<Value>::empty().push(r), 1);
-    assert(vs[0] == r);
-    puts_one(x, u, refs, vs);
-    assert(puts(x, u, refs, vs, 0) == Some(put(u, Ref::Slot(0), r)));
+    assert(folding::unfolded_number(second).is_none());
+    call_operand_is_value(first,g);
+    assert(op@!=".."@) by { words(); }
+    assert(binary_effect(x,op@,v,w,u)==Some((r,u)));
+    assert(eval(e,g,x,s)==combine_operand(op@,first,v,second,g,x,t));
+    assert(eval(e,g,x,s)==Some((r,u)));
+    assert(values.drop_last() =~= Seq::<Expr>::empty() && values.last()==e);
+    assert(given(values,1,g,x,s)==Some((seq![r],u)));
+    assert(padded(seq![r],1) =~= seq![r]);
+    assignment_places::assign_one_local(targets,values,g,x,s,0);
 }
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(30)]
 fn non_table_nil_write(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>,Ghost(after):Ghost<Heap>)
-    requires super::super::super::capture::detached(&x.l,0), h.log==after.log,
+    requires super::super::super::capture::open_slots(h.log)==Set::empty(), h.open==Map::empty(), h.log==after.log,
         ask(Request::NewIndex,seq![Value::Bool(false),Value::Nil,Value::Int(7)],h)
             ==Some((Seq::<Value>::empty(),after)),
 {
@@ -4834,30 +4847,24 @@ fn non_table_nil_write(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>,Ghost(after):Gho
         reveal_strlit("t");
         let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
         let s=Store { locals:seq![Value::Bool(false)],outside:h.outside,log:h.log,id:h.id };
-        let out=Store { outside:after.outside,log:after.log,id:after.id,..s };
+        let out=reply_store(s,after);
         let r=Ref::Index(Value::Bool(false),Value::Nil);
-        let e=refs0[0];
         assert(variable("t"@,g.locals,x,s)==Some(Ref::Slot(0)));
         assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
         assert(eval(a,g,x,s)==Some((Value::Bool(false),s)));
-        assert(!hidden(a,g) && !pending(a,Expr::Nil,g,x));
-        assert(place_of(e,g,x,s)==Some((r,s))) by { reveal(place_of); };
-        assert(refs0.len()==1 && vs0.len()==1 && refs0.last()==e);
-        assert(refs0.drop_last() =~= Seq::<Expr>::empty() && vs0.drop_last() =~= Seq::<Expr>::empty());
-        assert(places_of(refs0.drop_last(),g,x,s)==Some((Seq::<Ref>::empty(),s)));
-        assert(keeps_receivers(x,Seq::<Ref>::empty(),s,s));
-        assert(Seq::<Ref>::empty().push(r) =~= seq![r]);
-        assert(places_of(refs0,g,x,s)==Some((seq![r],s)));
-        assert(evals(vs0.drop_last(),g,x,s)==Some((Seq::<Value>::empty(),s)));
-        assert(eval(vs0.last(),g,x,s)==Some((Value::Int(7),s)));
-        assert(evals(vs0,g,x,s)==Some((seq![Value::Int(7)],s)));
-        let rs=seq![r];
-        let vs=padded(seq![Value::Int(7)],1);
-        assert(vs[0]==Value::Int(7));
-        puts_one(x,s,rs,vs);
-        assert(keeps_receivers(x,rs,s,s));
+        local_operand(a,g);
+        literal_no_slot(Expr::Nil,g);
+        assert(slot("t"@,g)==Some(0usize));
+        assert(operand_read(a,g,s,Value::Bool(false))==Value::Bool(false));
+        assert(operand_read(Expr::Nil,g,s,Value::Nil)==Value::Nil);
+        assert(store_heap(s)==h) by {
+            reveal(store_heap);
+            super::super::super::capture::published(Set::empty(),s.locals);
+            assert(store_heap(s).open =~= Map::empty());
+        }
+        assignment_places::index_assignment(refs0,vs0,g,x,s,a,Expr::Nil,
+            Value::Bool(false),Value::Nil,Value::Int(7),s,s,s);
         assert(put_ref(x,s,r,Value::Int(7))==Some(out));
-        assert(assign_values(x,rs,vs0,g,s)==Some(out));
         assert(registrations(s)==registrations(out)) by { reveal(registrations); };
         assert(no_live_exit(s,out)) by { reveal(no_live_exit); };
         assert(stmt_step(st,g,x,s)==Some((g,Outcome::Normal,out))) by {
@@ -4873,19 +4880,16 @@ proof fn keyed_by_call(e: Expr, key: Expr, table: Expr, none: Vec<Expr>, g: Scop
         key == Expr::Call(Box::new(Expr::Int(1)), none, 1), none@ == Seq::<Expr>::empty(),
         e == Expr::Index(Box::new(table), Box::new(key)), table is Var, slot(table->Var_0@, g) == Some(0usize),
         g.vararg is None, s.locals.len() > 0, s.locals[0] == Value::Table(id), v == Value::Int(5),
-        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
-        ask(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
-            == Some((seq![v], h)),
-    ensures
-        place_of(e, g, x, s) == Some((Ref::Field(Address { table: id, key: v }),
-            Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
-        eval(e, g, x, s) == read_ref(x, Ref::Field(Address { table: id, key: v }),
-            Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id }),
+        reply_store(s,h).locals.len()>0, reply_store(s,h).locals[0]==Value::Table(id),
+        ask(Request::Call(1),seq![Value::Int(1)],store_heap(s))==Some((seq![v],h)),
+    ensures place_of(e,g,x,s)==Some((Ref::Field(Address {table:id,key:v}),reply_store(s,h))),
+        eval(e,g,x,s)==read_ref(x,Ref::Field(Address {table:id,key:v}),reply_store(s,h)),
 {
-    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
+    let t=reply_store(s,h);
     answered_call(1, key, none, g, x, s, h, v);
     assert(place_of(table, g, x, s) == Some((Ref::Slot(0), s)));
     assert(eval(table, g, x, s) == Some((Value::Table(id), s)));
+    local_operand(table,g);
     assert(!hidden(table, g));
     assert(!pending(table, key, g, x));
     assert(supported_key(v)) by { reveal(supported_key); }
@@ -4905,44 +4909,32 @@ proof fn assigned_by_calls(targets: Seq<Expr>, values: Seq<Expr>, table: Expr, f
         targets == seq![Expr::Index(Box::new(table), Box::new(f))], values == seq![rhs],
         table is Var, slot(table->Var_0@, g) == Some(0usize), g.vararg is None,
         s.locals.len() > 0, s.locals[0] == Value::Table(id),
-        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
-        ask(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
-            == Some((seq![Value::Int(5)], h)),
-        ask(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![v], k)),
-        keeps_receiver(x, Ref::Field(Address { table: id, key: Value::Int(5) }), h.outside, k.outside),
-        !needs_field(Request::NewIndex, Address { table: id, key: Value::Int(5) }, k),
-    ensures assignment(targets, values, g)(x, s) == Some(Store {
-        locals: s.locals, outside: k.outside, id: k.id,
-        log: k.log.push(Entry::Write { at: Address { table: id, key: Value::Int(5) }, value: v }) }),
+        super::super::capture::open_below(s.log,s.locals.len() as int),
+        ask(Request::Call(1),seq![Value::Int(1)],store_heap(s))==Some((seq![Value::Int(5)],h)),
+        ask(Request::Call(1),seq![Value::Int(2)],h)==Some((seq![v],k)),
+        reply_store(reply_store(s,h),k).locals[0]==Value::Table(id),
+    ensures assignment(targets,values,g)(x,s)==put_ref(x,reply_store(reply_store(s,h),k),
+        Ref::Field(Address {table:id,key:Value::Int(5)}),v),
 {
-    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
-    let u = Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id };
-    keyed_by_call(targets[0], f, table, no_f, g, x, s, h, id, Value::Int(5));
-    answered_call(2, rhs, no_g, g, x, t, k, v);
-    assert(targets.drop_last() =~= Seq::empty() && values.drop_last() =~= Seq::empty());
-    assert(targets.last() == targets[0] && values.last() == rhs);
-    let r = Ref::Field(Address { table: id, key: Value::Int(5) });
-    let refs = Seq::<Ref>::empty().push(r);
-    assert(places_of(targets.drop_last(), g, x, s) == Some((Seq::<Ref>::empty(), s)));
-    assert(keeps_receivers(x, Seq::empty(), s, t));
-    assert(places_of(targets, g, x, s) == Some((refs, t)));
-    assert(evals(values.drop_last(), g, x, t) == Some((Seq::<Value>::empty(), t)));
-    assert(assignment_values(refs, values, g, x, t) == Some((Seq::<Value>::empty().push(v), u)));
-    assert(keeps_receivers(x, refs, t, u)) by {
-        assert forall |j: int| 0 <= j < refs.len() implies keeps_receiver(x, #[trigger] refs[j], t.outside, u.outside) by {
-            assert(j == 0 && refs[j] == r);
-        }
-    }
-    let vs = padded(Seq::<Value>::empty().push(v), 1);
-    puts_one(x, u, refs, vs);
-    assert(vs[0] == v);
+    let t=reply_store(s,h);
+    let u=reply_store(t,k);
+    republish_reply(s,h);
+    answered_call(1,f,no_f,g,x,s,h,Value::Int(5));
+    answered_call(2,rhs,no_g,g,x,t,k,v);
+    local_operand(table,g);
+    assert(place_of(table,g,x,s)==Some((Ref::Slot(0),s)));
+    assert(eval(table,g,x,s)==Some((Value::Table(id),s)));
+    call_operand_is_value(f,g);
+    assert(!hidden(table,g) && captured_receiver(table,g,x).is_none());
+    assignment_places::index_assignment(targets,values,g,x,s,table,f,Value::Table(id),Value::Int(5),v,s,t,u);
 }
 
 proof fn break_step(a: Gen, b: Gen, st: Stmt)
     requires
         sane(a), st == Stmt::Break, sane(b), a.code.len() <= usize::MAX, b.code.len() == a.code.len() + 2,
         prefix(a.code, b.code), tag(b.code[a.code.len() as int]) == 56,
-        prefix(a.constants, b.constants), prefix(a.captured, b.captured), a.outer == b.outer, a.scope == b.scope,
+        prefix(a.constants, b.constants), prefix(a.captured, b.captured), b.children==a.children,
+        a.outer == b.outer, a.scope == b.scope,
         a.top == b.top, a.stack <= b.stack, b.exits == a.exits.push(a.code.len() as usize),
         a.goto_sites==b.goto_sites,
     ensures entered(a, b), steps(a, b, one(st, a.scope)),
@@ -4965,6 +4957,18 @@ proof fn break_step(a: Gen, b: Gen, st: Stmt)
         assert(store(a, x, d) == s);
         assert(arrived(a, b, x, code, c, d, Outcome::Broke(s.locals), s, to));
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn emitted_break(a:Gen,p:Gen,q:Gen,b:Gen,st:Stmt)
+    requires sane(a), st is Break, pushed(a,p,p.code.last()), tag(p.code.last())==56,
+        emitted(p,q,54,0,1,0,false), q.children==p.children, p.children==a.children,
+        b==(Gen {exits:a.exits.push(a.code.len() as usize),..q}), a.code.len()<=usize::MAX,
+    ensures entered(a,b), housed(a,b), steps(a,b,one(st,a.scope)), closure_extension(a,b),
+{
+    grown(a,p,q);
+    assert(q.code[a.code.len() as int]==p.code.last());
+    break_step(a,b,st);
 }
 
 // A loop that ends does so the same way with more tests allowed.
@@ -5124,9 +5128,9 @@ proof fn fused_step(a: Gen, m: Gen, g: Gen, h: Gen, f: Gen, before: Steps, last:
 // declares a label has no meaning.
 proof fn relabelled(a: Gen, b: Gen, f: Gen, body: Block)
     requires
-        entered(a, b), declares_label(body@), f == (Gen { code: f.code, ..b }), f.code.len() == b.code.len(),
+        entered(a,b), sane(f), declares_label(body@), f==(Gen {code:f.code,..b}), f.code.len()==b.code.len(),
         forall |i: int| 0 <= i < a.code.len() && i < b.code.len() ==> #[trigger] f.code[i] == b.code[i],
-    ensures entered(a, f), runs(a, Gen { top: a.top, ..f }, body_meaning(body, a.scope)),
+    ensures entered(a,f), runs(a,f,body_meaning(body,a.scope)),
 {
     assert forall |i: int| 0 <= i < a.code.len() implies #[trigger] f.code[i] == a.code[i] by {
         assert(b.code[i] == a.code[i]);
@@ -5189,6 +5193,7 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
         sane(b), b.code == m.code.push(b.code.last()), tag(b.code.last()) == 8, steps(m, b, act), b.exits == m.exits,
         serves(x, b), c.3 == m.code.len(), b.top <= x.l.regs.len() <= c.0.len(), m.top <= b.top,
         c.3 <= code.len(), x.l.hidden || b.scope.flags == 2 ==> 0 < c.3 && tag(code[0]) == 83,
+        super::super::super::capture::open_below(c.1,m.top as int),
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len(),
         forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j],
         act(x, store(m, x, c)).is_some(),
@@ -5252,6 +5257,15 @@ proof fn fused_nil(m: Gen, g: Gen, h: Gen, f: Gen, first: Steps, second: spec_fn
     let (v, u, w) = (g.code.last(), h.code.last(), f.code.last());
     assert(entered(m, f)) by {
         joined(m, g, h);
+        entered_sane(g,h);
+        reveal(sane); reveal(entered); reveal(covers); reveal(written_by);
+        words();
+        let i=a_of(w)+b_of(w);
+        assert(a_of(w)<=i && written_by(u,i)==(a_of(u)<=i<=a_of(u)+b_of(u)));
+        assert(lowered_frame::fixed_end(w)<=h.stack);
+        assert forall |j:int| 0<=j<f.code.len() implies lowered_frame::fixed_end(#[trigger] f.code[j])<=f.stack by {
+            if j<m.code.len() { assert(f.code[j]==h.code[j]); }
+        }
         assert forall |i: int| 0 <= i < m.code.len() implies #[trigger] f.code[i] == m.code[i] by {}
     }
     let act = chain(first, second);
@@ -5325,7 +5339,7 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
 
 // Words with no pending break run off their end, as `performs` says.
 pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
-    requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
+    requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c), a.top==b.top,
         act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().0 is Returned || act(x, store(a, x, c)).unwrap().0 is Raised
           || act(x, store(a, x, c)).unwrap().0 is Goto),
@@ -5334,12 +5348,14 @@ pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq
         out.0 is Normal && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.1)
     }),
 {
+    begins_frame(a.code.len() as int,b,x,code,c);
+    assert(super::super::super::capture::open_below(c.1,a.top)) by { reveal(starts); reveal(wired); }
     plain(a, b, x, code, c, 0);
 }
 
 proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires steps(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
-        act(x, store(a, x, c)).is_some(),
+        super::super::super::capture::open_below(c.1,a.top), act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().1 is Returned || act(x, store(a, x, c)).unwrap().1 is Raised
           || act(x, store(a, x, c)).unwrap().1 is Goto),
     ensures ({
@@ -5352,7 +5368,8 @@ proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: S
 
 proof fn plain(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, to: int)
     requires a.exits == b.exits,
-    ensures halts(a, b, x, code, c, to) == begins(a.code.len() as int, b, x, code, c),
+    ensures halts(a, b, x, code, c, to) == (begins(a.code.len() as int, b, x, code, c)
+        && super::super::super::capture::open_below(c.1,a.top)),
 {
 }
 
@@ -5385,6 +5402,7 @@ proof fn first_part(a: Gen, m: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
 {
     let (am, ab) = (aim(a, m, code), aim(a, b, code));
     served(x, am, ab);
+    assert(super::super::super::capture::open_below(c.1,m.top as int));
     assert forall|i: int| a.code.len() <= i < am.code.len() implies #[trigger] code[i] == am.code[i] by {
         stopped_split(a, m, b, i);
         assert(code[i] == ab.code[i]);
@@ -5399,6 +5417,7 @@ pub(crate) closed spec fn c_store(g: Gen, x: Ctx, c: Snapshot) -> Store { store(
 // Once there, they are about to run from m to b.
 proof fn rest_part(a: Gen, m: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, to: int)
     requires entered(a, m), entered(m, b), halts(a, b, x, code, c, to), d.3 == m.code.len(), d.0.len() == c.0.len(),
+        super::super::super::capture::open_below(d.1,m.top as int),
         reaches(x.l,code,c,d),
     ensures halts(m, b, x, code, d, to),
 {
@@ -5419,8 +5438,8 @@ proof fn rest_part(a: Gen, m: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, 
 pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len() && a.top <= b.top && a.stack <= b.stack && a.outer == b.outer
     &&& forall |i: int| 0 <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
-    &&& prefix(a.scope.locals, b.scope.locals)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && prefix(a.children,b.children)
+    &&& super::closure_lowering::names_below(a,b)
     &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed && a.scope.flags == b.scope.flags
     &&& prefix(a.exits, b.exits) && prefix(a.goto_sites,b.goto_sites)
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> a.code.len() <= #[trigger] b.exits[j] < b.code.len()
@@ -5478,6 +5497,76 @@ pub(crate) closed spec fn children_capture(children: Seq<Proto>, first: int, end
     exists |i: int| first <= i < end && #[trigger] has_capture(children[i],reg,children[i].upvalues.len() as int)
 }
 
+pub(super) proof fn scan_mark_widens(before:Seq<Proto>,after:Seq<Proto>,first:int,from:int,r:usize)
+    requires prefix(before,after), 0<=first<=from, children_capture(before,from,before.len() as int,Some(r)),
+    ensures children_capture(after,first,after.len() as int,Some(r)),
+{
+    let p=choose |p:int| from<=p<before.len() && #[trigger] has_capture(before[p],Some(r),before[p].upvalues.len() as int);
+    assert(after[p]==before[p]);
+}
+
+pub(super) proof fn scan_mark_child(children:Seq<Proto>,first:int,p:int,r:usize,i:int)
+    requires 0<=first<=p<children.len(), 0<=i<children[p].upvalues.len(),
+        children[p].upvalues@[i].in_stack, children[p].upvalues@[i].index==r,
+    ensures children_capture(children,first,children.len() as int,Some(r)),
+{
+    assert(has_capture(children[p],Some(r),children[p].upvalues.len() as int));
+}
+
+pub(super) closed spec fn scope_owners(outer:Seq<bool>,top:int,close:bool) -> Seq<bool> {
+    outer+Seq::new((top-outer.len()) as nat,|_:int| close)
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_capture_marks(children:Seq<Proto>,first:int,p:int,outer:Seq<bool>,top:int,forced:bool)
+    requires 0<=first<=p<children.len(), outer.len()<=top,
+        forall |i:int| 0<=i<children[p].upvalues.len() && (#[trigger] children[p].upvalues@[i]).in_stack ==> {
+            let r=children[p].upvalues@[i].index as int;
+            r<top && (r<outer.len() ==> outer[r])
+        },
+    ensures super::closure_lowering::marked_child(children[p],
+        scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
+{
+    let ds=children[p].upvalues@;
+    let mark=forced || children_capture(children,first,children.len() as int,None);
+    let owners=scope_owners(outer,top,mark);
+    assert forall |i:int| 0<=i<ds.len() && (#[trigger] ds[i]).in_stack
+        implies ds[i].index<owners.len() && owners[ds[i].index as int] by {
+        if ds[i].index>=outer.len() {
+            assert(has_capture(children[p],None,ds.len() as int));
+            assert(children_capture(children,first,children.len() as int,None));
+        }
+    }
+}
+
+// At a child installation, capture uses the same descriptors as the scope's close scan.
+pub(super) proof fn marked_child_step(a:Gen,b:Gen,dest:int,p:int,first:int,children:Seq<Proto>,l:Layout,
+    code:Seq<u32>,d:Snapshot,outer:Seq<bool>,top:int,forced:bool)
+    requires
+        super::closure_lowering::installs_child(a,b,dest,p),
+        d.3==a.code.len(), 0<=d.3<code.len(), code[d.3]==b.code.last(),
+        world_enabled(l,d,code), 0<=first<=p<children.len(), p<l.descriptors.len(), outer.len()<=top<=l.regs.len(),
+        super::super::super::capture::descriptor_cells(l.descriptors@[p]@,children[p].upvalues@),
+        forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
+        forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
+        forall |i:int| 0<=i<children[p].upvalues.len() ==> {
+            let slot=#[trigger] children[p].upvalues@[i];
+            if slot.in_stack { slot.index<top && (slot.index<outer.len() ==> outer[slot.index as int]) }
+            else { slot.index<l.up.len() }
+        },
+        super::super::super::capture::cells_owned(d.1,
+            scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
+    ensures super::super::super::capture::cells_owned(world_step(l,d,code).1,
+        scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
+{
+    let owners=scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None));
+    scope_capture_marks(children,first,p,outer,top,forced);
+    super::closure_lowering::single_closure_range(code,d.3,p);
+    super::closure_lowering::mark_range_from_children(code,d.3,d.3+1,p,p+1,children,owners);
+    super::super::super::capture::published(super::super::super::capture::open_slots(d.1),d.0);
+    super::closure_lowering::marked_range_step(l,code,d.3,d.3+1,d,children,owners);
+}
+
 impl Generator<'_> {
     // Line records do not change the trace.
     // Debug records take the names of the ending bindings, so only the
@@ -5498,7 +5587,9 @@ impl Generator<'_> {
             !(*stmt is Local || *stmt is CloseLocal || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
                 || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return || *stmt is Label || *stmt is Goto),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
-            && final(self)@.exits == old(self)@.exits && final(self)@.goto_sites==old(self)@.goto_sites
+            && final(self)@.exits == old(self)@.exits && closure_extension(old(self)@,final(self)@)
+            && final(self)@.goto_sites==old(self)@.goto_sites
+            && final(self)@.scope==old(self)@.scope && final(self)@.top==old(self)@.top
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
     { failure("not modeled") }
 
@@ -5507,18 +5598,24 @@ proof fn close_step(l: Layout, code: Seq<u32>, a: Snapshot)
     requires
         0 <= a.3 < code.len(), tag(code[a.3]) == 54, a_of(code[a.3]) <= l.regs.len() <= a.0.len(),
         !close_pending(a.1,a_of(code[a.3])),
-    ensures reaches(l, code, a, (a.0, a.1, a.2, a.3 + 1)),
+        super::super::super::capture::open_below(a.1,a_of(code[a.3])),
+    ensures reaches(l,code,a,(a.0,a.1,a.2,a.3+1)),
 {
-    let level = a_of(code[a.3]);
-    let n = l.regs.len() as int;
-    let reply = (None,heap(l,a));
-    assert(drain_scope(level as usize,a.0.take(n),heap(l,a),None) == Some(reply)) by {
-        reveal(drain_scope);
-    }
-    let b = drained_step(l,code,a,level,reply);
-    assert(a.0.take(n) + a.0.skip(n) =~= a.0);
-    assert(b.0.take(n) + b.0.skip(n) =~= b.0);
-    assert(b.0 =~= a.0);
+    let level=a_of(code[a.3]);
+    let n=l.regs.len() as int;
+    let h=heap(l,a);
+    let slots=super::super::super::capture::open_slots(a.1);
+    assert(slots.filter(|i:int| 0<=i<level) =~= slots);
+    assert(detached_heap(level as usize,h)==h);
+    assert(drain_scope(level as usize,a.0.take(n),h,None)==Some((None,h))) by { reveal(drain_scope); }
+    let b=drained_step(l,code,a,level,(None,h));
+    super::super::super::capture::refresh_published(slots,a.0);
+    super::super::super::capture::refresh_prefix(a.0,h.open,n);
+    assert(h.outside==a.0.skip(n));
+    assert(b.0.skip(n)==h.outside);
+    assert(b.0.take(n)==a.0.take(n));
+    assert(b.0 =~= b.0.take(n)+b.0.skip(n));
+    assert(a.0 =~= a.0.take(n)+a.0.skip(n));
 }
 
 proof fn jump_step(l: Layout, code: Seq<u32>, a: Snapshot, to: int)
@@ -5535,7 +5632,7 @@ proof fn jump_step(l: Layout, code: Seq<u32>, a: Snapshot, to: int)
 // A state that serves a later generator serves the earlier one.
 proof fn served(x: Ctx, a: Gen, b: Gen)
     requires
-        serves(x, b), prefix(a.constants, b.constants), prefix(a.captured, b.captured),
+        serves(x, b), prefix(a.constants, b.constants), prefix(a.captured, b.captured), prefix(a.children,b.children),
         a.outer == b.outer, a.stack <= b.stack,
     ensures serves(x, a),
 {
@@ -5546,6 +5643,7 @@ proof fn served(x: Ctx, a: Gen, b: Gen)
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
         assert(b.captured[i] == a.captured[i]);
     }
+    descriptor_prefix(x.l,a.children,b.children);
 }
 
 proof fn scope_word(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot,
@@ -5558,7 +5656,8 @@ proof fn scope_word(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snaps
         leave_store(a.top as usize,t).is_some(),
     ensures ({
         let (o,post) = leave_store(a.top as usize,t).unwrap();
-        arrived(a,b,x,code,c,f,o,post,to) && store(a,x,f) == post
+        arrived(a,b,x,code,c,f,o,post,to) && store(a,x,f)==post
+            && super::super::super::capture::open_below(post.log,a.top as int)
     }),
 {
     let base = a.top;
@@ -5589,8 +5688,9 @@ pub(super) closed spec fn held_cells<R: crate::aliasing::Detach>(r: R, held: Seq
 
 pub(super) proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>,
     c: Snapshot, d: Snapshot, t: Store, to: int, before: R, detached: R, held: Seq<int>) -> (f: Snapshot)
-    requires ended(inner,x,code,c,d,t), b.top == a.top <= inner.top <= x.l.regs.len() <= c.0.len(),
-        a.code.len() <= inner.code.len(), b.code.len() == inner.code.len()+1,
+    requires ended(inner,x,code,c,d,t), b.top==a.top<=inner.top<=x.l.regs.len()<=c.0.len(),
+        super::super::super::capture::open_below(d.1,inner.top as int),
+        a.code.len()<=inner.code.len(), b.code.len()==inner.code.len()+1,
         0 <= d.3 < code.len(), word(code[d.3],54,a.top,0,0,false),
         leave_store(a.top as usize,t).is_some(), before.ids().len() == x.l.regs.len(),
         crate::aliasing::released(before,detached,a.top,before.ids().len() as int),
@@ -5600,12 +5700,21 @@ pub(super) proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: 
         &&& arrived(a,b,x,code,c,f,out,s,to)
         &&& reaches(x.l,code,c,f) && f.0.len()==c.0.len()
         &&& f.3==if out is Raised {-1int} else {b.code.len() as int}
-        &&& (f.0.take(a.top),heap(x.l,f),held_cells(detached,held)) == (s.locals,store_heap(s),held_cells(before,held))
+        &&& (f.0.take(a.top),heap(x.l,f),held_cells(detached,held))==(s.locals,store_heap(s),held_cells(before,held))
+        &&& super::super::super::capture::open_below(s.log,a.top as int)
         &&& detached.ids().take(a.top) == before.ids().take(a.top)
         &&& forall |i: int| a.top <= i < detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
     }),
 {
-    let f = scope_word(a,inner,b,x,code,c,d,t,to);
+    assert(reflects(inner,x,d,t));
+    reflected_heap(inner,x,d,t);
+    let f=scope_word(a,inner,b,x,code,c,d,t,to);
+    let (o,s)=leave_store(a.top as usize,t).unwrap();
+    assert(f.0.len()==c.0.len());
+    assert(reflects(a,x,f,s));
+    reflected_heap(a,x,f,s);
+    assert(f.0.take(a.top)==s.locals);
+    assert(f.3==if o is Raised {-1int} else {b.code.len() as int});
     assert(detached.ids().take(a.top) =~= before.ids().take(a.top));
     assert(held_cells(detached,held) =~= held_cells(before,held)) by {
         assert forall |j: int| 0 <= j < held.len() implies #[trigger] held_cells(detached,held)[j] == held_cells(before,held)[j] by {
@@ -5629,127 +5738,276 @@ proof fn scope_continuation(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, 
     assert(store(a,x,c) == store(a,x,d));
 }
 
+#[verifier::opaque]
+closed spec fn scope_register_prefix(inner:Gen,outer:Gen,x:Ctx,d:Snapshot,t:Store) -> bool {
+    0<=outer.top<=inner.top && reflects(inner,x,d,t) && clip(t,outer.top)==store(outer,x,d)
+}
+
 #[verifier::spinoff_prover]
-proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
+proof fn scope_registers(inner:Gen,outer:Gen,x:Ctx,d:Snapshot,t:Store)
+    requires 0<=outer.top<=inner.top, reflects(inner,x,d,t),
+    ensures scope_register_prefix(inner,outer,x,d,t),
+{
+    reveal(scope_register_prefix);
+    assert(d.0.take(inner.top).take(outer.top) =~= d.0.take(outer.top));
+}
+
+// The compiler may omit CLOSE when its child scan is negative. Each child
+// in the emitted range then has no stack descriptor, regardless of the PC path.
+#[verifier::spinoff_prover]
+proof fn unmarked_scope_words(a:Gen,inner:Gen,first:int,children:Seq<Proto>,outer:Seq<bool>)
+    requires super::closure_lowering::closure_range(inner.code,a.code.len() as int,inner.code.len() as int,
+        first,children.len() as int), !children_capture(children,first,children.len() as int,None),
+    ensures super::closure_lowering::marked_range(inner.code,a.code.len() as int,inner.code.len() as int,
+        children,scope_owners(outer,inner.top,false)),
+{
+    let owners=scope_owners(outer,inner.top,false);
+    assert forall |p:int| first<=p<children.len() implies super::closure_lowering::marked_child(#[trigger] children[p],owners) by {
+        assert forall |i:int| 0<=i<children[p].upvalues.len() implies !(#[trigger] children[p].upvalues@[i]).in_stack by {
+            if children[p].upvalues@[i].in_stack {
+                assert(has_capture(children[p],None,children[p].upvalues.len() as int));
+                assert(children_capture(children,first,children.len() as int,None));
+            }
+        }
+    }
+    super::closure_lowering::mark_range_from_children(inner.code,a.code.len() as int,inner.code.len() as int,
+        first,children.len() as int,children,owners);
+}
+
+#[verifier::opaque]
+closed spec fn scope_cells(log:Seq<Entry>,outer:Seq<bool>,top:int,marked:bool) -> bool {
+    outer.len()<=top && super::super::super::capture::cells_owned(log,scope_owners(outer,top,marked))
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_unmarked_cells(log:Seq<Entry>,outer:Seq<bool>,top:int)
+    requires scope_cells(log,outer,top,false),
+    ensures super::super::super::capture::open_below(log,outer.len() as int),
+        super::super::super::capture::cells_owned(log,outer),
+{
+    reveal(scope_cells);
+    let owners=scope_owners(outer,top,false);
+    super::super::super::capture::owners_leave_unmarked(log,owners,outer.len() as int);
+    assert(owners.take(outer.len() as int) =~= outer);
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_without_close(a:Gen,inner:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int)
+    requires ended(inner,x,code,c,d,t), b.code==inner.code, b.top==a.top<=inner.top,
+        scope_register_prefix(inner,b,x,d,t), serves(x,b),
+        !close_pending(t.log,a.top), super::super::super::capture::open_below(t.log,a.top),
+    ensures leave_store(a.top as usize,t)==Some((Outcome::Normal,store(b,x,d))),
+        arrived(a,b,x,code,c,d,Outcome::Normal,store(b,x,d),to),
+{
+    reveal(scope_register_prefix);
+    leave_store_quiet_cut(t,a.top);
+    assert(reflects(b,x,d,store(b,x,d)));
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_body_entry(a:Gen,inner:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires entered(a,inner), housed(a,inner), grown_scope_end(a,inner,b), halts(a,b,x,code,c,to),
+    ensures halts(a,inner,x,code,c,to),
+{
+    let (am,ab)=(aim(a,inner,code),aim(a,b,code));
+    served(x,am,ab);
+    assert(inner.top<=x.l.regs.len());
+    assert forall |i:int| a.code.len()<=i<am.code.len() implies #[trigger] code[i]==am.code[i] by {
+        assert(stopped(a,b,i)==stopped(a,inner,i));
+        assert(code[i]==ab.code[i]);
+    }
+}
+
+closed spec fn grown_scope_end(a:Gen,inner:Gen,b:Gen) -> bool {
+    prefix(inner.code,b.code) && prefix(inner.captured,b.captured) && prefix(inner.constants,b.constants)
+        && prefix(inner.children,b.children) && b.exits==inner.exits && b.goto_sites==inner.goto_sites
+        && inner.outer==b.outer && inner.stack<=b.stack
+        && inner.scope.flags==b.scope.flags && b.top==a.top
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_after_body(a:Gen,inner:Gen,closed:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,
+    o:Outcome,t:Store,exit:Outcome,post:Store,to:int)
     requires
-        sane(a), entered(a, inner), housed(a,inner),
-        !declares_label(body@) ==> steps(a,inner,upto(body@,a.scope,body@.len() as int)),
-        closed == inner || emitted(inner, closed, 54, a.top, 0, 0, false),
-        closed == inner && a.top < inner.top ==> !declares_closer(body@,body@.len() as int),
-        empty_block(body) ==> inner == a && closed == a,
-        b.scope.locals == a.scope.locals,
-        b == (Gen { scope: Scope { locals: b.scope.locals, ..closed.scope }, top: a.top, ..closed }),
-    ensures widened(a, b), runs(a, b, block_meaning(body, a.scope)),
+        sane(a), entered(a,inner), grown_scope_end(a,inner,b),
+        halts(a,b,x,code,c,to), arrived(a,inner,x,code,c,d,o,t,to),
+        closed==inner || emitted(inner,closed,54,a.top,0,0,false), closed.code==b.code,
+        if o is Normal { leave_store(a.top as usize,t)==Some((exit,post)) } else { exit==o && post==clip(t,a.top) },
+        o is Normal && closed==inner ==> !close_pending(t.log,a.top)
+            && super::super::super::capture::open_below(t.log,a.top),
+    ensures ran(a,b,x,code,c,to,exit,post),
 {
-    let act = block_meaning(body, a.scope);
-    assert(b.scope == a.scope);
-    assert(sane(b));
-    assert(prefix(inner.code, closed.code));
-    assert forall |i: int| 0 <= i < a.code.len() implies #[trigger] b.code[i] == a.code[i] by {
-        assert(inner.code[i] == a.code[i]);
-        assert(closed.code[i] == inner.code[i]);
-    }
-    assert(prefix(a.constants, b.constants));
-    assert(prefix(a.captured, b.captured));
-    assert(b.exits == inner.exits);
-    assert(widened(a, b));
-    let start = a.code.len() as int;
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
-        #[trigger] halts(a, b, x, code, c, to)
-            && act(x, store(a, x, c)).is_some() implies
-        ran(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
-        let s = store(a,x,c);
-        let (exit, post) = act(x,s).unwrap();
-        if empty_block(body) {
-            stay(x.l,code,c);
-            assert(arrived(a,b,x,code,c,c,exit,post,to));
-        } else {
-            let (am, ab) = (aim(a, inner, code), aim(a, b, code));
-            served(x, am, ab);
-            assert(inner.top <= x.l.regs.len()) by { assert(inner.stack <= b.stack); }
-            assert forall |i: int| start <= i < am.code.len() implies #[trigger] code[i] == am.code[i] by {
-                assert(closed.code[i] == inner.code[i]);
-                assert(stopped(a,b,i) == stopped(a,inner,i));
-                assert(code[i] == ab.code[i]);
-            }
-            assert(halts(a, inner, x, code, c, to));
-            assert(body@.take(body@.len() as int) =~= body@);
-            let out = stmt_run(body@, a.scope, x, s).unwrap();
-            let (g,o,t) = out;
-            assert(stepped(a, inner, x, code, c, to, out));
-            let d = choose |d: Snapshot| #[trigger] arrived(a, inner, x, code, c, d, o, t, to);
-            if !(o is Normal) {
-                assert(clip(clip(t,a.top),a.top).locals =~= clip(t,a.top).locals);
-                if o is Goto { widen_pause(a,inner,a,b,d,o); }
-                assert(arrived(a,b,x,code,c,d,exit,post,to));
-            } else {
-                assert(d.0.take(inner.top) == t.locals);
-                let base = a.top;
-                assert(leave_store(base as usize,t) == Some((exit,post)));
-                if closed == inner {
-                    let reply = drain_scope(base as usize,t.locals,store_heap(t),None).unwrap();
-                    if base < inner.top {
-                        body_keeps_registrations(body@,a.scope,x,s,g,t);
-                        assert(!close_pending(t.log,base)) by { reveal(no_live_exit); }
-                    } else {
-                        assert(!close_pending(t.log,base)) by { reveal(drain_scope); }
-                    }
-                    assert(reply == (None,store_heap(t))) by { reveal(drain_scope); }
-                    assert(post.locals =~= d.0.take(base));
-                    assert(arrived(a,b,x,code,c,d,exit,post,to));
-                } else {
-                    let at = inner.code.len() as int;
-                    assert(!stopped(a, b, at)) by {
-                        assert forall |j: int| a.exits.len() <= j < b.exits.len() implies #[trigger] b.exits[j] != at by {
-                            assert(inner.exits[j] < inner.code.len());
-                        }
-                    }
-                    assert(code[d.3] == ab.code[d.3] && code[d.3] == closed.code[d.3]);
-                    scope_word(a,inner,b,x,code,c,d,t,to);
-                }
-            }
-        }
-    }
-}
-
-pub(crate) open spec fn scope_ending(a:Gen,end:int,b:Gen) -> bool {
-    b.code.len()==end || (b.code.len()==end+1 && word(b.code[end],54,a.top,0,0,false) && !stopped(a,b,end))
-}
-
-// The epilogue runs only after ordinary fallthrough. In particular an
-// outward goto keeps its park for the declaring scope to dispatch.
-#[verifier::spinoff_prover]
-proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int)
-    -> (e:Snapshot)
-    requires halts(a,b,x,code,c,to), scope_ending(a,at,b), a.code.len()<=d.3==at,
-        0<=a.top<=t.locals.len()<=x.l.regs.len()<=d.0.len(),
-        d.0.take(t.locals.len() as int)==t.locals, heap(x.l,d)==store_heap(t),
-        leave_store(a.top as usize,t).is_some(), b.code.len()==at ==> !close_pending(t.log,a.top),
-    ensures ({let (o,u)=leave_store(a.top as usize,t).unwrap();
-        &&& reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len()
-        &&& store(a,x,e)==u && u.locals.len()==a.top
-        &&& o is Normal || o is Raised
-        &&& e.3==if o is Normal {b.code.len() as int} else {-1int}
-        &&& o is Raised ==> e.1.len()>0 && e.1.last()==Entry::CloseError(o->Raised_0)
-    }),
-{
-    stay(x.l,code,d);
-    if b.code.len()==at {
-        reveal(leave_store);
-        reveal(drain_scope);
-        reveal(store);
-        assert(t.locals.take(a.top) =~= d.0.take(a.top));
-        d
+    if !(o is Normal) {
+        assert(clip(clip(t,a.top),a.top).locals =~= clip(t,a.top).locals);
+        witness(a,b,x,code,c,d,exit,post,to);
+    } else if closed==inner {
+        scope_registers(inner,b,x,d,t);
+        scope_without_close(a,inner,b,x,code,c,d,t,to);
+        witness(a,b,x,code,c,d,exit,post,to);
     } else {
-        assert(0<=at<code.len() && code[at]==b.code[at]) by {
-            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
-        }
-        let e=lexical_close(a,x,code,d,d,t);
-        assert(store(a,x,e).locals.len()==a.top) by { reveal(store); }
-        assert(leave_store(a.top as usize,t).unwrap().0 is Normal
-            || leave_store(a.top as usize,t).unwrap().0 is Raised) by { reveal(leave_store); }
-        e
+        let at=inner.code.len() as int;
+        assert(!stopped(a,b,at));
+        assert(code[at]==closed.code[at]);
+        reflected_heap(inner,x,d,t);
+        let e=scope_word(a,inner,b,x,code,c,d,t,to);
+        witness(a,b,x,code,c,e,exit,post,to);
     }
+}
+
+closed spec fn scope_block_shape(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block) -> bool {
+    &&& sane(a) && entered(a,inner) && housed(a,inner)
+    &&& !declares_label(body@) ==> steps(a,inner,upto(body@,a.scope,body@.len() as int))
+    &&& closed==inner || emitted(inner,closed,54,a.top,0,0,false)
+    &&& closed==inner ==> !declares_closer(body@,body@.len() as int)
+    &&& closed==inner && a.top<inner.top ==> super::closure_lowering::marked_range(
+        inner.code,a.code.len() as int,inner.code.len() as int,inner.children,
+        scope_owners(Seq::new(a.top as nat,|_:int| true),inner.top,false))
+    &&& empty_block(body) ==> inner==a && closed==a
+    &&& b.scope.locals==a.scope.locals
+    &&& b==(Gen {scope:Scope {locals:b.scope.locals,..closed.scope},top:a.top,..closed})
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_register_shape(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
+    requires scope_block_shape(a,inner,closed,b,body),
+    ensures widened(a,b), grown_scope_end(a,inner,b),
+{
+    reveal(scope_block_shape);
+    assert(b.scope==a.scope && sane(b));
+    assert(prefix(inner.code,closed.code));
+    assert forall |i:int| 0<=i<a.code.len() implies #[trigger] b.code[i]==a.code[i] by {
+        assert(inner.code[i]==a.code[i]);
+        assert(closed.code[i]==inner.code[i]);
+    }
+    assert(prefix(a.constants,b.constants));
+    assert(prefix(a.captured,b.captured));
+}
+
+// Replaying the same bounded source run with unrelated CLOSUREs disabled
+// isolates the capture certificate of its emitted range.
+#[verifier::spinoff_prover]
+proof fn scope_probe(a:Gen,inner:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int) -> (probe:Seq<u32>)
+    requires entered(a,inner), halts(a,inner,x,code,c,to),
+    ensures halts(a,inner,x,probe,c,to), allocation_schedule(x,probe,c),
+        forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 ==>
+            a.code.len()<=pc<inner.code.len() && probe[pc]==inner.code[pc],
+{
+    let (lo,hi)=(a.code.len() as int,inner.code.len() as int);
+    let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
+    assert(starts(lo,aim(a,inner,code),x,code,c));
+    world_threading::masked_allocations(x,code,probe,c);
+    assert(halts(a,inner,x,probe,c,to)) by {
+        assert forall |i:int| lo<=i<hi implies #[trigger] probe[i]==aim(a,inner,probe).code[i] by {
+            assert(code[i]==aim(a,inner,code).code[i]);
+        }
+        if x.l.hidden || inner.scope.flags==2 { assert(probe[0]==code[0]); }
+        assert forall |j:int| a.exits.len()<=j<inner.exits.len() implies
+            jumps_to(probe,#[trigger] inner.exits[j] as int,to) by { assert(lo<=inner.exits[j]<hi); }
+    }
+    assert forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 implies
+        lo<=pc<hi && probe[pc]==inner.code[pc] by {
+        assert(tag(127u32)==127) by(bit_vector);
+        if stopped(a,inner,pc) {
+            let j=choose |j:int| a.exits.len()<=j<inner.exits.len() && #[trigger] inner.exits[j]==pc;
+            assert(jumps_to(code,pc,to));
+        }
+    }
+    probe
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_probe_owners(a:Gen,inner:Gen,x:Ctx,probe:Seq<u32>,c:Snapshot,e:Snapshot,to:int,owners:Seq<bool>)
+    requires halts(a,inner,x,probe,c,to), reaches(x.l,probe,c,e),
+        0<=a.code.len()<=inner.code.len(),
+        super::closure_lowering::marked_range(inner.code,a.code.len() as int,inner.code.len() as int,inner.children,owners),
+        forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 ==>
+            a.code.len()<=pc<inner.code.len() && probe[pc]==inner.code[pc],
+        super::super::super::capture::cells_owned(c.1,owners),
+    ensures super::super::super::capture::cells_owned(e.1,owners),
+{
+    use super::super::super::capture;
+    let n=choose |n:nat| #[trigger] world_trace(x.l,c,probe,n)==Some(e);
+    capture::published(capture::open_slots(c.1),c.0);
+    super::closure_lowering::marked_probe(x,inner.code,probe,a.code.len() as int,inner.code.len() as int,c,e,n,inner.children,owners);
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_exit_cells(a:Gen,inner:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,t:Store,d:Snapshot)
+    requires entered(a,inner), halts(a,inner,x,code,c,to), reflects(inner,x,d,t),
+        stmt_run(body@,a.scope,x,store(a,x,c))==Some((g,Outcome::Normal,t)),
+        steps(a,inner,upto(body@,a.scope,body@.len() as int)),
+        0<=a.top<=inner.top, !close_pending(c.1,a.top), !declares_closer(body@,body@.len() as int),
+        a.top<inner.top ==> super::closure_lowering::marked_range(
+            inner.code,a.code.len() as int,inner.code.len() as int,inner.children,
+            scope_owners(Seq::new(a.top as nat,|_:int| true),inner.top,false)),
+    ensures !close_pending(t.log,a.top), super::super::super::capture::open_below(t.log,a.top),
+{
+    use super::super::super::capture;
+    let s=store(a,x,c);
+    body_keeps_registrations(body@,a.scope,x,s,g,t);
+    reveal(no_live_exit);
+    if a.top<inner.top {
+        let outer=Seq::new(a.top as nat,|_:int| true);
+        let owners=scope_owners(outer,inner.top,false);
+        let probe=scope_probe(a,inner,x,code,c,to);
+        assert(body@.take(body@.len() as int) =~= body@);
+        assert(stepped(a,inner,x,probe,c,to,(g,Outcome::Normal,t)));
+        let e=choose |e:Snapshot| #[trigger] arrived(a,inner,x,probe,c,e,Outcome::Normal,t,to);
+        capture::owners_at_entry(c.1,owners,a.top);
+        scope_probe_owners(a,inner,x,probe,c,e,to,owners);
+        assert(scope_cells(t.log,outer,inner.top,false)) by { reveal(scope_cells); }
+        scope_unmarked_cells(t.log,outer,inner.top);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_block_point(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires scope_block_shape(a,inner,closed,b,body), grown_scope_end(a,inner,b), halts(a,b,x,code,c,to),
+        block_meaning(body,a.scope)(x,store(a,x,c)).is_some(),
+    ensures ({let out=block_meaning(body,a.scope)(x,store(a,x,c)).unwrap(); ran(a,b,x,code,c,to,out.0,out.1)}),
+{
+    reveal(scope_block_shape);
+    let s=store(a,x,c);
+    let (exit,post)=block_meaning(body,a.scope)(x,s).unwrap();
+    if empty_block(body) {
+        stay(x.l,code,c);
+        witness(a,b,x,code,c,c,exit,post,to);
+    } else {
+        scope_body_entry(a,inner,b,x,code,c,to);
+        assert(body@.take(body@.len() as int) =~= body@);
+        let out=stmt_run(body@,a.scope,x,s).unwrap();
+        let (g,o,t)=out;
+        assert(stepped(a,inner,x,code,c,to,out));
+        let d=choose |d:Snapshot| #[trigger] arrived(a,inner,x,code,c,d,o,t,to);
+        if o is Normal && closed==inner {
+            assert(!close_pending(s.log,a.top)) by {
+                reveal(block_meaning); reveal(linear_block_run); reveal(run_block); reveal(block_steps);
+            }
+            scope_exit_cells(a,inner,body,x,code,c,to,g,t,d);
+        }
+        scope_after_body(a,inner,closed,b,x,code,c,d,o,t,exit,post,to);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_assembly(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
+    requires scope_block_shape(a,inner,closed,b,body), grown_scope_end(a,inner,b),
+    ensures runs(a,b,block_meaning(body,a.scope)),
+{
+    let act=block_meaning(body,a.scope);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
+        && act(x,store(a,x,c)).is_some() implies
+        ran(a,b,x,code,c,to,act(x,store(a,x,c)).unwrap().0,act(x,store(a,x,c)).unwrap().1) by {
+        scope_block_point(a,inner,closed,b,body,x,code,c,to);
+    }
+}
+
+proof fn left_block(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
+    requires scope_block_shape(a,inner,closed,b,body),
+    ensures widened(a,b), runs(a,b,block_meaning(body,a.scope)),
+{
+    scope_register_shape(a,inner,closed,b,body);
+    scope_assembly(a,inner,closed,b,body);
 }
 
 pub(super) struct RegisterCells {
@@ -5837,6 +6095,35 @@ proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c
     }
 }
 
+// The owner patch supplies the JMP, and no break fixup can replace it
+// or the adjacent CLOSE on the way to the executing image.
+#[verifier::spinoff_prover]
+pub(super) proof fn executing_park_words(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,
+    i:int,o:goto_lowering::SiteOrigin,path:Seq<int>)
+    requires layout_block(body,l), l.closed==Some(b), halts(l.image.unwrap().entry,b,x,code,c,to),
+        prefix(l.image.unwrap().patched,b.code),
+        0<=i<body.len(), site_goto(l.sites[i],o), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+    ensures park_in(code,l.left,l.right,o), code[o.pc as int]==l.image.unwrap().patched[o.pc as int],
+        code[goto_lowering::goto_entry(o)]==l.image.unwrap().patched[goto_lowering::goto_entry(o)],
+{
+    hide(layout_block);
+    layout_emitted(body,l);
+    let a=l.image.unwrap().entry;
+    let patched=l.image.unwrap().patched;
+    let aimed=aim(a,b,code);
+    park_in_image(body,l,i,o);
+    layout_named_not_break(body,l,path,o);
+    let at=goto_lowering::goto_entry(o);
+    assert(a.code.len()==l.left && l.left<=at<=o.pc<l.right);
+    assert(l.right==patched.len()<=b.code.len()) by { reveal(prefix); }
+    assert(aimed.code.len()==b.code.len() && b.code.len()<code.len()
+        && code[at]==aimed.code[at] && code[o.pc as int]==aimed.code[o.pc as int]) by {
+        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+    }
+    assert(aimed.code[at]==b.code[at] && aimed.code[o.pc as int]==b.code[o.pc as int]) by { reveal(aim); }
+    assert(b.code[at]==patched[at] && b.code[o.pc as int]==patched[o.pc as int]);
+}
+
 // The entry is either the first physical run group or an empty scope's end.
 #[verifier::spinoff_prover]
 proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
@@ -5863,8 +6150,9 @@ proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:S
     }
     if body.len()==0 {
         assert(l.left==l.right) by { reveal(layout_block); }
-        reveal(store);
-        reveal(heap);
+        let s=store(a,x,c);
+        assert(reflects(a,x,c,s)) by { reveal(halts); }
+        reflected_heap(a,x,c,s);
     } else {
         first_group_source(body,l,x,store(a,x,c));
     }
@@ -5874,8 +6162,8 @@ proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:S
 // do not change how a raw, unpatched scope starts.
 #[verifier::spinoff_prover]
 proof fn left_block_raw_entry(a:Gen,raw:Gen,b:Gen)
-    requires housed(a,raw), b.top==a.top, raw.stack<=b.stack, raw.scope.flags==b.scope.flags,
-        prefix(raw.constants,b.constants), prefix(raw.captured,b.captured), raw.outer==b.outer,
+    requires housed(a,raw), b.top==a.top<=raw.top, raw.stack<=b.stack, raw.scope.flags==b.scope.flags,
+        prefix(raw.constants,b.constants), prefix(raw.captured,b.captured), prefix(raw.children,b.children), raw.outer==b.outer,
         raw.exits==b.exits, prefix(raw.code,b.code),
     ensures scope_raw_entry(a,raw,b),
 {
@@ -5888,7 +6176,11 @@ proof fn left_block_raw_entry(a:Gen,raw:Gen,b:Gen)
             assert(stopped(a,b,i)==stopped(a,raw,i));
             assert(code[i]==ab.code[i] && raw.code[i]==b.code[i]);
         }
-        assert(halts(a,raw,x,code,c,to)) by { reveal(halts); reveal(begins); reveal(starts); reveal(wired); }
+        assert(halts(a,raw,x,code,c,to)) by {
+            use super::super::super::capture;
+            reveal(halts); reveal(begins); reveal(starts); reveal(wired);
+            assert forall |r:int| #[trigger] capture::open_slots(c.1).contains(r) implies 0<=r<raw.top by {}
+        }
     }
 }
 
@@ -5955,7 +6247,9 @@ pub(super) proof fn emitted_scope_departure(body:Block,l:LayoutBlock,x:Ctx,code:
 // A generator that has emitted nothing: these parameters, no literal, and
 // captures its enclosing functions have.
 pub(crate) closed spec fn made(g: Gen, locals: Seq<(String, usize)>, count: int) -> bool {
-    &&& g.scope.locals == locals && g.top == count && locals.len() == count && g.stack <= 255 && g.hashed
+    &&& g.scope.locals == locals && g.top == count && locals.len() == count && count<=g.stack<=255 && g.hashed
+    &&& lowered_frame::frame_covers(g.code,g.stack) && lowered_frame::children_fit(g.children,g.stack)
+    &&& 0<=g.scope.fixed<=g.stack && (g.scope.flags==2 ==> g.scope.fixed<g.stack)
     &&& g.constants.len() == 0 && g.index is None
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
 }
@@ -6016,7 +6310,8 @@ pub(crate) closed spec fn left_loop(test: Expr, body: Block, g: Scope, n: nat) -
 pub(crate) closed spec fn loop_parts(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block) -> bool {
     let n = h.code.len() as int;
     &&& grows(a, t) && widened(t, h) && runs(t, h, block_meaning(body, a.scope)) && widened(a, f)
-    &&& f.constants == h.constants && f.captured == h.captured && f.outer == h.outer && f.stack == h.stack
+    &&& f.constants == h.constants && f.captured == h.captured && f.children==h.children
+        && f.outer == h.outer && f.stack == h.stack
     &&& f.exits == h.exits && f.goto_sites==h.goto_sites
     &&& f.code.len() == n + 1 && tag(f.code[n]) == 56 && n + 1 + delta(f.code[n]) == a.code.len()
     &&& forall |k: int| t.code.len() <= k < n ==> #[trigger] f.code[k] == h.code[k]
@@ -6062,6 +6357,21 @@ proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: in
     trace_without_tbc(x.l,words,c,d,n,a.top);
 }
 
+#[verifier::spinoff_prover]
+proof fn marked_body_exit(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,act:Blocks,o:Outcome,t:Store,owners:Seq<bool>)
+    requires entered(a,b), halts(a,b,x,code,c,to), runs(a,b,act), act(x,store(a,x,c))==Some((o,t)),
+        o is Normal || o is Broke,
+        super::closure_lowering::marked_range(b.code,a.code.len() as int,b.code.len() as int,b.children,owners),
+        super::super::super::capture::cells_owned(c.1,owners),
+    ensures super::super::super::capture::cells_owned(t.log,owners),
+{
+    let probe=scope_probe(a,b,x,code,c,to);
+    let d=choose |d:Snapshot| #[trigger] arrived(a,b,x,probe,c,d,o,t,to);
+    scope_probe_owners(a,b,x,probe,c,d,to,owners);
+    if o is Normal { ended_at(b,x,probe,c,d,t); }
+    assert(t.log==d.1);
+}
+
 pub(crate) closed spec fn no_tbc_words(a: Gen,b: Gen,start: int) -> bool {
     forall |i: int| start <= i < b.code.len() && !stopped(a,b,i) ==> tag(#[trigger] b.code[i]) != 55 && tag(b.code[i]) != 75
 }
@@ -6072,6 +6382,13 @@ pub(crate) closed spec fn no_tbc_exit(a: Gen,b: Gen,start: int,act: Blocks) -> b
         && (#[trigger] act(x,store(a,x,c))).is_some()
         && (act(x,store(a,x,c)).unwrap().0 is Normal || (no_tbc_words(a,b,start) && act(x,store(a,x,c)).unwrap().0 is Broke))
         ==> !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top)
+}
+
+pub(crate) closed spec fn while_cells(a:Gen,b:Gen,act:Blocks) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int|
+        #[trigger] halts(a,b,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some()
+        && act(x,store(a,x,c)).unwrap().0 is Broke ==>
+        super::super::super::capture::open_below(act(x,store(a,x,c)).unwrap().1.log,a.top)
 }
 
 // A normal iteration contributes no departure. Only the iteration
@@ -6096,12 +6413,15 @@ proof fn prepend_loop_goto(t:Gen,h:Gen,body:Block,x:Ctx,code:Seq<u32>,start:Snap
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
 proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: nat, x: Ctx, code: Seq<u32>,
-                    c: Snapshot, o: Outcome, out: Store, to: int)
+                    c: Snapshot, o: Outcome, out: Store, to: int, unmarked:bool)
     requires
         sane(a), loop_parts(a, t, h, f, test, body), halts(a, f, x, code, c, to),
         iterated(test, body, a.scope, n, x, store(a, x, c)) == Some((o, out)),
+        unmarked ==> super::closure_lowering::marked_range(h.code,t.code.len() as int,h.code.len() as int,
+            h.children,Seq::new(a.top as nat,|_:int| true)),
     ensures exists |d: Snapshot| #[trigger] arrived(a, f, x, code, c, d, o, out, to)
             && (o is Goto ==> loop_goto_entry(t,h,body,x,code,c,d,o,out,to)),
+        unmarked && o is Broke ==> super::super::super::capture::open_below(out.log,a.top),
         !close_pending(c.1,a.top) && (o is Normal || (no_tbc_words(a,f,t.code.len() as int) && o is Broke))
             ==> !close_pending(out.log,a.top),
     decreases n,
@@ -6135,10 +6455,8 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         assert(starts(start, open(t), x, code, c));
         assert(jumps(t, code));
         assert(store(t, x, c) == s);
-        let d = choose |d: Snapshot| #[trigger] forked(t, x, code, c, got.0, d, a.top)
-            && reflects(t, x, c, d, got.1);
-        assert(d.0.take(a.top) =~= c.0.take(a.top));
-        d
+        choose |d: Snapshot| #[trigger] forked(t, x, code, c, got.0, d, a.top)
+            && reflects(t,x,d, got.1)
     };
     assert(store(a, x, d) == got.1);
     if silent {
@@ -6178,6 +6496,13 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             }
             body_without_tbc(t,h,x,code,d,to,block_meaning(body,a.scope),r.0,r.1);
         }
+        if unmarked && r.0 is Broke {
+            use super::super::super::capture;
+            let owners=Seq::new(a.top as nat,|_:int| true);
+            capture::owners_at_entry(d.1,owners,a.top);
+            marked_body_exit(t,h,x,code,d,to,block_meaning(body,a.scope),r.0,r.1,owners);
+            capture::owned_below(r.1.log,owners);
+        }
         let e = choose |e: Snapshot| #[trigger] arrived(t, h, x, code, d, e, r.0, r.1, to);
         prepend_arrival(t, h, x, code, c, d, e, r.0, r.1, to);
         if !(r.0 is Normal) {
@@ -6198,7 +6523,7 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             allocation_schedule_reached(x,code,c,again);
             assert(halts(a, f, x, code, again, to));
             assert(store(a, x, again) == next);
-            iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to);
+            iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to,unmarked);
             let z = choose |z: Snapshot| #[trigger] arrived(a, f, x, code, again, z, o, out, to)
                 && (o is Goto ==> loop_goto_entry(t,h,body,x,code,again,z,o,out,to));
             if o is Goto { prepend_loop_goto(t,h,body,x,code,c,again,z,o,out,to); }
@@ -6226,7 +6551,7 @@ proof fn selected_while_entry(a:Gen,f:Gen,test:Expr,body:Block,l:LayoutBlock,n:n
     let t=l.image.unwrap().entry;
     let h=l.closed.unwrap();
     let o=Outcome::Goto(name,live);
-    iterations(a,t,h,f,test,body,n,x,code,c,o,out,to);
+    iterations(a,t,h,f,test,body,n,x,code,c,o,out,to,false);
     let d=choose |d:Snapshot| #[trigger] arrived(a,f,x,code,c,d,o,out,to) && loop_goto_entry(t,h,body,x,code,c,d,o,out,to);
     let entry=choose |entry:Snapshot| #[trigger] arrived(t,h,x,code,entry,d,o,out,to)
         && reaches(x.l,code,c,entry) && halts(t,h,x,code,entry,to)
@@ -6235,7 +6560,8 @@ proof fn selected_while_entry(a:Gen,f:Gen,test:Expr,body:Block,l:LayoutBlock,n:n
     (entry,d,e)
 }
 
-proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Block)
+#[verifier::spinoff_prover]
+proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Block, unmarked:bool)
     requires
         sane(a), grows(a, t),
         (t == a && truth(test) == Some(true))
@@ -6244,8 +6570,11 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
         g3 == (Gen { code: h.code.push(g3.code.last()), ..h }), tag(g3.code.last()) == 56,
         h.code.len() + 1 + delta(g3.code.last()) == a.code.len(),
         if t == a { f == g3 } else { patched(g3, f, t.code.len() - 1) },
+        unmarked ==> super::closure_lowering::marked_range(h.code,t.code.len() as int,h.code.len() as int,
+            h.children,Seq::new(a.top as nat,|_:int| true)),
     ensures loop_parts(a,t,h,f,test,body), widened(a, f), forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n))
-        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n)),
+        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n))
+        && (unmarked ==> while_cells(a,f,looped(test,body,a.scope,n))),
 {
     truth_value(test);
     let start = a.code.len() as int;
@@ -6284,22 +6613,19 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
     }
     assert(loop_parts(a, t, h, f, test, body));
     assert forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n))
-        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n)) by {
-        let act = looped(test, body, a.scope, n);
-        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
-            #[trigger] halts(a, f, x, code, c, to)
-                && act(x, store(a, x, c)).is_some() implies
-            ran(a, f, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
-            let (o, out) = act(x, store(a, x, c)).unwrap();
-            iterations(a, t, h, f, test, body, n, x, code, c, o, out, to);
-        }
-        assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
-            #[trigger] halts(a,f,x,code,c,to) && !close_pending(c.1,a.top)
-            && (#[trigger] act(x,store(a,x,c))).is_some()
-            && (act(x,store(a,x,c)).unwrap().0 is Normal || (no_tbc_words(a,f,t.code.len() as int) && act(x,store(a,x,c)).unwrap().0 is Broke))
-            implies !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top) by {
-            let (o,out) = act(x,store(a,x,c)).unwrap();
-            iterations(a,t,h,f,test,body,n,x,code,c,o,out,to);
+        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n))
+        && (unmarked ==> while_cells(a,f,looped(test,body,a.scope,n))) by {
+        let act=looped(test,body,a.scope,n);
+        assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int|
+            #[trigger] halts(a,f,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some() implies ({
+                let (o,out)=act(x,store(a,x,c)).unwrap();
+                &&& ran(a,f,x,code,c,to,o,out)
+                &&& (!close_pending(c.1,a.top) && (o is Normal || o is Broke && no_tbc_words(a,f,t.code.len() as int))
+                    ==> !close_pending(out.log,a.top))
+                &&& (unmarked && o is Broke ==> super::super::super::capture::open_below(out.log,a.top))
+            }) by {
+            let (o,out)=act(x,store(a,x,c)).unwrap();
+            iterations(a,t,h,f,test,body,n,x,code,c,o,out,to,unmarked);
         }
     }
 }
@@ -6358,6 +6684,7 @@ pub(crate) closed spec fn pending_ends(a: Gen, b: Gen, ends: Seq<usize>, x: Ctx,
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> jumps_to(code, #[trigger] b.exits[j] as int, bt)
     &&& a.exits.len() < b.exits.len() ==> b.code.len() <= bt < code.len()
     &&& c.3 == a.code.len() && a.top <= x.l.regs.len() <= c.0.len()
+    &&& super::super::super::capture::open_below(c.1,a.top)
     &&& forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len()
     &&& forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j]
 }
@@ -6398,11 +6725,11 @@ pub(crate) closed spec fn passed(a: Gen, b: Gen, bs: Seq<(Expr, Block)>, fallbac
     ||| (o is Returned || o is Raised || o is Goto) && arrived(a, b, x, code, c, d, o, t, bt)
         && (o is Goto ==> arm_goto_entry(bs,fallback,i,x,code,c,d,o,t,bt))
     ||| reaches(x.l, code, c, d) && d.0.len() == c.0.len() && {
-        ||| o is Normal && d.3 == to && store(a, x, d) == t
+        ||| o is Normal && d.3 == to && reflects(a,x,d,t)
         ||| o is Broke && a.exits.len() < b.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0)
-        ||| d.3 == b.code.len()
+        ||| d.3 == b.code.len() && super::super::super::capture::open_below(d.1,a.top)
             && chosen(bs, fallback, a.scope, x, s) == chosen(bs.skip(i), fallback, a.scope, x, store(a, x, d))
-        ||| o is Normal && d.3 == b.code.len() && store(a, x, d) == t && i == bs.len() && empty_block(fallback)
+        ||| o is Normal && d.3 == b.code.len() && reflects(a,x,d,t) && i == bs.len() && empty_block(fallback)
     }
 }
 proof fn no_branches(a: Gen, bs: Seq<(Expr, Block)>, fallback: Block)
@@ -6514,7 +6841,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
             jumps_to(code, #[trigger] g0.exits[j] as int, bt) by { assert(g4.exits[j] == g0.exits[j]); }
         assert(pending_ends(a, g0, before, x, code, c, to, bt));
         let d = choose |d: Snapshot| #[trigger] passed(a, g0, bs, fallback, i, x, code, c, to, bt, d, o, t);
-        if (o is Normal && d.3 == to && store(a, x, d) == t)
+        if (o is Normal && d.3 == to && reflects(a,x,d,t))
             || (o is Broke && a.exits.len() < g0.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0))
             || ((o is Returned || o is Raised || o is Goto) && arrived(a, g0, x, code, c, d, o, t, bt)) {
             if o is Goto {
@@ -6552,10 +6879,9 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
             selected_branch(bs.skip(i), fallback, g0.scope, x, prior);
             let out = meaning(bs[i].0, g0.scope)(x, prior).unwrap();
             let e = choose |e: Snapshot| #[trigger] forked(g1, x, code, d, out.0, e, g0.top)
-                && reflects(g1, x, d, e, out.1);
+                && reflects(g1,x,e, out.1);
             join(x.l, code, c, d, e);
             allocation_schedule_reached(x,code,c,e);
-            assert(e.0.take(a.top) =~= d.0.take(a.top));
             assert(store(a, x, e) == out.1);
             if !live(out.0) {
                 assert(chosen(bs, fallback, a.scope, x, s) == chosen(bs.skip(i + 1), fallback, a.scope, x, out.1));
@@ -6599,6 +6925,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
                     jump_step(x.l, code, f, to);
                     let h: Snapshot = (f.0, f.1, f.2, to);
                     join(x.l, code, c, f, h);
+                    assert(reflects(a,x,h,t));
                     assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, h, o, t));
                 } else {
                     assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, f, o, t));
@@ -6672,7 +6999,7 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
             jumps_to(code, #[trigger] g.exits[j] as int, bt) by { assert(f.exits[j] == g.exits[j]); }
         assert(pending_ends(a, g, ends, x, code, c, to, bt));
         let d = choose |d: Snapshot| #[trigger] passed(a, g, bs, fallback, bs.len() as int, x, code, c, to, bt, d, o, t);
-        if o is Normal && d.3 == to && store(a, x, d) == t {
+        if o is Normal && d.3 == to && reflects(a,x,d,t) {
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         } else if (o is Broke && a.exits.len() < g.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0))
             || ((o is Returned || o is Raised || o is Goto) && arrived(a, g, x, code, c, d, o, t, bt)) {
@@ -6712,24 +7039,82 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
             }
             assert(arrived(a, f, x, code, c, e, o, t, bt));
         } else {
-            assert(o is Normal && d.3 == g.code.len() && store(a, x, d) == t && empty_block(fallback));
+            assert(o is Normal && d.3 == g.code.len() && reflects(a,x,d,t) && empty_block(fallback));
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         }
     }
 }
 
-// The while exit owns both paths to the epilogue: failed test and break.
+// G10: a scope ends with zero or one CLOSE. The empty epilogue needs
+// neither registered closers nor open cells above the cut.
+pub(crate) open spec fn scope_ending(a:Gen,end:int,b:Gen) -> bool {
+    b.code.len()==end || (b.code.len()==end+1 && word(b.code[end],54,a.top,0,0,false) && !stopped(a,b,end))
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int) -> (e:Snapshot)
+    requires halts(a,b,x,code,c,to), scope_ending(a,at,b), a.code.len()<=d.3==at,
+        0<=a.top<=t.locals.len()<=x.l.regs.len()<=d.0.len(),
+        d.0.take(t.locals.len() as int)==t.locals, heap(x.l,d)==store_heap(t),
+        leave_store(a.top as usize,t).is_some(), b.code.len()==at ==> !close_pending(t.log,a.top)
+            && super::super::super::capture::open_below(t.log,a.top),
+    ensures ({let (o,u)=leave_store(a.top as usize,t).unwrap();
+        &&& reaches(x.l,code,d,e) && e.0.len()==d.0.len() && reflects(a,x,e,u)
+        &&& o is Normal || o is Raised
+        &&& e.3==if o is Normal {b.code.len() as int} else {-1int}
+        &&& o is Raised ==> e.1.len()>0 && e.1.last()==Entry::CloseError(o->Raised_0)
+    }),
+{
+    stay(x.l,code,d);
+    if b.code.len()==at {
+        leave_store_quiet_cut(t,a.top);
+        assert(t.locals.take(a.top) =~= d.0.take(a.top));
+        d
+    } else {
+        assert(0<=at<code.len() && code[at]==b.code[at]) by {
+            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+        }
+        lexical_close(a,x,code,d,d,t)
+    }
+}
+
+// Both a failed test and a break go through the same scope epilogue.
+#[verifier::spinoff_prover]
+proof fn while_escape(a:Gen,w:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,o:Outcome,t:Store,to:int)
+    requires halts(a,b,x,code,c,to), widened(a,w), b.top==a.top,
+        arrived(a,w,x,code,c,d,o,t,w.code.len() as int), o is Normal || o is Broke,
+        scope_ending(a,w.code.len() as int,b),
+        b.code.len()==w.code.len() ==> !close_pending(t.log,a.top) && super::super::super::capture::open_below(t.log,a.top),
+        while_leave(store(a,x,c),Some((o,t))).is_some(),
+    ensures ({let out=while_leave(store(a,x,c),Some((o,t))).unwrap(); ran(a,b,x,code,c,to,out.0,out.1)}),
+{
+    let live=if o is Broke {o->Broke_0} else {t.locals};
+    let input=Store {locals:live,..t};
+    if o is Broke { reached_live_heap(a,x,code,c,d,t,live); }
+    else { reflected_heap(w,x,d,t); }
+    let e=scope_fallthrough(a,b,w.code.len() as int,x,code,c,d,input,to);
+    let (out,u)=while_leave(store(a,x,c),Some((o,t))).unwrap();
+    join(x.l,code,c,d,e);
+    if out is Normal {
+        assert(ended(b,x,code,c,e,u));
+    } else {
+        assert(clip(u,a.top).locals =~= u.locals);
+    }
+    witness(a,b,x,code,c,e,out,u,to);
+}
+
 #[verifier::spinoff_prover]
 proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body: Block)
     requires
         sane(a), widened(a,w), forall |n: nat| runs(a,w,#[trigger] looped(test,body,a.scope,n))
             && no_tbc_exit(a,w,start,looped(test,body,a.scope,n)),
-        sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
+        closure_extension(a,b), sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
         forall |k: int| 0 <= k < w.code.len() && !stopped(a,w,k) ==> #[trigger] f.code[k] == w.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int),
         b == f || emitted(f,b,54,a.top,0,0,false),
-        b == f && a.exits.len() < w.exits.len() ==> no_tbc_words(a,w,start),
+        b == f && a.exits.len() < w.exits.len() ==> no_tbc_words(a,w,start)
+            && forall |n:nat| while_cells(a,w,#[trigger] looped(test,body,a.scope,n)),
     ensures control_grows(a,b), forall |n: nat| runs(a,b,#[trigger] left_loop(test,body,a.scope,n)),
 {
     assert(control_grows(a,b)) by {
@@ -6767,22 +7152,12 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body
                 if o is Goto { widen_pause(a,w,a,b,d,o); }
                 assert(arrived(a,b,x,code,c,d,o,t,to));
             } else {
-                let live = if o is Broke { o->Broke_0 } else { t.locals };
-                let input = Store{ locals:live, ..t };
-                assert(leave_store(a.top as usize,input) == after(x,s));
-                assert(heap(x.l,d) == store_heap(input));
-                if b == f {
+                if b==f {
                     assert(no_tbc_exit(a,w,start,act));
-                    assert(!close_pending(t.log,a.top));
-                    let reply = drain_scope(a.top as usize,live,store_heap(input),None).unwrap();
-                    assert(reply == (None,store_heap(input))) by { reveal(drain_scope); }
-                    let post = after(x,s).unwrap().1;
-                    assert(post.locals =~= d.0.take(a.top));
-                    assert(arrived(a,b,x,code,c,d,Outcome::Normal,post,to));
-                } else {
-                    assert(code[end] == b.code[end]);
-                    scope_word(a,f,b,x,code,c,d,input,to);
+                    if o is Broke { assert(while_cells(a,w,act)); }
                 }
+                assert(scope_ending(a,end,b));
+                while_escape(a,w,b,x,code,c,d,o,t,to);
             }
         }
     }
@@ -6815,8 +7190,8 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
         b == f || emitted(f, b, 54, a.top, 0, 0, false),
-        b == f ==> w.exits == a.exits && runs(a,w,act),
-    ensures control_grows(a,b), runs(a, b, left(act)),
+        b == f ==> w.exits == a.exits && runs(a,w,act), closure_extension(a,b),
+    ensures control_grows(a, b), runs(a, b, left(act)),
 {
     assert(later(0,a,Gen {goto_sites:a.goto_sites,..b})) by {
         assert forall |k: int| 0 <= k < a.code.len() implies #[trigger] b.code[k] == a.code[k] by {
@@ -6859,7 +7234,7 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
                 assert(b != f && code[end] == b.code[end]);
                 let regs = if o is Broke { o->Broke_0 } else { o->LoopDone_0 };
                 let input = Store{ locals:regs, ..t };
-                assert(heap(x.l,d) == store_heap(input));
+                reached_live_heap(a,x,code,c,d,t,regs);
                 scope_word(a,f,b,x,code,c,d,input,to);
             } else {
                 assert(ended(f, x, code, c, d, t));
@@ -7058,15 +7433,22 @@ pub(crate) closed spec fn retry_has_close(r: Gen,w: Gen) -> bool {
     w.code.len() == r.code.len()+4
 }
 
+closed spec fn repeat_capture_cut(a:Gen,r:Gen) -> bool {
+    super::closure_lowering::marked_range(r.code,a.code.len() as int,r.code.len() as int,r.children,
+        scope_owners(Seq::new(a.top as nat,|_:int| true),r.top,false))
+}
+
 pub(crate) closed spec fn repeat_parts(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block) -> bool {
     &&& entered(a, h) && housed(a, h) && retried(a, h, r, w, test)
+    &&& h==w ==> r==h
+    &&& h != w && !retry_has_close(r,w) ==> repeat_capture_cut(a,r)
     &&& declares_closer(body@,body@.len() as int) && h != w ==> retry_has_close(r,w)
     &&& !declares_label(body@) ==> steps(a, h, upto(body@, a.scope, body@.len() as int))
 }
 
 // Drain at the reached CLOSE; an error has no successor instruction.
 #[verifier::spinoff_prover]
-proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: Store) -> (f: Snapshot)
+pub(super) proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: Store) -> (f: Snapshot)
     requires reaches(x.l,code,c,d), d.0.len() == c.0.len(),
         0 <= d.3 < code.len(), tag(code[d.3]) == 54, a_of(code[d.3]) == a.top,
         a.top <= t.locals.len() <= x.l.regs.len() <= c.0.len(),
@@ -7074,8 +7456,9 @@ proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: S
         leave_store(a.top as usize,t).is_some(),
     ensures ({
         let (o,u) = leave_store(a.top as usize,t).unwrap();
-        &&& reaches(x.l,code,c,f) && f.0.len() == c.0.len() && store(a,x,f) == u
-        &&& f.3 == if o is Normal { d.3+1 } else { -1int }
+        &&& reaches(x.l,code,c,f) && f.0.len()==c.0.len() && store(a,x,f)==u
+        &&& super::super::super::capture::open_below(u.log,a.top as int)
+        &&& f.3==if o is Normal {d.3+1} else {-1int}
         &&& o is Raised ==> f.1.len() > 0 && f.1.last() == Entry::CloseError(o->Raised_0)
     }),
 {
@@ -7085,8 +7468,10 @@ proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: S
     let regs = d.0.take(x.l.regs.len() as int);
     assert(regs.take(t.locals.len() as int) =~= t.locals);
     drain_prefix(base,regs,t.locals,store_heap(t),None,reply);
-    let f = drained_step(x.l,code,d,a.top,reply);
+    let f=drained_step(x.l,code,d,a.top,reply);
     join(x.l,code,c,d,f);
+    super::super::super::capture::refresh_prefix(regs,reply.1.open,t.locals.len() as int);
+    assert(reply_store(t,reply.1).locals==f.0.take(t.locals.len() as int));
     assert(u.locals =~= f.0.take(a.top));
     f
 }
@@ -7104,7 +7489,8 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
         sane(a), entered(a, h), housed(a, h), retried(a, h, r, w, test), widened(a, outside(a, w)),
         halts(a, outside(a, w), x, code, c, to), ended(h, x, code, c, d, t), meaning(test, h.scope)(x, t).is_some(),
         !live(meaning(test,h.scope)(x,t).unwrap().0) ==> leave_store(a.top as usize,meaning(test,h.scope)(x,t).unwrap().1).is_some()
-            && (retry_has_close(r,w) || !close_pending(meaning(test,h.scope)(x,t).unwrap().1.log,a.top)),
+            && (retry_has_close(r,w) || (!close_pending(meaning(test,h.scope)(x,t).unwrap().1.log,a.top)
+                && super::super::super::capture::open_below(meaning(test,h.scope)(x,t).unwrap().1.log,a.top))),
     ensures
         reaches(x.l, code, c, e), e.0.len() == c.0.len(),
         ({ let (v,u) = meaning(test,h.scope)(x,t).unwrap();
@@ -7112,7 +7498,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
             else {
                 let (o,s) = leave_store(a.top as usize,u).unwrap();
                 &&& store(a,x,e) == s
-                &&& (o is Normal ==> e.3 == a.code.len())
+                &&& (o is Normal ==> e.3==a.code.len() && super::super::super::capture::open_below(e.1,a.top))
                 &&& (o is Raised ==> e.3 == -1 && e.1.len() > 0 && e.1.last() == Entry::CloseError(o->Raised_0))
             }
         }),
@@ -7147,13 +7533,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
         }
         assert(code[k] == av.code[k]);
     }
-    assert(serves(x, r)) by {
-        assert(serves(x, av));
-        assert forall |i: int| 0 <= i < r.constants.len() implies
-            x.l.constants@[i] == constant_value(#[trigger] r.constants[i], x.l) by {
-            assert(av.constants[i] == r.constants[i]);
-        }
-    }
+    served(x,r,av);
     allocation_schedule_reached(x,code,c,d);
     assert(starts(h.code.len() as int, r, x, code, d)) by {
         assert forall |k: int| h.code.len() <= k < r.code.len() implies #[trigger] code[k] == r.code[k] by {
@@ -7163,6 +7543,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
     assert(store(r, x, d) == t);
     let d2 = run(h.code.len() as int, r, meaning(test, h.scope), h.top, h.top, false, x, code, d);
     assert(lands(r,x,code,d,value,d2,h.top,h.top,false));
+    reflected_heap(r,x,d2,value.1);
     assert(value.1.locals =~= d2.0.take(h.top));
     join(x.l, code, c, d, d2);
     assert(code[test_at] == w.code[test_at]);
@@ -7175,7 +7556,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
     assert(regs + d2.0.skip(k) =~= d2.0);
     let e: Snapshot = (d2.0, d2.1, d2.2, pc);
     join(x.l, code, c, d2, e);
-    assert(e.0.take(a.top) =~= d.0.take(a.top));
+    assert(e.0.take(h.top).take(a.top) =~= e.0.take(a.top));
     assert(next.locals =~= e.0.take(a.top));
     assert(store(a, x, e) == next);
     assert(store(v, x, e) == next);
@@ -7195,9 +7576,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
         if exit is Raised { return f; }
         f
     } else {
-        assert(drain_scope(a.top as usize,value.1.locals,store_heap(value.1),None) == Some((None,store_heap(value.1)))) by {
-            reveal(drain_scope);
-        }
+        leave_store_quiet_cut(value.1,a.top);
         assert(e.3 == back && post == next);
         e
     };
@@ -7271,6 +7650,64 @@ proof fn repeat_body_run(a: Gen,h: Gen,r: Gen,w: Gen,test: Expr,body: Block,x: C
 }
 
 #[verifier::spinoff_prover]
+proof fn repeat_unmarked_condition(a:Gen,h:Gen,r:Gen,w:Gen,test:Expr,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,t:Store,u:Store)
+    requires sane(a), repeat_parts(a,h,r,w,test,body), widened(a,outside(a,w)), halts(a,outside(a,w),x,code,c,to),
+        h!=w, repeat_capture_cut(a,r), !declares_label(body@),
+        stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
+        stmt_run(body@,a.scope,x,store(a,x,c)).unwrap().1==Outcome::Normal,
+        stmt_run(body@,a.scope,x,store(a,x,c)).unwrap().2==t,
+        meaning(test,h.scope)(x,t).is_some() && meaning(test,h.scope)(x,t).unwrap().1==u,
+    ensures super::super::super::capture::open_below(u.log,a.top),
+{
+    use super::super::super::capture;
+    let (lo,hi)=(a.code.len() as int,r.code.len() as int);
+    let owners=scope_owners(Seq::new(a.top as nat,|_:int| true),r.top,false);
+    let v=outside(a,w);
+    let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
+    world_threading::masked_allocations(x,code,probe,c);
+    assert(halts(a,v,x,probe,c,to)) by {
+        reveal(halts); reveal(begins); reveal(starts); reveal(wired);
+        assert forall |i:int| lo<=i<w.code.len() implies #[trigger] probe[i]==aim(a,v,probe).code[i] by {
+            assert(code[i]==aim(a,v,code).code[i]);
+            if hi<=i && !stopped(a,v,i) {
+                assert(i==hi || i==hi+1 || i==hi+2 || i==hi+3);
+                assert(tag(code[i])!=79);
+            }
+        }
+        if x.l.hidden || v.scope.flags==2 { assert(probe[0]==code[0]); }
+        assert forall |j:int| a.exits.len()<=j<v.exits.len() implies jumps_to(probe,#[trigger] v.exits[j] as int,to) by {
+            assert(jumps_to(code,v.exits[j] as int,to));
+            assert(lo<=v.exits[j]<h.code.len()<=hi);
+        }
+    }
+    let d=repeat_body_run(a,h,r,w,test,body,x,probe,c,to);
+    let av=aim(a,v,probe);
+    served(x,r,av);
+    allocation_schedule_reached(x,probe,c,d);
+    assert(starts(h.code.len() as int,r,x,probe,d)) by {
+        assert forall |i:int| h.code.len()<=i<hi implies #[trigger] probe[i]==r.code[i] by {
+            assert(!stopped(a,v,i));
+            assert(probe[i]==av.code[i]);
+        }
+    }
+    let e=run(h.code.len() as int,r,meaning(test,h.scope),h.top,h.top,false,x,probe,d);
+    join(x.l,probe,c,d,e);
+    let n=choose |n:nat| #[trigger] world_trace(x.l,c,probe,n)==Some(e);
+    assert forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 implies
+        lo<=pc<hi && probe[pc]==r.code[pc] by {
+        assert(tag(127u32)==127) by(bit_vector);
+        if stopped(a,v,pc) {
+            let j=choose |j:int| a.exits.len()<=j<v.exits.len() && #[trigger] v.exits[j]==pc;
+            assert(jumps_to(code,pc,to));
+        }
+    }
+    capture::owners_at_entry(c.1,owners,a.top);
+    capture::published(capture::open_slots(c.1),c.0);
+    reveal(repeat_capture_cut);
+    super::closure_lowering::marked_probe(x,r.code,probe,lo,hi,c,e,n,r.children,owners);
+    capture::owners_leave_unmarked(u.log,owners,a.top);
+}
+
 proof fn repeat_goto_block(body:Block,test:Expr,g:Scope,x:Ctx,s:Store,last:Scope,o:Outcome,t:Store)
     requires o is Goto, pass(body,test,g,x,s).is_some(), stmt_run(body@,g,x,s)==Some((last,o,t)),
     ensures linear_block_run(body,g,x,s)==Some((o,clip(t,s.locals.len() as int))),
@@ -7317,7 +7754,8 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
         halts(a, outside(a, w), x, code, c, to), turns(passes(body, test, a.scope, x), n, store(a, x, c)) == Some((o, out)),
     ensures exists |d: Snapshot| #[trigger] pending_loop_arrived(a,outside(a,w),x,code,c,d,o,out,to)
             && (o is Goto ==> loop_goto_entry(a,h,body,x,code,c,d,o,out,to)),
-        o is LoopDone && !declares_closer(body@,body@.len() as int) ==> !close_pending(out.log,a.top),
+        o is LoopDone && !declares_closer(body@,body@.len() as int) ==> !close_pending(out.log,a.top)
+            && (repeat_capture_cut(a,r) ==> super::super::super::capture::open_below(out.log,a.top)),
     decreases n,
 {
     let v = outside(a,w);
@@ -7346,6 +7784,13 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
             body_keeps_registrations(body@,a.scope,x,s,hs,t);
             eval_locals(test,h.scope,x,t);
             assert(!close_pending(value.1.log,a.top)) by { reveal(no_live_exit); }
+        }
+        if !live(value.0) && !retry_has_close(r,w) || live(value.0) && repeat_capture_cut(a,r)
+            && !declares_closer(body@,body@.len() as int) {
+            if h==w {
+                assert(r==h && value.1==t);
+                scope_exit_cells(a,h,body,x,code,c,to,hs,t,d);
+            } else { repeat_unmarked_condition(a,h,r,w,test,body,x,code,c,to,t,value.1); }
         }
         let e = repeat_tested(a, h, r, w, test, x, code, c, d, t, to);
         if live(value.0) {
@@ -7382,6 +7827,7 @@ proof fn retried_words(a: Gen, h: Gen, r: Gen, t: Gen, j: Gen, k: Gen, l: Gen, w
     ensures retried(a, h, r, w, test), grows(h, w), sane(w),
 {
     grown(r, t, j);
+    if k==j { same(j); }
     grown(r, j, k);
     grown(r, k, l);
     grown(h, r, l);
@@ -7402,21 +7848,25 @@ proof fn retried_words(a: Gen, h: Gen, r: Gen, t: Gen, j: Gen, k: Gen, l: Gen, w
         assert(w.code[done + 1] == k.code.last());
     }
     assert(grows(r, l));
+    patched_closures(r,l,w,t.code.len() as int);
     assert(grows(r, w));
     grown(h, r, w);
 }
 
-closed spec fn repeat_clear(a: Gen,w: Gen,body: Block,act: Blocks) -> bool {
+closed spec fn repeat_clear(a: Gen,w: Gen,body: Block,act: Blocks,unmarked:bool) -> bool {
     !declares_closer(body@,body@.len() as int) ==> forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
         #[trigger] halts(a,w,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some()
-        && act(x,store(a,x,c)).unwrap().0 is LoopDone ==> !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top)
+        && act(x,store(a,x,c)).unwrap().0 is LoopDone ==> {
+            let t=act(x,store(a,x,c)).unwrap().1;
+            !close_pending(t.log,a.top) && (unmarked ==> super::super::super::capture::open_below(t.log,a.top))
+        }
 }
 
 proof fn repeat_runs(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block)
     requires sane(a), repeat_parts(a, h, r, w, test, body), sane(w),
     ensures widened(a, outside(a, w)),
         forall |n: nat| pending_loop_runs(a,outside(a,w),#[trigger] turned(body,test,a.scope,n))
-            && repeat_clear(a,outside(a,w),body,turned(body,test,a.scope,n)),
+            && repeat_clear(a,outside(a,w),body,turned(body,test,a.scope,n),repeat_capture_cut(a,r)),
 {
     let v = outside(a, w);
     assert(grows(h, w));
@@ -7441,7 +7891,7 @@ proof fn repeat_runs(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block)
             a.code.len() <= #[trigger] v.exits[j] < v.code.len() by { assert(h.exits[j] == v.exits[j]); }
     }
     assert forall |n: nat| pending_loop_runs(a,v,#[trigger] turned(body,test,a.scope,n))
-        && repeat_clear(a,v,body,turned(body,test,a.scope,n)) by {
+        && repeat_clear(a,v,body,turned(body,test,a.scope,n),repeat_capture_cut(a,r)) by {
         let act = turned(body, test, a.scope, n);
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
             #[trigger] halts(a, v, x, code, c, to)
@@ -7454,7 +7904,10 @@ proof fn repeat_runs(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block)
         if !declares_closer(body@,body@.len() as int) {
             assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
                 #[trigger] halts(a,v,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some()
-                && act(x,store(a,x,c)).unwrap().0 is LoopDone implies !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top) by {
+                && act(x,store(a,x,c)).unwrap().0 is LoopDone implies ({
+                    let t=act(x,store(a,x,c)).unwrap().1;
+                    !close_pending(t.log,a.top) && (repeat_capture_cut(a,r) ==> super::super::super::capture::open_below(t.log,a.top))
+                }) by {
                 let (o,t) = act(x,store(a,x,c)).unwrap();
                 repeat_iterations(a,h,r,w,test,body,n,x,code,c,o,t,to);
             }
@@ -7465,16 +7918,71 @@ proof fn repeat_runs(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block)
 // The patched final CLOSE consumes the locals retained by the successful
 // test branch or by break. A retry error arrives before this epilogue.
 #[verifier::spinoff_prover]
-proof fn repeat_left(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block)
+proof fn repeat_final_at(a:Gen,w:Gen,f:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,to:int,
+    o:Outcome,t:Store,unmarked:bool)
+    requires control_grows(a,b), halts(a,b,x,code,c,to), pending_loop_arrived(a,w,x,code,c,d,o,t,w.code.len() as int),
+        a.code.len()<=w.code.len()<=b.code.len(), w.code.len()==f.code.len(),
+        b==f || emitted(f,b,54,a.top,0,0,false), w.goto_sites==f.goto_sites,
+        b!=f ==> code[w.code.len() as int]==b.code[w.code.len() as int],
+        b==f ==> w.exits==a.exits && unmarked && (o is LoopDone ==> !close_pending(t.log,a.top)
+            && super::super::super::capture::open_below(t.log,a.top)),
+        !(o is Normal), for_exit(store(a,x,c),Some((o,t))).is_some(),
+    ensures ({let out=for_exit(store(a,x,c),Some((o,t))).unwrap(); ran(a,b,x,code,c,to,out.0,out.1)}),
+{
+    let s=store(a,x,c);
+    let out=for_exit(s,Some((o,t))).unwrap();
+    if o is Broke || o is LoopDone {
+        let live=if o is Broke {o->Broke_0} else {o->LoopDone_0};
+        let input=Store {locals:live,..t};
+        reached_live_heap(a,x,code,c,d,t,live);
+        assert(leave_store(a.top as usize,input)==Some(out));
+        if b==f {
+            assert(o is LoopDone);
+            leave_store_quiet_cut(input,a.top);
+            assert(d.3==b.code.len() && b.top==a.top);
+            assert(d.0.take(live.len() as int).take(a.top) =~= d.0.take(a.top));
+            assert(store(b,x,d)==out.1);
+            assert(reflects(b,x,d,out.1));
+            assert(arrived(a,b,x,code,c,d,Outcome::Normal,out.1,to));
+        } else { scope_word(a,f,b,x,code,c,d,input,to); }
+    } else {
+        assert(out==(o,t));
+        assert(arrived(a,b,x,code,c,d,o,t,to));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn repeat_left_entry(a:Gen,w:Gen,f:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires widened(a,w), halts(a,b,x,code,c,to), f==(Gen {code:f.code,exits:a.exits,..w}), f.code.len()==w.code.len(),
+        b==f || emitted(f,b,54,a.top,0,0,false),
+        forall |k:int| 0<=k<w.code.len() && !stopped(a,w,k) ==> #[trigger] f.code[k]==w.code[k],
+        forall |j:int| a.exits.len()<=j<w.exits.len() ==> jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int),
+    ensures halts(a,w,x,code,c,w.code.len() as int), b!=f ==> code[w.code.len() as int]==b.code[w.code.len() as int],
+{
+    plain(a,b,x,code,c,to);
+    let end=w.code.len() as int;
+    let aw=aim(a,w,code);
+    served(x,aw,b);
+    assert forall |i:int| a.code.len()<=i<aw.code.len() implies #[trigger] code[i]==aw.code[i] by {
+        assert(code[i]==b.code[i] && b.code[i]==f.code[i]);
+    }
+    assert forall |j:int| a.exits.len()<=j<w.exits.len() implies jumps_to(code,#[trigger] w.exits[j] as int,end) by {
+        let i=w.exits[j] as int;
+        assert(jumps_to(f.code,i,end) && code[i]==b.code[i] && b.code[i]==f.code[i]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn repeat_left(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block, unmarked:bool)
     requires
         sane(a), widened(a,w), forall |n: nat| pending_loop_runs(a,w,#[trigger] turned(body,test,a.scope,n))
-            && repeat_clear(a,w,body,turned(body,test,a.scope,n)),
-        sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
+            && repeat_clear(a,w,body,turned(body,test,a.scope,n),unmarked),
+        closure_extension(a,b), sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
         forall |k: int| 0 <= k < w.code.len() && !stopped(a,w,k) ==> #[trigger] f.code[k] == w.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int),
         b == f || emitted(f,b,54,a.top,0,0,false),
-        b == f ==> w.exits == a.exits && !declares_closer(body@,body@.len() as int),
+        b == f ==> w.exits==a.exits && !declares_closer(body@,body@.len() as int) && unmarked,
     ensures control_grows(a,b), forall |n: nat| runs(a,b,#[trigger] repeat_finished(body,test,a.scope,n)),
 {
     assert(control_grows(a,b)) by {
@@ -7492,49 +8000,13 @@ proof fn repeat_left(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block)
         assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
             #[trigger] halts(a,b,x,code,c,to) && after(x,store(a,x,c)).is_some() implies
             ran(a,b,x,code,c,to,after(x,store(a,x,c)).unwrap().0,after(x,store(a,x,c)).unwrap().1) by {
-            plain(a,b,x,code,c,to);
+            repeat_left_entry(a,w,f,b,x,code,c,to);
             let s = store(a,x,c);
             let (o,t) = act(x,s).unwrap();
             let end = w.code.len() as int;
-            let aw = aim(a,w,code);
-            served(x,aw,b);
-            assert forall |i: int| a.code.len() <= i < aw.code.len() implies #[trigger] code[i] == aw.code[i] by {
-                assert(code[i] == b.code[i] && b.code[i] == f.code[i]);
-            }
-            assert forall |j: int| a.exits.len() <= j < w.exits.len() implies
-                jumps_to(code,#[trigger] w.exits[j] as int,end) by {
-                let i = w.exits[j] as int;
-                assert(jumps_to(f.code,i,end) && code[i] == b.code[i] && b.code[i] == f.code[i]);
-            }
-            assert(halts(a,w,x,code,c,end));
             let d = choose |d: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,end);
-            if o is Broke || o is LoopDone {
-                let live = if o is Broke { o->Broke_0 } else { o->LoopDone_0 };
-                let input = Store{ locals:live, ..t };
-                assert(leave_store(a.top as usize,input) == after(x,s));
-                assert(heap(x.l,d) == store_heap(input));
-                if b == f {
-                    assert(o is LoopDone);
-                    assert(repeat_clear(a,w,body,act));
-                    assert(!close_pending(t.log,a.top));
-                    let reply = drain_scope(a.top as usize,live,store_heap(input),None).unwrap();
-                    assert(reply == (None,store_heap(input))) by { reveal(drain_scope); }
-                    let post = after(x,s).unwrap().1;
-                    assert(post.locals =~= d.0.take(a.top));
-                    assert(arrived(a,b,x,code,c,d,Outcome::Normal,post,to));
-                } else {
-                    assert(code[end] == b.code[end]);
-                    let e = lexical_close(a,x,code,c,d,input);
-                    let (exit,post) = after(x,s).unwrap();
-                    assert(b.top == a.top);
-                    assert(store(a,x,e) == post && store(a,x,e) == store(b,x,e));
-                    assert(clip(post,a.top).locals =~= post.locals);
-                    assert(arrived(a,b,x,code,c,e,exit,post,to));
-                }
-            } else {
-                turns_not_normal(body,test,a.scope,x,n,s);
-                assert(arrived(a,b,x,code,c,d,o,t,to));
-            }
+            turns_not_normal(body,test,a.scope,x,n,s);
+            repeat_final_at(a,w,f,b,x,code,c,d,to,o,t,unmarked);
         }
     }
 }
@@ -7572,6 +8044,11 @@ pub(crate) closed spec fn passed_on(u: Store, base: int, n: u64, step: i64) -> S
         .update(base + 2, Value::Int(u.locals[base + 2]->Int_0.wrapping_add(step))), ..u }
 }
 
+// The control registers remain live, but the visible variable's cell does not.
+closed spec fn counted_cut(base:int,u:Store) -> Store {
+    Store {log:detached_heap((base+2) as usize,store_heap(u)).log,..u}
+}
+
 #[verifier::opaque]
 closed spec fn iterate_in(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Store,resolve:bool) -> Run
     decreases body,3int,n,
@@ -7582,13 +8059,47 @@ closed spec fn iterate_in(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Sto
             else if !(u.locals.len() == base + 3 && u.locals[base] == Value::Int(n as i64)
                 && u.locals[base + 1] == Value::Int(step) && u.locals[base + 2] is Int
                 && !close_pending(u.log,base+2)) { None }
-            else if n == 0 { Some((o, u)) }
-            else { iterate_in(body,h,x,base,(n-1) as u64,step,passed_on(u,base,n,step),resolve) },
+            else if n == 0 { Some((o,counted_cut(base,u))) }
+            else { iterate_in(body,h,x,base,(n-1) as u64,step,passed_on(counted_cut(base,u),base,n,step),resolve) },
     }
 }
 
 pub(crate) closed spec fn iterate(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Store) -> Run {
     iterate_in(body,h,x,base,n,step,t,false)
+}
+
+proof fn counted_detached_entry(base:int,u:Store)
+    requires 0<=base<=253, u.locals.len()==base+3,
+        super::super::super::capture::open_slots(u.log).contains(base+2),
+    ensures ({let post=counted_cut(base,u);
+        &&& super::super::super::capture::open_below(post.log,base+2)
+        &&& post.log.len()==u.log.len()+2
+        &&& post.log[u.log.len() as int] is DetachedCells
+        &&& post.log[u.log.len() as int]->DetachedCells_0@[base+2]==u.locals[base+2]
+    }),
+{
+    use super::super::super::capture;
+    let h=store_heap(u);
+    capture::published(capture::open_slots(u.log),u.locals);
+    assert(detached_cells((base+2) as usize,h).dom().contains(base+2));
+    detached_heap_view((base+2) as usize,h);
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_final_cell(body:Block,g:Scope,x:Ctx,base:int,t:Store,u:Store,step:i64)
+    requires 0<=base<=253, linear_block_run(body,g,x,t)==Some((Outcome::Normal,u)),
+        u.locals.len()==base+3, u.locals[base]==Value::Int(0), u.locals[base+1]==Value::Int(step),
+        u.locals[base+2] is Int, !close_pending(u.log,base+2),
+        super::super::super::capture::open_slots(u.log).contains(base+2),
+    ensures ({let post=iterate(body,g,x,base,0,step,t).unwrap().1;
+        &&& iterate(body,g,x,base,0,step,t).is_some()
+        &&& super::super::super::capture::open_below(post.log,base+2)
+        &&& post.log[u.log.len() as int] is DetachedCells
+        &&& post.log[u.log.len() as int]->DetachedCells_0@[base+2]==u.locals[base+2]
+    }),
+{
+    reveal_with_fuel(iterate_in,1);
+    counted_detached_entry(base,u);
 }
 
 #[verifier::opaque]
@@ -7677,6 +8188,48 @@ proof fn counted_meaning(name: String, first: Expr, last: Expr, step: Expr, body
     reveal(counted);
 }
 
+#[verifier::spinoff_prover]
+proof fn unnamed_capture_scan(a:Gen,b:Gen,reg:usize)
+    requires closure_extension(a,b), reg<a.top, !super::closure_lowering::named_slot(a,reg as int),
+    ensures !children_capture(b.children,a.children.len() as int,b.children.len() as int,Some(reg)),
+{
+    if children_capture(b.children,a.children.len() as int,b.children.len() as int,Some(reg)) {
+        let first=a.children.len() as int;
+        let p=choose |p:int| first<=p<b.children.len() && #[trigger] has_capture(b.children[p],Some(reg),b.children[p].upvalues.len() as int);
+        let child=b.children[p];
+        let i=choose |i:int| 0<=i<child.upvalues.len() && (#[trigger] child.upvalues@[i]).in_stack && child.upvalues@[i].index==reg;
+        assert(super::closure_lowering::captures_named(a,child));
+        assert(super::closure_lowering::named_slot(a,reg as int));
+    }
+}
+
+pub(crate) open spec fn counted_owners(base:int,closed:bool) -> Seq<bool> {
+    Seq::new(256,|r:int| r!=base && r!=base+1 && (closed || r!=base+2))
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_range(p:Gen,q:Gen,base:int,closed:bool)
+    requires closure_extension(p,q), 0<=base<=253,
+        !children_capture(q.children,p.children.len() as int,q.children.len() as int,Some(base as usize)),
+        !children_capture(q.children,p.children.len() as int,q.children.len() as int,Some((base+1) as usize)),
+        !closed ==> !children_capture(q.children,p.children.len() as int,q.children.len() as int,Some((base+2) as usize)),
+    ensures super::closure_lowering::marked_range(q.code,p.code.len() as int,q.code.len() as int,q.children,counted_owners(base,closed)),
+{
+    extension_range(p,q);
+    let owners=counted_owners(base,closed);
+    let first=p.children.len() as int;
+    let end=q.children.len() as int;
+    assert forall |i:int| first<=i<end implies super::closure_lowering::marked_child(#[trigger] q.children[i],owners) by {
+        let child=q.children[i];
+        assert forall |j:int| 0<=j<child.upvalues.len() && (#[trigger] child.upvalues@[j]).in_stack implies
+            child.upvalues@[j].index<owners.len() && owners[child.upvalues@[j].index as int] by {
+            let r=child.upvalues@[j].index as usize;
+            if r==base || r==base+1 || (!closed && r==base+2) { scan_mark_child(q.children,first,i,r,j); }
+        }
+    }
+    super::closure_lowering::mark_range_from_children(q.code,p.code.len() as int,q.code.len() as int,first,end,q.children,owners);
+}
+
 // The parts of the finished loop: three values, FORPREP, the body, the
 // CLOSE of a captured variable and FORLOOP.
 pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen,
@@ -7691,10 +8244,12 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
     &&& widened(p, q) && runs(p, q, block_meaning(body, p.scope))
     &&& w.top == p.top && w.scope == p.scope && w.exits == q.exits && w.outer == q.outer
     &&& w.goto_sites==q.goto_sites && prefix(a.goto_sites,p.goto_sites)
-    &&& prefix(q.constants, w.constants) && prefix(q.captured, w.captured) && q.stack <= w.stack
-    &&& prefix(v3.constants, w.constants) && prefix(v3.captured, w.captured) && v3.stack <= w.stack
+    &&& prefix(q.constants,w.constants) && prefix(q.captured,w.captured) && prefix(q.children,w.children) && q.stack<=w.stack
+    &&& prefix(v3.constants, w.constants) && prefix(v3.captured, w.captured) && prefix(v3.children,w.children) && v3.stack <= w.stack
         && v3.outer == w.outer
     &&& q.code.len() <= back <= q.code.len() + 1
+    &&& super::closure_lowering::marked_range(q.code,p.code.len() as int,q.code.len() as int,q.children,
+        counted_owners(a.top,back==q.code.len()+1))
     &&& forall |k: int| 0 <= k < q.code.len() && k != pc ==> #[trigger] w.code[k] == q.code[k]
     &&& forall |k: int| 0 <= k < v3.code.len() ==> #[trigger] w.code[k] == v3.code[k]
     &&& back == q.code.len() + 1 ==> tag(w.code[q.code.len() as int]) == 54
@@ -7703,132 +8258,283 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
     &&& tag(w.code[back]) == 73 && a_of(w.code[back]) == a.top && back + 1 - bx_of(w.code[back]) == pc + 1
 }
 
-// From the start of the body, with n further passes to go.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(70)]
-proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
-                        first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>,
-                        origin:Snapshot, c: Snapshot, n: u64, k: i64, o: Outcome, out: Store, to: int)
-    requires
-        sane(a), counted_parts(a, v1, v2, v3, p, q, w, first, last, step, body),
-        p.scope == counting(a.scope, name, a.top), widened(a, outside(a, w)),
-        c.3 == v3.code.len() + 1, halts(a, outside(a, w), x, code, origin, to),
-        reaches(x.l,code,origin,c), c.0.len()==origin.0.len(),
-        c.0[a.top] == Value::Int(n as i64), c.0[a.top + 1] == Value::Int(k), c.0[a.top + 2] is Int,
-        iterate(body, p.scope, x, a.top, n, k, store(p, x, c)) == Some((o, out)),
-    ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to)
-        && (o is Goto ==> loop_goto_entry(p,q,body,x,code,c,d,o,out,to)),
-    decreases n,
+proof fn counted_cut_step(q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,base:int,u:Store) -> (at:Snapshot)
+    requires ended(q,x,code,c,d,u), 0<=base+2<q.top<=x.l.regs.len(), !close_pending(u.log,base+2),
+        0<=d.3<code.len(), tag(code[d.3])==54, a_of(code[d.3])==base+2,
+    ensures reaches(x.l,code,d,at), at==(d.0,counted_cut(base,u).log,d.2,d.3+1),
+        super::super::super::capture::open_below(at.1,base+2),
 {
-    reveal_with_fuel(iterate_in,1);
-    let v = outside(a, w);
-    let pc = v3.code.len() as int;
-    let back = w.code.len() - 1;
-    let base = a.top;
-    let av = aim(a, v, code);
+    use super::super::super::capture;
+    let r=d.0.take(x.l.regs.len() as int);
+    let h=heap(x.l,d);
+    let level=(base+2) as usize;
+    ended_heap(q,x,code,c,d,u);
+    let k=detached_heap(level,h);
+    detached_heap_view(level,h);
+    assert(drain_scope(level,r,h,None)==Some((None,k))) by { reveal(drain_scope); }
+    let at=drained_step(x.l,code,d,base+2,(None,k));
+    let slots=capture::open_slots(h.log);
+    capture::publish_prefix(slots,d.0,x.l.regs.len() as int);
+    assert(h.open==capture::publish(slots,r));
+    capture::published(slots,r);
+    capture::refresh_length(r,k.open);
+    assert(reply_regs(x.l,d,k) =~= r) by {
+        assert forall |i:int| 0<=i<r.len() implies #[trigger] capture::refresh(r,k.open)[i]==r[i] by {
+            capture::refreshed(r,k.open,i);
+            if k.open.dom().contains(i) { assert(k.open[i]==h.open[i]); }
+        }
+    }
+    let size=x.l.regs.len() as int;
+    assert(at.0.skip(size)==d.0.skip(size)) by { reveal(heap); }
+    assert(at.0.take(size)+at.0.skip(size) =~= at.0);
+    assert(d.0.take(size)+d.0.skip(size) =~= d.0);
+    assert(at.0==d.0);
+    at
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_body_frame(a:Gen,v1:Gen,v2:Gen,v3:Gen,p:Gen,q:Gen,w:Gen,first:Expr,last:Expr,step:Expr,body:Block,
+    x:Ctx,code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int)
+    requires counted_parts(a,v1,v2,v3,p,q,w,first,last,step,body), halts(a,outside(a,w),x,code,origin,to),
+        reaches(x.l,code,origin,c), c.3==p.code.len(), c.0.len()==origin.0.len(), p.scope.flags==a.scope.flags,
+        super::super::super::capture::open_below(c.1,p.top),
+    ensures halts(p,q,x,code,c,to), forall |i:int| q.code.len()<=i<w.code.len() ==> #[trigger] code[i]==w.code[i],
+{
+    let v=outside(a,w);
+    let av=aim(a,v,code);
+    let pq=aim(p,q,code);
     allocation_schedule_reached(x,code,origin,c);
-    served(x, av, av);
-    assert(serves(x, av));
-    assert(a.code.len() <= v3.code.len());
-    assert(p.top <= x.l.regs.len());
-    assert(x.l.regs.len() <= c.0.len());
-    let t = store(p, x, c);
-    let pq = aim(p, q, code);
-    assert forall |i: int| p.code.len() <= i < q.code.len() implies #[trigger] code[i] == pq.code[i] by {
-        if !stopped(p, q, i) {
-            assert(!stopped(a, v, i)) by {
-                assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != i by {
-                    assert(q.exits[j] == v.exits[j]);
-                }
-            }
-            assert(code[i] == av.code[i]);
-            assert(w.code[i] == q.code[i]);
+    served(x,pq,av);
+    assert forall |i:int| p.code.len()<=i<q.code.len() implies #[trigger] code[i]==pq.code[i] by {
+        if !stopped(p,q,i) {
+            assert(!stopped(a,v,i));
+            assert(code[i]==av.code[i] && w.code[i]==q.code[i]);
         }
     }
-    assert forall |j: int| p.exits.len() <= j < q.exits.len() implies
-        jumps_to(code, #[trigger] q.exits[j] as int, to) by { assert(v.exits[j] == q.exits[j]); }
-    assert(serves(x, pq)) by {
-        assert forall |i: int| 0 <= i < pq.constants.len() implies
-            x.l.constants@[i] == constant_value(#[trigger] pq.constants[i], x.l) by {
-            assert(av.constants[i] == pq.constants[i]);
-        }
-    }
-    assert(halts(p, q, x, code, c, to));
-    let act = block_meaning(body, p.scope);
-    assert(act(x,t)==linear_block_run(body,p.scope,x,t));
-    let (oc,u)=linear_block_run(body,p.scope,x,t).unwrap();
-    assert(ran(p, q, x, code, c, to, oc, u));
-    let d = choose |d: Snapshot| #[trigger] arrived(p, q, x, code, c, d, oc, u, to);
-    if !(oc is Normal) {
-        assert(o == oc && out == u);
-        assert(store(a, x, d).locals =~= store(p, x, d).locals.take(base));
-        assert(clip(clip(u, p.top), base).locals =~= clip(u, base).locals);
-        assert(store(v, x, d) == store(a, x, d));
-        assert(clip(clip(out, base), base).locals =~= clip(out, base).locals);
-        if oc is Broke { assert(store(a, x, d) == clip(clip(out, base), base)); }
-        else { assert(d.0.take(a.top) =~= clip(clip(out, base), base).locals); }
-        if o is Goto {
-            widen_pause(p,q,a,v,d,o);
-            stay(x.l,code,c);
-            assert(loop_goto_entry(p,q,body,x,code,c,d,o,out,to));
-        }
-        assert(arrived(a, v, x, code, c, d, o, clip(out, base), to));
-    } else {
-        assert(u.locals.len() == base + 3);
-        assert(d.0.take(p.top) =~= u.locals);
-        assert(d.0[base] == u.locals[base] && d.0[base + 1] == u.locals[base + 1] && d.0[base + 2] == u.locals[base + 2]);
-        let at: Snapshot = (d.0, d.1, d.2, back as int);
-        if back == q.code.len() + 1 {
-            assert(!stopped(a, v, q.code.len() as int)) by {
-                assert forall |j: int| a.exits.len() <= j < v.exits.len() implies
-                    #[trigger] v.exits[j] != q.code.len() by { assert(q.exits[j] == v.exits[j]); }
+    assert forall |j:int| p.exits.len()<=j<q.exits.len() implies
+        jumps_to(code,#[trigger] q.exits[j] as int,to) by { assert(v.exits[j]==q.exits[j]); }
+    assert(starts(p.code.len() as int,pq,x,code,c));
+    assert forall |i:int| q.code.len()<=i<w.code.len() implies #[trigger] code[i]==w.code[i] by {
+        assert(!stopped(a,v,i)) by {
+            assert forall |j:int| a.exits.len()<=j<v.exits.len() implies #[trigger] v.exits[j]!=i by {
+                assert(q.exits[j]==v.exits[j]);
             }
-            assert(code[q.code.len() as int] == av.code[q.code.len() as int]);
-            close_step(x.l, code, d);
-        } else {
-            assert(d == at);
-            stay(x.l, code, d);
-        }
-        join(x.l, code, c, d, at);
-        assert(!stopped(a, v, back as int)) by {
-            assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != back by {
-                assert(q.exits[j] == v.exits[j]);
-            }
-        }
-        assert(code[back as int] == av.code[back as int]);
-        let size = x.l.regs.len() as int;
-        let regs = d.0.take(size);
-        assert(regs[base] == d.0[base] && regs[base + 1] == d.0[base + 1] && regs[base + 2] == d.0[base + 2]);
-        assert((n as i64) as u64 == n) by(bit_vector);
-        let next = advance_regs(regs, base);
-        let target = if n == 0 { back + 1 } else { pc + 1 };
-        scalar_step(x.l, code, at, next, target);
-        let e: Snapshot = (next + d.0.skip(size), d.1, d.2, target);
-        join(x.l, code, c, at, e);
-        if n == 0 {
-            assert(next + d.0.skip(size) =~= d.0);
-            assert(o == oc && out == u);
-            assert(store(v, x, e).locals =~= clip(u, base).locals);
-            assert(store(v, x, e) == clip(u, base));
-            assert(arrived(a, v, x, code, c, e, o, clip(out, base), to));
-        } else {
-            let after = passed_on(u, base, n, k);
-            assert(store(p, x, e).locals =~= after.locals);
-            assert(e.0.skip(size) =~= d.0.skip(size));
-            assert(store(p, x, e) == after);
-            join(x.l,code,origin,c,e);
-            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, origin, e, (n - 1) as u64, k,
-                o, out, to);
-            let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, clip(out, base), to)
-                && (o is Goto ==> loop_goto_entry(p,q,body,x,code,e,z,o,out,to));
-            if o is Goto { prepend_loop_goto(p,q,body,x,code,c,e,z,o,out,to); }
-            prepend_arrival(a, v, x, code, c, e, z, o, clip(out, base), to);
-            assert(arrived(a, v, x, code, c, z, o, clip(out, base), to));
         }
     }
 }
 
-// The three values in their registers.
+#[verifier::spinoff_prover]
+proof fn counted_epilogue(a:Gen,p:Gen,q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,u:Store,pc:int,back:int,n:u64,k:i64)
+    -> (e:Snapshot)
+    requires 0<=a.top, a.top+3==p.top==q.top<=x.l.regs.len()<=c.0.len(), ended(q,x,code,c,d,u),
+        0<=pc<q.code.len()<=back<=q.code.len()+1 && back+1<code.len(),
+        back==q.code.len()+1 ==> tag(code[q.code.len() as int])==54 && a_of(code[q.code.len() as int])==a.top+2,
+        tag(code[back])==73 && a_of(code[back])==a.top && back+1-bx_of(code[back])==pc+1,
+        u.locals[a.top]==Value::Int(n as i64), u.locals[a.top+1]==Value::Int(k), u.locals[a.top+2] is Int,
+        !close_pending(u.log,a.top+2),
+        super::super::super::capture::cells_owned(u.log,counted_owners(a.top,back==q.code.len()+1)),
+    ensures reaches(x.l,code,c,e), e.0.len()==c.0.len(), super::super::super::capture::open_below(e.1,a.top),
+        if n==0 {e.3==back+1 && reflects(a,x,e,clip(counted_cut(a.top,u),a.top))}
+        else {e.3==pc+1 && reflects(p,x,e,passed_on(counted_cut(a.top,u),a.top,n,k))},
+{
+    use super::super::super::capture;
+    let base=a.top;
+    let owners=counted_owners(base,back==q.code.len()+1);
+    let cut=counted_cut(base,u);
+    let at=if back==q.code.len()+1 {
+        counted_cut_step(q,x,code,c,d,base,u)
+    } else {
+        stay(x.l,code,d);
+        capture::owned_cut_below(u.log,owners,base+2,p.top);
+        assert(cut==u) by {
+            let slots=capture::open_slots(u.log);
+            assert(slots.filter(|r:int| 0<=r<base+2) =~= slots);
+        }
+        d
+    };
+    detached_heap_view((base+2) as usize,store_heap(u));
+    capture::owners_keep(u.log,at.1,owners);
+    capture::owned_cut_below(at.1,owners,base,base+2);
+    join(x.l,code,c,d,at);
+    let size=x.l.regs.len() as int;
+    let regs=d.0.take(size);
+    assert(regs.take(p.top) =~= u.locals);
+    assert((n as i64) as u64 == n) by(bit_vector);
+    let next=advance_regs(regs,base);
+    let target=if n==0 {back+1} else {pc+1};
+    scalar_step(x.l,code,at,next,target);
+    let e=(next+at.0.skip(size),at.1,at.2,target);
+    join(x.l,code,c,at,e);
+    assert(e.0.skip(size) =~= u.outside);
+    assert(e.1==cut.log && e.2==u.id);
+    if n==0 {
+        assert(e.0.take(base) =~= u.locals.take(base));
+        assert(reflects(a,x,e,clip(cut,base)));
+    } else {
+        assert(e.0.take(p.top) =~= passed_on(cut,base,n,k).locals);
+        assert(reflects(p,x,e,passed_on(cut,base,n,k)));
+    }
+    e
+}
+
+proof fn counted_iteration(body:Block,g:Scope,x:Ctx,base:int,n:u64,k:i64,t:Store,o:Outcome,out:Store)
+    requires iterate(body,g,x,base,n,k,t)==Some((o,out)),
+    ensures ({let run=linear_block_run(body,g,x,t); let (oc,u)=run.unwrap();
+        &&& run.is_some()
+        &&& if oc is Normal {
+            let cut=counted_cut(base,u);
+            &&& u.locals.len()==base+3 && u.locals[base]==Value::Int(n as i64)
+            &&& u.locals[base+1]==Value::Int(k) && u.locals[base+2] is Int && !close_pending(u.log,base+2)
+            &&& if n==0 {o==oc && out==cut}
+                else {iterate(body,g,x,base,(n-1) as u64,k,passed_on(cut,base,n,k))==Some((o,out))}
+        } else {o==oc && out==u}
+    }),
+{ reveal_with_fuel(iterate_in,1); }
+
+#[verifier::spinoff_prover]
+proof fn counted_escape(a:Gen,p:Gen,q:Gen,v:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,o:Outcome,u:Store,to:int)
+    requires arrived(p,q,x,code,c,d,o,u,to), !(o is Normal), q.code.len()<=v.code.len(), q.exits==v.exits,
+        prefix(q.goto_sites,v.goto_sites), a.goto_sites.len()<=p.goto_sites.len(),
+        0<=a.top<=p.top<=x.l.regs.len()<=c.0.len(), a.code.len()<=p.code.len(), a.exits==p.exits,
+    ensures arrived(a,v,x,code,c,d,o,clip(u,a.top),to),
+{
+    if o is Goto { widen_pause(p,q,p,v,d,o); }
+    assert(arrived(p,v,x,code,c,d,o,u,to));
+    arrival_from_suffix(a,p,v,x,code,c,d,o,u,to);
+    if a.top<=u.locals.len() {
+        assert(u.locals.take(a.top).take(a.top) =~= u.locals.take(a.top));
+    }
+    assert(clip(clip(u,a.top),a.top)==clip(u,a.top));
+}
+
+proof fn same_body_entry(p:Gen,q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e:Snapshot,to:int)
+    requires halts(p,q,x,code,c,to), reaches(x.l,code,c,e), e.3==c.3, e.0.len()==c.0.len(), p.top<=q.top,
+        super::super::super::capture::open_below(e.1,p.top),
+    ensures halts(p,q,x,code,e,to),
+{
+    use super::super::super::capture;
+    allocation_schedule_reached(x,code,c,e);
+    assert(capture::open_below(e.1,q.top)) by {
+        assert forall |r:int| #[trigger] capture::open_slots(e.1).contains(r) implies 0<=r<q.top by {}
+    }
+}
+
+closed spec fn counted_footer(a:Gen,p:Gen,q:Gen,v:Gen,code:Seq<u32>) -> bool {
+    let back=v.code.len()-1;
+    &&& entered(p,q) && 0<=a.top && a.top+3==p.top==q.top && v.top==a.top && a.exits==p.exits && q.exits==v.exits
+    &&& a.goto_sites.len()<=p.goto_sites.len() && q.goto_sites==v.goto_sites
+    &&& a.code.len()<=p.code.len() && 0<p.code.len()<=q.code.len()<=back<=q.code.len()+1 && back+1<code.len()
+    &&& tag(code[back])==73 && a_of(code[back])==a.top && back+1-bx_of(code[back])==p.code.len()
+    &&& back==q.code.len()+1 ==> tag(code[q.code.len() as int])==54 && a_of(code[q.code.len() as int])==a.top+2
+    &&& super::closure_lowering::marked_range(q.code,p.code.len() as int,q.code.len() as int,q.children,
+        counted_owners(a.top,back==q.code.len()+1))
+}
+
+proof fn counted_body_result(p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int) -> (result:(Outcome,Store,Snapshot))
+    requires halts(p,q,x,code,c,to), runs(p,q,block_meaning(body,p.scope)),
+        linear_block_run(body,p.scope,x,store(p,x,c)).is_some(),
+    ensures linear_block_run(body,p.scope,x,store(p,x,c))==Some((result.0,result.1)),
+        arrived(p,q,x,code,c,result.2,result.0,result.1,to),
+{
+    hide(arrived);
+    let t=store(p,x,c);
+    block_means(body,p.scope,x,t);
+    let (o,u)=linear_block_run(body,p.scope,x,t).unwrap();
+    let d=choose |d:Snapshot| #[trigger] arrived(p,q,x,code,c,d,o,u,to);
+    (o,u,d)
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_normal_edge(a:Gen,p:Gen,q:Gen,v:Gen,act:Blocks,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,n:u64,k:i64,u:Store,to:int)
+    -> (e:Snapshot)
+    requires counted_footer(a,p,q,v,code), halts(p,q,x,code,c,to), runs(p,q,act),
+        act(x,store(p,x,c))==Some((Outcome::Normal,u)), ended(q,x,code,c,d,u),
+        super::super::super::capture::cells_owned(c.1,counted_owners(a.top,v.code.len()==q.code.len()+2)),
+        u.locals[a.top]==Value::Int(n as i64), u.locals[a.top+1]==Value::Int(k), u.locals[a.top+2] is Int,
+        !close_pending(u.log,a.top+2),
+    ensures if n==0 { arrived(a,v,x,code,c,e,Outcome::Normal,clip(counted_cut(a.top,u),a.top),to) } else {
+        &&& reaches(x.l,code,c,e) && e.0.len()==c.0.len() && halts(p,q,x,code,e,to)
+        &&& super::super::super::capture::cells_owned(e.1,counted_owners(a.top,v.code.len()==q.code.len()+2))
+        &&& store(p,x,e)==passed_on(counted_cut(a.top,u),a.top,n,k)
+    },
+{
+    use super::super::super::capture;
+    let back=v.code.len()-1;
+    let owners=counted_owners(a.top,back==q.code.len()+1);
+    marked_body_exit(p,q,x,code,c,to,act,Outcome::Normal,u,owners);
+    let e=counted_epilogue(a,p,q,x,code,c,d,u,p.code.len()-1,back as int,n,k);
+    if n>0 {
+        capture::owners_at_entry(e.1,owners,a.top);
+        same_body_entry(p,q,x,code,c,e,to);
+    }
+    e
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_once(a:Gen,p:Gen,q:Gen,v:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,n:u64,k:i64,o:Outcome,out:Store,to:int)
+    -> (next:(bool,Snapshot))
+    requires counted_footer(a,p,q,v,code), halts(p,q,x,code,c,to), runs(p,q,block_meaning(body,p.scope)),
+        super::super::super::capture::cells_owned(c.1,counted_owners(a.top,v.code.len()==q.code.len()+2)),
+        iterate(body,p.scope,x,a.top,n,k,store(p,x,c))==Some((o,out)),
+    ensures if next.0 { arrived(a,v,x,code,c,next.1,o,clip(out,a.top),to)
+        && (o is Goto ==> loop_goto_entry(p,q,body,x,code,c,next.1,o,out,to)) } else {
+        &&& n>0 && reaches(x.l,code,c,next.1) && next.1.0.len()==c.0.len()
+        &&& halts(p,q,x,code,next.1,to)
+        &&& super::super::super::capture::cells_owned(next.1.1,counted_owners(a.top,v.code.len()==q.code.len()+2))
+        &&& iterate(body,p.scope,x,a.top,(n-1) as u64,k,store(p,x,next.1))==Some((o,out))
+    },
+{
+    hide(iterate);
+    hide(counted_footer);
+    let t=store(p,x,c);
+    counted_iteration(body,p.scope,x,a.top,n,k,t,o,out);
+    let (oc,u,d)=counted_body_result(p,q,body,x,code,c,to);
+    if !(oc is Normal) {
+        assert(0<=a.top<=p.top==q.top && a.code.len()<=p.code.len() && q.code.len()<=v.code.len()
+            && a.exits==p.exits && q.exits==v.exits && a.goto_sites.len()<=p.goto_sites.len()
+            && q.goto_sites==v.goto_sites) by { reveal(counted_footer); }
+        if o is Goto {
+            block_means(body,p.scope,x,t);
+            stay(x.l,code,c);
+            assert(loop_goto_entry(p,q,body,x,code,c,d,o,out,to));
+        }
+        counted_escape(a,p,q,v,x,code,c,d,o,u,to);
+        (true,d)
+    } else {
+        block_means(body,p.scope,x,t);
+        let e=counted_normal_edge(a,p,q,v,block_meaning(body,p.scope),x,code,c,d,n,k,u,to);
+        (n==0,e)
+    }
+}
+
+// The recursive suffix depends only on the body entry and its footer, not
+// on the header expressions that ran before FORPREP.
+#[verifier::spinoff_prover]
+proof fn counted_passes(a:Gen,p:Gen,q:Gen,v:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,n:u64,k:i64,o:Outcome,out:Store,to:int)
+    requires counted_footer(a,p,q,v,code), halts(p,q,x,code,c,to), runs(p,q,block_meaning(body,p.scope)),
+        super::super::super::capture::cells_owned(c.1,counted_owners(a.top,v.code.len()==q.code.len()+2)),
+        iterate(body,p.scope,x,a.top,n,k,store(p,x,c))==Some((o,out)),
+    ensures exists |z:Snapshot| #[trigger] arrived(a,v,x,code,c,z,o,clip(out,a.top),to)
+            && (o is Goto ==> loop_goto_entry(p,q,body,x,code,c,z,o,out,to)),
+    decreases n,
+{
+    hide(counted_footer);
+    hide(iterate);
+    hide(arrived);
+    let t=clip(out,a.top);
+    let (done,e)=counted_once(a,p,q,v,body,x,code,c,n,k,o,out,to);
+    if !done {
+        counted_passes(a,p,q,v,body,x,code,e,(n-1) as u64,k,o,out,to);
+        let z=choose |z:Snapshot| #[trigger] arrived(a,v,x,code,e,z,o,t,to)
+            && (o is Goto ==> loop_goto_entry(p,q,body,x,code,e,z,o,out,to));
+        if o is Goto { prepend_loop_goto(p,q,body,x,code,c,e,z,o,out,to); }
+        prepend_arrival(a,v,x,code,c,e,z,o,t,to);
+    }
+}
+
+// The three values in their registers, after any replies in the expressions.
+#[verifier::spinoff_prover]
 proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, last: Expr, step: Expr,
                         x: Ctx, code: Seq<u32>, c: Snapshot, to: int) -> (d: Snapshot)
     requires
@@ -7838,13 +8544,14 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
         halts(a, outside(a, w), x, code, c, to), v3.code.len() <= w.code.len(), w.exits.len() >= a.exits.len(),
         forall |k: int| 0 <= k < v3.code.len() ==> #[trigger] w.code[k] == v3.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==> v3.code.len() <= #[trigger] w.exits[j],
-        prefix(v3.constants, w.constants), prefix(v3.captured, w.captured), v3.stack <= w.stack, v3.outer == w.outer,
+        prefix(v3.constants, w.constants), prefix(v3.captured, w.captured), prefix(v3.children,w.children),
+        v3.stack <= w.stack, v3.outer == w.outer,
         bounds(first, last, step, a.scope, x, store(a, x, c)).is_some(),
     ensures
         reaches(x.l, code, c, d), d.3 == v3.code.len(), d.0.len() == c.0.len(),
         bounds(first, last, step, a.scope, x, store(a, x, c))
             == Some((d.0[a.top], d.0[a.top + 1], d.0[a.top + 2], store(a, x, d))),
-        d.0.take(a.top) == c.0.take(a.top),
+        super::super::super::capture::open_below(d.1,a.top),
 {
     reveal(bounds);
     let v = outside(a, w);
@@ -7863,12 +8570,7 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     }
     grown(a, v1, v2);
     grown(a, v2, v3);
-    assert(serves(x, v3)) by {
-        assert forall |i: int| 0 <= i < v3.constants.len() implies
-            x.l.constants@[i] == constant_value(#[trigger] v3.constants[i], x.l) by {
-            assert(av.constants[i] == v3.constants[i]);
-        }
-    }
+    served(x,v3,av);
     assert(starts(a.code.len() as int, v3, x, code, c));
     earlier(a.code.len() as int, v2, v3, x, code, c);
     earlier(a.code.len() as int, v1, v2, x, code, c);
@@ -7887,7 +8589,6 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     assert(d3.0[a.top] == d2.0[a.top]);
     assert(d3.0[a.top] == d1.0[a.top]);
     assert(d3.0[a.top + 1] == d2.0[a.top + 1]);
-    assert(d3.0.take(a.top) =~= c.0.take(a.top));
     assert(store(a, x, d3) == eval(step, a.scope, x, u).unwrap().1);
     d3
 }
@@ -7984,8 +8685,10 @@ proof fn counted_entry(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen
                 == iterate(body, p.scope, x, a.top, n, k->Int_0, t)) by { reveal(counted_body); }
             let (ol, u) = iterate(body, p.scope, x, a.top, n, k->Int_0, t).unwrap();
             assert(o == ol && out == clip(u, a.top));
-            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, c, e, n, k->Int_0,
-                ol, u, to);
+            super::super::super::capture::owners_at_entry(e.1,counted_owners(a.top,w.code.len()==q.code.len()+2),a.top);
+            counted_body_frame(a,v1,v2,v3,p,q,w,first,last,step,body,x,code,c,e,to);
+            assert(counted_footer(a,p,q,v,code));
+            counted_passes(a,p,q,v,body,x,code,e,n,k->Int_0,ol,u,to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, ol, clip(u, a.top), to);
             prepend_arrival(a, v, x, code, c, e, z, o, out, to);
             assert(arrived(a, v, x, code, c, z, o, out, to));
@@ -8021,8 +8724,8 @@ proof fn counted_left(a: Gen, w: Gen, f: Gen, b: Gen, name: String, first: Expr,
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
         b == f || emitted(f, b, 54, a.top, 0, 0, false),
-        b == f ==> w.exits == a.exits,
-    ensures control_grows(a,b), runs(a, b, left(counted(name, first, last, step, body, a.scope))),
+        b == f ==> w.exits == a.exits, closure_extension(a,b),
+    ensures control_grows(a, b), runs(a, b, left(counted(name, first, last, step, body, a.scope))),
 {
     let act = counted(name, first, last, step, body, a.scope);
     assert forall |x: Ctx, s: Store| (#[trigger] act(x, s)).is_some() implies

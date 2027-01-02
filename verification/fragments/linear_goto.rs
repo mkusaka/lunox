@@ -98,6 +98,7 @@ proof fn step_goto_origin(st:Stmt,p:LayoutSite,g:Scope,x:Ctx,s:Store,name:Seq<ch
     ensures site_goto(p,o), o.name==name,
     decreases st,0int,
 {
+    reveal(layout_site);
     reveal(stmt_step);
     reveal(step_in);
     let (o,i)=match st {

@@ -51,7 +51,6 @@ proof fn main_fallthrough(a:Gen,entry:Gen,body:Gen,terminal:Gen,source:Block,x:C
     variadic::prep_keeps_cells(&x.l,c.0,c.1,code[0]);
     once(x.l,code,c);
     assert(vm::transition(&x.l,c.0,c.1,c.2,0,code)==d);
-    super::super::super::super::capture::detached_without_children(&x.l,0);
     let m=block_meaning(source,entry.scope);
     unbroken_runs(entry,scoped,m,x,code,d);
     let t=m(x,store(entry,x,c)).unwrap().1;

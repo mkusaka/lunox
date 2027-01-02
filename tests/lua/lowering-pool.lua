@@ -1,4 +1,4 @@
-local t = {field = 'initial'}
+local t = {other = 'different pooled key', field = 'initial'}
 function t:method()
     return self.field
 end
@@ -17,3 +17,24 @@ local marker, field, indexed, keyed, equal, fallback = exercise({t = t, setmetat
 assert(marker == 'loaded constant')
 assert(field == 'replacement' and indexed == 'indexed value' and keyed == 'register key')
 assert(equal and fallback == 129.5)
+assert(t.other == 'different pooled key')
+local env = {beta = 'old beta', alpha = 'old alpha'}
+local function globals(_ENV)
+    global alpha, beta
+    alpha, beta = 'new alpha', 'new beta'
+    return beta, alpha
+end
+local beta, alpha = globals(env)
+assert(beta == 'new beta' and alpha == 'new alpha')
+
+local function across_goto(n)
+    local marker = 'before the branch'
+    goto done
+    marker = 'skipped'
+    ::done::
+    return marker, n + 129.5
+end
+local marker_after, sum = across_goto(3)
+assert(marker_after == 'before the branch' and sum == 132.5)
+assert(assert(load('return 65537'))() == 65537)
+assert(assert(load('return "pool literal"'))() == 'pool literal')

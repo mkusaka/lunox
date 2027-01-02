@@ -92,11 +92,22 @@ pub(crate) fn rejects_assignment(kind: &LocalKind, assignment: bool, direct: boo
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack,
         ensures out.is_ok() ==> emits_global_check(old(self)@,final(self)@,dest as int,key as int),
+            out.is_ok() && key<131071 && key<old(self)@.constants.len() ==>
+                pool_consumers::selected_at(final(self)@,old(self)@.code.len() as int,
+                    pool_consumers::PoolUse::DiagnosticName,old(self)@.constants[key as int]),
     ))]
     pub(crate) fn emit_global_check(&mut self, dest: usize, key: usize) -> Result<()> {
         let name_index = if key < 131_071 { key + 1 } else { 0 };
-        self.emit_bx(Op::Errnnil, dest, name_index)
+        self.emit_bx(Op::Errnnil, dest, name_index)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let a=old(self)@;
+            if key<131071 && key<a.constants.len() {
+                pool_consumers::certify_diagnostic(a,self@,dest as int,key as int);
+            }
+        }
+        Ok(())
     }
 }

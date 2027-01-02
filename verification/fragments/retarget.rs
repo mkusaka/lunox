@@ -118,6 +118,19 @@ pub(crate) open spec fn result_word(w:u32) -> bool {
         || tag(w)==81 || tag(w)==80 && c_of(w)==2
 }
 
+pub(in crate::bindings::interleave::expression) proof fn retarget_keeps_operand_fields(a:Gen,b:Gen,start:int,from:int,to:int,at:int,pc:int)
+    requires retargeted(a,b,start,from,to), 0<=start<=at, result_suffix(a,from,at), 0<=pc<a.code.len(),
+    ensures a.constants==b.constants, a.code.len()==b.code.len(), tag(b.code[pc])==tag(a.code[pc]),
+        b_of(b.code[pc])==b_of(a.code[pc]), c_of(b.code[pc])==c_of(a.code[pc]),
+        bx_of(b.code[pc])==bx_of(a.code[pc]), b.code[pc]&32768u32==a.code[pc]&32768u32,
+        pc!=at || tag(a.code[pc])==84 ==> b.code[pc]==a.code[pc],
+{
+    reveal(result_suffix);
+    selected_word(a,b,start,at,from,to);
+    assert(tag(a.code[at])!=84);
+    if pc!=at { assert(b.code[pc]==a.code[pc]); }
+}
+
 proof fn same_open_before(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,at:int,top:Option<OpenTop>,n:nat)
     requires 0<=s.3<=at<a.len()==b.len(), result_word(a[at]), result_word(b[at]),
         forall |p:int| 0<=p<at ==> #[trigger] a[p]==b[p],
@@ -590,7 +603,7 @@ proof fn retargets_mixed_result(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:&
 }
 
 proof fn undo_retarget(a:Gen,b:Gen,start:int,at:int,from:int,to:int)
-    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
     ensures retargeted(b,a,start,to,from), pending_at(b,start,to,at),
 {
     selected_word(a,b,start,at,from,to);
@@ -604,34 +617,38 @@ proof fn undo_retarget(a:Gen,b:Gen,start:int,at:int,from:int,to:int)
     reveal(retargeted);
 }
 
-// Reply operands and the resumed heap are unchanged by rewriting only A.
+// Relocating the result preserves the reply's writes outside the two destinations.
+closed spec fn relocated_bank(old:Snapshot,new:Snapshot,from:int,to:int) -> bool {
+    &&& new.0.len()==old.0.len() && (new.1,new.2,new.3)==(old.1,old.2,old.3)
+    &&& new.0[to]==old.0[from]
+    &&& forall |i:int| 0<=i<old.0.len() && i!=from && i!=to ==> #[trigger] new.0[i]==old.0[i]
+}
+
 proof fn retargets_math_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot)
     requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
-        s.3==at, math_answer(l,s,a.code).is_some(), 0<=to<l.regs.len(),
+        s.3==at, math_answer(l,s,a.code).is_some(), 0<=from<l.regs.len()<=s.0.len(), 0<=to<l.regs.len(),
     ensures math_answer(l,s,a.code)==math_answer(l,s,b.code),
-        math_answered(l,s,b.code)==({
-            let old=math_answered(l,s,a.code);
-            (s.0.take(l.regs.len() as int).update(to,old.0[from])+old.0.skip(l.regs.len() as int),old.1,old.2,old.3)
-        }),
+        relocated_bank(math_answered(l,s,a.code),math_answered(l,s,b.code),from,to),
 {
     selected_word(a,b,start,at,from,to);
     if at+1<a.code.len() { assert(a.code[at+1]==b.code[at+1]); }
-    let n=l.regs.len() as int;
     let (vs,h)=math_answer(l,s,a.code).unwrap();
-    let r=s.0.take(n).update(from,first_result(vs))+h.outside;
-    assert(r[from]==first_result(vs));
-    assert(r.skip(n) =~= h.outside);
+    assert(math_answer(l,s,b.code)==Some((vs,h)));
+    super::super::super::capture::refresh_length(s.0.take(l.regs.len() as int),h.open);
+    let old=math_answered(l,s,a.code);
+    let new=math_answered(l,s,b.code);
+    assert forall |i:int| 0<=i<old.0.len() && i!=from && i!=to implies #[trigger] new.0[i]==old.0[i] by {}
 }
 
 proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot)
     requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
         s.3==at, 11<=tag(a.code[at])<=14, indexed_answer(l,s,a.code).is_some(),
         0<=to<l.regs.len(), forall |i:int| 0<=i<l.regs.len() ==> #[trigger] l.regs@[i]==i,
-    ensures indexed_answer(l,s,b.code)==Some(({
-            let old=indexed_answer(l,s,a.code).unwrap();
-            let n=l.regs.len() as int;
-            s.0.take(n).update(to,old.0[from])+old.0.skip(n)
-        },indexed_answer(l,s,a.code).unwrap().1,indexed_answer(l,s,a.code).unwrap().2,at+1)),
+    ensures indexed_answer(l,s,b.code).is_some(),
+        relocated_bank(indexed_answer(l,s,a.code).unwrap(),indexed_answer(l,s,b.code).unwrap(),from,to),
+        indexed_answer(l,s,b.code).unwrap().3==at+1, indexed_answer(l,s,b.code).unwrap().0.len()==s.0.len(),
+        super::super::super::capture::open_slots(indexed_answer(l,s,b.code).unwrap().1)
+            ==super::super::super::capture::open_slots(s.1),
 {
     selected_word(a,b,start,at,from,to);
     let w=a.code[at];
@@ -640,22 +657,28 @@ proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:La
     assert(act is Load && !act->Load_3);
     assert(bind::decode_spec(v)==bind::Action::Load(to as usize,act->Load_1,act->Load_2,false));
     let old=indexed_answer(l,s,a.code).unwrap();
-    let n=l.regs.len() as int;
-    assert(old.0.take(n) =~= s.0.take(n).update(from,old.0[from]));
+    let new=indexed_answer(l,s,b.code).unwrap();
+    let table=bind::read(&l,s.0,act->Load_1);
+    let key=bind::read(&l,s.0,act->Load_2);
+    let (vs,h)=ask(Request::Index,seq![table,key],heap(l,s)).unwrap();
+    assert(reply_shape(heap(l,s),h));
+    assert(indexed_answer(l,s,b.code).is_some());
+    super::super::super::capture::refresh_length(s.0.take(l.regs.len() as int),h.open);
+    assert forall |i:int| 0<=i<old.0.len() && i!=from && i!=to implies #[trigger] new.0[i]==old.0[i] by {}
 }
 
+#[verifier::spinoff_prover]
 proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s:Snapshot)
-    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
         0<=from<l.regs.len()<=s.0.len(), 0<=to<l.regs.len(),
         forall |i:int| 0<=i<l.regs.len() ==> #[trigger] l.regs@[i]==i,
         world_enabled(l,s,a.code),
     ensures world_enabled(l,s,b.code), ({
         let old=world_step(l,s,a.code);
         let w=a.code[s.3];
-        let n=l.regs.len() as int;
         &&& old.3==s.3+if 21<=tag(w)<=45 {2int} else {1int}
-        &&& n<=old.0.len() && old.0.take(n)==s.0.take(n).update(from,old.0[from])
-        &&& world_step(l,s,b.code)==(s.0.take(n).update(to,old.0[from])+old.0.skip(n),old.1,old.2,old.3)
+        &&& l.regs.len()<=old.0.len()
+        &&& relocated_bank(old,world_step(l,s,b.code),from,to)
     }),
 {
     let at=s.3;
@@ -667,8 +690,8 @@ proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s
     if at+1<a.code.len() { assert(a.code[at+1]==b.code[at+1]); }
     if indexed_answer(l,s,a.code).is_some() {
         retargets_index_reply(a,b,start,at,from,to,l,s);
-        let old=indexed_answer(l,s,a.code).unwrap();
-        assert(old.0.take(n) =~= regs.update(from,old.0[from]));
+        assert(world_step(l,s,a.code)==indexed_answer(l,s,a.code).unwrap());
+        assert(world_step(l,s,b.code)==indexed_answer(l,s,b.code).unwrap());
     } else {
         if indexed_answer(l,s,b.code).is_some() {
             undo_retarget(a,b,start,at,from,to);
@@ -679,6 +702,9 @@ proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s
         assert(numeric_answer(l,s,a.code)==numeric_answer(l,s,b.code));
         if numeric_answer(l,s,a.code).is_some() {
             retargets_math_reply(a,b,start,at,from,to,l,s);
+            assert(world_step(l,s,a.code)==math_answered(l,s,a.code));
+            assert(world_step(l,s,b.code)==math_answered(l,s,b.code));
+            super::super::super::capture::refresh_length(regs,math_answer(l,s,a.code).unwrap().1.open);
         } else if vm::valid(&l,s.0,s.1,s.2,at,a.code) {
             let old=vm::transition(&l,s.0,s.1,s.2,at,a.code);
             if tag(w)==9 || 11<=tag(w)<=14 {
@@ -705,8 +731,12 @@ proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s
                 }
             }
             assert(s.0.update(to,old.0[from]) =~= regs.update(to,old.0[from])+s.0.skip(n));
-            assert(old.0.skip(n) =~= s.0.skip(n));
-            assert(old.0.take(n) =~= regs.update(from,old.0[from]));
+            let new=world_step(l,s,b.code);
+            assert(new.0==s.0.update(to,old.0[from]));
+            assert((old.1,old.2,old.3)==(new.1,new.2,new.3));
+            assert(relocated_bank(old,new,from,to)) by {
+                assert forall |i:int| 0<=i<old.0.len() && i!=from && i!=to implies #[trigger] new.0[i]==old.0[i] by {}
+            }
         } else {
             assert(open_step(l,s,a.code,None).is_none() && open_step(l,s,b.code,None).is_none());
             assert(drained(l,s,a.code).is_none() && drained(l,s,b.code).is_none());
@@ -724,6 +754,9 @@ proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s
                     assert(false);
                 }
             }
+            assert(world_step(l,s,a.code)==math_answered(l,s,a.code));
+            assert(world_step(l,s,b.code)==math_answered(l,s,b.code));
+            super::super::super::capture::refresh_length(regs,math_answer(l,s,a.code).unwrap().1.open);
         }
     }
 }
@@ -744,13 +777,10 @@ proof fn dispatch_on_run(l:Layout,code:Seq<u32>,s:Snapshot,d:Snapshot,done:Snaps
     }
 }
 
-// The real continuation's first word may access the receiver after the
-// key reply. Freeze it for the original key observation, then replay only
-// the stopped prefix and relocate the one reached result in the real code.
 #[verifier::spinoff_prover]
 #[verifier::rlimit(75)]
-pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key(a:Gen,read:Gen,b:Gen,edit:Gen,end:Gen,e:Expr,from:int,to:int,id:int,at:int,
-                                         x:Ctx,code:Seq<u32>,c:Snapshot) -> (f:Snapshot)
+proof fn replay_key_prefix(a:Gen,read:Gen,b:Gen,edit:Gen,end:Gen,e:Expr,from:int,to:int,id:int,at:int,
+    x:Ctx,code:Seq<u32>,c:Snapshot) -> (result:(Seq<u32>,Seq<u32>,Snapshot,Snapshot))
     requires grows(a,read), grows(read,b), b.code==read.code, expression_emitted(a,read,e,from),
         tail_reached(a,read,e,from,at), at==relocation_pc(e,read.code.len() as int),
         retargeted(b,edit,a.code.len() as int,from,to), emitted(edit,end,9,from,id,0,false),
@@ -758,16 +788,16 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
         eval(e,a.scope,x,store(a,x,c)).is_some(),
         if e is Binary || e is Chain { 21<=tag(b.code[at])<=45 } else { !(21<=tag(b.code[at])<=45) },
     ensures ({
-        let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
-        &&& moved(x,code,c,f,end.code.len() as int,from)
-        &&& reflects(end,x,c,f,out.1)
-        &&& f.0[to]==out.0 && f.0[from]==out.1.outside[x.l.up@[id]-x.l.regs.len()]
+        let (original,probe,d,done)=result;
+        &&& original==code.update(at,b.code[at]) && probe==tail_probe(original,b.code.len()-1)
+        &&& d.3==at && reaches(x.l,code,c,d) && world_enabled(x.l,d,probe)
+        &&& reaches(x.l,probe,world_step(x.l,d,probe),done)
+        &&& lands(read,x,probe,c,eval(e,a.scope,x,store(a,x,c)).unwrap(),done,from,from,false)
     }),
 {
     let start=a.code.len() as int;
     let cut=b.code.len()-1;
     let l=x.l;
-    let n=l.regs.len() as int;
     assert(pending_at(b,start,from,at));
     selected_word(b,edit,start,at,from,to);
     earlier(start,edit,end,x,code,c);
@@ -788,7 +818,6 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     }
     earlier_wired(start,read,b,x,probe,c);
     assert(starts(start,read,x,probe,c));
-    let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
     let done=run(start,read,meaning(e,a.scope),from,from,false,x,probe,c);
     let fuel=choose |m:nat| #[trigger] replied_prefix_to(l,probe,c,at,m).is_some();
     let d=replied_prefix_to(l,probe,c,at,fuel).unwrap();
@@ -797,6 +826,39 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     replay_probe_prefix(l,original,c,at,cut,fuel,d);
     replay_prefix(original,code,at,l,c,fuel);
     replied_prefix_reaches(l,code,c,at,fuel,d);
+    (original,probe,d,done)
+}
+
+// The real continuation's first word may access the receiver after the
+// key reply. Freeze it for the original key observation, then replay only
+// the stopped prefix and relocate the one reached result in the real code.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(75)]
+pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key(a:Gen,read:Gen,b:Gen,edit:Gen,end:Gen,e:Expr,from:int,to:int,id:int,at:int,
+                                         x:Ctx,code:Seq<u32>,c:Snapshot) -> (f:Snapshot)
+    requires grows(a,read), grows(read,b), b.code==read.code, expression_emitted(a,read,e,from),
+        tail_reached(a,read,e,from,at), at==relocation_pc(e,read.code.len() as int),
+        retargeted(b,edit,a.code.len() as int,from,to), emitted(edit,end,9,from,id,0,false),
+        a.top<=from<to<end.stack, 0<=id<x.l.up.len(), starts(a.code.len() as int,end,x,code,c),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+        if e is Binary || e is Chain { 21<=tag(b.code[at])<=45 } else { !(21<=tag(b.code[at])<=45) },
+    ensures ({
+        let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& moved(x,code,c,f,end.code.len() as int,from)
+        &&& reflects(end,x,f,out.1)
+        &&& f.0[to]==out.0 && f.0[from]==out.1.outside[x.l.up@[id]-x.l.regs.len()]
+    }),
+{
+    let start=a.code.len() as int;
+    let cut=b.code.len()-1;
+    let l=x.l;
+    let n=l.regs.len() as int;
+    let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    let (original,probe,d,done)=replay_key_prefix(a,read,b,edit,end,e,from,to,id,at,x,code,c);
+    assert(pending_at(b,start,from,at));
+    selected_word(b,edit,start,at,from,to);
+    earlier(start,edit,end,x,code,c);
+    assert(code[at]==edit.code[at]);
     let before=Gen {code:probe.take(b.code.len() as int),..b};
     let after=Gen {code:code.take(edit.code.len() as int),..edit};
     assert(pending_at(before,start,from,at));
@@ -812,7 +874,6 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     let suffix=choose |m:nat| #[trigger] world_trace(l,old,probe,m)==Some(done);
     beyond_probe(l,original,old,cut,suffix);
     assert(old==done);
-    assert(done.0.take(n)==d.0.take(n).update(from,done.0[from]));
     let replaced=world_step(l,d,code);
     assert(world_trace(l,d,code,1)==Some(replaced)) by { reveal_with_fuel(world_trace,2); }
     join(l,code,c,d,replaced);
@@ -824,11 +885,11 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     let f=(replaced.0.update(from,replaced.0[slot]),replaced.1,replaced.2,replaced.3+1);
     join(l,code,c,replaced,f);
     assert(f.0.skip(n) =~= out.1.outside);
-    assert forall |i:int| 0<=i<from implies #[trigger] f.0[i]==c.0[i] by {
-        assert(d.0.take(n)[i]==done.0.take(n)[i]);
-        assert(f.0[i]==d.0[i] && done.0[i]==c.0[i]);
+    assert forall |i:int| 0<=i<from implies #[trigger] f.0[i]==done.0[i] by {
+        assert(replaced.0[i]==done.0[i]);
     }
-    assert(f.0.take(end.top) =~= c.0.take(end.top));
+    assert(frame(x,c,f,from,0,false));
+    assert(f.0.take(end.top) =~= out.1.locals);
     f
 }
 
@@ -840,8 +901,8 @@ proof fn retarget_replied_lookup(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:
     ensures ({
         let s=replied_prefix_to(l,a.code,c,at,n).unwrap();
         let old=indexed_answer(l,s,a.code).unwrap();
-        let regs=l.regs.len() as int;
-        reaches(l,b.code,c,(s.0.take(regs).update(to,old.0[from])+old.0.skip(regs),old.1,old.2,at+1))
+        let d=indexed_answer(l,s,b.code).unwrap();
+        indexed_answer(l,s,b.code).is_some() && reaches(l,b.code,c,d) && relocated_bank(old,d,from,to)
     }),
 {
     retarget_preserves_replied_prefix(a,b,start,at,from,to,l,c,n);
@@ -865,6 +926,7 @@ proof fn captured_after_index_reply(a: Gen, b: Gen, c: Gen, start: int, from: in
         emitted(b, c, 9, from, id, 0, false), serves(x, c),
         0 <= from < x.l.regs.len() && 0 <= to < x.l.regs.len() && from != to,
         0 <= id < x.l.up.len(), x.l.regs.len() <= x.l.up@[id] < s.0.len(),
+        super::super::super::capture::open_below(s.1,from), super::super::super::capture::open_below(s.1,to),
     ensures reaches(x.l, c.code, s, f), f.3 == c.code.len(),
         f.0[to] == indexed_answer(x.l, s, a.code).unwrap().0[from],
         f.0[from] == indexed_answer(x.l, s, a.code).unwrap().0[x.l.up@[id] as int],
@@ -888,6 +950,14 @@ proof fn captured_after_index_reply(a: Gen, b: Gen, c: Gen, start: int, from: in
     upvalue_step(c, x, c.code, d, from, id);
     let f = (d.0.update(from, d.0[slot]), d.1, d.2, d.3+1);
     assert(f.0.skip(n) =~= d.0.skip(n));
+    let slots=super::super::super::capture::open_slots(s.1);
+    super::super::super::capture::published(slots,f.0);
+    super::super::super::capture::published(slots,original.0);
+    assert(heap(l,f).open =~= heap(l,original).open) by {
+        assert forall |i:int| #[trigger] slots.contains(i) implies f.0[i]==original.0[i] by {
+            assert(i<from && i<to && d.0[i]==original.0[i]);
+        }
+    }
     join(l, c.code, s, d, f);
     f
 }

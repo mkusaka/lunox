@@ -194,18 +194,24 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires sane(old(self)@),
-        ensures pushed(old(self)@, final(self)@, word),
+        requires sane(old(self)@), lowered_frame::fixed_end(word)<=old(self)@.stack,
+        ensures tag(word)!=79 ==> pushed(old(self)@,final(self)@,word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
             final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn push(&mut self, word: u32) {
+        #[cfg(verus_keep_ghost)]
+        proof! { frame_pipeline::frame_append(self@.code,word,self@.stack,self@.stack); }
         self.proto.code.push(word);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if tag(word)!=79 { closure_lowering::appended_plain_closures(old(self)@,self@,word); }
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), op.number()!=79, lowered_frame::frame_need(op.number(),a as int,b as int,c as int,false)<=old(self)@.stack,
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
             final(self)@.constants == old(self)@.constants,
@@ -217,7 +223,7 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), op.number()!=79, lowered_frame::frame_need(op.number(),a as int,b as int,c as int,k)<=old(self)@.stack,
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
             final(self)@.constants == old(self)@.constants,
@@ -230,11 +236,14 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest < old(self)@.stack,
+            op is Loadi || op is Loadf || op is Closure || op is Errnnil,
         ensures final(self).proto.protos@ == old(self).proto.protos@,
             out.is_ok() ==> ({
                 let w = final(self)@.code.last();
-                pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
+                &&& final(self)@==(Gen {code:old(self)@.code.push(w),..old(self)@})
+                &&& op.number()!=79 ==> pushed(old(self)@,final(self)@,w)
+                &&& tag(w)==op.number() && a_of(w)==dest && bx_of(w)==index
             }),
     ))]
     pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
@@ -244,20 +253,27 @@ impl Generator<'_> {
 
     // Materialize the preceding comparison.
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest < old(self)@.stack,
         ensures out.is_ok() ==> boolean_tail(old(self)@, final(self)@, dest as int),
     ))]
     pub(crate) fn emit_boolean(&mut self, dest: usize) -> Result<()> {
         let words = boolean_words(byte(dest)?);
         self.push(words[0]);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost jump=self@; }
         self.push(words[1]);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost skipped=self@; }
         self.push(words[2]);
+        #[cfg(verus_keep_ghost)]
+        proof! { grown(old(self)@,jump,skipped); grown(old(self)@,skipped,self@); }
         Ok(())
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && later(0, old(self)@, final(self)@)
+        requires sane(old(self)@), dest<old(self)@.stack, reg<old(self)@.stack,
+            immediate.op==21 || immediate.op==32 || immediate.op==33,
+        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && grows(old(self)@, final(self)@)
             && final(self)@.code == lowering::emitted(old(self)@.code, immediate, dest as u8, reg as u8),
     ))]
     pub(crate) fn emit_immediate(
@@ -271,14 +287,26 @@ impl Generator<'_> {
         proof! { lowering::emitted_words(self@.code, immediate, dest, reg); }
         emit_immediate(&mut self.proto.code, immediate, dest, reg);
         #[cfg(verus_keep_ghost)]
-        proof! { kept(old(self)@, self@); }
+        proof! {
+            let a=old(self)@;
+            let w=self@.code[a.code.len() as int];
+            let mid=Gen {code:a.code.push(w),..a};
+            assert(self@.code =~= mid.code.push(self@.code.last()));
+            closure_lowering::appended_plain_closures(a,mid,w);
+            closure_lowering::appended_plain_closures(mid,self@,self@.code.last());
+            closure_lowering::closure_extensions_join(a,mid,self@);
+            lowering::immediate_registers(a.code,immediate,dest,reg);
+            frame_pipeline::frame_append(a.code,w,a.stack,a.stack);
+            frame_pipeline::frame_append(mid.code,self@.code.last(),a.stack,a.stack);
+            kept(a,self@);
+        }
         Ok(())
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack, lhs<old(self)@.stack, rhs<old(self)@.stack,
         ensures out.is_ok() ==> 6 <= event <= 17 && dest <= 255 && lhs <= 255 && rhs <= 255
-            && later(0, old(self)@, final(self)@)
+            && grows(old(self)@, final(self)@)
             && final(self)@.code == old(self)@.code
                 .push(lowering::packed((event + 28) as u32, dest as u8, lhs as u8, rhs as u8))
                 .push(lowering::packed(46, lhs as u8, rhs as u8, event as u8)),
@@ -295,14 +323,29 @@ impl Generator<'_> {
             return failure("unknown arithmetic event");
         }
         #[cfg(verus_keep_ghost)]
-        proof! { kept(old(self)@, self@); }
+        proof! {
+            let a=old(self)@;
+            let op=(event+28) as u32;
+            let w=lowering::packed(op,dest,lhs,rhs);
+            let mid=Gen {code:a.code.push(w),..a};
+            lowering::fields(op,dest,lhs,rhs);
+            lowering::fields(46,lhs,rhs,event as u8);
+            closure_lowering::appended_plain_closures(a,mid,w);
+            closure_lowering::appended_plain_closures(mid,self@,self@.code.last());
+            closure_lowering::closure_extensions_join(a,mid,self@);
+            let h=lowering::packed(46,lhs,rhs,event as u8);
+            frame_pipeline::frame_append(a.code,w,a.stack,a.stack);
+            frame_pipeline::frame_append(mid.code,h,a.stack,a.stack);
+            kept(a,self@);
+        }
         Ok(())
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
         ensures out.is_ok() ==> out.unwrap() == old(self)@.code.len()
-            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56,
+            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56
+            && final(self).proto.protos@ == old(self).proto.protos@,
     ))]
     pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
         let pc = self.proto.code.len();
@@ -324,15 +367,19 @@ impl Generator<'_> {
     // which finds the destination in the instruction before it.
     // It was emitted after the position start.
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), to<old(self)@.stack,
+            exists |pc:int| #[trigger] result_suffix(old(self)@,from as int,pc) && start<=pc,
         ensures out.is_ok() ==> start < old(self)@.code.len()
             && later(0, Gen { code: old(self)@.code.take(start as int), ..old(self)@ }, final(self)@)
             && retargeted(old(self)@, final(self)@, start as int, from as int, to as int),
     ))]
     pub(crate) fn retarget(&mut self, start: usize, from: usize, to: usize) -> Result<()> {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost expected=choose |at:int| #[trigger] result_suffix(old(self)@,from as int,at) && start<=at; }
         let mut pc = self.proto.code.len();
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant self@ == old(self)@, sane(self@), pc <= self@.code.len(),
+            invariant self@==old(self)@, sane(self@), pc<=self@.code.len(), to<self@.stack,
+                start<=expected, result_suffix(self@,from as int,expected),
                 forall |i: int| pc <= i < self@.code.len() ==> fallback_word(#[trigger] self@.code[i]),
             decreases pc,
         ))]
@@ -353,7 +400,15 @@ impl Generator<'_> {
             self.proto.code[pc] = moved;
             #[cfg(verus_keep_ghost)]
             proof! {
-                moved_field(word, to as u8);
+                moved_field(word,to as u8);
+                reveal(result_suffix); reveal(sane);
+                assert(pc==expected) by {
+                    words();
+                    if pc<expected { assert(fallback_word(old(self)@.code[expected])); }
+                    if expected<pc { assert(fallback_word(old(self)@.code[pc as int])); }
+                }
+                assert(lowered_frame::fixed_end(word)<=old(self)@.stack);
+                assert(lowered_frame::fixed_end(moved)<=old(self)@.stack);
                 replaced(old(self)@, self@, pc as int, moved);
                 kept_below(old(self)@, self@, start as int);
             }
@@ -363,26 +418,31 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        ensures out == slot(name@, self@.scope),
+        ensures out==slot(name@,self@.scope), sane(self@) && out.is_some() ==> out.unwrap()<self@.stack,
     ))]
     pub(crate) fn local(&self, name: &str) -> Option<usize> {
-        local_slot(&self.locals, name)
+        let out = local_slot(&self.locals, name);
+        #[cfg(verus_keep_ghost)]
+        proof! { if sane(self@) && out.is_some() { slot_below(self@,name@); } }
+        out
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest as int + lowered_frame::max(0,count as int-1)<=old(self)@.stack,
         ensures out.is_ok() ==> emitted(old(self)@, final(self)@, 80, dest as int,
             old(self).proto.num_params as int, count as int, old(self).proto.flags == 2),
     ))]
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
         let table = self.proto.flags == PF_VATAB;
         let reg = usize::from(self.proto.num_params);
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(sane); }
         self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 
     // Index the hidden vararg table with the key in dest.
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack,
         ensures out.is_ok() ==> emitted(old(self)@, final(self)@, 81, dest as int,
             old(self).proto.num_params as int, dest as int, false),
     ))]
@@ -423,7 +483,8 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@) || (prelude_sane(old(self)@) && dest==old(self)@.top)
+            || (pending_slot(old(self)@) && dest+1==old(self)@.top),
         ensures out.is_ok() ==> extended(old(self)@, final(self)@) && dest < 255 && dest < final(self)@.stack
             && final(self)@.constants == old(self)@.constants && final(self)@.captured == old(self)@.captured,
     ))]
@@ -431,6 +492,30 @@ impl Generator<'_> {
         match frame_size(self.proto.max_stack, dest) {
             Some(size) => {
                 self.proto.max_stack = size;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    reveal(sane); reveal(prelude_sane); reveal(pending_slot); reveal(extended); reveal(later); reveal(prefix);
+                    let prior=old(self)@;
+                    let source=if sane(prior) { prior }
+                        else if prelude_sane(prior) { Gen {scope:Scope {flags:1,..prior.scope},..prior} }
+                        else { Gen {top:prior.top-1,scope:Scope {locals:prior.scope.locals.drop_last(),..prior.scope},..prior} };
+                    assert(sane(source));
+                    assert(self@==(Gen {stack:size as int,..prior}));
+                    assert(self@.scope.flags!=2 || self@.scope.fixed<self@.stack);
+                    assert forall |i:int| 0<=i<self@.scope.locals.len() implies (#[trigger] self@.scope.locals[i]).1<self@.top by {
+                        if i<source.scope.locals.len() { assert(self@.scope.locals[i]==source.scope.locals[i]); }
+                        else { assert(self@.scope.locals[i]==self@.scope.locals.last()); }
+                    }
+                    assert forall |i:int| 0<=i<self@.children.len() implies lowered_frame::framed(#[trigger] self@.children[i])
+                        && lowered_frame::capture_fits(self@.children[i],self@.stack) by {
+                        assert(self@.children[i]==source.children[i]);
+                        assert(lowered_frame::capture_fits(source.children[i],source.stack));
+                    }
+                    assert forall |i:int| 0<=i<self@.code.len() implies lowered_frame::fixed_end(#[trigger] self@.code[i])<=self@.stack by {
+                        assert(self@.code[i]==old(self)@.code[i]);
+                    }
+                    assert(sane(self@));
+                }
                 Ok(())
             }
             None => failure("bytecode operand overflow"),
@@ -576,8 +661,11 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack,
         ensures out.is_ok() ==> index_load(old(self)@, final(self)@, dest as int, index as int),
+            out.is_ok() && index<old(self)@.constants.len() ==>
+                pool_consumers::selected_at(final(self)@,old(self)@.code.len() as int,
+                    pool_consumers::PoolUse::Load,old(self)@.constants[index as int]),
     ))]
     pub(crate) fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
         let Some((load, extra)) = constant_words(dest, index) else {
@@ -589,7 +677,20 @@ impl Generator<'_> {
         };
         self.push(load.0);
         if let Some(extra) = extra {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost loaded=self@; }
             self.push(extra.0);
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(old(self)@,loaded,self@); }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let a=old(self)@;
+            if index<a.constants.len() {
+                reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant);
+                assert(self@.constants[index as int]==a.constants[index as int]);
+                pool_consumers::certify_load(a,self@,dest as int,index as int,a.constants[index as int]);
+            }
         }
         Ok(())
     }

@@ -84,7 +84,7 @@ impl Instruction {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack, !new ==> dest+1+count<=old(self)@.stack,
         ensures out.is_ok() ==> table_emitted(old(self)@,final(self)@,new,dest as int,count as int,offset as int),
     ))]
     pub(crate) fn table_instruction(
@@ -101,6 +101,8 @@ impl Generator<'_> {
         else {
             return failure("table count overflow");
         };
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(table_words_shape); words(); frame_pipeline::count6(word.0); }
         self.push(word.0);
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost head = self@; }
@@ -146,7 +148,7 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@), old(self)@.top <= next, table < next, field.0.is_some(),
+        requires sane(old(self)@), old(self)@.top<=next, table<next, table<old(self)@.stack, field.0.is_some(),
         ensures out.is_ok() ==> grows(old(self)@,final(self)@)
             && constructor_field_words(old(self)@,final(self)@,table,field.0.unwrap(),field.1,next as int),
         decreases field, 6int,
@@ -164,10 +166,14 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost pooled = self@; }
         if let Some((op, index)) = choice {
-            store_field(self, op, table, index, value, next)?;
             #[cfg(verus_keep_ghost)]
             proof! {
                 specialized_place(pooled,*key,table,op,index,next as int);
+            }
+            store_field(self, op, table, index, value, next)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if op is Setfield { constructor_pool_key(pooled,self@,*key,index); }
                 let p=field_of(op,table,index).unwrap();
                 assert(field_of(op,table,index)==Some(p));
                 emit_specialized_field(old(self)@,pooled,self@,table,*key,*value,op,index,next as int);
@@ -176,11 +182,12 @@ impl Generator<'_> {
             let mut end = next;
             let index = operand(self, key, &mut end)?;
             #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost ready = self@; }
+            proof_decl! { let ghost ready=self@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { constructor_places(table,index); }
             store_field(self, Op::Settable, table, index, value, end)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                constructor_places(table,index);
                 assert(settled(Place::Index(table,index),end as int));
                 emit_computed_field(old(self)@,pooled,ready,self@,table,*key,*value,index,next as int,end as int);
             }
@@ -219,7 +226,7 @@ impl Generator<'_> {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 start==old(self)@, start.top<=dest<start.stack, dest<255,
-                batch==batch_width(dest as int), 0<batch<=51, pending<batch,
+                batch==batch_width(dest as int), 0<batch<=51, pending<batch, dest+1+pending<=self@.stack,
                 255-(dest+1)>0 ==> batch<=255-(dest+1),
                 i<=fields.len(), stored+pending<=i, open==open_field(fields@), open ==> i<fields.len(),
                 grows(start,self@), constructor_header(start,self@,fields@,dest as int),

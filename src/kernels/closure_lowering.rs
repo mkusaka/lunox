@@ -25,20 +25,56 @@ pub(crate) fn child_vararg_flags(variadic: Option<&str>, indexed: bool) -> u8 {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack, lowered_frame::framed(child),
+            lowered_frame::capture_fits(child,old(self)@.stack), captures_named(old(self)@,child),
         ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
             final(self).line == old(self).line,
-            out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int),
+            out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int)
+                && closure_range(final(self)@.code,old(self)@.code.len() as int,final(self)@.code.len() as int,
+                    old(self).proto.protos.len() as int,final(self).proto.protos.len() as int)
+                && closures_marked(final(self)@.code.skip(old(self)@.code.len() as int),final(self).proto.protos@,
+                    scanned_flags(final(self).proto.protos@,old(self).proto.protos.len() as int)),
     ))]
     pub(crate) fn install_child(&mut self, child: Proto, dest: usize, end_line: u32) -> Result<()> {
         let index = self.proto.protos.len();
         self.proto.protos.push(child);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal(sane);
+            assert(self@==(Gen {children:old(self)@.children.push(child),..old(self)@}));
+            assert forall |i:int| 0<=i<self@.children.len() implies lowered_frame::framed(#[trigger] self@.children[i])
+                && lowered_frame::capture_fits(self@.children[i],self@.stack) by {
+                if i<index { assert(self@.children[i]==old(self)@.children[i]); }
+            }
+            assert(sane(self@));
+        }
         // Only CLOSURE belongs to the closing token; a named assignment
         // after it can still fail on the declaration line.
         let outer_line = self.current_line();
         self.move_to_line(end_line);
         let result = self.emit_bx(Op::Closure, dest, index);
         self.leave_line(outer_line);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if result.is_ok() {
+                let before=old(self).proto.protos@;
+                let after=self.proto.protos@;
+                let i=index as int;
+                let flags=scanned_flags(after,i);
+                let word=self@.code.last();
+                assert(after[i]==child);
+                assert forall |j:int| 0<=j<child.upvalues.len() && (#[trigger] child.upvalues@[j]).in_stack
+                    implies child.upvalues@[j].index<flags.close.len() && flags.close[child.upvalues@[j].index as int] by {
+                    super::super::statement::scan_mark_child(after,i,i,child.upvalues@[j].index as usize,j);
+                }
+                closures_empty(before,flags);
+                assert(prefix(before,after));
+                closures_append(Seq::empty(),word,before,after,flags);
+                assert(self@.code.skip(old(self)@.code.len() as int) =~= Seq::empty().push(word));
+                assert(closure_extension(old(self)@,self@));
+                installed_range(old(self)@,self@,dest as int,index as int);
+            }
+        }
         result
     }
 
