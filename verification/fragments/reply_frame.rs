@@ -15,11 +15,12 @@ pub(super) closed spec fn public_heap(id:usize,h:Heap) -> Heap {
 
 // A fresh table cannot be reached by a path unless it has a first incoming
 // reference from a public root or another object. Globals are rooted in
-// the outside cells and their field edges appear in the heap log. The
-// model conservatively counts even older writes as possible references.
+// outside cells and open captures, and field edges appear in the heap
+// log. The model counts even older writes as possible references.
 pub(super) closed spec fn inaccessible(id:usize,operands:Seq<Value>,h:Heap) -> bool {
     &&& !operands.contains(Value::Table(id))
     &&& !h.outside.contains(Value::Table(id))
+    &&& !h.open.values().contains(Value::Table(id))
     &&& forall |i:int| 0<=i<h.log.len() ==> match #[trigger] h.log[i] {
         Entry::Write {at,value} if at.table!=id => at.key!=Value::Table(id) && value!=Value::Table(id),
         Entry::CloseError(value) => value!=Value::Table(id),
@@ -99,7 +100,7 @@ pub(super) proof fn private_write(id:usize,operands:Seq<Value>,h:Heap,e:Entry)
 }
 
 proof fn private_and_public_write(id:usize,h:Heap,next:Heap,e:Entry)
-    requires !owns(id,e), next.log==h.log.push(e), next.id==h.id, next.outside==h.outside,
+    requires !owns(id,e), next==(Heap {log:h.log.push(e),..h}),
     ensures private_log(id,next.log)==private_log(id,h.log),
         public_heap(id,next)==(Heap { log:public_heap(id,h).log.push(e),..h }),
 {
@@ -130,6 +131,7 @@ proof fn mutating_reply_witness()
     reveal(framed_replies);
     reveal(inaccessible);
     reveal(public_heap);
+    assert(h.open.values().is_empty());
     assert(public_heap(1,h).log =~= Seq::<Entry>::empty()) by { reveal_with_fuel(Seq::filter,2); }
     private_and_public_write(1,h,next,changed);
     assert(public_heap(1,next).log =~= public_next.log);
