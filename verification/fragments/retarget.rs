@@ -658,6 +658,8 @@ proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s
         &&& world_step(l,s,b.code)==(s.0.take(n).update(to,old.0[from])+old.0.skip(n),old.1,old.2,old.3)
     }),
 {
+    // Retargeting preserves the request, not the implementation of its reply.
+    hide(response);
     let at=s.3;
     let w=a.code[at];
     let v=b.code[at];
