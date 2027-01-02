@@ -7435,11 +7435,15 @@ proof fn counted_escape(a:Gen,p:Gen,q:Gen,v:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d
 }
 
 proof fn same_body_entry(p:Gen,q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e:Snapshot,to:int)
-    requires halts(p,q,x,code,c,to), reaches(x.l,code,c,e), e.3==c.3, e.0.len()==c.0.len(),
+    requires halts(p,q,x,code,c,to), reaches(x.l,code,c,e), e.3==c.3, e.0.len()==c.0.len(), p.top<=q.top,
         super::super::super::capture::open_below(e.1,p.top),
     ensures halts(p,q,x,code,e,to),
 {
+    use super::super::super::capture;
     allocation_schedule_reached(x,code,c,e);
+    assert(capture::open_below(e.1,q.top)) by {
+        assert forall |r:int| #[trigger] capture::open_slots(e.1).contains(r) implies 0<=r<q.top by {}
+    }
 }
 
 closed spec fn counted_footer(a:Gen,p:Gen,q:Gen,v:Gen,code:Seq<u32>) -> bool {

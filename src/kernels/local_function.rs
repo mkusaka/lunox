@@ -33,8 +33,8 @@ pub(crate) fn local_function(g: &mut Generator<'_>, name: &String, rhs: &Expr) -
     #[cfg(verus_keep_ghost)]
     proof! {
         installed_local(before,bound,g@,*name,*rhs);
-        assert(closure_extension(bound,g@));
-        assert(closure_extension(before,g@));
+        super::super::super::closure_lowering::unchanged_closures(before,bound);
+        super::super::super::closure_lowering::closure_extensions_join(before,bound,g@);
     }
     Ok(())
 }
