@@ -56,7 +56,7 @@ local function check(first, second, limit)
 end
 
 for i, family in ipairs(families) do
-    local depths = i == 1 and {1, 2, 11, 12, 96} or {1, 2, 11, 12}
+    local depths = (i == 1 or i == 4) and {1, 2, 11, 12, 96} or {1, 2, 11, 12}
     for _, depth in ipairs(depths) do
         check(replace, family, depth)
         check(family, replace, depth)

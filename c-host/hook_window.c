@@ -84,7 +84,10 @@ static void prepare(lua_State *L, unsigned id, int binary) {
     lua_pop(L, 1);
 }
 
-enum query { NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION };
+enum query {
+    NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION,
+    RAW_GET_HIT, RAW_GET_MISS, RAW_GETI_HIT, RAW_GETI_MISS
+};
 
 static void run(int binary, int resume, int precollect, int edit, enum query query) {
     lua_State *L = luaL_newstate();
@@ -94,6 +97,10 @@ static void run(int binary, int resume, int precollect, int edit, enum query que
     lua_pushcfunction(L, finalize);
     lua_setfield(L, -2, "__gc");
     lua_pop(L, 1);
+    if (query >= RAW_GET_HIT) {
+        lua_pushinteger(L, 101);
+        lua_rawseti(L, LUA_REGISTRYINDEX, 1000);
+    }
 
     lua_State *child = lua_newthread(L);
     /* Retain the child off-stack so both closures start at the same slot. */
@@ -139,6 +146,28 @@ static void run(int binary, int resume, int precollect, int edit, enum query que
         printf(" lua_tocfunction");
         assert(lua_tocfunction(hook_thread, -1) == NULL);
         break;
+    case RAW_GET_HIT:
+    case RAW_GET_MISS:
+    case RAW_GETI_HIT:
+    case RAW_GETI_MISS: {
+        int indexed = query >= RAW_GETI_HIT;
+        int hit = query == RAW_GET_HIT || query == RAW_GETI_HIT;
+        lua_Integer key = hit ? 1000 : 1001;
+        int top = lua_gettop(hook_thread);
+        int type;
+        if (indexed) {
+            type = lua_rawgeti(hook_thread, LUA_REGISTRYINDEX, key);
+        } else {
+            lua_pushinteger(hook_thread, key);
+            type = lua_rawget(hook_thread, LUA_REGISTRYINDEX);
+        }
+        assert(lua_gettop(hook_thread) == top + 1);
+        assert(type == (hit ? LUA_TNUMBER : LUA_TNIL));
+        if (hit) assert(lua_tointeger(hook_thread, -1) == 101);
+        lua_pop(hook_thread, 1);
+        printf(" %s hit=%d", indexed ? "lua_rawgeti" : "lua_rawget", hit);
+        break;
+    }
     }
     lua_sethook(hook_thread, hook, LUA_MASKCALL, 0);
     if (resume) {
@@ -484,6 +513,146 @@ static void run_scalar(int nested) {
     lua_close(L);
 }
 
+enum window_edit { RETAIN_WINDOW, GROW_WINDOW, SHIFT_FUNCTION };
+enum window_route { DIRECT_CALL, INITIAL_RESUME, NESTED_CALL };
+
+typedef struct {
+    lua_State *selected;
+    const void *root;
+    enum window_edit edit;
+    unsigned root_id;
+    int refusals;
+    int requests;
+    int active;
+    size_t old, size;
+} WindowAllocation;
+
+static void *window_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    WindowAllocation *probe = ud;
+    if (probe->active && size) {
+        assert(!ptr);
+        if (probe->requests++ == 0) {
+            probe->old = old;
+            probe->size = size;
+        }
+        assert(old == probe->old && size == probe->size);
+        if (probe->requests <= probe->refusals) return NULL;
+    }
+    return luaL_alloc(NULL, ptr, old, size);
+}
+
+static WindowAllocation *window_allocation(lua_State *L) {
+    void *ud;
+    assert(lua_getallocf(L, &ud) == window_alloc);
+    return ud;
+}
+
+static const void *park_window(lua_State *L, unsigned id) {
+    int top = lua_gettop(L);
+    lua_pushinteger(L, 100 + id);
+    unsigned *value = lua_newuserdatauv(L, sizeof(*value), 0);
+    *value = id;
+    luaL_setmetatable(L, "hook-window-root");
+    lua_pushinteger(L, 200 + id);
+    lua_pushinteger(L, 300 + id);
+    lua_settop(L, top);
+    return value;
+}
+
+static void hook_refusal(lua_State *L, lua_Debug *ar) {
+    WindowAllocation *probe = window_allocation(L);
+    assert(L == probe->selected && ar->event == LUA_HOOKCALL);
+    assert(hooked++ == 0 && lua_gettop(L) == 4);
+    int root_slot = probe->edit == SHIFT_FUNCTION ? 1 : 2;
+    unsigned id = probe->root_id;
+    if (probe->edit == RETAIN_WINDOW) assert(lua_tointeger(L, 1) == 100 + id);
+    if (probe->edit == GROW_WINDOW) assert(lua_isnil(L, 1));
+    if (probe->edit == SHIFT_FUNCTION) assert(lua_isnil(L, 4));
+    assert(lua_touserdata(L, root_slot) == probe->root);
+    assert(lua_tointeger(L, root_slot + 1) == 200 + id);
+    assert(lua_tointeger(L, root_slot + 2) == 300 + id);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(finalized == (3u ^ id));
+    probe->active = 1;
+    lua_newuserdatauv(L, 13, 0);
+    probe->active = 0;
+    assert(lua_touserdata(L, root_slot) == probe->root);
+}
+
+static int invoke_refusal(lua_State *L, lua_State *from) {
+    WindowAllocation *probe = window_allocation(L);
+    int top = lua_gettop(L);
+    assert(lua_isfunction(L, top));
+    if (probe->edit == GROW_WINDOW) {
+        lua_settop(L, top + 1);
+        lua_settop(L, top);
+    } else if (probe->edit == SHIFT_FUNCTION) {
+        lua_pushvalue(L, top);
+    }
+    lua_sethook(L, hook_refusal, LUA_MASKCALL, 0);
+    int count = -1;
+    int status = from ? lua_resume(L, from, 0, &count) : lua_pcall(L, 0, 0, 0);
+    probe->active = 0;
+    lua_sethook(L, NULL, 0, 0);
+    assert(status == (probe->refusals == 2 ? LUA_ERRMEM : LUA_OK));
+    if (status == LUA_ERRMEM) assert(!strcmp(lua_tostring(L, -1), "not enough memory"));
+    assert(probe->requests == (probe->refusals ? 2 : 1) && hooked == 1);
+    return status;
+}
+
+static int inner_refusal(lua_State *L) {
+    WindowAllocation *probe = window_allocation(L);
+    probe->root = park_window(L, 1);
+    lua_pushinteger(L, invoke_refusal(L, NULL));
+    return 1;
+}
+
+static void run_refusal(int binary, enum window_route route, enum window_edit edit, int refusals) {
+    WindowAllocation probe = {.edit = edit, .root_id = route == INITIAL_RESUME ? 2 : 1, .refusals = refusals};
+    lua_State *L = lua_newstate(window_alloc, &probe, 42);
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    assert(luaL_newmetatable(L, "hook-window-root"));
+    lua_pushcfunction(L, finalize);
+    lua_setfield(L, -2, "__gc");
+    lua_pop(L, 1);
+    lua_State *child = lua_newthread(L);
+    luaL_ref(L, LUA_REGISTRYINDEX);
+    probe.selected = route == INITIAL_RESUME ? child : L;
+
+    assert(luaL_loadstring(L, "return function() return 11,22,33,44 end") == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=refusal-window", "b") == LUA_OK);
+    }
+    lua_call(L, 0, 1);
+    if (route == INITIAL_RESUME) lua_xmove(L, child, 1);
+    finalized = 0;
+    hooked = 0;
+
+    int status;
+    if (route == NESTED_CALL) {
+        park_window(child, 2);
+        lua_pushcfunction(L, inner_refusal);
+        lua_insert(L, 1);
+        assert(lua_pcall(L, 1, 1, 0) == LUA_OK);
+        status = (int)lua_tointeger(L, -1);
+    } else {
+        lua_State *other = route == INITIAL_RESUME ? L : child;
+        park_window(other, 3u ^ probe.root_id);
+        probe.root = park_window(probe.selected, probe.root_id);
+        status = invoke_refusal(probe.selected, route == INITIAL_RESUME ? L : NULL);
+    }
+    lua_settop(probe.selected, 0);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(finalized == 3);
+    printf("hook refusal binary=%d route=%d edit=%d refusals=%d status=%d requests=%d (%zu,%zu) finalized=%u\n",
+           binary, route, edit, refusals, status, probe.requests, probe.old, probe.size, finalized);
+    lua_close(L);
+}
+
 int main(void) {
     static const FreshLibrary libraries[] = {
         {LUA_STRLIBNAME, NULL, LUA_STRLIBK},
@@ -494,6 +663,10 @@ int main(void) {
         {LUA_UTF8LIBNAME, "charpattern", LUA_UTF8LIBK},
     };
     for (int binary = 0; binary <= 1; ++binary) {
+        for (enum window_route route = DIRECT_CALL; route <= NESTED_CALL; ++route)
+            for (enum window_edit edit = RETAIN_WINDOW; edit <= SHIFT_FUNCTION; ++edit)
+                for (int refusals = 0; refusals <= 2; ++refusals)
+                    run_refusal(binary, route, edit, refusals);
         run_scalar(0);
         run_scalar(1);
         run_cached_selection(binary);
@@ -512,7 +685,7 @@ int main(void) {
             run(binary, resume, 0, 0, NO_QUERY);
             run(binary, resume, 1, 0, NO_QUERY);
             run(binary, resume, 0, 1, NO_QUERY);
-            for (enum query query = RAW_LENGTH; query <= TO_C_FUNCTION; ++query)
+            for (enum query query = RAW_LENGTH; query <= RAW_GETI_MISS; ++query)
                 run(binary, resume, 0, 0, query);
         }
     }

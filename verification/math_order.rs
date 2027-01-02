@@ -1,7 +1,12 @@
 //! Ordered selection and the observable C argument window of math.min/max.
 //! Values in the caller are opaque identities. A callback can edit every
 //! slot but cannot change its caller's arity. It may throw any error.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/extreme_scan.rs"]
+mod scan;
+use scan::ExtremeScan;
 
 verus! {
     spec fn earliest(a:Seq<i64>, maximum:bool, best:int, n:int) -> bool {
@@ -19,21 +24,21 @@ verus! {
         requires a.len()>0,
         ensures earliest(a@, maximum, best as int, a.len() as int),
     {
-        let mut best:usize=0;
-        let mut i:usize=1;
+        let mut scan = ExtremeScan::new(maximum);
         assert(earliest(a@, maximum, 0, 1));
-        while i<a.len()
+        while scan.next<a.len()
             invariant
-                1<=i<=a.len(),
-                earliest(a@, maximum, best as int, i as int),
-            decreases a.len()-i,
+                1<=scan.next<=a.len(),
+                scan.maximum == maximum,
+                earliest(a@, maximum, scan.best as int, scan.next as int),
+            decreases a.len()-scan.next,
         {
-            let (left,right)=if maximum { (best,i) } else { (i,best) };
+            let i=scan.next;
+            let old_best=scan.best;
+            let (left,right)=scan.operands();
             let better=a[left]<a[right];
-            let ghost old_best=best;
-            if better {
-                best=i;
-            }
+            scan.accept(better);
+            let best=scan.best;
             assert forall |k:int| 0<=k<i+1 implies {
                 let x=#[trigger] a@[k];
                 &&& (if maximum { x<=a@[best as int] } else { x>=a@[best as int] })
@@ -44,9 +49,8 @@ verus! {
                     assert(a@[k]==a@[old_best as int] ==> old_best<=k);
                 }
             }
-            i+=1;
         }
-        best
+        scan.best
     }
 
     // Slot i is compared against a winner chosen from 0..i. The window
@@ -261,23 +265,15 @@ verus! {
 //         return self.base_argument(name, args, 1, None);
 //     }
 //     let mut live: Option<locals::Bindings> = None;
-//     let mut best = 0;
-//     for i in 1..args.len() {
-//         let (left, right) = if name == "math.max" {
-//             (best, i)
-//         } else {
-//             (i, best)
-//         };
-//         let (a, b) = if let Some(slots) = &live {
-//             (
-//                 slots[left].1.borrow().clone(),
-//                 slots[right].1.borrow().clone(),
-//             )
-//         } else {
-//             (args[left].clone(), args[right].clone())
-//         };
-//         let operation = match self.prepare_binary("<", a, b) {
-//             Ok(operation) => operation,
+//     let mut scan = ExtremeScan::new(name == "math.max");
+//     loop {
+//         let step = self.scan_extreme(&mut scan, args.len(), |i| match &live {
+//             Some(slots) => slots[i].1.borrow().clone(),
+//             None => args[i].clone(),
+//         });
+//         let (target, operands) = match step {
+//             Ok(ExtremeStep::Winner(value)) => return Ok(vec![value]),
+//             Ok(ExtremeStep::Compare(target, operands)) => (target, operands),
 //             Err(message) => {
 //                 let values = live.map_or(args, |slots| {
 //                     slots
@@ -288,10 +284,7 @@ verus! {
 //                 return self.primitive_failure(values, message);
 //             }
 //         };
-//         // Only __lt can run a debugger while the winner is undecided.
-//         // Reuse any return hook prefix and keep replacement cells live
-//         // through nested collections, comparisons and the final copy.
-//         if live.is_none() && matches!(operation, meta::Operation::Call(..)) {
+//         if live.is_none() {
 //             if self
 //                 .debug_state
 //                 .locals
@@ -310,26 +303,18 @@ verus! {
 //                 live = Some(frame.bindings.clone());
 //             }
 //         }
-//         let better = match operation {
-//             meta::Operation::Ready(value) => truth(&value),
-//             meta::Operation::Call(target, operands, _) => {
-//                 // Only the first result is tested. Drop the temporary
-//                 // roots before comparing the next pair.
-//                 let mark = self.roots.mark();
-//                 // A native caller has no LT instruction to name __lt.
-//                 let values = self.native_library_transfer(target, operands, live.is_some());
-//                 self.roots.restore(mark);
-//                 values?.first().is_some_and(truth)
-//             }
+//         // A native caller has no LT instruction to name __lt.
+//         let mark = self.roots.mark();
+//         let values = if live.is_some()
+//             && self.standalone_library_callbacks()
+//             && native_call_full(self.native_depth, self.sync_dispatches).is_none()
+//         {
+//             self.run_unnamed_library_callback(target, operands)
+//         } else {
+//             self.native_library_transfer(target, operands, live.is_some())
 //         };
-//         if better {
-//             best = i;
-//         }
+//         self.roots.restore(mark);
+//         scan.accept(values?.first().is_some_and(truth));
 //     }
-//     let winner = live.map_or_else(
-//         || args[best].clone(),
-//         |slots| slots[best].1.borrow().clone(),
-//     );
-//     Ok(vec![winner])
 // }
 // END math_extreme

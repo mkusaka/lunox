@@ -110,10 +110,14 @@ impl Windows {
         let Some((start, mut values)) = self.api.remove(&(thread, frame)) else {
             return (0, vec![]);
         };
-        if expected != owner || start < base {
+        if expected != owner {
             return (0, vec![]);
         }
-        let offset = start - base;
+        // A push can move the next function into the beginning of the
+        // retired range. Keep its untouched tail in the new coordinates.
+        let skipped = base.saturating_sub(start).min(values.len());
+        values.drain(..skipped);
+        let offset = start.saturating_sub(base);
         values.truncate(limit.saturating_sub(offset));
         (offset, values)
     }

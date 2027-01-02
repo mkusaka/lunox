@@ -189,8 +189,13 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   slot below the protected function. Before entering the hook, it also
   calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, or `lua_tocfunction`
   on the closure and checks that the two slots remain available.
-  Lunox records explicit shrinks of
-  base API frames. The fixture also compares the first two slots after
+  An allocation refusal matrix compares the raw hook traces for direct
+  calls, initial resumes, and calls from a C callback. It checks the
+  identity of the exposed userdata, preservation of the untouched slots
+  when `lua_settop` writes nil, and the shifted window when pushing a
+  second copy of the function. It checks success, emergency retry,
+  permanent refusal, and finalization on both threads for source and
+  binary closures. The fixture also compares the first two slots after
   an empty library selection with a plain registry. It covers a missing
   preload table, a non-table entry and reuse of an existing table. Reusing
   the table leaves the second slot intact and keeps its userdata alive
