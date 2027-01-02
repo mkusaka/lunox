@@ -3,7 +3,7 @@ use super::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_set_inv};
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
-use super::statement::source_layout::{LayoutBlock,bound_goto,enclosing_blocks,enclosing_scope_pcs,label_resume_pc,layout_at,layout_block,layout_lookup,layout_map,layout_mark,source_at,source_at_root};
+use super::statement::source_layout::{LayoutBlock,ScopeId,bound_goto,label_resume_pc,layout_at,layout_block,layout_lookup,layout_map,layout_mark,scope_path,scope_path_with,source_at,source_at_root};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 pub(super) mod kernels;
@@ -69,7 +69,7 @@ spec fn pending_frame<R:crate::aliasing::Detach>(p:PendingGoto<R>,x:Ctx) -> bool
         scope_entry_domain(e,x) && e.cells==p.cells.ids().take(e.store.locals.len() as int)
             && recorded_escape(e,x,p.site.name,p.live)
     })
-    &&& p.scopes.len()>0 ==> p.visible==p.scopes.last().store.locals.len()
+    &&& p.scopes.len()>0 ==> p.visible==p.scopes[0].store.locals.len()
     &&& p.frame.3==if p.site.level<p.site.top {p.site.pc as int-1} else {p.site.pc as int}
 }
 
@@ -89,7 +89,7 @@ spec fn escapes_pending<R:crate::aliasing::Detach>(p:PendingGoto<R>,b:GotoBounda
 }
 
 spec fn push_scope<R>(p:PendingGoto<R>,e:ScopeEntry) -> PendingGoto<R> {
-    PendingGoto {visible:e.store.locals.len() as int, scopes:p.scopes.push(e),..p}
+    PendingGoto {visible:e.store.locals.len() as int, scopes:seq![e]+p.scopes,..p}
 }
 
 spec fn through_boundary<R>(p:PendingGoto<R>,b:GotoBoundary) -> PendingGoto<R> {
@@ -105,7 +105,7 @@ proof fn record_pending_scope<R:crate::aliasing::Detach>(p:PendingGoto<R>,e:Scop
     assert forall |i:int| 0<=i<next.scopes.len() implies ({let u=#[trigger] next.scopes[i];
         scope_entry_domain(u,x) && u.cells==p.cells.ids().take(u.store.locals.len() as int)
             && recorded_escape(u,x,p.site.name,p.live)
-    }) by { if i<p.scopes.len() { assert(next.scopes[i]==p.scopes[i]); } else { assert(next.scopes[i]==e); } }
+    }) by { if i>0 { assert(next.scopes[i]==p.scopes[i-1]); } else { assert(next.scopes[i]==e); } }
 }
 
 #[verifier::spinoff_prover]
@@ -158,41 +158,97 @@ proof fn indexed_do_record<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,i:
     (push_scope(p,record),path)
 }
 
-spec fn scopes_match<R>(p:PendingGoto<R>,body:Block,l:LayoutBlock,path:Seq<int>) -> bool {
-    &&& p.scopes.map_values(|e:ScopeEntry| e.body)==enclosing_blocks(body,path)
-    &&& p.scopes.map_values(|e:ScopeEntry| e.pc)==enclosing_scope_pcs(l,path)
+struct EnteredScope<R> { frame:Snapshot, cells:R, post:Store, to:int }
+
+type ScopeInputs<R> = spec_fn(ScopeId) -> EnteredScope<R>;
+
+spec fn entered_record<R:crate::aliasing::Detach>(id:ScopeId,l:LayoutBlock,x:Ctx,input:ScopeInputs<R>) -> ScopeEntry {
+    let a=l.image.unwrap().entry;
+    let e=input(id);
+    ScopeEntry {pc:id.pc,cells:e.cells.ids().take(a.top),..scope_entry(a,id.body,x,e.frame)}
 }
 
-// Extend the path at the actual selected child's entry. Its inner
-// records are not rebuilt from the park at the end of the run.
+spec fn scope_records<R:crate::aliasing::Detach>(body:Block,l:LayoutBlock,pos:Seq<int>,x:Ctx,input:ScopeInputs<R>) -> Seq<ScopeEntry> {
+    scope_path_with(body,l,pos,|id:ScopeId,image:LayoutBlock| entered_record(id,image,x,input))
+}
+
+proof fn scope_records_project<R:crate::aliasing::Detach>(body:Block,l:LayoutBlock,pos:Seq<int>,x:Ctx,input:ScopeInputs<R>)
+    ensures scope_records(body,l,pos,x,input).map_values(|e:ScopeEntry| ScopeId {body:e.body,pc:e.pc})==scope_path(body,l,pos),
+{
+    use super::statement::source_layout::project_scope_path;
+    let make=|id:ScopeId,image:LayoutBlock| entered_record(id,image,x,input);
+    let project=|e:ScopeEntry| ScopeId {body:e.body,pc:e.pc};
+    assert((|id:ScopeId,image:LayoutBlock| project(make(id,image))) =~= (|id:ScopeId,image:LayoutBlock| id));
+    project_scope_path(body,l,pos,make,project);
+}
+
+spec fn observed_scope<R:crate::aliasing::Detach>(p:PendingGoto<R>,id:ScopeId,image:LayoutBlock,x:Ctx,
+    code:Seq<u32>,input:ScopeInputs<R>) -> bool {
+    let a=image.image.unwrap().entry;
+    let o=input(id);
+    &&& image.closed.is_some()
+    &&& super::statement::halts(a,image.closed.unwrap(),x,code,o.frame,o.to)
+    &&& super::statement::arrived(a,image.closed.unwrap(),x,code,o.frame,p.frame,Outcome::Goto(p.site.name,p.live),o.post,o.to)
+    &&& super::statement::linear_block_run(id.body,a.scope,x,store(a,x,o.frame))==Some((Outcome::Goto(p.site.name,p.live),o.post))
+    &&& recorded_escape(scope_entry(a,id.body,x,o.frame),x,p.site.name,p.live)
+    &&& a.top<=o.cells.ids().len()
+    &&& o.cells.ids().take(a.top)==p.cells.ids().take(a.top)
+}
+
+spec fn recorded_frontier(records:Seq<ScopeEntry>,base:int) -> int {
+    if records.len()==0 {base} else {records[0].store.locals.len() as int}
+}
+
+closed spec fn observed_route<R:crate::aliasing::Detach>(p:PendingGoto<R>,body:Block,l:LayoutBlock,pos:Seq<int>,
+    x:Ctx,code:Seq<u32>,start:Snapshot,input:ScopeInputs<R>) -> bool
+    decreases pos.len(),
+{
+    if pos.len()<=1 {true} else {
+        let child=super::statement::source_layout::source_child(body@[pos[0]],pos[1]).unwrap();
+        let image=l.sites[pos[0]].blocks[pos[1]];
+        let id=ScopeId {body:child,pc:image.left};
+        &&& reaches(x.l,code,start,input(id).frame)
+        &&& observed_route(p,child,image,pos.skip(2),x,code,input(id).frame,input)
+        &&& observed_scope(p,id,image,x,code,input)
+        &&& image.image.unwrap().entry.top<=recorded_frontier(scope_records(child,image,pos.skip(2),x,input),p.visible)
+    }
+}
+
+// Descend through the selected layout, then record that child's entry as
+// it leaves. Both the payload and its projection come from the same path.
 #[verifier::spinoff_prover]
 proof fn record_selected_scope<R:crate::aliasing::Detach>(p:PendingGoto<R>,body:Block,l:LayoutBlock,path:Seq<int>,
-    x:Ctx,code:Seq<u32>,c:Snapshot,entry_cells:R,t:Store,to:int) -> (q:PendingGoto<R>)
-    requires pending_frame(p,x), layout_block(body,l), path.len()>1,
+    x:Ctx,code:Seq<u32>,start:Snapshot,input:ScopeInputs<R>) -> (q:PendingGoto<R>)
+    requires pending_frame(p,x), p.scopes.len()==0, layout_block(body,l),
         layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(p.site),
-        ({let i=path[0]; let j=path[1]; let child=super::statement::source_layout::source_child(body@[i],j).unwrap();
-            let image=l.sites[i].blocks[j]; let a=image.image.unwrap().entry;
-            &&& scopes_match(p,child,image,path.skip(2)) && image.closed.is_some()
-            &&& super::statement::halts(a,image.closed.unwrap(),x,code,c,to)
-            &&& super::statement::arrived(a,image.closed.unwrap(),x,code,c,p.frame,Outcome::Goto(p.site.name,p.live),t,to)
-            &&& super::statement::linear_block_run(child,a.scope,x,store(a,x,c))==Some((Outcome::Goto(p.site.name,p.live),t))
-            &&& recorded_escape(scope_entry(a,child,x,c),x,p.site.name,p.live)
-            &&& a.top<=p.visible && a.top<=entry_cells.ids().len()
-            &&& entry_cells.ids().take(a.top)==p.cells.ids().take(a.top)
-        }),
+        observed_route(p,body,l,path,x,code,start,input),
     ensures pending_frame(q,x), q.site==p.site && q.frame==p.frame && q.cells==p.cells && q.live==p.live,
-        scopes_match(q,body,l,path),
+        q.visible==recorded_frontier(scope_records(body,l,path,x,input),p.visible),
+        q.scopes==scope_records(body,l,path,x,input),
+        q.scopes.map_values(|e:ScopeEntry| ScopeId {body:e.body,pc:e.pc})==scope_path(body,l,path),
+    decreases path.len(),
 {
-    use super::statement::source_layout::{layout_emitted,selected_layout_child,source_child};
+    use super::statement::source_layout::{layout_emitted,scope_path_root,scope_path_step,selected_layout_child,source_child};
     hide(layout_block);
-    selected_layout_child(body,l,path);
-    let child=source_child(body@[path[0]],path[1]).unwrap();
-    let image=l.sites[path[0]].blocks[path[1]];
-    layout_emitted(child,image);
-    let q=record_emitted_scope(p,child,image,x,code,c,entry_cells,t,to);
-    assert(q.scopes.map_values(|e:ScopeEntry| e.body) =~= p.scopes.map_values(|e:ScopeEntry| e.body).push(child));
-    assert(q.scopes.map_values(|e:ScopeEntry| e.pc) =~= p.scopes.map_values(|e:ScopeEntry| e.pc).push(image.left));
-    q
+    let make=|id:ScopeId,image:LayoutBlock| entered_record(id,image,x,input);
+    scope_records_project(body,l,path,x,input);
+    if path.len()<=1 {
+        scope_path_root(body,l,path,make);
+        assert(p.scopes =~= scope_records(body,l,path,x,input));
+        p
+    } else {
+        selected_layout_child(body,l,path);
+        let child=source_child(body@[path[0]],path[1]).unwrap();
+        let image=l.sites[path[0]].blocks[path[1]];
+        let id=ScopeId {body:child,pc:image.left};
+        let o=input(id);
+        let before=record_selected_scope(p,child,image,path.skip(2),x,code,o.frame,input);
+        layout_emitted(child,image);
+        let q=record_emitted_scope(before,child,image,x,code,o.frame,o.cells,o.post,o.to);
+        scope_path_step(body,l,path,make);
+        assert(q.scopes==scope_records(body,l,path,x,input));
+        q
+    }
 }
 
 proof fn pending_scope_exit<R:crate::aliasing::Detach>(p:PendingGoto<R>,b:GotoBoundary,x:Ctx)
@@ -220,7 +276,7 @@ proof fn pending_scope_exits<R:crate::aliasing::Detach>(p:PendingGoto<R>,bs:Seq<
     requires pending_frame(p,x), escape_chain(p,bs,x),
     ensures pending_frame(q,x), q.site==p.site && q.frame==p.frame && q.cells==p.cells && q.live==p.live,
         q.visible==if bs.len()==0 {p.visible} else {bs.last().entry.store.locals.len() as int},
-        q.scopes==p.scopes+bs.map_values(|b:GotoBoundary| b.entry),
+        q.scopes==bs.reverse().map_values(|b:GotoBoundary| b.entry)+p.scopes,
         forall |i:int| 0<=i<bs.len() ==> ({let e=(#[trigger] bs[i]).entry;
             scope_entry_domain(e,x) && label_index(e.body@,p.site.name).is_none()
                 && super::statement::block_run(e.body,e.scope,x,e.store)
@@ -228,17 +284,18 @@ proof fn pending_scope_exits<R:crate::aliasing::Detach>(p:PendingGoto<R>,bs:Seq<
         }),
     decreases bs.len(),
 {
-    let entries=bs.map_values(|b:GotoBoundary| b.entry);
+    let entries=bs.reverse().map_values(|b:GotoBoundary| b.entry);
     if bs.len()==0 {
-        assert(p.scopes+entries =~= p.scopes);
+        assert(entries+p.scopes =~= p.scopes);
         p
     } else {
         let b=bs[0];
         pending_scope_exit(p,b,x);
         let rest=bs.skip(1);
         let q=pending_scope_exits(through_boundary(p,b),rest,x);
-        assert(entries =~= seq![b.entry]+rest.map_values(|b:GotoBoundary| b.entry));
-        assert(q.scopes =~= p.scopes+entries);
+        assert(bs.reverse() =~= rest.reverse().push(b));
+        assert(entries =~= rest.reverse().map_values(|b:GotoBoundary| b.entry).push(b.entry));
+        assert(q.scopes =~= entries+p.scopes);
         assert forall |i:int| 0<=i<bs.len() implies ({let e=(#[trigger] bs[i]).entry;
             scope_entry_domain(e,x) && label_index(e.body@,p.site.name).is_none()
                 && super::statement::block_run(e.body,e.scope,x,e.store)
@@ -263,22 +320,22 @@ proof fn one_child_escape<R:crate::aliasing::Detach>(b:Block,l:LayoutBlock,p:Pen
         entry_cells==p.cells.ids().take(s.locals.len() as int),
         forall |j:int| 0<=j<g.locals.len() ==> (#[trigger] g.locals[j]).1<s.locals.len(),
     ensures escape_chain(p,bs,x), bs.len()==1, bs[0].entry.body==b@[0]->Do_0 && bs[0].entry.store==s,
-        l.routes[p.site].1==seq![bs[0].entry.body],
+        scope_path(b,l,l.routes[p.site])==seq![ScopeId {body:bs[0].entry.body,pc:bs[0].entry.pc}],
 {
     use super::statement::{assignment_does_not_escape,direct_goto,do_escaping_head};
     use super::statement::source_layout::{one_child_route,select_route};
     hide(layout_block);
-    let (path,_)=select_route(b,l,p.site);
+    let path=select_route(b,l,p.site);
     layout_lookup(b,l,path);
     assert(source_at(b,path).unwrap() is Goto);
-    one_child_route(b,path);
+    one_child_route(b,l,path);
     let child=b@[0]->Do_0;
     let (last,visible,i,entry,u)=do_escaping_head(b@[0],g,x,s,p.site.name,p.live,t);
     if i<child.len()-1 { assignment_does_not_escape(child@[i],entry,x,u); assert(false); }
     assert(child@[i]==child@.last());
     direct_goto(child@[i],entry,x,u);
     assert(visible==p.live);
-    let record=ScopeEntry {body:child,pc:l.sites[0].left,scope:g,store:s,
+    let record=ScopeEntry {body:child,pc:l.sites[0].blocks[0].left,scope:g,store:s,
         regs:x.l.regs@.take(s.locals.len() as int),cells:entry_cells};
     assert(scope_entry_domain(record,x));
     let frame=GotoBoundary {entry:record,last,post:visible};
@@ -1476,13 +1533,13 @@ proof fn resolve_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>
 #[verifier::spinoff_prover]
 proof fn pending_goto_edge<R:crate::aliasing::Detach>(p:PendingGoto<R>,
     ast:Block,layout:LayoutBlock,path:Seq<int>,at:int,to:int,g:Scope,s:Store,h:Scope,t:Store,fuel:nat,
-    code:Seq<u32>,x:Ctx,from:Snapshot,detached:R,held:Seq<int>) -> (d:Snapshot)
+    code:Seq<u32>,x:Ctx,from:Snapshot,input:ScopeInputs<R>,detached:R,held:Seq<int>) -> (d:Snapshot)
     requires pending_frame(p,x), reaches(x.l,code,from,p.frame),
         0<=at<ast.len(), fuel>0,
         super::statement::step_in(ast@[at],g,x,s,true)==Some((h,Outcome::Goto(p.site.name,p.live),t)),
         layout_block(ast,layout), path.len()>0 && path[0]==at,
         layout_at(layout,path).is_some() && layout_at(layout,path).unwrap().jump==Some(p.site),
-        scopes_match(p,ast,layout,path),
+        p.scopes==scope_records(ast,layout,path,x,input),
         label_index(ast@,p.site.name)==Some(to), 0<=to<ast.len(),
         prefix(layout.image.unwrap().patched,code), layout.right<code.len(),
         p.site.level<p.site.top ==> ({
@@ -1516,10 +1573,11 @@ proof fn pending_goto_edge<R:crate::aliasing::Detach>(p:PendingGoto<R>,
     use super::statement::source_layout::{layout_emitted,layout_goto_owner};
     use super::statement::statement_runs::layout_image;
     hide(layout_block);
-    assert forall |i:int| 0<=i<enclosing_blocks(ast,path).len() implies
-        label_index((#[trigger] enclosing_blocks(ast,path)[i])@,p.site.name).is_none() by {
+    scope_records_project(ast,layout,path,x,input);
+    assert forall |i:int| 0<=i<scope_path(ast,layout,path).len() implies
+        label_index((#[trigger] scope_path(ast,layout,path)[i]).body@,p.site.name).is_none() by {
         let e=p.scopes[i];
-        assert(enclosing_blocks(ast,path)[i]==e.body);
+        assert(scope_path(ast,layout,path)[i].body==e.body);
         assert(recorded_escape(e,x,p.site.name,p.live));
         super::statement::escaped_block_name(e.body,e.scope,x,e.store,p.site.name,p.live,
             super::statement::clip(p.live,e.store.locals.len() as int));
@@ -1616,16 +1674,16 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
     let path=seq![at];
     let p=PendingGoto {site:o,frame:c,cells:before,live,visible:a.top,scopes:Seq::empty()};
     goto_group_image(ast@,l,first,at);
-    assert(layout_at(l,path)==Some(s) && enclosing_blocks(ast,path).len()==0);
+    assert(layout_at(l,path)==Some(s));
     if o.level<o.top {
         assert(0<=goto_entry(o)<b.code.len());
         assert(layout_image(l,first).code[goto_entry(o)]==b.code[goto_entry(o)]);
     }
     stay(x.l,code,c);
     super::statement::direct_goto(ast@[at],a.scope,x,live);
-    assert(p.scopes.map_values(|e:ScopeEntry| e.body) =~= enclosing_blocks(ast,path));
-    assert(p.scopes.map_values(|e:ScopeEntry| e.pc) =~= enclosing_scope_pcs(l,path));
-    pending_goto_edge(p,ast,l,path,at,to,a.scope,live,a.scope,live,fuel,code,x,c,detached,held)
+    let input=|id:ScopeId| EnteredScope {frame:c,cells:before,post:live,to:0};
+    super::statement::source_layout::scope_path_root(ast,l,path,|id:ScopeId,image:LayoutBlock| entered_record(id,image,x,input));
+    pending_goto_edge(p,ast,l,path,at,to,a.scope,live,a.scope,live,fuel,code,x,c,input,detached,held)
 }
 
 // A reached source goto uses the whole scope patch, including unrelated

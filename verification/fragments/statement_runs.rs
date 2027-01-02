@@ -389,7 +389,7 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
         &&& d.0.take(o.top as int)==live.locals && heap(x.l,d)==store_heap(live)
         &&& l.runs[group_index(l.runs,i)].from==i && l.runs[group_index(l.runs,i)].to==i+1
         &&& path.len()>0 && path[0]==i && layout_map(l).dom().contains(path) && layout_map(l)[path]==d.3
-        &&& block_goto(l.sites,o) ==> l.routes.dom().contains(o) && l.routes[o].0==path
+        &&& block_goto(l.sites,o) ==> l.routes.dom().contains(o) && l.routes[o]==path
         &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
         &&& source_at(ast,path).is_some() && source_at(ast,path).unwrap() is Goto
             && source_at(ast,path).unwrap()->Goto_0@==name
@@ -404,7 +404,7 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
     let r=l.runs[k];
     let d=run_from_group_position(ast,l,i,x,code,c,to,g,s);
     let o=paused_origin(r.pre,r.post,x,code,c,d,Outcome::Goto(name,live),t,to);
-    let path=if block_goto(l.sites,o) { select_route(ast,l,o).0 } else { group_origin_path(ast,l,k,o) };
+    let path=if block_goto(l.sites,o) { select_route(ast,l,o) } else { group_origin_path(ast,l,k,o) };
     goto_path_in_group(ast,l,k,i,o,path);
     layout_lookup(ast,l,path);
     (d,o,path)

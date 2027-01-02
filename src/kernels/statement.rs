@@ -1570,7 +1570,7 @@ pub(crate) fn statements(
             labels:if declared {ran_stack.last().entries@.to_set()} else {Set::empty()},
             owner:if declared {Some((ran_stack.len()-1) as usize)} else {None},
             pending:pending_at(sites,if declared {Some((ran_stack.len()-1) as usize)} else {None}),
-            routes:emitted_routes(*body,sites),
+            routes:emitted_routes(sites),
             image:Some(BlockImage {entry:first,patched:g@.code,repeat}),closed:None,
         }));
         proof! {
