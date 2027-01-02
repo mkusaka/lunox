@@ -1385,6 +1385,17 @@ impl Table {
         self.entries_from(0, 0)
     }
 
+    // Dense integer keys cannot be object edges. Sparse keys are borrowed
+    // and deleted slots are excluded, just as in the iteration view.
+    pub(super) fn trace_rows(&self) -> impl Iterator<Item = (Option<&Key>, &Value)> {
+        self.array
+            .iter()
+            .map(|value| (None, value))
+            .chain(self.sparse.iter().filter_map(|(key, value)| {
+                (!matches!(value, Value::Nil)).then_some((Some(key), value))
+            }))
+    }
+
     pub(super) fn integer_range(&self, start: i64, end: i64) -> impl Iterator<Item = (Key, Value)> {
         let len = if self.is_range() { self.live as i64 } else { 0 };
         (start.max(1)..=end.min(len))

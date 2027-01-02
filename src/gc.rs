@@ -134,11 +134,14 @@ impl Marks for SetMarks {
 
 struct TableRows<I>(I);
 
-impl<'a, I: Iterator<Item = (Key, &'a Value)>> Rows for TableRows<I> {
+impl<'a, I: Iterator<Item = (Option<&'a Key>, &'a Value)>> Rows for TableRows<I> {
     #[inline]
     fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)> {
-        let (key, value) = self.0.next()?;
-        Some((Object::from_key(&key), Object::from_value(value)))
+        self.0.find_map(|(key, value)| {
+            let key = key.and_then(Object::from_key);
+            let value = Object::from_value(value);
+            (key.is_some() || value.is_some()).then_some((key, value))
+        })
     }
 }
 
@@ -273,7 +276,7 @@ impl Collectable for Trace<'_> {
                 // only when the key is marked through some other path.
                 // Waiting on the key lets chains converge without
                 // repeatedly scanning the heap.
-                let rows = table.map(|table| TableRows(table.stored_entries()));
+                let rows = table.map(|table| TableRows(table.trace_rows()));
                 scan_table(metatable, weak, rows, marked, queue, pending);
             }
             Object::Thread(id) => {
@@ -2362,6 +2365,31 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_table_rows_preserve_object_edges_in_storage_order() {
+        let mut table = super::super::storage::Table::new();
+        table.install_array([
+            Value::Int(7),
+            Value::Table(2),
+            Value::bytes(b"text".to_vec()),
+        ]);
+        table.insert(Key::Table(3), Value::Function(4));
+        table.insert(Key::Table(5), Value::Int(8));
+        table.remove(&Key::Table(3));
+        table.insert(Key::literal(b"value"), Value::Thread(6));
+
+        let expected: Vec<_> = table
+            .stored_entries()
+            .filter_map(|(key, value)| {
+                let edges = (Object::from_key(&key), Object::from_value(value));
+                (edges.0.is_some() || edges.1.is_some()).then_some(edges)
+            })
+            .collect();
+        assert_eq!(expected.len(), 3);
+        let mut rows = TableRows(table.trace_rows());
+        assert!(std::iter::from_fn(|| rows.next_row()).eq(expected));
+    }
 
     #[test]
     fn frame_strings_follow_live_owners() -> super::super::Result<()> {

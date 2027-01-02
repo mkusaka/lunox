@@ -3084,7 +3084,7 @@ impl HostStrings {
                 if table.is_some() && (weak.0 || weak.1) {
                     self.weak_tables.push((id, weak.1));
                 }
-                let rows = table.map(|table| TableRows(table.stored_entries()));
+                let rows = table.map(|table| TableRows(table.trace_rows()));
                 scan_table(metatable, weak, rows, marked, queue, pending);
             }
             Object::Thread(id) => {
