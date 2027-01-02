@@ -164,7 +164,7 @@ proof fn advance_locals(round: spec_fn(Store) -> Run, x: Ctx, s: Store, f: Value
 }
 
 pub(super) proof fn generic_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, vals: Vec<Expr>, body: Block)
-    requires sane(a), grows(a, b), st == Stmt::ForIn(names, vals, body),
+    requires sane(a), control_grows(a,b), st == Stmt::ForIn(names, vals, body),
         runs(a, b, generic_meaning(names@, vals@, body, a.scope)),
     ensures entered(a, b), steps(a, b, one(st, a.scope)),
 {
@@ -180,6 +180,7 @@ pub(super) open spec fn iterator_words(a: Gen, p: Gen, q: Gen, w: Gen, names: Se
     &&& a.code.len() <= p.code.len() && p.exits == a.exits
     &&& widened(p, q) && runs(p, q, block_meaning(body, p.scope))
     &&& widened(a, w) && prefix(q.constants, w.constants) && prefix(q.captured, w.captured)
+    &&& prefix(a.goto_sites,p.goto_sites) && q.goto_sites==w.goto_sites
     &&& w.outer == q.outer && w.stack >= q.stack
     &&& q.top <= w.stack && base + 4 <= w.stack && w.exits == q.exits
     &&& forall |j: int| a.exits.len() <= j < w.exits.len() ==> p.code.len() <= #[trigger] w.exits[j] < q.code.len()
@@ -286,6 +287,7 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         } else {
             assert(z.0.take(base) =~= clipped.locals);
         }
+        if o is Goto { widen_pause(p,q,a,w,z,o); assert(store(a,x,z)==clipped); }
         assert(arrived(a, w, x, code, d, z, o, clipped, to));
         z
     }
@@ -541,7 +543,7 @@ pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Ge
         forall |k: int| 0 <= k < w.code.len() && !stopped(a, w, k) ==> #[trigger] f.code[k] == w.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==> jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
         emitted(f, b, 54, a.top, 0, 0, false),
-    ensures grows(a, b), runs(a, b, generic_meaning(names, vals, body, a.scope)),
+    ensures control_grows(a,b), runs(a, b, generic_meaning(names, vals, body, a.scope)),
 {
     assert forall |n: nat| runs(a, b, #[trigger] left(generic_for(names, vals, body, a.scope, n))) by {
         let act = generic_for(names, vals, body, a.scope, n);
@@ -564,7 +566,7 @@ pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Ge
         assert(runs(a, b, finite));
     }
     assert(sane(b) && b.scope == a.scope && b.top == a.top);
-    assert(grows(a, b)) by {
+    assert(control_grows(a,b)) by {
         assert forall |k: int| 0 <= k < a.code.len() implies #[trigger] b.code[k] == a.code[k] by {
             assert(!stopped(a, w, k));
             assert(w.code[k] == a.code[k]);

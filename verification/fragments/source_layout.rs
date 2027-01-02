@@ -11,6 +11,13 @@ pub(crate) struct LayoutBlock {
     pub labels: Set<(String,goto_lowering::kernels::Label)>,
     pub owner: Option<usize>,
     pub pending: ISet<goto_lowering::SiteOrigin>,
+    pub image: Option<BlockImage>,
+}
+
+pub(crate) struct BlockImage {
+    pub entry: Gen,
+    pub patched: Seq<u32>,
+    pub repeat: bool,
 }
 
 pub(crate) struct LayoutSite {
@@ -23,7 +30,7 @@ pub(crate) struct LayoutSite {
 }
 
 pub(crate) open spec fn empty_layout(pc:int) -> LayoutBlock {
-    LayoutBlock {left:pc,right:pc,sites:Seq::empty(),runs:Seq::empty(),labels:Set::empty(),owner:None,pending:ISet::empty()}
+    LayoutBlock {left:pc,right:pc,sites:Seq::empty(),runs:Seq::empty(),labels:Set::empty(),owner:None,pending:ISet::empty(),image:None}
 }
 
 pub(crate) open spec fn child_at(l:LayoutBlock,lo:int,hi:int) -> bool {
@@ -192,11 +199,158 @@ pub(super) proof fn record_close(body:Block,l:LayoutBlock,before:Seq<goto_loweri
     }
 }
 
+// Keep the child image before a parent patches its breaks or adds its
+// epilogue. Its run and label certificates remain usable after nesting.
+pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
+    let m=l.image.unwrap();
+    let raw=layout_image(l,m.entry).code;
+    &&& l.image.is_some() && l.left==m.entry.code.len() && l.right==m.patched.len()
+    &&& grouped_runs(b@,l.sites,l.runs,m.entry,layout_image(l,m.entry))
+    &&& goto_lowering::patched_scope(raw,m.patched,l.labels)
+    &&& goto_lowering::scope_sites(l.labels,raw,l.left as usize)
+    &&& goto_lowering::keeps_goto_closes(raw,m.patched,l.labels)
+    &&& goto_lowering::layout_targets(b@,l.sites,l.labels)
+    &&& goto_lowering::layout_levels(b@,l.labels,m.repeat,m.entry.top)
+}
+
+pub(crate) closed spec fn added_origin(a:Gen,b:Gen,o:goto_lowering::SiteOrigin) -> bool {
+    exists |k:int| a.goto_sites.len()<=k<b.goto_sites.len() && #[trigger] b.goto_sites[k]==o
+}
+
+pub(super) proof fn same_origin_delta(a:Gen,b:Gen,c:Gen)
+    requires b.goto_sites==c.goto_sites,
+    ensures forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,c,o)==added_origin(a,b,o),
+{}
+
+pub(super) proof fn no_added_origin(a:Gen,b:Gen)
+    requires a.goto_sites==b.goto_sites,
+    ensures forall |o:goto_lowering::SiteOrigin| !#[trigger] added_origin(a,b,o),
+{}
+
+pub(super) proof fn one_added_origin(a:Gen,b:Gen,site:goto_lowering::SiteOrigin)
+    requires b.goto_sites==a.goto_sites.push(site),
+    ensures forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,b,o) ==> o==site,
+{
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,b,o) implies o==site by {
+        let i=choose |i:int| a.goto_sites.len()<=i<b.goto_sites.len() && #[trigger] b.goto_sites[i]==o;
+        assert(i==a.goto_sites.len() && b.goto_sites[i]==site);
+    }
+}
+
+pub(super) proof fn origin_added(a:Gen,b:Gen,k:int)
+    requires a.goto_sites.len()<=k<b.goto_sites.len(),
+    ensures added_origin(a,b,b.goto_sites[k]),
+{}
+
+pub(super) proof fn origin_widen(a:Gen,b:Gen,pre:Gen,post:Gen,o:goto_lowering::SiteOrigin)
+    requires pre.goto_sites.len()<=a.goto_sites.len(), prefix(b.goto_sites,post.goto_sites), added_origin(a,b,o),
+    ensures added_origin(pre,post,o),
+{
+    let k=choose |k:int| a.goto_sites.len()<=k<b.goto_sites.len() && #[trigger] b.goto_sites[k]==o;
+    assert(post.goto_sites[k]==o);
+}
+
+pub(super) proof fn origin_split(a:Gen,b:Gen,c:Gen,o:goto_lowering::SiteOrigin)
+    requires prefix(a.goto_sites,b.goto_sites), prefix(b.goto_sites,c.goto_sites), added_origin(a,c,o),
+    ensures added_origin(a,b,o) || added_origin(b,c,o),
+{
+    let k=choose |k:int| a.goto_sites.len()<=k<c.goto_sites.len() && #[trigger] c.goto_sites[k]==o;
+    if k<b.goto_sites.len() { assert(b.goto_sites[k]==o); }
+}
+
+pub(crate) closed spec fn child_origin(l:LayoutBlock,o:goto_lowering::SiteOrigin) -> bool {
+    l.image.is_some() && added_origin(l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry),o)
+}
+
+pub(crate) closed spec fn child_origins(ls:Seq<LayoutBlock>,o:goto_lowering::SiteOrigin) -> bool {
+    exists |j:int| 0<=j<ls.len() && child_origin(#[trigger] ls[j],o)
+}
+
+pub(crate) open spec fn site_origin(p:LayoutSite,o:goto_lowering::SiteOrigin) -> bool {
+    p.jump==Some(o) || child_origins(p.blocks,o)
+}
+
+pub(crate) open spec fn site_history(a:Gen,b:Gen,p:LayoutSite) -> bool {
+    forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,b,o) ==> site_origin(p,o)
+}
+
+pub(crate) open spec fn child_history(l:LayoutBlock,a:Gen,b:Gen) -> bool {
+    l.image.is_some() && a.goto_sites==l.image.unwrap().entry.goto_sites
+        && b.goto_sites==layout_image(l,l.image.unwrap().entry).goto_sites
+}
+
+pub(super) proof fn child_range(l:LayoutBlock,a:Gen,b:Gen,o:goto_lowering::SiteOrigin)
+    requires child_history(l,a,b), added_origin(a,b,o),
+    ensures child_origin(l,o),
+{}
+
+pub(super) proof fn child_this_origin(ls:Seq<LayoutBlock>,j:int,o:goto_lowering::SiteOrigin)
+    requires 0<=j<ls.len(), child_origin(ls[j],o),
+    ensures child_origins(ls,o),
+{}
+
+pub(super) proof fn child_block_history(l:LayoutBlock,a:Gen,b:Gen)
+    requires child_history(l,a,b),
+        forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,b,o) ==> block_origin(l.sites,o),
+    ensures forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(l,o) ==> block_origin(l.sites,o),
+{
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(l,o) implies block_origin(l.sites,o) by {
+        reveal(child_origin);
+        assert(added_origin(a,b,o));
+    }
+}
+
+pub(super) proof fn child_origins_append(ls:Seq<LayoutBlock>,l:LayoutBlock,a:Gen,b:Gen,c:Gen)
+    requires prefix(a.goto_sites,b.goto_sites), prefix(b.goto_sites,c.goto_sites), l.image.is_some(),
+        b.goto_sites==l.image.unwrap().entry.goto_sites, c.goto_sites==layout_image(l,l.image.unwrap().entry).goto_sites,
+        forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,b,o) ==> child_origins(ls,o),
+    ensures forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,c,o) ==> child_origins(ls.push(l),o),
+{
+    let next=ls.push(l);
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,c,o) implies child_origins(next,o) by {
+        origin_split(a,b,c,o);
+        if added_origin(a,b,o) {
+            let j=choose |j:int| 0<=j<ls.len() && child_origin(#[trigger] ls[j],o);
+            assert(next[j]==ls[j]);
+        } else {
+            child_range(l,b,c,o);
+            assert(next[ls.len() as int]==l);
+        }
+    }
+}
+
+pub(crate) closed spec fn block_origin(sites:Seq<LayoutSite>,o:goto_lowering::SiteOrigin) -> bool {
+    exists |j:int| 0<=j<sites.len() && site_origin(#[trigger] sites[j],o)
+}
+
+pub(super) proof fn rebase_site_history(a:Gen,b:Gen,c:Gen,p:LayoutSite,q:LayoutSite)
+    requires site_history(a,b,p), b.goto_sites==c.goto_sites, p.jump==q.jump && p.blocks==q.blocks,
+    ensures site_history(a,c,q),
+{ same_origin_delta(a,b,c); }
+
+pub(super) proof fn block_origins_append(sites:Seq<LayoutSite>,p:LayoutSite,a:Gen,b:Gen,c:Gen)
+    requires prefix(a.goto_sites,b.goto_sites), prefix(b.goto_sites,c.goto_sites), site_history(b,c,p),
+        forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,b,o) ==> block_origin(sites,o),
+    ensures forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,c,o) ==> block_origin(sites.push(p),o),
+{
+    let next=sites.push(p);
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(a,c,o) implies block_origin(next,o) by {
+        origin_split(a,b,c,o);
+        if added_origin(a,b,o) {
+            let j=choose |j:int| 0<=j<sites.len() && site_origin(#[trigger] sites[j],o);
+            assert(next[j]==sites[j]);
+        } else {
+            assert(site_origin(p,o) && next[sites.len() as int]==p);
+        }
+    }
+}
+
 pub(crate) open spec fn layout_block(b:Block,l:LayoutBlock) -> bool
     decreases b,
 {
     l.left<=l.right && l.sites.len()==b@.len() && ordered_sites(l.sites) && tiled_sites(l.sites,l.left,l.right)
-        && l.pending==pending_at(l.sites,l.owner)
+        && l.pending==pending_at(l.sites,l.owner) && emitted_block(b,l)
+        && (forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(l,o) ==> block_origin(l.sites,o))
         && (forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) ==> ({
             &&& (l.owner==Some(o.scope))==label_index(b@,o.name).is_some()
             &&& l.owner==Some(o.scope) ==> bound_goto(l.labels,o)
@@ -267,6 +421,8 @@ pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
         layout_map(l).dom().contains(path)==source_at(b,path).is_some(),
         layout_at(l,path).is_some() ==> ({ let site=layout_at(l,path).unwrap();
             layout_site(source_at(b,path).unwrap(),site) && l.left<=site.left<=site.right<=l.right
+            && path.len()>0 && 0<=path[0]<l.sites.len()
+            && l.sites[path[0]].left<=site.left<=site.right<=l.sites[path[0]].right
             && layout_map(l)[path]==site.left }),
     decreases path.len(),
 {
@@ -283,12 +439,120 @@ pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
     }
 }
 
+// The path crosses only blocks where the source lookup failed. At each
+// boundary the emitted origin is still pending; the first matching block
+// binds that origin, not another goto with the same name.
+pub(super) proof fn layout_history(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), child_origin(l,o),
+    ensures block_origin(l.sites,o),
+{}
+
+proof fn layout_size(b:Block,l:LayoutBlock)
+    requires layout_block(b,l),
+    ensures l.sites.len()==b.len(),
+{}
+
+proof fn layout_child(b:Block,l:LayoutBlock,i:int,j:int)
+    requires layout_block(b,l), 0<=i<b.len(), 0<=j<l.sites[i].blocks.len(),
+    ensures source_child(b@[i],j).is_some(), layout_block(source_child(b@[i],j).unwrap(),l.sites[i].blocks[j]),
+{}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(45)]
+pub(crate) proof fn origin_path(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin) -> (p:Seq<int>)
+    requires layout_block(b,l), block_origin(l.sites,o),
+    ensures layout_at(l,p).is_some(), layout_at(l,p).unwrap().jump==Some(o),
+        source_at(b,p).is_some() && source_at(b,p).unwrap() is Goto && source_at(b,p).unwrap()->Goto_0@==o.name,
+    decreases b,
+{
+    hide(layout_block);
+    layout_size(b,l);
+    let i=choose |i:int| 0<=i<b.len() && i<l.sites.len() && site_origin(#[trigger] l.sites[i],o);
+    let s=l.sites[i];
+    if s.jump==Some(o) {
+        assert(layout_at(l,seq![i])==Some(s));
+        root_layout_site(b,l,i);
+        source_at_root(b,i);
+        seq![i]
+    } else {
+        let j=choose |j:int| 0<=j<s.blocks.len() && child_origin(#[trigger] s.blocks[j],o);
+        layout_child(b,l,i,j);
+        let child=source_child(b@[i],j).unwrap();
+        let layout=s.blocks[j];
+        layout_history(child,layout,o);
+        assert(decreases_to!(b => b@));
+        assert(decreases_to!(b@ => b@[i]));
+        if let Stmt::If(branches,fallback)=b@[i] {
+            if j<branches@.len() {
+                assert(decreases_to!(b@[i] => branches));
+                assert(decreases_to!(branches => branches@));
+                assert(decreases_to!(branches@ => branches@[j]));
+                assert(decreases_to!(branches@[j] => child));
+            } else { assert(decreases_to!(b@[i] => fallback)); }
+        } else { assert(decreases_to!(b@[i] => child)); }
+        let tail=origin_path(child,layout,o);
+        assert(tail.len()>0);
+        let path=seq![i,j]+tail;
+        assert(path.skip(2) =~= tail);
+        path
+    }
+}
+
+pub(crate) proof fn layout_goto_owner(b:Block,l:LayoutBlock,path:Seq<int>,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+        forall |k:int| 0<=k<enclosing_blocks(b,path).len() ==>
+            label_index((#[trigger] enclosing_blocks(b,path)[k])@,o.name).is_none(),
+    ensures block_goto(l.sites,o),
+        if label_index(b@,o.name).is_some() {bound_goto(l.labels,o)} else {l.pending.contains(o)},
+    decreases path.len(),
+{
+    layout_lookup(b,l,path);
+    let i=path[0];
+    assert(0<=i<l.sites.len());
+    let p=l.sites[i];
+    if path.len()>1 {
+        let j=path[1];
+        let child=source_child(b@[i],j).unwrap();
+        let body=p.blocks[j];
+        let tail=path.skip(2);
+        assert(layout_at(body,tail)==layout_at(l,path));
+        let sub=enclosing_blocks(child,tail);
+        let crossed=enclosing_blocks(b,path);
+        assert(crossed==sub.push(child));
+        assert(crossed[sub.len() as int]==child);
+        assert forall |k:int| 0<=k<sub.len() implies label_index((#[trigger] sub[k])@,o.name).is_none() by {
+            assert(sub[k]==crossed[k]);
+        }
+        layout_goto_owner(child,body,tail,o);
+        assert(body.pending.contains(o));
+    } else { assert(layout_at(l,path)==Some(p)); }
+    assert(site_goto(p,o));
+    assert(block_goto(l.sites,o));
+}
+
+pub(crate) proof fn layout_end(b:Block,l:LayoutBlock)
+    requires layout_block(b,l), b.len()>0,
+    ensures l.sites.len()==b.len() && l.sites.last().right==l.right,
+{}
+
+pub(crate) proof fn layout_emitted(b:Block,l:LayoutBlock)
+    requires layout_block(b,l),
+    ensures emitted_block(b,l), l.sites.len()==b.len(),
+{}
+
+pub(crate) proof fn root_layout_site(b:Block,l:LayoutBlock,i:int)
+    requires layout_block(b,l), 0<=i<b.len(),
+    ensures layout_site(b@[i],l.sites[i]), l.sites.len()==b.len(),
+        layout_at(l,seq![i])==Some(l.sites[i]), enclosing_blocks(b,seq![i]).len()==0,
+        layout_map(l).dom().contains(seq![i]) && layout_map(l)[seq![i]]==l.sites[i].left,
+{}
+
 pub(crate) proof fn root_goto_bound(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), 0<=i<b.len(), l.sites[i].jump==Some(o), label_index(b@,o.name).is_some(),
     ensures bound_goto(l.labels,o),
 {
-    assert(site_goto(l.sites[i],o));
-    assert(block_goto(l.sites,o));
+    assert(layout_at(l,seq![i])==Some(l.sites[i]) && enclosing_blocks(b,seq![i]).len()==0);
+    layout_goto_owner(b,l,seq![i],o);
 }
 
 pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(String,goto_lowering::kernels::Label))
@@ -302,8 +566,8 @@ pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(S
 
 pub(crate) proof fn label_resume_pc(b:Block,l:LayoutBlock,i:int)
     requires layout_block(b,l), 0<=i<b.len(), b@[i] is Label,
-    ensures layout_at(l,seq![i])==Some(l.sites[i]),
-        layout_map(l)[seq![i]]==if i+1==b.len() {l.right} else {l.sites[i+1].left},
+    ensures 0<=l.sites[i].left<=l.right, layout_at(l,seq![i])==Some(l.sites[i]), layout_map(l)[seq![i]]==l.sites[i].left,
+        l.sites[i].left==if i+1==b.len() {l.right} else {l.sites[i+1].left},
 {
     source_at_root(b,i);
     layout_lookup(b,l,seq![i]);
@@ -353,7 +617,8 @@ pub(super) proof fn tile_append(s:Seq<LayoutSite>,p:LayoutSite,left:int,right:in
 
 pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
     requires l.left<=l.right, l.sites.len()==b@.len(), ordered_sites(l.sites), tiled_sites(l.sites,l.left,l.right),
-        l.pending==pending_at(l.sites,l.owner),
+        l.pending==pending_at(l.sites,l.owner), emitted_block(b,l),
+        forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(l,o) ==> block_origin(l.sites,o),
         forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) ==> ({
             &&& (l.owner==Some(o.scope))==label_index(b@,o.name).is_some()
             &&& l.owner==Some(o.scope) ==> bound_goto(l.labels,o)

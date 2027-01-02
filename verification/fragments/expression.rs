@@ -1670,6 +1670,7 @@ pub(crate) struct Gen {
     pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
     // Jumps of breaks that the enclosing loop still has to patch.
     pub(crate) exits: Seq<usize>,
+    pub(crate) goto_sites: Seq<goto_lowering::SiteOrigin>,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -1764,11 +1765,15 @@ pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, dire
 pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len()
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && a.goto_sites==b.goto_sites
     &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
 }
 
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
+
+pub(crate) open spec fn control_grows(a:Gen,b:Gen) -> bool {
+    grows(a,Gen {goto_sites:a.goto_sites,..b}) && prefix(a.goto_sites,b.goto_sites)
+}
 
 proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires later(start, a, b), starts(start, b, x, code, c),
@@ -2199,6 +2204,7 @@ proof fn kept(a: Gen, b: Gen)
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
+        a.goto_sites==b.goto_sites,
     ensures grows(a, b),
 {
 }
@@ -5324,6 +5330,7 @@ impl View for Generator<'_> {
     closed spec fn view(&self) -> Gen {
         Gen {
             code: self.proto.code@, constants: self.proto.constants@, captured: self.captured@, outer: self.outer@,
+            goto_sites:self.goto_sites@,
             index: match self.literals { Some(m) => Some(m@), None => None },
             hashed: hash_set_inv(&self.outer),
             scope: Scope {

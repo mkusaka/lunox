@@ -3,7 +3,7 @@ use super::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_set_inv};
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
-use super::statement::source_layout::{LayoutBlock,enclosing_blocks,label_resume_pc,layout_block,layout_lookup,layout_map,layout_mark,source_at,source_at_root};
+use super::statement::source_layout::{LayoutBlock,bound_goto,enclosing_blocks,label_resume_pc,layout_at,layout_block,layout_lookup,layout_map,layout_mark,source_at,source_at_root};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 pub(super) mod kernels;
@@ -60,11 +60,12 @@ spec fn through_boundary<R>(p:PendingGoto<R>,b:GotoBoundary) -> PendingGoto<R> {
 
 proof fn pending_scope_exit<R:crate::aliasing::Detach>(p:PendingGoto<R>,b:GotoBoundary,x:Ctx)
     requires pending_frame(p,x), escapes_pending(p,b,x),
-    ensures pending_frame(through_boundary(p,b),x),
+    ensures pending_frame(through_boundary(p,b),x), label_index(b.body@,p.site.name).is_none(),
         super::statement::block_run(b.body,b.scope,x,b.entry)
             == Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,through_boundary(p,b).visible))),
 {
     super::statement::escaping_goto(b.body,b.scope,x,b.entry,b.last,p.site.name,p.live,p.visible);
+    super::statement::escaping_name(b.body,b.scope,x,b.entry,b.last,p.site.name,p.live,super::statement::clip(p.live,p.visible));
 }
 
 // Innermost exit first. The frames are reached source evaluations; this
@@ -81,7 +82,7 @@ proof fn pending_scope_exits<R:crate::aliasing::Detach>(p:PendingGoto<R>,bs:Seq<
     ensures pending_frame(q,x), q.site==p.site && q.frame==p.frame && q.cells==p.cells && q.live==p.live,
         q.visible==if bs.len()==0 {p.visible} else {bs.last().entry.locals.len() as int},
         forall |i:int| 0<=i<bs.len() ==> ({let b=#[trigger] bs[i];
-            super::statement::block_run(b.body,b.scope,x,b.entry)
+            label_index(b.body@,p.site.name).is_none() && super::statement::block_run(b.body,b.scope,x,b.entry)
                 ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,b.entry.locals.len() as int)))
         }),
     decreases bs.len(),
@@ -92,7 +93,7 @@ proof fn pending_scope_exits<R:crate::aliasing::Detach>(p:PendingGoto<R>,bs:Seq<
         let rest=bs.skip(1);
         let q=pending_scope_exits(through_boundary(p,b),rest,x);
         assert forall |i:int| 0<=i<bs.len() implies ({let u=#[trigger] bs[i];
-            super::statement::block_run(u.body,u.scope,x,u.entry)
+            label_index(u.body@,p.site.name).is_none() && super::statement::block_run(u.body,u.scope,x,u.entry)
                 ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,u.entry.locals.len() as int)))
         }) by { if i>0 { assert(bs[i]==rest[i-1]); } }
         if bs.len()>1 { assert(rest.last()==bs.last()); } else { assert(bs.last()==b); }
@@ -1017,7 +1018,7 @@ pub(super) proof fn patch_scope_next(raw:Seq<u32>,before:Seq<u32>,after:Seq<u32>
 }
 
 pub(crate) closed spec fn goto_words(a:Gen,b:Gen,level:int,pc:int) -> bool {
-    &&& grows(a,b) && 0<=level<=a.top
+    &&& control_grows(a,b) && 0<=level<=a.top
     &&& tag(b.code[pc])==56
     &&& if level<a.top {
         pc==a.code.len()+1 && b.code.len()==pc+1 && word(b.code[pc-1],54,level,0,0,false)
@@ -1026,9 +1027,17 @@ pub(crate) closed spec fn goto_words(a:Gen,b:Gen,level:int,pc:int) -> bool {
     }
 }
 
+proof fn attach_origin(a:Gen,b:Gen,c:Gen,o:SiteOrigin)
+    requires goto_words(a,b,o.level as int,o.pc as int),
+        c==(Gen {goto_sites:a.goto_sites.push(o),..b}),
+    ensures goto_words(a,c,o.level as int,o.pc as int),
+{
+    assert forall |i:int| 0<=i<a.goto_sites.len() implies #[trigger] c.goto_sites[i]==a.goto_sites[i] by {};
+}
+
 pub(super) proof fn goto_word_view(a:Gen,b:Gen,level:int,pc:int)
     requires goto_words(a,b,level,pc),
-    ensures grows(a,b), 0<=level<=a.top, 0<=pc<b.code.len(), tag(b.code[pc])==56,
+    ensures control_grows(a,b), 0<=level<=a.top, 0<=pc<b.code.len(), tag(b.code[pc])==56,
         if level<a.top {pc==a.code.len()+1 && b.code.len()==pc+1 && word(b.code[pc-1],54,level,0,0,false)}
             else {pc==a.code.len() && b.code.len()==pc+2},
 {}
@@ -1057,6 +1066,7 @@ closed spec fn named_exit(jump:Stmt,label:Stmt,level:int,target:int,s:Store) -> 
 
 // Entries to the suffix have no live capture or close callback modeled
 // there. Under that projection, CLOSE only removes source-scope slots.
+#[verifier::spinoff_prover]
 proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,pc:int,target:int,
     sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot)
     requires goto_words(a,b,level,pc), patched_label(original,code,sites,target),
@@ -1071,6 +1081,8 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
             locals:c.0.take(level),..store(a,x,c)
         },target)),
 {
+    hide(goto_words);
+    goto_word_view(a,b,level,pc);
     let at=(c.0,c.1,c.2,pc);
     if level<a.top {
         assert(original[pc-1]==b.code[pc-1]);
@@ -1087,10 +1099,7 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
         assert(c==at);
         stay(x.l,code,c);
     }
-    assert(0<=pc<code.len());
-    assert(tag(code[pc])==56 && pc+1+delta(code[pc])==target);
-    once(x.l,code,at);
-    assert(c.0.take(x.l.regs.len() as int)+c.0.skip(x.l.regs.len() as int) =~= c.0);
+    jump_at(x.l,code,at,target);
     join(x.l,code,c,at,(c.0,c.1,c.2,target));
     assert(c.0.take(a.top).take(level) =~= c.0.take(level));
 }
@@ -1240,42 +1249,33 @@ proof fn scoped_goto_words(a:Gen,b:Gen,pc:usize,label:(String,kernels::Label),
 // The declaring scope resolves the pending edge. Keep the entire jump-site
 // bank for CLOSE, even when the source outcome has crossed several blocks.
 #[verifier::spinoff_prover]
-proof fn resolve_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>,bs:Seq<GotoBoundary>,
-    label:(String,kernels::Label),all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>,x:Ctx,detached:R,held:Seq<int>)
-    -> (d:Snapshot)
-    requires pending_frame(p,x), escape_chain(p,bs,x), p.site.top==a.top,
-        all.contains(label), label.0@==p.site.name, label.1.level==p.site.level,
-        label.1.jumps@.contains(p.site.pc), label.1.pc<code.len(), patched_scope(raw,code,all),
-        goto_words(a,b,p.site.level as int,p.site.pc as int), prefix(b.code,raw),
-        forall |q:(String,kernels::Label),k:usize| #[trigger] all.contains(q) && #[trigger] q.1.jumps@.contains(k)
-            ==> tag(raw[k as int])==56,
+proof fn resolve_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>,target:int,
+    code:Seq<u32>,x:Ctx,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires pending_frame(p,x), p.site.top==a.top,
+        goto_words(a,b,p.site.level as int,p.site.pc as int),
+        0<=target<code.len(), 0<=p.site.pc<code.len(),
+        tag(code[p.site.pc as int])==56 && p.site.pc+1+delta(code[p.site.pc as int])==target,
+        p.site.level<a.top ==> word(code[goto_entry(p.site)],54,p.site.level as int,0,0,false),
         leave_jump(p.site.level as int,p.live).is_some(),
         if p.site.level<a.top {crate::aliasing::released(p.cells,detached,p.site.level as int,p.cells.ids().len() as int)}
             else {detached==p.cells},
         forall |j:int| 0<=j<held.len() ==> p.cells.heap().dom().contains(#[trigger] held[j]),
     ensures ({
         let (o,s)=leave_jump(p.site.level as int,p.live).unwrap();
-        &&& reaches(x.l,code,p.frame,d) && d.3==if o is Raised {-1int} else {label.1.pc as int}
+        &&& reaches(x.l,code,p.frame,d) && d.3==if o is Raised {-1int} else {target}
         &&& (d.0.take(p.site.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
             ==(s.locals,store_heap(s),super::statement::held_cells(p.cells,held))
         &&& detached.ids().take(p.site.level as int)==p.cells.ids().take(p.site.level as int)
-        &&& forall |i:int| 0<=i<bs.len() ==> ({let u=#[trigger] bs[i];
-            super::statement::block_run(u.body,u.scope,x,u.entry)
-                ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,u.entry.locals.len() as int)))
-        })
     }),
 {
-    let q=pending_scope_exits(p,bs,x);
-    let pc=q.site.pc;
-    let level=q.site.level;
-    let c=q.frame;
-    let target=label.1.pc as int;
-    scoped_goto_words(a,b,pc,label,all,raw,code);
+    let pc=p.site.pc;
+    let level=p.site.level;
+    let c=p.frame;
     assert(c.3==a.code.len());
-    assert(store(a,x,c)==q.live);
-    super::statement::leave_jump_view(level,q.live);
+    assert(store(a,x,c)==p.live);
+    super::statement::leave_jump_view(level,p.live);
     if level<a.top {
-        goto_leaves_scope(a,b,q.site.name,level,pc as int,target,code,x,c,q.cells,detached,held)
+        goto_leaves_scope(a,b,p.site.name,level,pc as int,target,code,x,c,p.cells,detached,held)
     } else {
         jump_at(x.l,code,c,target);
         (c.0,c.1,c.2,target)
@@ -1285,54 +1285,92 @@ proof fn resolve_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>
 // Goto arm of walk_edges. An inner statement may leave a pending goto;
 // only its declaring block binds it to a successor in the source layout.
 #[verifier::spinoff_prover]
-proof fn pending_goto_edge<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>,bs:Seq<GotoBoundary>,
-    ast:Block,layout:LayoutBlock,path:Seq<int>,entry:Scope,base:int,repeat:bool,at:int,to:int,g:Scope,s:Store,h:Scope,t:Store,fuel:nat,
-    label:(String,kernels::Label),all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>,
-    x:Ctx,from:Snapshot,detached:R,held:Seq<int>) -> (d:Snapshot)
-    requires pending_frame(p,x), escape_chain(p,bs,x), p.site.top==a.top,
-        reaches(x.l,code,from,p.frame),
+proof fn pending_goto_edge<R:crate::aliasing::Detach>(p:PendingGoto<R>,bs:Seq<GotoBoundary>,
+    ast:Block,layout:LayoutBlock,path:Seq<int>,at:int,to:int,g:Scope,s:Store,h:Scope,t:Store,fuel:nat,
+    code:Seq<u32>,x:Ctx,from:Snapshot,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires pending_frame(p,x), escape_chain(p,bs,x), reaches(x.l,code,from,p.frame),
         0<=at<ast.len(), fuel>0,
         super::statement::step_in(ast@[at],g,x,s,true)==Some((h,Outcome::Goto(p.site.name,p.live),t)),
         layout_block(ast,layout), path.len()>0 && path[0]==at,
-        source_at(ast,path).is_some(), source_at(ast,path).unwrap() is Goto,
-        source_at(ast,path).unwrap()->Goto_0@==p.site.name,
-        layout_map(layout)[path]==p.frame.3,
+        layout_at(layout,path).is_some() && layout_at(layout,path).unwrap().jump==Some(p.site),
         bs.len()==enclosing_blocks(ast,path).len(),
         forall |i:int| 0<=i<bs.len() ==> (#[trigger] bs[i]).body==enclosing_blocks(ast,path)[i],
-        label_index(ast@,p.site.name)==Some(to), 0<=to<ast.len(), ast@[to] is Label,
-        all.contains(label), label.0@==p.site.name, label.1.level==p.site.level,
-        label.1.level==base+declared_slots(ast@,label_frontier(ast@,to,repeat)),
-        layout.sites[to].mark.is_some(), label.1.pc==layout.sites[to].mark.unwrap().1.pc,
-        label.1.jumps@.contains(p.site.pc), label.1.pc<code.len(), patched_scope(raw,code,all),
-        goto_words(a,b,p.site.level as int,p.site.pc as int), prefix(b.code,raw),
-        forall |q:(String,kernels::Label),k:usize| #[trigger] all.contains(q) && #[trigger] q.1.jumps@.contains(k)
-            ==> tag(raw[k as int])==56,
+        label_index(ast@,p.site.name)==Some(to), 0<=to<ast.len(),
+        prefix(layout.image.unwrap().patched,code), layout.right<code.len(),
+        p.site.level<p.site.top ==> ({
+            let raw=super::statement::statement_runs::layout_image(layout,layout.image.unwrap().entry).code;
+            raw[goto_entry(p.site)]==layout_at(layout,path).unwrap().jump_words.unwrap().1.code[goto_entry(p.site)]
+        }),
         leave_jump(p.site.level as int,p.live).is_some(),
-        if p.site.level<a.top {crate::aliasing::released(p.cells,detached,p.site.level as int,p.cells.ids().len() as int)}
+        if p.site.level<p.site.top {crate::aliasing::released(p.cells,detached,p.site.level as int,p.cells.ids().len() as int)}
             else {detached==p.cells},
         forall |j:int| 0<=j<held.len() ==> p.cells.heap().dom().contains(#[trigger] held[j]),
     ensures ({
         let (o,u)=leave_jump(p.site.level as int,p.live).unwrap();
-        let target=super::statement::lexical_prefix(ast@,label_frontier(ast@,to,repeat),entry,base);
+        let m=layout.image.unwrap();
+        let target=super::statement::lexical_prefix(ast@,label_frontier(ast@,to,m.repeat),m.entry.scope,m.entry.top);
         &&& reaches(x.l,code,from,d)
         &&& d.3==if o is Raised {-1int} else if to+1==ast.len() {layout.right} else {layout.sites[to+1].left}
         &&& (d.0.take(p.site.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
             ==(u.locals,store_heap(u),super::statement::held_cells(p.cells,held))
         &&& detached.ids().take(p.site.level as int)==p.cells.ids().take(p.site.level as int)
-        &&& super::statement::label_walk(ast,entry,base,repeat,at,g,x,s,fuel)==
-            if o is Normal {super::statement::label_walk(ast,entry,base,repeat,to+1,target,x,u,(fuel-1) as nat)}
+        &&& forall |j:int| 0<=j<bs.len() ==> ({let boundary=#[trigger] bs[j];
+            super::statement::block_run(boundary.body,boundary.scope,x,boundary.entry)
+                ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,boundary.entry.locals.len() as int)))
+        })
+        &&& super::statement::label_walk(ast,m.entry.scope,m.entry.top,m.repeat,at,g,x,s,fuel)==
+            if o is Normal {super::statement::label_walk(ast,m.entry.scope,m.entry.top,m.repeat,to+1,target,x,u,(fuel-1) as nat)}
             else {Some((target,o,u))}
     }),
 {
+    use super::statement::source_layout::{layout_emitted,layout_goto_owner};
+    use super::statement::statement_runs::layout_image;
+    hide(layout_block);
+    let q=pending_scope_exits(p,bs,x);
+    assert forall |i:int| 0<=i<enclosing_blocks(ast,path).len() implies
+        label_index((#[trigger] enclosing_blocks(ast,path)[i])@,p.site.name).is_none() by {
+        assert(enclosing_blocks(ast,path)[i]==bs[i].body);
+    }
+    layout_goto_owner(ast,layout,path,p.site);
     layout_lookup(ast,layout,path);
-    source_at_root(ast,to);
-    let mark=layout_mark(ast,layout,seq![to]);
+    layout_emitted(ast,layout);
+    let m=layout.image.unwrap();
+    let (a,b)=layout_at(layout,path).unwrap().jump_words.unwrap();
+    let o=p.site;
+    let label=layout_patch_target(ast,layout,o,to);
     label_resume_pc(ast,layout,to);
-    assert(mark.1.pc==label.1.pc);
-    super::statement::walk_jump(ast,entry,base,repeat,at,g,x,s,fuel,h,p.site.name,p.live,t,to);
-    let d=resolve_pending(a,b,p,bs,label,all,raw,code,x,detached,held);
+    goto_word_view(a,b,o.level as int,o.pc as int);
+    if o.level<o.top {
+        assert(m.patched[goto_entry(o)]==layout_image(layout,m.entry).code[goto_entry(o)]);
+        assert(code[goto_entry(o)]==b.code[goto_entry(o)]);
+    }
+    super::statement::walk_jump(ast,m.entry.scope,m.entry.top,m.repeat,at,g,x,s,fuel,h,o.name,p.live,t,to);
+    let d=resolve_pending(a,b,q,label.1.pc as int,code,x,detached,held);
     join(x.l,code,from,p.frame,d);
     d
+}
+
+#[verifier::spinoff_prover]
+proof fn layout_patch_target(ast:Block,l:LayoutBlock,o:SiteOrigin,to:int) -> (p:(String,kernels::Label))
+    requires super::statement::source_layout::emitted_block(ast,l),
+        bound_goto(l.labels,o), label_index(ast@,o.name)==Some(to), 0<=to<l.sites.len() && to<ast.len(),
+    ensures l.labels.contains(p), p.1.origins@.contains(o), p.1.jumps@.contains(o.pc),
+        p.0@==o.name && p.1.level==o.level && p.1.pc==l.sites[to].left,
+        o.level==l.image.unwrap().entry.top+declared_slots(ast@,label_frontier(ast@,to,l.image.unwrap().repeat)),
+        ast@[to] is Label, o.pc<l.image.unwrap().patched.len(),
+        tag(l.image.unwrap().patched[o.pc as int])==56 && o.pc+1+delta(l.image.unwrap().patched[o.pc as int])==p.1.pc,
+{
+    super::statement::label_index_view(ast@,o.name);
+    let p=choose |p:(String,kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
+    let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
+    assert(p.1.origins@.len()==p.1.jumps.len());
+    let pc=p.1.jumps@[i];
+    assert(pc==o.pc && p.0@==o.name && p.1.level==o.level);
+    assert(p.1.jumps@.contains(pc));
+    let q=choose |q:(String,kernels::Label)| #[trigger] l.labels.contains(q) && q.0@==o.name
+        && q.1.pc==l.sites[to].left && q.1.marked@==Some(q.1.pc);
+    assert(p==q);
+    p
 }
 
 // A direct goto needs no prefix trace: its mapped entry is the parked
@@ -1342,11 +1380,7 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
     patched:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
     requires layout_block(ast,l), 0<=at<ast.len(), ast@[at] is Goto, fuel>0,
         label_index(ast@,ast@[at]->Goto_0@)==Some(to), 0<=to<ast.len(), l.right<code.len(),
-        super::statement::statement_runs::grouped_runs(ast@,l.sites,l.runs,first,super::statement::statement_runs::layout_image(l,first)),
-        patched_scope(super::statement::statement_runs::layout_image(l,first).code,patched,l.labels),
-        keeps_goto_closes(super::statement::statement_runs::layout_image(l,first).code,patched,l.labels),
-        scope_sites(l.labels,super::statement::statement_runs::layout_image(l,first).code,first.code.len() as usize),
-        layout_targets(ast@,l.sites,l.labels), layout_levels(ast@,l.labels,repeat,first.top), prefix(patched,code),
+        l.image==Some(super::statement::source_layout::BlockImage {entry:first,patched,repeat}), prefix(patched,code),
         ({ let s=l.sites[at]; let a=s.jump_words.unwrap().0; let o=s.jump.unwrap();
             &&& c.3==s.left && a.top<=x.l.regs.len()<=c.0.len() && before.ids().len()==x.l.regs.len()
             &&& leave_jump(o.level as int,store(a,x,c)).is_some()
@@ -1368,37 +1402,26 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
             else {Some((g,exit,t))}
     }),
 {
-    use super::statement::{leave_jump_view,source_goto,label_index_view};
-    use super::statement::source_layout::root_goto_bound;
+    use super::statement::source_layout::{layout_emitted,root_layout_site};
     use super::statement::statement_runs::{goto_group_image,layout_image};
-    let raw=layout_image(l,first).code;
-    let s=l.sites[at]; let (a,b)=s.jump_words.unwrap(); let o=s.jump.unwrap();
-    let pc=o.pc as int;
-    root_goto_bound(ast,l,at,o);
-    label_index_view(ast@,o.name);
-    let p=choose |p:(String,kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
-    let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
-    assert(p.1.jumps@[i]==o.pc && p.0@==o.name && p.1.level==o.level);
-    let q=choose |q:(String,kernels::Label)| #[trigger] l.labels.contains(q) && q.0@==o.name
-        && q.1.pc==l.sites[to].left && q.1.marked@==Some(q.1.pc);
-    assert(p==q);
-    label_resume_pc(ast,l,to);
-    let target=p.1.pc as int;
-    assert(target==if to+1==ast.len() {l.right} else {l.sites[to+1].left});
-    assert(p.1.jumps@.contains(o.pc));
-    assert(tag(code[pc])==56 && pc+1+delta(code[pc])==target);
-    goto_group_image(ast@,l,first,at);
-    goto_word_view(a,b,o.level as int,pc);
+    hide(layout_block);
+    root_layout_site(ast,l,at);
+    layout_emitted(ast,l);
+    let s=l.sites[at];
+    let (a,b)=s.jump_words.unwrap();
+    let o=s.jump.unwrap();
     let live=store(a,x,c);
-    source_goto(ast,first.scope,first.top,repeat,at,a.scope,x,live,fuel,o.name,to);
-    leave_jump_view(o.level,live);
-    if o.level<a.top {
-        assert(code[pc-1]==raw[pc-1] && raw[pc-1]==b.code[pc-1]);
-        goto_leaves_scope(a,b,o.name,o.level,pc,target,code,x,c,before,detached,held)
-    } else {
-        jump_at(x.l,code,c,target);
-        (c.0,c.1,c.2,target)
+    let path=seq![at];
+    let p=PendingGoto {site:o,frame:c,cells:before,live,visible:a.top};
+    goto_group_image(ast@,l,first,at);
+    assert(layout_at(l,path)==Some(s) && enclosing_blocks(ast,path).len()==0);
+    if o.level<o.top {
+        assert(0<=goto_entry(o)<b.code.len());
+        assert(layout_image(l,first).code[goto_entry(o)]==b.code[goto_entry(o)]);
     }
+    stay(x.l,code,c);
+    super::statement::direct_goto(ast@[at],a.scope,x,live);
+    pending_goto_edge(p,Seq::empty(),ast,l,path,at,to,a.scope,live,a.scope,live,fuel,code,x,c,detached,held)
 }
 
 // A reached source goto uses the whole scope patch, including unrelated
@@ -1441,7 +1464,8 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
     let origin=label.1.origins@[i];
     assert(origin.pc==pc && origin.level==level && origin.name==label.0@ && origin.scope<origin.depth);
     let p=PendingGoto{site:origin,frame:c,cells:before,live:s,visible:a.top};
-    resolve_pending(a,b,p,Seq::empty(),label,all,raw,code,x,detached,held)
+    scoped_goto_words(a,b,pc as usize,label,all,raw,code);
+    resolve_pending(a,b,p,label.1.pc as int,code,x,detached,held)
 }
 
 // A same-name mark is an entry point, not an executable word.
