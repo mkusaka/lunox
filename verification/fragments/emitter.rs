@@ -169,6 +169,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
     pub(crate) last_label_pc: usize,
+    pub(crate) goto_sites: Ghost<Seq<super::goto_lowering::SiteOrigin>>,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
     pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) last_line: u32, pub(crate) debug_slots: Vec<usize>,
 }

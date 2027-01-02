@@ -115,6 +115,8 @@ pub(crate) fn emit_child(
         top: params.len(),
         locals,
         exits: Vec::new(),
+        #[cfg(verus_keep_ghost)]
+        goto_sites: verus_exec_expr!(Ghost(Seq::empty())),
         inside_closing_scope: false,
         captured: Vec::with_capacity(info.captures.len().min(u8::MAX as usize)),
         outer,
