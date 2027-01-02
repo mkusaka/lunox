@@ -11,7 +11,9 @@ pub(crate) struct LayoutBlock {
     pub labels: Set<(String,goto_lowering::kernels::Label)>,
     pub owner: Option<usize>,
     pub pending: ISet<goto_lowering::SiteOrigin>,
+    pub routes: IMap<goto_lowering::SiteOrigin,(Seq<int>,Seq<Block>)>,
     pub image: Option<BlockImage>,
+    pub closed: Option<Gen>,
 }
 
 pub(crate) struct BlockImage {
@@ -30,7 +32,8 @@ pub(crate) struct LayoutSite {
 }
 
 pub(crate) open spec fn empty_layout(pc:int) -> LayoutBlock {
-    LayoutBlock {left:pc,right:pc,sites:Seq::empty(),runs:Seq::empty(),labels:Set::empty(),owner:None,pending:ISet::empty(),image:None}
+    LayoutBlock {left:pc,right:pc,sites:Seq::empty(),runs:Seq::empty(),labels:Set::empty(),owner:None,
+        pending:ISet::empty(),routes:IMap::empty(),image:None,closed:None}
 }
 
 pub(crate) open spec fn child_at(l:LayoutBlock,lo:int,hi:int) -> bool {
@@ -211,6 +214,7 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     &&& goto_lowering::keeps_goto_closes(raw,m.patched,l.labels)
     &&& goto_lowering::layout_targets(b@,l.sites,l.labels)
     &&& goto_lowering::layout_levels(b@,l.labels,m.repeat,m.entry.top)
+    &&& l.closed.is_some() ==> widened(m.entry,l.closed.unwrap()) && scope_departures(m.entry,l.closed.unwrap(),b)
 }
 
 pub(crate) closed spec fn added_origin(a:Gen,b:Gen,o:goto_lowering::SiteOrigin) -> bool {
@@ -349,7 +353,7 @@ pub(crate) open spec fn layout_block(b:Block,l:LayoutBlock) -> bool
     decreases b,
 {
     l.left<=l.right && l.sites.len()==b@.len() && ordered_sites(l.sites) && tiled_sites(l.sites,l.left,l.right)
-        && l.pending==pending_at(l.sites,l.owner) && emitted_block(b,l)
+        && l.pending==pending_at(l.sites,l.owner) && emitted_block(b,l) && routes_match(b,l)
         && (forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(l,o) ==> block_origin(l.sites,o))
         && (forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) ==> ({
             &&& (l.owner==Some(o.scope))==label_index(b@,o.name).is_some()
@@ -377,7 +381,7 @@ pub(crate) open spec fn layout_pc(l:LayoutBlock,path:Seq<int>) -> Option<int> {
     match layout_at(l,path) { Some(site) => Some(site.left), None => None }
 }
 
-closed spec fn source_child(st:Stmt,i:int) -> Option<Block> {
+pub(crate) closed spec fn source_child(st:Stmt,i:int) -> Option<Block> {
     match st {
         Stmt::Do(b) | Stmt::While(_,b) | Stmt::Repeat(b,_) | Stmt::For(_,_,_,_,b) | Stmt::ForIn(_,_,b) =>
             if i==0 { Some(b) } else { None },
@@ -408,6 +412,123 @@ pub(crate) closed spec fn enclosing_blocks(b:Block,path:Seq<int>) -> Seq<Block>
             enclosing_blocks(child,path.skip(2)).push(child)
         } else {Seq::empty()}
     } else {Seq::empty()}
+}
+
+pub(crate) closed spec fn enclosing_scope_pcs(l:LayoutBlock,path:Seq<int>) -> Seq<int>
+    decreases path.len(),
+{
+    if path.len()>1 && 0<=path[0]<l.sites.len() && 0<=path[1]<l.sites[path[0]].blocks.len() {
+        let child=l.sites[path[0]].blocks[path[1]];
+        enclosing_scope_pcs(child,path.skip(2)).push(child.left)
+    } else {Seq::empty()}
+}
+
+// Append the child scope only while its goto is still pending. The
+// owning block records the route but is not itself crossed.
+closed spec fn emitted_route(b:Block,sites:Seq<LayoutSite>,o:goto_lowering::SiteOrigin) -> (Seq<int>,Seq<Block>) {
+    let i=choose |i:int| 0<=i<sites.len() && #[trigger] site_goto(sites[i],o);
+    let p=sites[i];
+    if p.jump==Some(o) { (seq![i],Seq::empty()) }
+    else {
+        let j=choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o);
+        let route=p.blocks[j].routes[o];
+        (seq![i,j]+route.0,route.1.push(source_child(b@[i],j).unwrap()))
+    }
+}
+
+pub(super) closed spec fn emitted_routes(b:Block,sites:Seq<LayoutSite>) -> IMap<goto_lowering::SiteOrigin,(Seq<int>,Seq<Block>)> {
+    IMap::new(|o:goto_lowering::SiteOrigin| block_goto(sites,o), |o:goto_lowering::SiteOrigin| emitted_route(b,sites,o))
+}
+
+closed spec fn routed(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin) -> bool {
+    let (path,bs)=l.routes[o];
+    &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
+    &&& bs==enclosing_blocks(b,path)
+    &&& forall |i:int| 0<=i<bs.len() ==> label_index((#[trigger] bs[i])@,o.name).is_none()
+}
+
+pub(crate) closed spec fn routes_match(b:Block,l:LayoutBlock) -> bool {
+    forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) ==> l.routes.dom().contains(o) && routed(b,l,o)
+}
+
+proof fn site_child(st:Stmt,site:LayoutSite,j:int)
+    requires layout_site(st,site), 0<=j<site.blocks.len(),
+    ensures source_child(st,j).is_some(), layout_block(source_child(st,j).unwrap(),site.blocks[j]),
+{}
+
+proof fn pending_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), l.pending.contains(o),
+    ensures routed(b,l,o), label_index(b@,o.name).is_none(),
+{}
+
+#[verifier::spinoff_prover]
+proof fn record_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
+    requires l.sites.len()==b.len() && l.routes==emitted_routes(b,l.sites), block_goto(l.sites,o),
+        forall |i:int| 0<=i<l.sites.len() ==> layout_site(b@[i],#[trigger] l.sites[i]),
+    ensures l.routes.dom().contains(o), routed(b,l,o),
+{
+    hide(layout_block);
+    let i=choose |i:int| 0<=i<l.sites.len() && #[trigger] site_goto(l.sites[i],o);
+    let p=l.sites[i];
+    assert(l.routes[o]==emitted_route(b,l.sites,o));
+    if p.jump==Some(o) {
+        assert(l.routes[o].0==seq![i]);
+        assert(layout_at(l,seq![i])==Some(p));
+    } else {
+        let j=choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o);
+        site_child(b@[i],p,j);
+        let child=source_child(b@[i],j).unwrap();
+        let inner=p.blocks[j];
+        pending_route(child,inner,o);
+        let (tail,bs)=inner.routes[o];
+        let (path,exits)=l.routes[o];
+        assert(tail.len()>0 && path.skip(2) =~= tail);
+        assert(layout_at(l,path)==layout_at(inner,tail));
+        assert(enclosing_blocks(b,path)==bs.push(child));
+        assert forall |k:int| 0<=k<exits.len() implies label_index((#[trigger] exits[k])@,o.name).is_none() by {
+            if k<bs.len() { assert(exits[k]==bs[k]); } else { assert(exits[k]==child); }
+        }
+    }
+}
+
+pub(crate) proof fn select_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin) -> (route:(Seq<int>,Seq<Block>))
+    requires layout_block(b,l), block_goto(l.sites,o),
+    ensures route==l.routes[o], l.routes.dom().contains(o), layout_at(l,route.0).is_some(),
+        layout_at(l,route.0).unwrap().jump==Some(o), route.1==enclosing_blocks(b,route.0),
+        forall |i:int| 0<=i<route.1.len() ==> label_index((#[trigger] route.1[i])@,o.name).is_none(),
+{
+    l.routes[o]
+}
+
+pub(crate) proof fn one_child_route(b:Block,path:Seq<int>)
+    requires b.len()==2, b@[0] is Do, b@[1] is Label,
+        b@[0]->Do_0.len()>0 && b@[0]->Do_0@.last() is Goto,
+        forall |i:int| 0<=i<b@[0]->Do_0.len()-1 ==> (#[trigger] b@[0]->Do_0@[i]) is Assign,
+        source_at(b,path).is_some() && source_at(b,path).unwrap() is Goto,
+    ensures enclosing_blocks(b,path)==seq![b@[0]->Do_0],
+{
+    reveal_with_fuel(source_at,2);
+    let child=b@[0]->Do_0;
+    assert(path.len()>1 && path[0]==0 && path[1]==0);
+    let tail=path.skip(2);
+    assert(tail.len()>0 && 0<=tail[0]<child.len());
+    assert(child@[child.len()-1]==child@.last());
+    assert(child@[tail[0]] is Assign || child@[tail[0]] is Goto);
+    assert(tail.len()==1);
+    assert(enclosing_blocks(child,tail)==Seq::<Block>::empty());
+}
+
+pub(crate) proof fn selected_layout_child(b:Block,l:LayoutBlock,path:Seq<int>)
+    requires layout_block(b,l), path.len()>1, layout_at(l,path).is_some(),
+    ensures ({let i=path[0]; let j=path[1]; let tail=path.skip(2);
+        let child=source_child(b@[i],j).unwrap(); let image=l.sites[i].blocks[j];
+        &&& 0<=i<b.len() && 0<=j<l.sites[i].blocks.len() && source_child(b@[i],j).is_some()
+        &&& layout_block(child,image) && layout_at(image,tail)==layout_at(l,path)
+        &&& enclosing_blocks(b,path)==enclosing_blocks(child,tail).push(child)
+        &&& enclosing_scope_pcs(l,path)==enclosing_scope_pcs(image,tail).push(image.left)
+    }),
+{
+    site_child(b@[path[0]],l.sites[path[0]],path[1]);
 }
 
 pub(crate) proof fn source_at_root(b:Block,i:int)
@@ -544,8 +665,16 @@ pub(crate) proof fn root_layout_site(b:Block,l:LayoutBlock,i:int)
     requires layout_block(b,l), 0<=i<b.len(),
     ensures layout_site(b@[i],l.sites[i]), l.sites.len()==b.len(),
         layout_at(l,seq![i])==Some(l.sites[i]), enclosing_blocks(b,seq![i]).len()==0,
+        enclosing_scope_pcs(l,seq![i]).len()==0,
         layout_map(l).dom().contains(seq![i]) && layout_map(l)[seq![i]]==l.sites[i].left,
 {}
+
+pub(super) proof fn do_layout(b:Block,l:LayoutBlock,i:int)
+    requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do,
+    ensures layout_block(b@[i]->Do_0,l.sites[i].blocks[0]),
+{
+    root_layout_site(b,l,i);
+}
 
 pub(crate) proof fn root_goto_bound(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), 0<=i<b.len(), l.sites[i].jump==Some(o), label_index(b@,o.name).is_some(),
@@ -617,7 +746,7 @@ pub(super) proof fn tile_append(s:Seq<LayoutSite>,p:LayoutSite,left:int,right:in
 
 pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
     requires l.left<=l.right, l.sites.len()==b@.len(), ordered_sites(l.sites), tiled_sites(l.sites,l.left,l.right),
-        l.pending==pending_at(l.sites,l.owner), emitted_block(b,l),
+        l.pending==pending_at(l.sites,l.owner), emitted_block(b,l), l.routes==emitted_routes(b,l.sites),
         forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(l,o) ==> block_origin(l.sites,o),
         forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) ==> ({
             &&& (l.owner==Some(o.scope))==label_index(b@,o.name).is_some()
@@ -628,6 +757,25 @@ pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
         }),
     ensures layout_block(b,l),
 {
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) implies
+        l.routes.dom().contains(o) && routed(b,l,o) by { record_route(b,l,o); }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn layout_left_scope(body:Block,l:LayoutBlock,done:Gen)
+    requires layout_block(body,l), widened(l.image.unwrap().entry,done), scope_departures(l.image.unwrap().entry,done,body),
+    ensures layout_block(body,LayoutBlock {closed:Some(done),..l}),
+{
+    let out=LayoutBlock {closed:Some(done),..l};
+    assert(emitted_block(body,out));
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] child_origin(out,o) implies block_origin(out.sites,o) by {
+        assert(child_origin(l,o));
+    }
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(out.sites,o) implies
+        out.routes.dom().contains(o) && routed(body,out,o) by {
+        let path=l.routes[o].0;
+        assert(layout_at(l,path)==layout_at(out,path));
+    }
 }
 
 pub(super) proof fn layout_fused(st:Stmt,p:LayoutSite)

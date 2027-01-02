@@ -41,6 +41,10 @@ pub(super) open spec fn group_site(r:RunGroup,p:LayoutSite) -> bool {
         && (p.jump_words.is_some() ==> p.jump_words==Some((r.pre,r.post)) && p.right==p.left+2)
 }
 
+pub(crate) open spec fn group_child(st:Stmt,r:RunGroup,p:LayoutSite) -> bool {
+    st is Do ==> p.blocks.len()==1 && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post)
+}
+
 closed spec fn grouped_width(r:RunGroup) -> bool {
     r.to>r.from+1 ==> r.post.code.len()==r.pre.code.len()+1
 }
@@ -61,7 +65,7 @@ pub(crate) closed spec fn grouped_runs(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups
     &&& forall |k:int,j:int| 0<=k<j<groups.len() ==>
         (#[trigger] groups[k]).post.code.len()<=(#[trigger] groups[j]).pre.code.len()
     &&& forall |k:int,j:int| 0<=k<groups.len() && groups[k].from<=j<groups[k].to ==>
-        group_site(#[trigger] groups[k],#[trigger] sites[j])
+        group_site(#[trigger] groups[k],#[trigger] sites[j]) && group_child(ss[j],groups[k],sites[j])
 }
 
 pub(crate) open spec fn layout_image(layout:LayoutBlock,a:Gen) -> Gen {
@@ -83,7 +87,9 @@ pub(super) proof fn no_groups(ss:Seq<Stmt>,a:Gen)
 pub(super) proof fn append_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,f:Gen,p:LayoutSite)
     requires grouped_runs(ss,sites,groups,a,b), sites.len()<ss.len(), entered(b,f),
         steps(b,f,one(ss[sites.len() as int],b.scope)),
-        group_site(RunGroup {from:sites.len() as int,to:sites.len() as int+1,pre:b,post:f},p),
+        ({let r=RunGroup {from:sites.len() as int,to:sites.len() as int+1,pre:b,post:f};
+            group_site(r,p) && group_child(ss[sites.len() as int],r,p)
+        }),
     ensures grouped_runs(ss,sites.push(p),groups.push(RunGroup {from:sites.len() as int,to:sites.len() as int+1,pre:b,post:f}),a,f),
 {
     hide(group_site);
@@ -118,7 +124,7 @@ pub(super) proof fn append_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<R
         if j==n { assert(next[j]==r); } else { assert(next[j]==groups[j]); }
     }
     assert forall |k:int,j:int| 0<=k<next.len() && next[k].from<=j<next[k].to implies
-        group_site(#[trigger] next[k],#[trigger] positions[j]) by {
+        group_site(#[trigger] next[k],#[trigger] positions[j]) && group_child(ss[j],next[k],positions[j]) by {
         if k==n { assert(positions[j]==p); }
         else { assert(next[k]==groups[k] && positions[j]==sites[j]); }
     }
@@ -138,6 +144,7 @@ pub(super) proof fn fuse_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Run
             &&& entered(r.pre,f) && f.code.len()==b.code.len()==r.pre.code.len()+1
             &&& steps(r.pre,f,span(ss,r.from,sites.len() as int+1,r.pre.scope))
             &&& group_site(r,p)
+            &&& forall |j:int| r.from<=j<=sites.len() ==> !(#[trigger] ss[j] is Do)
         }),
     ensures grouped_runs(ss,sites.push(p),groups.update(groups.len()-1,RunGroup {
         to:sites.len() as int+1,post:f,..groups.last()
@@ -173,7 +180,7 @@ pub(super) proof fn fuse_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Run
         assert(next[k]==groups[k] && next[j].pre==groups[j].pre);
     }
     assert forall |k:int,j:int| 0<=k<next.len() && next[k].from<=j<next[k].to implies
-        group_site(#[trigger] next[k],#[trigger] positions[j]) by {
+        group_site(#[trigger] next[k],#[trigger] positions[j]) && group_child(ss[j],next[k],positions[j]) by {
         if j<sites.len() {
             assert(sites[j]==positions[j] && j<groups[k].to);
             if k==n { fused_group_site(r,new,sites[j]); }
@@ -193,7 +200,7 @@ pub(in super::super) closed spec fn group_index(groups:Seq<RunGroup>,i:int) -> i
 proof fn group_index_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,i:int) -> (j:int)
     requires grouped_runs(ss,sites,groups,a,b), 0<=i<sites.len(),
     ensures j==group_index(groups,i), 0<=j<groups.len(), groups[j].from<=i<groups[j].to,
-        group_site(groups[j],sites[i]), prefix(groups[j].post.code,b.code),
+        group_site(groups[j],sites[i]), group_child(ss[i],groups[j],sites[i]), prefix(groups[j].post.code,b.code),
         steps(groups[j].pre,groups[j].post,span(ss,groups[j].from,groups[j].to,groups[j].pre.scope)),
 {
     assert(groups.last()==groups[groups.len()-1]);
@@ -329,7 +336,7 @@ proof fn goto_path_in_group(ast:Block,l:LayoutBlock,k:int,i:int,o:goto_lowering:
         layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o),
         l.runs[k].pre.code.len()<=goto_lowering::goto_entry(o)<l.runs[k].post.code.len(),
     ensures path.len()>0 && path[0]==i && layout_map(l).dom().contains(path)
-        && layout_map(l)[path]==goto_lowering::goto_entry(o),
+        && layout_map(l)[path]==goto_lowering::goto_entry(o), l.runs[k].from==i && l.runs[k].to==i+1,
 {
     hide(layout_block);
     layout_groups(ast,l);
@@ -378,9 +385,11 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
     ensures ({ let (d,o,path)=out;
         &&& c.3==l.sites[i].left && reaches(x.l,code,c,d)
         &&& o.name==name && o.top==live.locals.len() && goto_lowering::goto_entry(o)==d.3
-        &&& o.top<=x.l.regs.len()<=d.0.len() && d.0.len()==c.0.len()
+        &&& l.runs[group_index(l.runs,i)].pre.top<=o.top<=x.l.regs.len()<=d.0.len() && d.0.len()==c.0.len()
         &&& d.0.take(o.top as int)==live.locals && heap(x.l,d)==store_heap(live)
+        &&& l.runs[group_index(l.runs,i)].from==i && l.runs[group_index(l.runs,i)].to==i+1
         &&& path.len()>0 && path[0]==i && layout_map(l).dom().contains(path) && layout_map(l)[path]==d.3
+        &&& block_goto(l.sites,o) ==> l.routes.dom().contains(o) && l.routes[o].0==path
         &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
         &&& source_at(ast,path).is_some() && source_at(ast,path).unwrap() is Goto
             && source_at(ast,path).unwrap()->Goto_0@==name
@@ -395,9 +404,68 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
     let r=l.runs[k];
     let d=run_from_group_position(ast,l,i,x,code,c,to,g,s);
     let o=paused_origin(r.pre,r.post,x,code,c,d,Outcome::Goto(name,live),t,to);
-    let path=group_origin_path(ast,l,k,o);
+    let path=if block_goto(l.sites,o) { select_route(ast,l,o).0 } else { group_origin_path(ast,l,k,o) };
     goto_path_in_group(ast,l,k,i,o,path);
+    layout_lookup(ast,l,path);
     (d,o,path)
+}
+
+#[verifier::spinoff_prover]
+proof fn do_group_input(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,
+    to:int,g:Scope,s:Store,h:Scope,name:Seq<char>,live:Store,t:Store)
+    requires 0<=i<ast.len(), ast@[i] is Do, related_group_entry(ast,l,i,x,code,c,to,g,s),
+        l.runs[group_index(l.runs,i)].from==i && l.runs[group_index(l.runs,i)].to==i+1,
+        span(ast@,i,i+1,g)(x,s)==Some((h,Outcome::Goto(name,live),t)),
+    ensures ({let r=l.runs[group_index(l.runs,i)];
+        &&& halts(r.pre,r.post,x,code,c,to) && g==r.pre.scope && s==store(r.pre,x,c)
+        &&& linear_block_run(ast@[i]->Do_0,g,x,s)==Some((Outcome::Goto(name,live),t))
+    }),
+{
+    assert(ast@.subrange(i,i) =~= Seq::<Stmt>::empty());
+    span_one(ast@,i,g);
+    do_linear_goto(ast@[i],g,x,s,h,name,live,t);
+}
+
+#[verifier::spinoff_prover]
+proof fn do_group_layout(ast:Block,l:LayoutBlock,i:int)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Do,
+    ensures ({let r=l.runs[group_index(l.runs,i)]; let image=l.sites[i].blocks[0];
+        layout_block(ast@[i]->Do_0,image) && image.image.unwrap().entry==r.pre && image.closed==Some(r.post)
+    }),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    let a=l.image.unwrap().entry;
+    group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),i);
+    do_layout(ast,l,i);
+}
+
+#[verifier::spinoff_prover]
+pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,
+    to:int,g:Scope,s:Store,h:Scope,name:Seq<char>,live:Store,t:Store)
+    -> (out:(goto_lowering::ScopeEntry,Snapshot,goto_lowering::SiteOrigin,Seq<int>))
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Do, related_group_entry(ast,l,i,x,code,c,to,g,s),
+        span(ast@,i,l.runs[group_index(l.runs,i)].to,g)(x,s)==Some((h,Outcome::Goto(name,live),t)),
+    ensures ({let (e,d,o,path)=out;
+        &&& e==goto_lowering::scope_entry(l.runs[group_index(l.runs,i)].pre,ast@[i]->Do_0,x,c)
+        &&& e.scope==g && e.store==s && goto_lowering::scope_entry_domain(e,x) && t==clip(live,s.locals.len() as int)
+        &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o) && heap(x.l,d)==store_heap(live)
+        &&& o.name==name && o.level<=o.top==live.locals.len() && o.scope<o.depth
+        &&& o.top<=x.l.regs.len()<=d.0.len() && e.store.locals.len()<=o.top && d.0.take(o.top as int)==live.locals
+        &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
+        &&& source_at(ast,path).is_some() && source_at(ast,path).unwrap() is Goto
+    }),
+{
+    hide(layout_block);
+    hide(arrived);
+    let (d,o,path)=indexed_pending_goto(ast,l,i,x,code,c,to,g,s,h,name,live,t);
+    layout_lookup(ast,l,path);
+    do_group_input(ast,l,i,x,code,c,to,g,s,h,name,live,t);
+    do_group_layout(ast,l,i);
+    let e=emitted_scope_departure(ast@[i]->Do_0,l.sites[i].blocks[0],x,code,c,to,name,live,t);
+    assert(e.scope==g && e.store==s && e.store.locals.len()<=o.top);
+    assert(o.level<=o.top && o.scope<o.depth);
+    (e,d,o,path)
 }
 
 proof fn first_cover(groups:Seq<RunGroup>,i:int,n:int)

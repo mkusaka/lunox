@@ -23,6 +23,28 @@ fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
     }
 }
+fn single_escaped_goto(Ghost(x):Ghost<Ctx>) {
+    let body=vec![Stmt::Do(vec![Stmt::Goto("done".to_string())]),Stmt::Label("done".to_string())];
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
+    proof {
+        reveal_strlit("done");
+        assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
+        single_do_goto(body@[0],g,x,s,"done"@);
+        assert(label_index(body@,"done"@)==Some(1));
+        assert(label_frontier(body@,1,false)==0);
+        goto_lowering::no_declared_slots(body@);
+        leave_jump_view(0,s);
+        walk_end(body,g,0,false,g,x,s,0);
+        walk_jump(body,g,0,false,0,g,x,s,1,g,"done"@,s,s,1);
+        completed_walk(body,g,x,s,false,1);
+        ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
+        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        quiet_leave(s,s);
+        assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
+    }
+}
+
 proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
     requires st is Assign, st->Assign_0@.len()==1, st->Assign_0@[0] is Var,
         st->Assign_1@==seq![Expr::Bool(false)],
@@ -64,6 +86,7 @@ proof fn backward_body(back:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
         step_in(back@[0],g,x,s,true)==Some((g,Outcome::Normal,t)),
         s.locals.len()==1, t.locals.len()==1, !close_pending(s.log,1),
     ensures block_run(back,g,x,s)==Some((Outcome::Goto(name,t),t)),
+        block_steps(back,g,x,s,false)==Some((g,Outcome::Goto(name,t),t)),
 {
     assert(label_index(back@,name)==None) by {
         reveal_with_fuel(label_index,3);
@@ -79,6 +102,44 @@ proof fn backward_body(back:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
     assert(clip(t,1)==t) by {
         reveal(clip);
         assert(t.locals.take(1) =~= t.locals);
+    }
+}
+
+// The selected child's entry cannot be recovered from its jumping store.
+#[verifier::spinoff_prover]
+fn escaping_goto_after_assignment(Ghost(x):Ghost<Ctx>) {
+    let flag="flag".to_string();
+    let child=vec![Stmt::Assign(vec![Expr::Var("flag".to_string())],vec![Expr::Bool(false)]),Stmt::Goto("done".to_string())];
+    let body=vec![Stmt::Do(child),Stmt::Label("done".to_string())];
+    proof {
+        reveal_strlit("flag");
+        reveal_strlit("done");
+        let b=body@[0]->Do_0;
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
+        let dst=b@[0]->Assign_0@[0];
+        assert(dst is Var && dst->Var_0@=="flag"@ && b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
+        assert(variable("flag"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        let live=assign_false(b@[0],g,x,s);
+        assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
+        backward_body(b,g,x,s,live,"done"@);
+        assert(clip(live,1)==live && live!=s) by { assert(live.locals.take(1) =~= live.locals); }
+        assert(step_in(body@[0],g,x,s,true)==Some((g,Outcome::Goto("done"@,live),live)));
+        let (_,visible,i,entry,u)=do_escaping_head(body@[0],g,x,s,"done"@,live,live);
+        assert(visible==live);
+        if i==0 { assignment_does_not_escape(b@[i],entry,x,u); assert(false); }
+        direct_goto(b@[i],entry,x,u);
+        assert(i==1 && u==live && u!=s);
+        assert(label_index(body@,"done"@)==Some(1));
+        goto_lowering::no_declared_slots(body@);
+        leave_jump_view(1,live);
+        walk_end(body,g,1,false,g,x,live,0);
+        walk_jump(body,g,1,false,0,g,x,s,1,g,"done"@,live,live,1);
+        completed_walk(body,g,x,s,false,1);
+        ordinary_exit(body,g,x,s,g,Outcome::Normal,live);
+        assert(no_live_exit(s,live)) by { reveal(no_live_exit); }
+        quiet_leave(s,live);
+        assert(block_run(body,g,x,s)==Some((Outcome::Normal,live)));
     }
 }
 
