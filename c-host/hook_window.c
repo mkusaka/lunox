@@ -84,7 +84,10 @@ static void prepare(lua_State *L, unsigned id, int binary) {
     lua_pop(L, 1);
 }
 
-enum query { NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION };
+enum query {
+    NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION,
+    RAW_GET_HIT, RAW_GET_MISS, RAW_GETI_HIT, RAW_GETI_MISS
+};
 
 static void run(int binary, int resume, int precollect, int edit, enum query query) {
     lua_State *L = luaL_newstate();
@@ -94,6 +97,10 @@ static void run(int binary, int resume, int precollect, int edit, enum query que
     lua_pushcfunction(L, finalize);
     lua_setfield(L, -2, "__gc");
     lua_pop(L, 1);
+    if (query >= RAW_GET_HIT) {
+        lua_pushinteger(L, 101);
+        lua_rawseti(L, LUA_REGISTRYINDEX, 1000);
+    }
 
     lua_State *child = lua_newthread(L);
     /* Retain the child off-stack so both closures start at the same slot. */
@@ -139,6 +146,28 @@ static void run(int binary, int resume, int precollect, int edit, enum query que
         printf(" lua_tocfunction");
         assert(lua_tocfunction(hook_thread, -1) == NULL);
         break;
+    case RAW_GET_HIT:
+    case RAW_GET_MISS:
+    case RAW_GETI_HIT:
+    case RAW_GETI_MISS: {
+        int indexed = query >= RAW_GETI_HIT;
+        int hit = query == RAW_GET_HIT || query == RAW_GETI_HIT;
+        lua_Integer key = hit ? 1000 : 1001;
+        int top = lua_gettop(hook_thread);
+        int type;
+        if (indexed) {
+            type = lua_rawgeti(hook_thread, LUA_REGISTRYINDEX, key);
+        } else {
+            lua_pushinteger(hook_thread, key);
+            type = lua_rawget(hook_thread, LUA_REGISTRYINDEX);
+        }
+        assert(lua_gettop(hook_thread) == top + 1);
+        assert(type == (hit ? LUA_TNUMBER : LUA_TNIL));
+        if (hit) assert(lua_tointeger(hook_thread, -1) == 101);
+        lua_pop(hook_thread, 1);
+        printf(" %s hit=%d", indexed ? "lua_rawgeti" : "lua_rawget", hit);
+        break;
+    }
     }
     lua_sethook(hook_thread, hook, LUA_MASKCALL, 0);
     if (resume) {
@@ -656,7 +685,7 @@ int main(void) {
             run(binary, resume, 0, 0, NO_QUERY);
             run(binary, resume, 1, 0, NO_QUERY);
             run(binary, resume, 0, 1, NO_QUERY);
-            for (enum query query = RAW_LENGTH; query <= TO_C_FUNCTION; ++query)
+            for (enum query query = RAW_LENGTH; query <= RAW_GETI_MISS; ++query)
                 run(binary, resume, 0, 0, query);
         }
     }

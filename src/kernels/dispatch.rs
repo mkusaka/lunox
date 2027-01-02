@@ -242,6 +242,7 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
     };
     #[cfg(verus_keep_ghost)]
     proof! {
+        reveal(prepared_binary);
         assert(prepared_binary(binary_answers(vm_before), op, lhs, rhs, answer));
         assert(selected(vm_before.log@, answer, *vm, before, *r, dest, None, None, out));
         assert(compare_name(name) == op);

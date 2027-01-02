@@ -917,6 +917,7 @@ impl Lua {
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)
         ensures prepared_binary(binary_answers(*old(self)), op, a, b, out), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
     {
+        reveal(prepared_binary);
         self.record(Ghost(Ev::Binary(op, a, b)));
         match binary_route(self, op, &a, &b) {
             BinaryRoute::Join | BinaryRoute::Primitive => Ok(Operation::Ready(self.made?)),
@@ -1346,6 +1347,7 @@ spec fn binary_route_spec(vm: BinaryAnswers, op: &str, a: Value, b: Value) -> Bi
     }
 }
 
+#[verifier::opaque]
 spec fn prepared_binary(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
     match binary_route_spec(vm, op, a, b) {
         BinaryRoute::Join | BinaryRoute::Primitive => ready_result(vm.made, out),
@@ -2745,6 +2747,7 @@ fn immediate_order_reply(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruc
     let mut charged = false;
     let ghost before = fetched(*old(r));
     let (action, step) = register_follow(vm, r, &mut depth, pending, &mut charged);
+    reveal(prepared_binary);
     assert(compare_post(*old(vm), *vm, before, *r, name, ins, step@));
     let ghost op = compare_name(name);
     let ghost lhs = before.regs@[ins.ra as int];
