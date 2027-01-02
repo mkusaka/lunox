@@ -20,9 +20,7 @@ use crate::kernels::dispatch::{
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
-use crate::kernels::flow::{
-    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
-};
+use crate::kernels::flow::{fetch_arithmetic, fetch_extra, jump_pc, paired_jump};
 use crate::kernels::live_close::rebind_closers;
 #[cfg(kani)]
 use crate::kernels::open_results::{adopt_prefix, return_len};
@@ -607,17 +605,7 @@ impl Frame {
                 .and_then(|pc| self.function.proto.code.get(pc))
                 .is_some_and(|word| {
                     let ins = Instruction(*word);
-                    // A native TAILCALL can suspend only when its open
-                    // trailing RETURN receives the results at this A.
-                    ins.a() == a
-                        && match ins.opcode() {
-                            Ok(Opcode::Call) => true,
-                            Ok(Opcode::Tailcall) => {
-                                native_tail_return(&self.function.proto.code, self.pc, a)
-                                    == Ok(true)
-                            }
-                            _ => false,
-                        }
+                    ins.a() == a && matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall))
                 })
     }
 
@@ -843,10 +831,6 @@ impl Frame {
             detach_listed(&mut self.regs, &child.upvalues).ok_or("invalid captured register")?;
         }
         Ok(())
-    }
-
-    pub(crate) fn tail_returns(&self, a: usize) -> Result<bool> {
-        native_tail_return(&self.function.proto.code, self.pc, a)
     }
 
     pub(crate) fn variadic(&self) -> bool {

@@ -11,6 +11,24 @@ enum Receiver {
     Other(usize, OtherReceiver),
 }
 
+pub(crate) closed spec fn resumed_receiver(entry: Receiver) -> Receiver {
+    match entry {
+        Receiver::Lua(r) => match r.suspension.waiting {
+            Some(Destination::NativeTail(a)) => Receiver::Lua(Frame {
+                suspension: Suspension { waiting: Some(Destination::Results(a, 0)), ..r.suspension }, ..r
+            }),
+            _ => entry,
+        },
+        _ => entry,
+    }
+}
+
+pub(crate) closed spec fn rebased_tails(before: Seq<Receiver>, after: Seq<Receiver>, catch: int) -> bool {
+    &&& before.len() == after.len()
+    &&& forall |i: int| 0 <= i < after.len() ==> #[trigger] after[i] ==
+        if i < catch { resumed_receiver(before[i]) } else { before[i] }
+}
+
 struct Live { frames: Vec<Receiver>, vm: Lua, slots: CloseStack }
 struct LiveView { frames: Seq<Receiver>, vm: Lua, slots: CloseStack }
 

@@ -6376,7 +6376,6 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("if !retire || !vm.roots.temporary(mark, i, cell) {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
-                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
                 or coroutine.count("caller.release_arguments(self, &target, &args);") != 5

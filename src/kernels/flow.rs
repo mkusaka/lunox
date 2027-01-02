@@ -243,16 +243,3 @@ pub(crate) fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
         Err(SuffixError::Kind) => Err("expected conditional jump".into()),
     }
 }
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures
-        out.is_ok()==(pc>=code.len() || tag(code@[pc as int])<85),
-        out.is_ok() ==> out.unwrap()==open_return(code@,pc as int,base as int),
-))]
-pub(crate) fn native_tail_return(code: &[u32], pc: usize, base: usize) -> Result<bool> {
-    let Some(&word) = code.get(pc) else {
-        return Ok(false);
-    };
-    let ret = Instruction(word);
-    Ok(ret.opcode()? == Opcode::Return && ret.a() == base && ret.b() == 0)
-}

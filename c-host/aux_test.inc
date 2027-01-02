@@ -243,6 +243,27 @@ static void aux_tail_hooks(lua_State *L) {
     lua_pushnil(L); lua_setglobal(L, "via");
 }
 
+static void aux_tail_count_yield(lua_State *L, lua_Debug *ar) {
+    assert(ar->event == LUA_HOOKCOUNT);
+    lua_sethook(L, NULL, 0, 0);
+    (void)lua_yield(L, 0);
+}
+
+static void aux_tail_count(lua_State *L) {
+    lua_State *co = lua_newthread(L);
+    assert(luaL_loadstring(co, "return function(f,x) return f(x) end") == LUA_OK);
+    lua_call(co, 0, 1);
+    lua_getglobal(co, "math");
+    lua_getfield(co, -1, "abs");
+    lua_remove(co, -2);
+    lua_pushinteger(co, -42);
+    lua_sethook(co, aux_tail_count_yield, LUA_MASKCOUNT, 4);
+    int n = 0;
+    assert(lua_resume(co, L, 2, &n) == LUA_OK);
+    assert(n == 1 && lua_tointeger(co, -1) == 42);
+    lua_pop(L, 1);
+}
+
 static int aux_edited_tail_resume(lua_State *L, int status, lua_KContext context) {
     assert(status == LUA_YIELD && context == 42 && lua_gettop(L) == 4);
     return 3;  /* the resume arguments, including the nil */
@@ -1744,6 +1765,7 @@ static void aux_test(lua_State *L) {
     aux_debug_slots(L);
     aux_tail_calls(L);
     aux_tail_hooks(L);
+    aux_tail_count(L);
     assert(luaL_loadfile(L, "tests/lua/native-tail-departure.lua") == LUA_OK);
     lua_pushcfunction(L, aux_edited_tail_yield);
     assert(lua_pcall(L, 1, 0, 0) == LUA_OK);

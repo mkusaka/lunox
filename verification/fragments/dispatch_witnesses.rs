@@ -10,7 +10,7 @@ fn example_frame(regs: Values, code: Vec<Word>) -> (r: Frame)
         suspension: Suspension { waiting: None, paused_hook: None }, concat: None, closing: None,
         stored: Ghost(None), detached: Ghost(Set::empty()), spill: Vec::new(),
         is_variadic: false, is_vatab: false, params: 0, no_closers: true,
-        captured: Ok(()), tail_return: Ok(false), dropped: Ghost(false), varargs: Vec::new() }
+        captured: Ok(()), dropped: Ghost(false), varargs: Vec::new() }
 }
 
 fn example_word(op: Opcode, a: u8, b: u8, c: u8) -> (w: Word)

@@ -88,6 +88,34 @@ co = coroutine.create(function()
 end)
 same(pack(coroutine.resume(co)), pack(true, 'ok', 1))
 
+-- One throw leaves three native continuations, separated by Lua receivers.
+local function tagged(f, a, b, tag) return f(a, b, tag) end
+call, ret = word(69, 4, 4), word(70, 4, 0)
+local tagged_tail = patch(tagged, call .. ret, call .. word(70, 3, 0))
+local function middle()
+  local r = pack(tagged_tail(xpcall, fails, handler, 'inner'))
+  return 'middle', table.unpack(r, 1, r.n)
+end
+local function outside()
+  local r = pack(tagged_tail(pcall, middle, nil, 'middle-prefix'))
+  return 'outside', table.unpack(r, 1, r.n)
+end
+local function lua_receiver(...)
+  local r = pack(tagged_tail(...))
+  return 'lua', table.unpack(r, 1, r.n)
+end
+local function protected_receiver(...) return pcall(tagged_tail, ...) end
+for _, entry in ipairs{tagged_tail, protected_receiver, lua_receiver} do
+  co = coroutine.create(entry)
+  local reply = pack(coroutine.resume(co, pcall, outside, nil, 'outer'))
+  local prefix = entry == protected_receiver and true or (entry == lua_receiver and 'lua' or nil)
+  local first = prefix and 3 or 2
+  assert(reply[1] and coroutine.status(co) == 'dead')
+  if prefix then assert(reply[2] == prefix) end
+  same(pack(table.unpack(reply, first, reply.n)),
+       pack('outer', true, 'outside', 'middle-prefix', true, 'middle', 'inner', false, 'handled'))
+end
+
 -- __call forwards through two nonfunctions before entering the native.
 local inner = setmetatable({}, {__call = coroutine.yield})
 local outer = setmetatable({}, {__call = inner})

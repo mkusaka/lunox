@@ -310,8 +310,7 @@ spec fn live_tail_site(before: LiveView) -> bool {
 fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecovery)
     -> (out: (TailEnd, Ghost<TailTrace>))
     requires live_tail_site(view(*old(s))),
-        old(s).vm.keeps_caller ==> active(view(*old(s))).tail_return == Ok::<bool, Error>(false)
-            && offer.reply.stops.len() == 0,
+        old(s).vm.keeps_caller ==> offer.reply.stops.len() == 0,
         offer.reply.end matches GuestEnd::Return(values, _) ==> values.len() < usize::MAX,
         tail_recovery_ready(old(s).frames@.drop_last(), recovery),
         old(s).vm.keeps_caller ==> tail_recovery_ready(old(s).frames@, recovery),
@@ -399,7 +398,7 @@ fn interrupted_native_tail(s: &mut Live, offer: GuestOffer, recovery: TailRecove
     -> (out: (TailEnd, Ghost<InterruptedTail>))
     requires live_tail_site(view(*old(s))), old(s).vm.keeps_caller,
         ({ let r = active(view(*old(s)));
-           r.tail_return == Ok::<bool, Error>(false) && r.pc + 1 < r.code.len() && {
+           r.pc + 1 < r.code.len() && {
                let j = r.code@[r.pc + 1];
                j.0 == Opcode::Return && j.1.rb == 0 && j.1.ra < r.code@[r.pc as int].1.ra
            } }),
@@ -470,16 +469,7 @@ fn interrupted_native_tail(s: &mut Live, offer: GuestOffer, recovery: TailRecove
         assert(run.end is Accepted);
         reveal(result_contents);
         assert(ready.no_closers && ready.pc == r.pc + 1 && inv(ready));
-        let end = a + reply.len();
-        assert(in_stack(ready, j as int, end));
-        let bank = stack(ready);
-        assert(bank.take(a as int) == stack(frame).take(a as int));
-        assert forall |i: int| j <= i < a implies #[trigger] bank[i] == stack(frame)[i] by {
-            assert(bank.take(a as int)[i] == bank[i]);
-            assert(stack(frame).take(a as int)[i] == stack(frame)[i]);
-        }
-        assert(bank.subrange(j as int, a as int) =~= stack(frame).subrange(j as int, a as int));
-        assert(bank.subrange(j as int, end) =~= bank.subrange(j as int, a as int) + reply@);
+        open_tail_interval(frame, ready, a, reply@, j as int);
         observed_catcher_spine(trace.before_end, receipt, script.end->Return_1);
         assert(placed.frames.drop_last() =~= start.frames.drop_last());
     }

@@ -451,8 +451,7 @@ fn resume_call(node:&Node,start:usize,r:&mut Frame,values:Values)
         body_ok(node), start<node.code.len(), old(r).code@==node.code@,
         tag(node.code@[start as int])==68 || (tag(node.code@[start as int])==69 && start+1<node.code.len()),
         old(r).pc==start+1,
-        old(r).suspension.waiting==Some(if tag(node.code@[start as int])==69 &&
-            !open_return(node.code@,start+1,base(node.code@[start as int])) {
+        old(r).suspension.waiting==Some(if tag(node.code@[start as int])==69 {
                 Destination::NativeTail(base(node.code@[start as int]) as usize)
             } else { call_site(node.code@[start as int]) }),
         fits(*old(r),call_site(node.code@[start as int]),values@),

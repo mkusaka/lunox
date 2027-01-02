@@ -21,6 +21,7 @@ use crate::kernels::protected::{normal_close_depth, recovery_handler, resume_clo
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
+use crate::kernels::tail_rebase::rebase_native_tails;
 use crate::kernels::transitions::{
     ChildStep, Failure, Follow, ResetStep, SpareStack, State, Unwound, admit_library_callback,
     admit_substitution, begin_thread_close, catching_boundary, close_refusal, drive_children,
@@ -2398,14 +2399,7 @@ impl Lua {
         // from the resumer's saved level, even without an earlier yield.
         if coroutine_resume {
             rebase_pairs(stack, &mut self.native_depth, native_floor);
-            // The throw also unwound the pending native calls below the
-            // catcher. They finish through their continuations, not their
-            // original synchronous TAILCALL instruction.
-            for entry in &mut stack[..index] {
-                if let Activation::Lua(frame) = entry {
-                    crate::kernels::continuation::resume_native_tail(&mut frame.suspension.waiting);
-                }
-            }
+            rebase_native_tails(stack, index);
         } else {
             repay_region(
                 stack,
