@@ -69,7 +69,7 @@ pub(super) proof fn begins_recode(start:int,a:Gen,b:Gen,x:Ctx,c:Snapshot,old:Seq
 { reveal(begins); }
 
 pub(super) proof fn begins_pc(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
-    requires begins(c.3,a,x,code,c), d.0==c.0, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
+    requires begins(c.3,a,x,code,c), d.0==c.0, d.1==c.1, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
     ensures begins(d.3,a,x,code,d),
 { reveal(begins); reveal(starts); allocation_schedule_reached(x,code,c,d); }
 
@@ -78,7 +78,7 @@ pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: 
 }
 
 pub(super) proof fn ended_here(g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
-    requires c.3==g.code.len(), g.top<=x.l.regs.len()<=c.0.len(),
+    requires c.3==g.code.len(), 0<=g.top<=x.l.regs.len()<=c.0.len(),
         super::super::super::capture::open_below(c.1,g.top as int),
     ensures ended(g,x,code,c,c,store(g,x,c)),
 {
@@ -109,7 +109,10 @@ proof fn onward(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
         moved(x, code, c, d, a.code.len() as int, lo), a.top <= lo,
         super::super::super::capture::open_below(d.1,a.top as int),
     ensures starts(a.code.len() as int, b, x, code, d),
-{}
+{
+    allocation_schedule_reached(x,code,c,d);
+    assert(wired(a.code.len() as int,b,x,code,d)) by { reveal(wired); }
+}
 
 proof fn moved_twice(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot, pc: int, end: int, lo: int, high: int)
     requires moved(x, code, c, d, pc, lo), moved(x, code, d, e, end, high), lo <= high,
@@ -591,7 +594,9 @@ proof fn carried_on(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snaps
         moved(x, code, c, d, a.code.len() as int, lo), a.top <= lo, reflects(a,x,d, t),
         c.0.len() == d.0.len(),
     ensures starts(a.code.len() as int,b,x,code,d), store(b,x,d)==t, store(a,x,c)==store(b,x,c),
-{}
+{
+    onward(start,a,b,x,code,c,d,lo);
+}
 
 // A value list as the source means it. An open last item leaves as many
 // values as the context asks, which is not stated here.
@@ -4701,7 +4706,8 @@ proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: S
 
 proof fn plain(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, to: int)
     requires a.exits == b.exits,
-    ensures halts(a, b, x, code, c, to) == begins(a.code.len() as int, b, x, code, c),
+    ensures halts(a, b, x, code, c, to) == (begins(a.code.len() as int, b, x, code, c)
+        && super::super::super::capture::open_below(c.1,a.top)),
 {
 }
 
