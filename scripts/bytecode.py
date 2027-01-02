@@ -50,11 +50,13 @@ COMPILER_CASES = {
     "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_bytes(),
 }
 VM_CASES = {
+    "concat-edit-error-recovery": (ROOT / "tests/lua/concat-edit-error-recovery.lua").read_bytes(),
     "dispatch-yield-close": (ROOT / "tests/lua/dispatch-yield-close.lua").read_bytes(),
     **COMPILER_CASES,
     "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
     "ipairs-callback-slot-gc": (ROOT / "tests/lua/ipairs-callback-slot-gc.lua").read_bytes(),
     "ipairs-late-return-hook": (ROOT / "tests/lua/ipairs-late-return-hook.lua").read_bytes(),
+    "insert-callback-slot-gc": (ROOT / "tests/lua/insert-callback-slot-gc.lua").read_bytes(),
     "math-callback-depth": (ROOT / "tests/lua/math-callback-depth.lua").read_bytes(),
     "native-tail-count": (ROOT / "tests/lua/native-tail-count.lua").read_bytes(),
     "native-tail-departure": (ROOT / "tests/lua/native-tail-departure.lua").read_bytes(),

@@ -1395,10 +1395,12 @@ impl Lua {
         &mut self,
         closure: Option<usize>,
         instructions: usize,
+        grows_at_eof: bool,
     ) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
         let custom_allocator = peer.custom_allocator;
         let small = (1..=4).contains(&instructions);
+        let grows_at_eof = grows_at_eof && instructions == 5;
         let wire = if let Some(id) = closure {
             *peer
                 .identities
@@ -1408,22 +1410,26 @@ impl Lua {
             1 // An unpublished C load uses the active reader's prototype.
         };
         // The pointer vector is between line info and _ENV descriptors.
-        let vectors: &[u8] = if small && custom_allocator {
-            &[1, 2, 4, 3]
+        let count = instructions as u8;
+        let initial = [[1, count], [2, count], [4, 1], [3, 1]];
+        let vectors: &[[u8; 2]] = if small && custom_allocator {
+            &initial
+        } else if grows_at_eof && custom_allocator {
+            &[[1, 8], [2, 8], [1, 5], [2, 5], [4, 1], [3, 1]]
         } else {
-            &[4]
+            &[[4, 1]]
         };
-        for &vector in vectors {
-            let payload = [vector, if small { instructions as u8 } else { 1 }];
-            if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
+        for payload in vectors {
+            if !Self::host_reserve(Reply::ParserFinish, wire, payload)? {
                 self.host_parser_retry()?;
-                if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
+                if !Self::host_reserve(Reply::ParserFinish, wire, payload)? {
                     return self.host_quota_error();
                 }
             }
         }
         if let Some(id) = closure
             && !small
+            && !grows_at_eof
             && custom_allocator
         {
             return self.host_parser_upvalues(id, true);

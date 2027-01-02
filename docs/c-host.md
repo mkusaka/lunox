@@ -118,7 +118,13 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   8 bytes, then closing the prototype shrinks them to 20 and 5 bytes.
   The quota matrix compares all four reallocations with Lua 5.5.1 for
   contiguous and split C and guest loads, including a successful retry,
-  permanent refusal and the child closure's lifetime.
+  permanent refusal and the child closure's lifetime. A single-line main
+  chunk returning two small integers makes the same four reallocations
+  for its implicit return at EOF. The main prototype fixture compares
+  allocator ordering for C and guest buffer and reader loads. It checks
+  that the reader finishes before either growth, emergency collection
+  reclaims a temporary userdata before retry, and the loaded closure
+  retains the resized vector until it is collected.
   C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes

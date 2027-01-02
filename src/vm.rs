@@ -2880,9 +2880,15 @@ impl Lua {
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if materialized_cache {
                         let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                        if let Err(error) =
-                            self.host_finish_parser(closure.id, function.proto.code.len())
-                        {
+                        // The two loads and explicit return fill the initial vectors
+                        // after VARARGPREP. The implicit return grows them at EOF.
+                        let grows_at_eof = lines.return_line == 1
+                            && crate::compiler::returns_two_small_integers(&body);
+                        if let Err(error) = self.host_finish_parser(
+                            closure.id,
+                            function.proto.code.len(),
+                            grows_at_eof,
+                        ) {
                             if allow_fixed {
                                 return Err(error);
                             }

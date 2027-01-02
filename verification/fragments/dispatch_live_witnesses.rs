@@ -304,8 +304,8 @@ fn witness_tail_acceptance_fault(mut vm: Lua) {
         && original == raw() && values@ =~= seq![Value::Bool(false), final_error]);
 }
 
-// witness.lua's first __concat replaces the method for the same operands.
-// Use the nonzero A/three-register shape of audit_concat_nonzero_a.
+// concat-resumed-method.lua. The first __concat stops twice, replacing
+// the method between stops. Use the nonzero A/three-register shape.
 #[verifier::spinoff_prover]
 fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
     let t = Value::Table(9);
@@ -319,17 +319,19 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
     let mut s = Live { frames: vec![Receiver::Lua(f)], vm, slots: no_live_slots() };
     let mut update = no_live_edits(); update.world = Some(changed);
     let a = GuestOffer { budget: live_budget(), reply: GuestScript {
-        stops: vec![Exchange { yielded: vec![Value::Bytes(1)], resume: Vec::new(), state: no_live_edits() }],
-        end: GuestEnd::Return(vec![t], update),
+        stops: vec![
+            Exchange { yielded: vec![Value::Bytes(2)], resume: vec![Value::Int(11)], state: update },
+            Exchange { yielded: vec![Value::Bytes(1)], resume: vec![Value::Int(10)], state: no_live_edits() },
+        ],
+        end: GuestEnd::Return(vec![t], no_live_edits()),
     } };
     let b = GuestOffer { budget: live_budget(), reply: GuestScript {
-        stops: vec![Exchange { yielded: vec![Value::Bytes(2)], resume: Vec::new(), state: no_live_edits() }],
+        stops: vec![Exchange { yielded: vec![Value::Bytes(3)], resume: vec![Value::Int(12)], state: no_live_edits() }],
         end: GuestEnd::Return(vec![Value::Bytes(88)], no_live_edits()),
     } };
-    let mut offers = vec![
-        LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: b },
-        LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: a },
-    ];
+    let right = LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: a };
+    let left = LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: b };
+    let mut offers = vec![left, right];
     let (out, Ghost(installed), Ghost(h)) = live_concat(&mut s, &mut offers);
     proof {
         reveal_strlit(".."); reveal_strlit("__concat"); reveal_with_fuel(probe, 3); reveal(prepared_binary);
@@ -339,6 +341,18 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
         let edge = h[0];
         assert(active(edge.before).concat == Some((3, 6)) && active(edge.before).regs@[4] == t && active(edge.before).regs@[5] == t);
         assert(edge.run.action matches Some(Follow::Enter(ByteExit::TailCall(f, args), _)) && f == first && args@ =~= seq![t,t]);
+        assert(concat_visit(edge, right, 3));
+        assert(edge.run.trace@.guest is Some);
+        let stops = edge.run.trace@.guest->0.yields;
+        assert(stops.len() == 2);
+        assert(stops[0].yielded =~= seq![Value::Bytes(1)] && stops[1].yielded =~= seq![Value::Bytes(2)]);
+        assert(stops[0].id.target == first && stops[1].id == stops[0].id);
+        assert(stops[1].input == Some(seq![Value::Int(10)]));
+        assert(edge.run.trace@.guest->0.last_input == Some(seq![Value::Int(11)]));
+        assert(stops[1].held.vm.methods@ == expected);
+        assert(active(stops[0].held).concat == Some((3, 5)) && active(stops[1].held).concat == Some((3, 5)));
+        assert(active(stops[0].held).suspension.waiting == Some(Destination::Register(4))
+            && active(stops[1].held).suspension.waiting == Some(Destination::Register(4)));
         assert(keep_reducing(edge.run));
         assert(active(edge.after).concat == Some((3,5)));
         assert(edge.after.vm.methods@ == expected);
@@ -346,6 +360,11 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
         let next = h[1];
         assert(active(next.before).regs@[3] == t && active(next.before).regs@[4] == t);
         assert(next.run.action matches Some(Follow::Enter(ByteExit::TailCall(f, args), _)) && f == second && args@ =~= seq![t,t]);
+        assert(concat_visit(next, left, 3));
+        let last = next.run.trace@.guest->0;
+        assert(next.run.trace@.guest is Some && last.yields.len() == 1);
+        assert(last.yields[0].id.target == second && last.yields[0].yielded =~= seq![Value::Bytes(3)]);
+        assert(last.last_input == Some(seq![Value::Int(12)]));
         assert(out == LiveConcatEnd::Value(Value::Bytes(88)));
     }
 }
