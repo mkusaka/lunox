@@ -3472,6 +3472,33 @@ pub(super) proof fn housed_top(a:Gen,b:Gen,n:int)
     ensures b.top<=n,
 { reveal(housed); }
 
+#[verifier::spinoff_prover]
+proof fn arrival_from_suffix(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e:Snapshot,o:Outcome,u:Store,to:int)
+    requires entered(a,m), arrived(m,b,x,code,c,e,o,u,to), 0<=a.top, m.top<=x.l.regs.len()<=c.0.len(),
+    ensures arrived(a,b,x,code,c,e,o,u,to),
+{
+    entered_sane(a,m);
+    if let Outcome::Returned(vs,regs)=o {
+        let h=store_heap(Store {locals:regs,..u});
+        let bank=return_bank(x.l,code,e,h);
+        super::super::super::capture::refresh_length(e.0.take(x.l.regs.len() as int),h.open);
+        assert(m.top<=bank.len());
+        assert(bank.take(m.top).len()==m.top && clip(u,m.top).locals.len()==m.top);
+        assert(m.top<=u.locals.len());
+        assert(bank.take(m.top).take(a.top) =~= bank.take(a.top));
+        assert(clip(u,m.top).locals.take(a.top) =~= clip(u,a.top).locals);
+    } else if o is Raised || o is Broke || o is Goto {
+        assert(e.0.len()==c.0.len() && store(m,x,e)==clip(u,m.top));
+        assert(clip(store(m,x,e),a.top)==store(a,x,e)) by {
+            assert(e.0.take(m.top).take(a.top) =~= e.0.take(a.top));
+        }
+        assert(clip(clip(u,m.top),a.top)==clip(u,a.top)) by {
+            assert(u.locals.take(m.top).take(a.top) =~= u.locals.take(a.top));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> Steps)
     requires
         sane(a), entered(a, m), entered(m, b), steps(a, m, first), steps(m, b, then(m.scope)),
@@ -3495,20 +3522,10 @@ proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> S
             assert(then(m.scope)(x, store(m, x, d)).is_some());
             let (k, o2, u) = then(h)(x, t).unwrap();
             let e = choose |e: Snapshot| #[trigger] arrived(m, b, x, code, d, e, o2, u, to);
-            prepend_arrival(m, b, x, code, c, d, e, o2, u, to);
-            if !(o2 is Normal) {
-                assert(b.top <= c.0.len() && e.0.len() == c.0.len());
-                assert(store(m, x, e).locals.len() == m.top);
-                assert(m.top <= u.locals.len());
-                assert(store(m, x, e).locals == clip(u, m.top).locals);
-                assert(clip(u, m.top).locals =~= u.locals.take(m.top));
-                assert forall |i: int| 0 <= i < a.top implies e.0[i] == u.locals[i] by {
-                    assert(store(m, x, e).locals[i] == u.locals.take(m.top)[i]);
-                }
-                assert(store(a, x, e).locals =~= clip(u, a.top).locals);
-                if o2 is Broke || o2 is Goto { assert(store(a, x, e) == clip(u, a.top)); }
-            }
-            assert(arrived(a, b, x, code, c, e, o2, u, to));
+            ended_at(m,x,code,c,d,t);
+            prepend_arrival(m,b,x,code,c,d,e,o2,u,to);
+            assert(m.top<=x.l.regs.len()<=c.0.len());
+            arrival_from_suffix(a,m,b,x,code,c,e,o2,u,to);
         }
     }
 }
@@ -4767,7 +4784,7 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
 
 // Words with no pending break run off their end, as `performs` says.
 pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
-    requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
+    requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c), a.top==b.top,
         act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().0 is Returned || act(x, store(a, x, c)).unwrap().0 is Raised
           || act(x, store(a, x, c)).unwrap().0 is Goto),
@@ -4776,12 +4793,14 @@ pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq
         out.0 is Normal && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.1)
     }),
 {
+    begins_frame(a.code.len() as int,b,x,code,c);
+    assert(super::super::super::capture::open_below(c.1,a.top)) by { reveal(starts); reveal(wired); }
     plain(a, b, x, code, c, 0);
 }
 
 proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires steps(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
-        act(x, store(a, x, c)).is_some(),
+        super::super::super::capture::open_below(c.1,a.top), act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().1 is Returned || act(x, store(a, x, c)).unwrap().1 is Raised
           || act(x, store(a, x, c)).unwrap().1 is Goto),
     ensures ({
