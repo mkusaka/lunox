@@ -2057,6 +2057,7 @@ pub(crate) fn repeat_loop(
 
 // A numeric for: init, limit and step in the three registers from base, the
 // last of which is the loop variable. The breaks land behind FORLOOP.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover, verifier::rlimit(40))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255, label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits

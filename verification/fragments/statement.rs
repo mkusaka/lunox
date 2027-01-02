@@ -299,6 +299,44 @@ pub(crate) closed spec fn field_of(op: Op, t: usize, k: usize) -> Option<Place> 
 }
 
 #[verifier::spinoff_prover]
+proof fn store_operands(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, value: int, k: bool)
+    requires !(p is Local),
+        serves(x, g), 0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), denotes(x, d.0, p, r), store_word(code[d.3], p, value, k),
+        forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < d.0.len(),
+        match p { Place::Local(reg) => reg < x.l.regs.len(), _ => true },
+        if k { 0 <= value < x.l.constants.len() } else { 0 <= value < x.l.regs.len() },
+        is_index(r) ==> write_index(x.l,r,if k { x.l.constants@[value] } else { d.0[value] },heap(x.l,d)).is_some(),
+    ensures
+        bind::decode_spec(code[d.3]) matches bind::Action::Store(base,key,src)
+            ==> bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key) && bind::readable(&x.l,d.0,src)
+            && field(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key))==Some(r)
+            && bind::read(&x.l,d.0,src)==(if k { x.l.constants@[value] } else { d.0[value] }),
+        !super::super::super::numeric::supported(code[d.3]),
+{
+    let w = code[d.3];
+    assert(((w >> 7) & 255u32) as usize == a_of(w) && ((w >> 16) & 255u32) as usize == b_of(w)
+        && ((w >> 24) & 255u32) as usize == c_of(w));
+    assert(!super::super::super::numeric::supported(w)) by { reveal(super::super::super::numeric::supported); }
+    if !k { assert(x.l.regs@[value] == value); }
+    match p {
+        Place::Index(t, i) => { assert(x.l.regs@[t as int] == t && x.l.regs@[i as int] == i); },
+        Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
+        _ => {},
+    }
+    if let bind::Action::Store(base,key,src)=bind::decode_spec(w) {
+        assert(field(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key))==Some(r));
+        if p is Upfield || p is Field {
+            assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(b_of(w)));
+            assert(x.l.constants@[b_of(w)]==ref_key(r));
+        }
+        if k {
+            assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Stored)==Some(value));
+            assert(x.l.constants@[value]==bind::read(&x.l,d.0,src));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, value: int, k: bool)
     requires
         serves(x, g), 0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), denotes(x, d.0, p, r), store_word(code[d.3], p, value, k),
@@ -313,29 +351,11 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
     if let Place::Local(reg) = p {
         write_value(x, code, d, reg as int, v, d.3 + 1);
     } else {
-        assert(((w >> 7) & 255u32) as usize == a_of(w) && ((w >> 16) & 255u32) as usize == b_of(w)
-            && ((w >> 24) & 255u32) as usize == c_of(w));
-        assert(!super::super::super::numeric::supported(w)) by { reveal(super::super::super::numeric::supported); }
-        if !k { assert(x.l.regs@[value] == value); }
-        match p {
-            Place::Index(t, i) => { assert(x.l.regs@[t as int] == t && x.l.regs@[i as int] == i); },
-            Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
-            _ => {},
-        }
+        store_operands(g,x,code,d,p,r,value,k);
         let act=bind::decode_spec(w);
         let f=written(x,d,r,v,d.3+1);
         if let bind::Action::Store(base,key,src)=act {
-            assert(bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key) && bind::readable(&x.l,d.0,src));
             let (t,key,v0)=(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key),bind::read(&x.l,d.0,src));
-            assert(field(t,key)==Some(r) && v0==v);
-            if p is Upfield || p is Field {
-                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(b_of(w)));
-                assert(x.l.constants@[b_of(w)]==ref_key(r));
-            }
-            if k {
-                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Stored)==Some(value));
-                assert(x.l.constants@[value]==v0);
-            }
             if needs_index_reply(x.l,d,w) {
                 assert(indexed_answer(x.l,d,code)==Some(f));
                 assert(world_trace(x.l,f,code,0)==Some(f));
