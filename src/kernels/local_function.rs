@@ -13,6 +13,7 @@ use crate::{
     ensures out.is_ok() ==> entered(old(g)@,final(g)@) && housed(old(g)@,final(g)@)
         && final(g)@.exits==old(g)@.exits && closure_extension(old(g)@,final(g)@)
         && final(g)@.goto_sites==old(g)@.goto_sites
+        && lexical_step(Stmt::LocalFunction(*name,*rhs),old(g)@,final(g)@)
         && steps(old(g)@,final(g)@,one(Stmt::LocalFunction(*name,*rhs),old(g)@.scope)),
     decreases rhs,4int,
 ))]

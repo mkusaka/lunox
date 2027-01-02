@@ -662,15 +662,21 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     hide(iterable);
     // The iterator round supplies the reply; this proof does not inspect dispatch.
     hide(response);
+    hide(store);
+    hide(block_meaning);
     let base = a.top;
     let count = names.len() as int;
     generic_turn_frame(a,p,q,w,names,body,x,code,origin,c,to);
     let round = iterable(body, p.scope, x);
     let s = store(a, x, c);
+    assert(0<=base && s.locals==c.0.take(base) && s.locals.len()==base
+        && base+3<p.top<=x.l.regs.len()<=c.0.len() && heap(x.l,c)==store_heap(s)) by {
+        reveal(iterator_words); reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves);
+        reveal(aim); reveal(widened); reveal(sane); reveal(store); reveal(store_heap); reveal(heap);
+    }
     let run = advance(round, x, s, f, state, close, ctrl, count, n);
     let (o, t) = run.unwrap();
     let (reply, h) = iterator_round(round, x, s, f, state, close, ctrl, count, n);
-    assert(n > 0 && s.locals.len() == base);
     let slots = padded(reply, count);
     assert(0<=base && base+4<=x.l.regs.len()<=c.0.len()) by {
         reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves);
@@ -690,7 +696,9 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     let u=Store {locals:reply_state.locals+slots,..reply_state};
     let (bo, v) = round(u).unwrap();
     assert(bo is Normal ==> !close_pending(v.log,base+3));
-    assert(block_meaning(body,p.scope)(x,u)==Some((bo,v))) by { reveal(iterable); }
+    assert(block_meaning(body,p.scope)(x,u)==Some((bo,v))) by {
+        reveal(block_meaning); reveal(iterable); reveal(iterable_in); reveal(linear_block_run);
+    }
     let next = iterator_body_edge(a,p,q,w,names,body,x,code,origin,c,to,reply,h,bo,v);
     if bo is Normal {
         join(x.l,code,origin,c,next);

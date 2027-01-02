@@ -1257,6 +1257,17 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+proof fn scoped_binding(a:Gen,b:Gen,names:Seq<String>)
+    requires scoped(a,b,names),
+    ensures b.scope==bound(a.scope,names,a.top), b.top==a.top+names.len(),
+{
+    reveal(scoped);
+    reveal(bound);
+    reveal(prefix);
+    let h=bound(a.scope,names,a.top);
+    assert(b.scope.locals =~= h.locals);
+}
+
 pub(crate) closed spec fn close_init(names: Seq<String>, values: Seq<Expr>, g: Scope, i: usize) -> Steps {
     |x: Ctx, s: Store| {
         let slot = s.locals.len() + i;
@@ -2819,7 +2830,7 @@ pub(super) proof fn label_index_view(ss:Seq<Stmt>,name:Seq<char>)
     }
 }
 
-pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
+pub(crate) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
     decreases i,
 {
     if i==0 { g } else {
@@ -2832,6 +2843,28 @@ pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) ->
         }
     }
 }
+
+pub(crate) open spec fn lexical_at(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen) -> bool {
+    b.scope==lexical_prefix(ss,i,a.scope,a.top) && b.top==a.top+goto_lowering::declared_slots(ss,i)
+}
+
+pub(crate) open spec fn lexical_step(st:Stmt,a:Gen,b:Gen) -> bool {
+    match st {
+        Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) =>
+            b.scope==bound(a.scope,names@,a.top) && b.top==a.top+names.len(),
+        Stmt::LocalFunction(name,_) => b.scope==bound(a.scope,seq![name],a.top) && b.top==a.top+1,
+        _ => b.scope==a.scope && b.top==a.top,
+    }
+}
+
+pub(super) proof fn lexical_start(ss:Seq<Stmt>,a:Gen)
+    ensures lexical_at(ss,0,a,a),
+{ reveal(lexical_prefix); goto_lowering::no_declared_slots(ss); }
+
+pub(super) proof fn lexical_append(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen,c:Gen)
+    requires i<ss.len(), lexical_at(ss,i,a,b), lexical_step(ss[i as int],b,c),
+    ensures lexical_at(ss,i+1,a,c),
+{ reveal_with_fuel(lexical_prefix,1); goto_lowering::next_declared_slots(ss,i); }
 
 // A trailing label is outside the local scope being left, except in a
 // repeat body: its test still runs in the body's scope.
@@ -3660,6 +3693,26 @@ pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
 // The words a break jumps from, between these two states.
 pub(crate) closed spec fn stopped(a: Gen, b: Gen, i: int) -> bool {
     exists|j: int| a.exits.len() <= j < b.exits.len() && #[trigger] b.exits[j] == i
+}
+
+pub(super) proof fn no_break_in_span(a:Gen,b:Gen,lo:int,hi:int)
+    requires lo<=hi, forall |i:int| a.exits.len()<=i<b.exits.len() ==> !(lo<=#[trigger] b.exits[i]<=hi),
+    ensures !stopped(a,b,lo), !stopped(a,b,hi),
+{}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn finish_loop_parks(body:Block,l:LayoutBlock,a:Gen,raw:Gen,done:Gen)
+    requires layout_block(body,l), pending_parks(l,raw.code), l.right<=raw.code.len()<=done.code.len(),
+        a.exits==l.image.unwrap().entry.exits && raw.exits==layout_image(l,l.image.unwrap().entry).exits,
+        forall |i:int| l.left<=i<l.right && !stopped(a,raw,i) ==> #[trigger] done.code[i]==raw.code[i],
+    ensures pending_parks(l,done.code),
+{
+    let p=l.image.unwrap().entry;
+    let q=layout_image(l,p);
+    assert forall |i:int| l.left<=i<l.right && !stopped(p,q,i) implies #[trigger] done.code[i]==raw.code[i] by {
+        assert(stopped(p,q,i)==stopped(a,raw,i));
+    }
+    pending_parks_after_breaks(body,l,raw.code,done.code);
 }
 
 // b with the pending jumps as `code` has them.
@@ -5522,6 +5575,7 @@ impl Generator<'_> {
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits && closure_extension(old(self)@,final(self)@)
             && final(self)@.goto_sites==old(self)@.goto_sites
+            && final(self)@.scope==old(self)@.scope && final(self)@.top==old(self)@.top
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
     { failure("not modeled") }
 
@@ -6025,6 +6079,35 @@ proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c
         assert(aimed.code[i]==b.code[i]) by { reveal(aim); }
         assert(b.code[i]==patched[i]);
     }
+}
+
+// The owner patch supplies the JMP, and no break fixup can replace it
+// or the adjacent CLOSE on the way to the executing image.
+#[verifier::spinoff_prover]
+pub(super) proof fn executing_park_words(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,
+    i:int,o:goto_lowering::SiteOrigin,path:Seq<int>)
+    requires layout_block(body,l), l.closed==Some(b), halts(l.image.unwrap().entry,b,x,code,c,to),
+        prefix(l.image.unwrap().patched,b.code),
+        0<=i<body.len(), site_goto(l.sites[i],o), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+    ensures park_in(code,l.left,l.right,o), code[o.pc as int]==l.image.unwrap().patched[o.pc as int],
+        code[goto_lowering::goto_entry(o)]==l.image.unwrap().patched[goto_lowering::goto_entry(o)],
+{
+    hide(layout_block);
+    layout_emitted(body,l);
+    let a=l.image.unwrap().entry;
+    let patched=l.image.unwrap().patched;
+    let aimed=aim(a,b,code);
+    park_in_image(body,l,i,o);
+    layout_named_not_break(body,l,path,o);
+    let at=goto_lowering::goto_entry(o);
+    assert(a.code.len()==l.left && l.left<=at<=o.pc<l.right);
+    assert(l.right==patched.len()<=b.code.len()) by { reveal(prefix); }
+    assert(aimed.code.len()==b.code.len() && b.code.len()<code.len()
+        && code[at]==aimed.code[at] && code[o.pc as int]==aimed.code[o.pc as int]) by {
+        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+    }
+    assert(aimed.code[at]==b.code[at] && aimed.code[o.pc as int]==b.code[o.pc as int]) by { reveal(aim); }
+    assert(b.code[at]==patched[at] && b.code[o.pc as int]==patched[o.pc as int]);
 }
 
 // The entry is either the first physical run group or an empty scope's end.

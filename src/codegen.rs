@@ -410,6 +410,28 @@ mod tests {
     use crate::kernels::sequence::specialize_return;
 
     #[test]
+    fn lowering_goto_cannot_enter_an_outer_local_from_a_child() {
+        let mut body = compile(
+            b"do do local fake <close> = false; print('placeholder') end; local real; ::land::; return real end",
+        )
+        .unwrap();
+        let Stmt::Do(outer) = &mut body[0] else {
+            unreachable!();
+        };
+        let Stmt::Do(inner) = &mut outer[0] else {
+            unreachable!();
+        };
+        inner[1] = Stmt::Goto("land".to_owned());
+        assert_eq!(generate(&body).unwrap_err(), "goto enters a local scope");
+
+        let Stmt::Do(outer) = &mut body[0] else {
+            unreachable!();
+        };
+        outer.pop(); // A trailing label is outside the new local's scope.
+        assert!(generate(&body).is_ok());
+    }
+
+    #[test]
     fn source_identifiers_share_one_scanner_owner() -> Result<()> {
         use std::rc::Rc;
         for n in [40, 41, 257] {

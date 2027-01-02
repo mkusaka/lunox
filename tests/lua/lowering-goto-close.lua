@@ -113,3 +113,36 @@ end
 assert(select('#', skip_to_return()) == 0)
 local main = assert(load('goto last; local skipped = error("ran skipped initializer"); ::last::'))
 assert(select('#', main()) == 0)
+
+local function separate_edges(named)
+    local closed = 0
+    while true do
+        local resource <close> = close_with(function() closed = closed + 1 end)
+        if named then goto outside_loop end
+        break
+    end
+    assert(not named)
+    ::outside_loop::
+    return closed
+end
+assert(separate_edges(true) == 1 and separate_edges(false) == 1)
+
+local condition_closed = 0
+repeat
+    local captured = 42
+    local function read() return captured end
+    do
+        local resource <close> = close_with(function() condition_closed = condition_closed + 1 end)
+        goto condition
+    end
+    error("did not jump to the repeat condition")
+    ::condition::
+until read() == 42 and condition_closed == 1
+
+local check = assert
+do
+    global lunox_goto_frontier_value = 17
+    do goto read_global end
+    ::read_global::
+    check(lunox_goto_frontier_value == 17)
+end
