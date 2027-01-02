@@ -1394,6 +1394,13 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   recovery closer. `failed-thread-frames.lua` and
   `close_can_suspend_during_return_and_protected_error` exercise the
   runtime's retention on failed or suspended unwinds.
+- `live_close` fetches CLOSE and drains the pending scope before another
+  instruction is fetched. Each admitted reply carries live slot values and
+  method answers to the next `advance_close` visit. Registrations below A
+  stay in place, and qualifying slots are popped newest first. The first
+  refusal, error or outstanding park leaves the remaining normal visits
+  and replies untouched. `witness_live_close` changes a still-registered
+  cell so the second closer sees a different object and method.
 - `normal_close_step` takes a qualifying slot with `advance_close` and
   calls [the same `stack::materialize` kernel](../src/kernels/stack.rs)
   as [`Frame::materialize_spill`](../src/bytevm.rs), before requesting the
@@ -1491,7 +1498,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 51 NOT | `register_step` | — | — | — |
 | 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
 | 53 CONCAT | `register_concat_outcome` (`register_step`, `reduce_concat`) | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
-| 54 CLOSE | `register_step`, `normal_close_step`, `register_close_outcome` | D | `step_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
+| 54 CLOSE | `register_step`, `normal_close_step`, `live_close` | D | `step_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
 | 57 EQ | `register_step` | R | `compare_post` | binary answers |

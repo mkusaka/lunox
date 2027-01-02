@@ -210,5 +210,44 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
         assert(out == LiveConcatEnd::Value(Value::Bytes(88)));
     }
 }
+// extra-runtime.lua:42–56. The first closer rewrites a still-registered
+// cell. A registration below A is never selected by this instruction.
+#[verifier::spinoff_prover]
+fn witness_live_close(mut vm: Lua) {
+    let below = Value::Table(1);
+    let old = Value::Table(2);
+    let newer = Value::Table(3);
+    let replacement = Value::Table(99);
+    let f = Value::Function(6); let g = Value::Function(7);
+    vm.unit = Ok(());
+    vm.methods = vec![(newer, "__close", f), (replacement, "__close", g), (old, "__close", f)];
+    let frame = example_frame(vec![below, old, newer], vec![example_word(Opcode::Close, 1, 0, 0)]);
+    let mut s = Live { frames: vec![Receiver::Lua(frame)], vm,
+        slots: CloseStack { registers: vec![0usize, 1, 2], values: vec![below, old, newer] } };
+    let mut edit = no_live_edits();
+    edit.regs = vec![below, replacement]; edit.slots = vec![below, replacement];
+    let first = GuestOffer { budget: live_budget(), reply: guest_terminal(GuestEnd::Return(Vec::new(), edit)) };
+    let second = GuestOffer { budget: live_budget(), reply: guest_terminal(GuestEnd::Return(Vec::new(), no_live_edits())) };
+    let mut offers = vec![second, first];
+    let (end, Ghost(trace)) = live_close(&mut s, &mut offers);
+    proof {
+        reveal_with_fuel(probe, 4);
+        reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
+        let h = trace.visits;
+        assert(h.len() > 0);
+        assert(h[0].run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), _))
+            && callee == f && args@ =~= seq![newer]);
+        assert(h[0].run.end is Accepted);
+        assert(h[0].after.slots.values@ =~= seq![below, replacement]);
+        assert(h.len() == 2);
+        assert(h[1].run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), _))
+            && callee == g && args@ =~= seq![replacement]);
+        assert(h[1].run.end is Accepted);
+        assert(end is Closed);
+        assert(s.slots.registers@ =~= seq![0usize]);
+        assert(s.slots.values@ =~= seq![below]);
+        assert(active(view(s)).closing is None && active(view(s)).pc == 1);
+    }
+}
 
 }
