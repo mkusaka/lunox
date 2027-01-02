@@ -2,7 +2,8 @@
 //! prototype and the ordinary evaluator. Prototype and jump offsets are not
 //! constant indexes. In particular NEWTABLE's EXTRAARG is not LOADKX's Ax.
 use super::*;
-use super::function_body::{body_returns, body_supported, compiled_block_returns, emitted_body_words, emitted_group, emitted_group_word, finalized_body_word, function_body_words};
+use super::function_body::{body_pool_word, body_returns, body_supported, compiled_block_returns, emitted_body_words,
+    emitted_group, emitted_group_bounds, emitted_group_word, finalized_body_word, function_body_words};
 use super::statement::{begins, block_run};
 
 verus! {
@@ -40,6 +41,24 @@ pub(crate) open spec fn pool_index(code:Seq<u32>,pc:int,use_:PoolUse) -> Option<
         word_slot(code[pc],if pc+1<code.len() {Some(code[pc+1])} else {None},use_)
     } else { None }
 }
+
+proof fn descriptor_fields()
+    ensures
+        pool_field(3,false,PoolUse::Load)==Some(Field::Bx),
+        pool_field(4,false,PoolUse::Load)==Some(Field::ExtraAx),
+        pool_field(11,false,PoolUse::Key)==Some(Field::C),
+        pool_field(14,false,PoolUse::Key)==Some(Field::C),
+        pool_field(20,false,PoolUse::Key)==Some(Field::C),
+        pool_field(15,true,PoolUse::Key)==Some(Field::B),
+        pool_field(15,true,PoolUse::Stored)==Some(Field::C),
+        pool_field(16,false,PoolUse::Stored)==None,
+        pool_field(18,true,PoolUse::Stored)==Some(Field::C),
+        pool_field(60,true,PoolUse::Compare)==Some(Field::B),
+        pool_field(22,false,PoolUse::Arithmetic)==Some(Field::C),
+        pool_field(48,true,PoolUse::Helper)==Some(Field::B),
+        pool_field(82,false,PoolUse::DiagnosticName)==Some(Field::NameBx),
+        pool_field(84,false,PoolUse::Load)==None,
+{}
 
 // These witnesses are the inputs to the shared emitters, not operands
 // decoded back out of the final prototype.
@@ -125,7 +144,8 @@ pub(super) proof fn certify_selection(after:Gen,site:Gen,w:PoolEmission,use_:Poo
 pub(crate) closed spec fn leaves_pool(after:Gen,input:PoolEmission) -> bool {
     forall |usage:PoolUse| (#[trigger] input_slot(input,usage)).is_some() ==> {
         let i=input_slot(input,usage).unwrap();
-        0<=i<emitter_start(input).constants.len() ==> selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i])
+        0<=i<emitter_start(input).constants.len() ==> pool_index(after.code,emission_pc(input),usage)==Some(i)
+            && selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i])
     }
 }
 
@@ -136,11 +156,13 @@ pub(super) proof fn seal_emission(after:Gen,input:PoolEmission)
 {
     assert forall |usage:PoolUse| (#[trigger] input_slot(input,usage)).is_some() implies {
         let i=input_slot(input,usage).unwrap();
-        0<=i<emitter_start(input).constants.len() ==> selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i])
+        0<=i<emitter_start(input).constants.len() ==> pool_index(after.code,emission_pc(input),usage)==Some(i)
+            && selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i])
     } by {
         let i=input_slot(input,usage).unwrap();
         if 0<=i<emitter_start(input).constants.len() {
             reveal(prefix); reveal(same_constant);
+            decoded_emission(after,input,usage,i);
             certify_selection(after,after,input,usage,i,emitter_start(input).constants[i]);
         }
     }
@@ -149,6 +171,7 @@ pub(super) proof fn seal_emission(after:Gen,input:PoolEmission)
 pub(super) proof fn emitted_selection(after:Gen,input:PoolEmission,usage:PoolUse,i:int)
     requires leaves_pool(after,input), input_slot(input,usage)==Some(i), 0<=i<emitter_start(input).constants.len(),
     ensures selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i]),
+        pool_index(after.code,emission_pc(input),usage)==Some(i),
 {}
 
 pub(super) proof fn certify_load(a:Gen,b:Gen,dest:int,index:int,value:Constant)
@@ -472,7 +495,7 @@ pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:i
 // Appending bytes before the group closes cannot change a selected index.
 proof fn carry_appended_operand(site:Gen,group:Gen,pc:int,use_:PoolUse,k:Constant)
     requires selected_at(site,pc,use_,k), prefix(site.code,group.code), prefix(site.constants,group.constants),
-    ensures selected_at(group,pc,use_,k),
+    ensures selected_at(group,pc,use_,k), pool_index(group.code,pc,use_)==pool_index(site.code,pc,use_),
 {
     selected_slot(site,pc,use_,k);
     reveal(prefix);
@@ -496,6 +519,63 @@ proof fn carry_retargeted_operand(site:Gen,group:Gen,start:int,from:int,to:int,a
     }
     carry_selected(site,group,pc,use_,k);
     certify_source(group,pc,use_,e,k);
+}
+
+// Recover both words of an extended load; all other operand fields live
+// entirely in the reached word. Neither label patching nor specialization
+// creates a pool-reading word.
+#[verifier::spinoff_prover]
+pub(super) proof fn final_group_selection(a:Gen,b:Gen,body:Block,adj:int,main:bool,end:Gen,group:Gen,pc:int,usage:PoolUse,k:Constant)
+    requires emitted_group(a,b,body,adj,main,end,group,pc), selected_at(group,pc,usage,k),
+        pool_index(b.code,pc,usage).is_some(),
+    ensures selected_at(b,pc,usage,k), pool_index(b.code,pc,usage)==pool_index(group.code,pc,usage),
+{
+    emitted_group_bounds(a,b,body,adj,main,end,group,pc);
+    selected_slot(group,pc,usage,k);
+    body_pool_word(a,b,body,adj,main,end,pc);
+    emitted_group_word(a,b,body,adj,main,end,group,pc,pc);
+    if usage is Load && tag(b.code[pc])==4 {
+        assert(pc+1<group.code.len()<=end.code.len());
+        body_pool_word(a,b,body,adj,main,end,pc+1);
+        emitted_group_word(a,b,body,adj,main,end,group,pc,pc+1);
+    }
+    assert(prefix(group.constants,b.constants)) by {
+        reveal(prefix);
+        assert forall |j:int| 0<=j<group.constants.len() implies #[trigger] b.constants[j]==group.constants[j] by {
+            assert(end.constants[j]==group.constants[j]);
+        }
+    }
+    carry_selected(group,b,pc,usage,k);
+}
+
+// The certificate is the shared emitter postcondition on the actual
+// packing inputs, not an equality supplied about the published operand.
+#[verifier::spinoff_prover]
+proof fn reached_emitted_pool(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,d:Snapshot,
+    end:Gen,group:Gen,after:Gen,input:PoolEmission,usage:PoolUse,i:int)
+    requires pool_image(p,b), serves(x,b), reaches(x.l,p.code@,c,d),
+        emitted_group(a,b,body,adj,main,end,group,d.3),
+        prefix(after.code,group.code), prefix(after.constants,group.constants),
+        leaves_pool(after,input), emission_pc(input)==d.3,
+        input_slot(input,usage)==Some(i), 0<=i<emitter_start(input).constants.len(),
+    ensures pool_index(p.code@,d.3,usage).is_some() ==> {
+        let k=emitter_start(input).constants[i];
+        &&& pool_index(p.code@,d.3,usage)==Some(i)
+        &&& pool_value(p,x.l,d.3,usage)==Some(constant_value(k,x.l))
+        &&& x.l.constants@[i]==constant_value(k,x.l)
+    },
+{
+    let pc=d.3;
+    let k=emitter_start(input).constants[i];
+    if pool_index(p.code@,pc,usage).is_some() {
+        emitted_selection(after,input,usage,i);
+        carry_appended_operand(after,group,pc,usage,k);
+        final_group_selection(a,b,body,adj,main,end,group,pc,usage,k);
+        reveal(pool_image); reveal(same_constant); reveal(constant_key); reveal(constant_value);
+        selected_slot(b,pc,usage,k);
+        all_pool_reads(p,b,x);
+        read_pool(b,x,p.code@,pc,usage,i,k);
+    }
 }
 
 // At a reached pool-reading word the label patch cannot have replaced

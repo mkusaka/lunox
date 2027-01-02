@@ -67,6 +67,18 @@ pub(super) closed spec fn emitted_group(a:Gen,b:Gen,body:Block,adj:int,main:bool
         && layout.runs[j].pre.code.len()<=pc<site.code.len()
 }
 
+pub(super) proof fn emitted_group_bounds(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,site:Gen,pc:int)
+    requires emitted_group(a,b,body,adj,main,emitted,site,pc),
+    ensures emitted_body_words(a,b,body,adj,main,emitted), 0<=pc<site.code.len()<=emitted.code.len(),
+{
+    let (raw,special,l,j)=choose |raw:Gen,special:Seq<u32>,l:LayoutBlock,j:int|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,l)
+        && 0<=j<l.runs.len() && (#[trigger] l.runs[j]).post==site
+        && l.runs[j].pre.code.len()<=pc<site.code.len();
+    reveal(body_pipeline); reveal(body_layout); reveal(prefix);
+    group_pool_prefix(body@,l.sites,l.runs,a,layout_image(l,a),j);
+}
+
 // A reached non-JMP did not come from a label patch. Recover its group
 // word and constant prefix from the same function-body emission witness.
 pub(super) proof fn emitted_group_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,site:Gen,entry:int,pc:int)
@@ -102,10 +114,10 @@ pub(super) proof fn finalized_body_word(a:Gen,b:Gen,body:Block,adj:int,main:bool
     unchanged_non_jump(special,b.code,pc);
 }
 
-// Neither final pass creates or changes a constant load or its EXTRAARG.
-proof fn body_load_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,pc:int)
+// Only JMP, TAILCALL and RETURN (including their short forms) can change.
+pub(super) proof fn body_pool_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,pc:int)
     requires emitted_body_words(a,b,body,adj,main,emitted), 0<=pc<emitted.code.len(),
-        tag(b.code[pc])==3 || tag(b.code[pc])==4 || tag(b.code[pc])==84,
+        tag(b.code[pc])!=56, !(69<=tag(b.code[pc])<=72),
     ensures prefix(emitted.constants,b.constants), b.code[pc]==emitted.code[pc],
 {
     let (raw,special,layout)=choose |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
@@ -156,23 +168,10 @@ proof fn reached_literal_group_pool(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:
     if pool_consumers::pool_index(p.code@,pc,usage).is_some() {
         let (emitted,site)=literal_group_at(a,b,body,adj,main,i,pc);
         let e=body@[i]->Return_0@[0];
-        body_load_word(a,b,body,adj,main,emitted,pc);
+        body_pool_word(a,b,body,adj,main,emitted,pc);
         emitted_group_word(a,b,body,adj,main,emitted,site,pc,pc);
         let k=pool_consumers::selected_source_constant(site,pc,usage,e);
-        pool_consumers::selected_slot(site,pc,usage,k);
-        if tag(b.code[pc])==4 {
-            assert(pc+1<site.code.len()<=emitted.code.len());
-            body_load_word(a,b,body,adj,main,emitted,pc+1);
-            emitted_group_word(a,b,body,adj,main,emitted,site,pc,pc+1);
-        }
-        assert(prefix(site.constants,b.constants)) by {
-            reveal(prefix);
-            assert forall |j:int| 0<=j<site.constants.len() implies #[trigger] b.constants[j]==site.constants[j] by {
-                assert(emitted.constants[j]==site.constants[j]);
-            }
-        }
-        assert(pool_consumers::pool_index(site.code,pc,usage)==pool_consumers::pool_index(b.code,pc,usage));
-        pool_consumers::carry_selected(site,b,pc,usage,k);
+        pool_consumers::final_group_selection(a,b,body,adj,main,emitted,site,pc,usage,k);
         pool_consumers::certify_source(b,pc,usage,e,k);
         pool_consumers::published_selected_source(p,b,x,pc,usage,e,a.scope,store(a,x,d));
     }

@@ -116,6 +116,13 @@ pub(crate) closed spec fn load_reply_fault(e:Expr,g:Scope,x:Ctx,s:Store) -> Opti
     match place_of(e,g,x,s) { Some((r,t))=>raised_read(r,t), None=>None }
 }
 
+pub(crate) proof fn variable_reply_raises(e:Expr,g:Scope,x:Ctx,s:Store,r:Ref,err:Value,h:Heap)
+    requires e is Var, place_of(e,g,x,s)==Some((r,s)),
+        r is Index || (r is Field && needs_field(Request::Index,r->Field_0,store_heap(s))),
+        raising_reply(Request::Index,seq![receiver(r),ref_key(r)],store_heap(s))==Some((err,h)),
+    ensures raised(e,g,x,s)==Some((err,reply_store(s,h))),
+{}
+
 proof fn local_var_no_fault(e:Expr,g:Scope,x:Ctx,s:Store)
     requires e is Var, slot(e->Var_0@,g).is_some(),
     ensures load_reply_fault(e,g,x,s).is_none(),
@@ -194,6 +201,12 @@ pub(crate) open spec fn window_faults(a:Gen,b:Gen,e:Expr,base:int) -> bool {
 pub(crate) open spec fn list_faults(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool) -> bool {
     faulting(a,b,|x:Ctx,s:Store| raised_list(es,a.scope,x,s,tail),base,base,false)
 }
+
+pub(crate) proof fn reached_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store))
+    requires faults(a,b,e,r,lo,false), starts(a.code.len() as int,b,x,code,c),
+        raised(e,a.scope,x,store(b,x,c))==Some(out),
+    ensures faulted(a,b,x,code,c,out,lo,0,false),
+{}
 
 pub(crate) proof fn no_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
     requires !(e is Call || e is Method || e is Paren || e is Var || e is Index),
@@ -600,7 +613,7 @@ proof fn index_leaf_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,
 pub(crate) proof fn retarget_fault(a:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,f:M,from:int,to:int,at:int)
     requires grows(a,read), grows(read,ready), read.code==ready.code, grows(edit,b),
         a.code.len()<=at, result_suffix(read,from,at), retargeted(ready,edit,a.code.len() as int,from,to),
-        a.top<=from<to<b.stack,
+        sane(edit), a.top<=from<to<b.stack,
         faulting(a,read,f,from,from,false),
     ensures faulting(a,b,f,from,from,false),
 {
@@ -670,6 +683,7 @@ pub(crate) proof fn located_read_fault(a:Gen,m:Gen,b:Gen,e:Expr,p:Place,lo:int)
 }
 
 #[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
 pub(crate) proof fn method_lookup_fault(a:Gen,m:Gen,named:Gen,b:Gen,e:Expr,r:int,base:int,next:int,k:int,
     direct:bool,sized:Gen,loaded:Gen,copied:Gen)
     requires e is Method, a.top<=base, grows(a,m), grows(m,b), grows(a,b), extended(m,named),

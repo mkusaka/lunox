@@ -50,6 +50,24 @@ end
 local captured_answer, edited = captured_live()()
 assert(captured_answer == 42 and edited == 17)
 
+local read_edited
+local function rejecting_reader()
+    local install, raise = setmetatable, error
+    local proxy = {}
+    local _ENV = proxy
+    return function()
+        local n = 0
+        read_edited = function() return n end
+        install(proxy, {__index = function(receiver, key)
+            n = receiver == proxy and 31 or -1
+            raise(key, 0)
+        end})
+        return answer
+    end
+end
+local ok, fault = pcall(rejecting_reader())
+assert(not ok and fault == 'answer' and read_edited() == 31)
+
 local userdata = io.stdout
 assert(type(userdata) == 'userdata')
 local saved = debug.getmetatable(userdata)

@@ -16,8 +16,11 @@ proof fn free_env_binding(name:String,g:Scope,x:Ctx,s:Store,env:Ref)
 proof fn source_global(name:String,g:Scope,x:Ctx,s:Store,env:Ref)
     requires lookup(g.locals,name@,g.locals.len()).is_none(),find(x.cap,name@).is_none(),
         binding("_ENV"@,g.locals,x,s)==Some(env),
-    ensures eval(Expr::Var(name),g,x,s)==read_ref(x,
-        field(deref(env,s),text(x.l,vstd::utf8::encode_utf8(name@))).unwrap(),s),
+    ensures ({
+        let r=field(deref(env,s),text(x.l,vstd::utf8::encode_utf8(name@))).unwrap();
+        &&& place_of(Expr::Var(name),g,x,s)==Some((r,s))
+        &&& eval(Expr::Var(name),g,x,s)==read_ref(x,r,s)
+    }),
 {
     reveal_with_fuel(eval,3);
     reveal_with_fuel(place_of,3);
@@ -82,6 +85,32 @@ proof fn global_env_current_frame(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Se
         assert(d.0.take(b.top)[i]==d.0[i]);
         reply_local(s,h,i);
     }
+}
+
+// A rejecting handler has the same lexical receiver and publishes the
+// same captured-cell writes as an answered handler, before unwinding.
+proof fn global_env_raises(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,err:Value,h:Heap)
+    requires statement::raised::faults(a,b,Expr::Var(name),dest,dest,false), a.top<=dest,
+        starts(a.code.len() as int,b,x,code,c), lookup(a.scope.locals,name@,a.scope.locals.len()).is_none(),
+        find(x.cap,name@).is_none(), binding("_ENV"@,a.scope.locals,x,store(b,x,c))==Some(env),
+        ({let s=store(b,x,c); let t=deref(env,s); let k=text(x.l,vstd::utf8::encode_utf8(name@));
+            &&& (t is Table ==> needs_field(Request::Index,Address {table:t->Table_0,key:k},store_heap(s)))
+            &&& statement::raised::raising_reply(Request::Index,seq![t,k],store_heap(s))==Some((err,h))
+        }),
+    ensures ({let out=(err,reply_store(store(b,x,c),h));
+        &&& statement::raised::raised(Expr::Var(name),a.scope,x,store(b,x,c))==Some(out)
+        &&& statement::raised::faulted(a,b,x,code,c,out,dest,0,false)
+    }),
+{
+    let s=store(b,x,c);
+    let t=deref(env,s);
+    let k=text(x.l,vstd::utf8::encode_utf8(name@));
+    let r=field(t,k).unwrap();
+    source_global(name,a.scope,x,s,env);
+    reveal(field); reveal(receiver); reveal(ref_key);
+    assert(receiver(r)==t && ref_key(r)==k);
+    statement::raised::variable_reply_raises(Expr::Var(name),a.scope,x,s,r,err,h);
+    statement::raised::reached_expression_fault(a,b,Expr::Var(name),dest,dest,x,code,c,(err,reply_store(s,h)));
 }
 
 // A handler may write an open current-frame slot before returning the lookup value.
