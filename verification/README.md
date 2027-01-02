@@ -1274,6 +1274,18 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   downstream admission checks, recovery boundary selection, intervening
   handlers and closes, repayment and concrete frame/stack mapping are
   not proved by this composition.
+- `selected_call_resume` in [dispatch_live.rs](fragments/dispatch_live.rs)
+  extends the fetch, arithmetic pause, pending CONCAT and pending closer
+  routes to a finite transcript. Each yield records the selected target,
+  call-site arguments, charge, edited caller and exact yield and resume
+  vectors. `resume_live_call` takes an outstanding park token and uses the
+  same transcript driver. Reply state can replace projected live cell
+  contents and world answers, not the saved destination, registration
+  indices, prototype or stack shape. The final destination sees the live
+  caller and is consumed once. A local or downstream refusal leaves the
+  whole offered transcript unused; recovery distinguishes a retained
+  caller from the exact completed pop. Guest execution, alias-consistent
+  adapter replies and selection of the recovery boundary are inputs.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil
