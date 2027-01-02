@@ -52,6 +52,7 @@ VM_CASES = {
     "dispatch-yield-close": (ROOT / "tests/lua/dispatch-yield-close.lua").read_bytes(),
     **COMPILER_CASES,
     "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
+    "ipairs-late-return-hook": (ROOT / "tests/lua/ipairs-late-return-hook.lua").read_bytes(),
     "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
     "library-resumed-close-depth": (ROOT / "tests/lua/library-resumed-close-depth.lua").read_bytes(),
     "closure": b"local n=20; local function f(x) return n+x end print(f(22))",

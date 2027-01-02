@@ -518,11 +518,15 @@ pub(crate) fn execute(
             r.jump(ins.bx() as i64)?;
         }
         Opcode::Tforcall => {
-            vm.expose(r, r.pc - 1, a);
+            let base = a + 3;
+            vm.expose(r, r.pc - 1, base);
             let callee = r.read(a)?;
             vm.check_iterator(&callee)?;
-            let args = vec![r.read(a + 1)?, r.read(a + 3)?];
-            r.suspension.waiting = Some(Destination::Results(a + 3, c + 1));
+            let args = vec![r.read(a + 1)?, r.read(base)?];
+            // The iterator call occupies the caller's control slot and
+            // everything above it. Its arguments now live in the callee.
+            r.clear_dead(base);
+            r.suspension.waiting = Some(Destination::Results(base, c + 1));
             let label = Some(("for iterator", "for iterator"));
             return Ok(Some(Step::Call(callee, args, label)));
         }

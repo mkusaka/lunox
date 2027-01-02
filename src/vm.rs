@@ -13,7 +13,7 @@ use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, nat
 use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
-use crate::kernels::iterator_return::iterator_results;
+use crate::kernels::iterator_return::{iterator_prefix, iterator_results};
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{
     begin_close_error, defer_error_closers, finish_close_error, record_close_success,
@@ -1539,6 +1539,16 @@ impl Lua {
             return Err(error.into());
         }
         self.sync_dispatches += 1;
+        // TFORCALL already retired its argument window. Once the Lua
+        // iterator binds its parameters, its editable slots own the arguments.
+        let transfer = transfer
+            || kind == "for iterator"
+                && match &f {
+                    Value::Function(id) => self.byte_functions.contains_key(id),
+                    Value::Native(_) => false,
+                    _ => matches!(self.check_call_chain(&f), Ok(Value::Function(id))
+                        if self.byte_functions.contains_key(&id)),
+                };
         let result = self.invoke_scoped_with_transfer(
             f,
             args,
@@ -3571,7 +3581,11 @@ impl Lua {
                     self.library_dispatches -= 1;
                     result
                 };
-                slots.finish(self);
+                let prefix = iterator_prefix(
+                    args.len(),
+                    results.is_ok() && self.debug_state.return_slots(),
+                );
+                slots.finish_with_prefix(self, prefix);
                 (args.pop().unwrap(), at(&results?, 0))
             }
             Err(message) => {

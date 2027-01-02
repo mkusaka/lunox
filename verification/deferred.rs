@@ -2826,7 +2826,11 @@ verus! {
     //                 self.library_dispatches -= 1;
     //                 result
     //             };
-    //             slots.finish(self);
+    //             let prefix = iterator_prefix(
+    //                 args.len(),
+    //                 results.is_ok() && self.debug_state.return_slots(),
+    //             );
+    //             slots.finish_with_prefix(self, prefix);
     //             (args.pop().unwrap(), at(&results?, 0))
     //         }
     //         Err(message) => {

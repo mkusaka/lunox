@@ -62,6 +62,14 @@ while the table function's frame is still visible. The admission model in
 propagation. Physical worker stack usage and arbitrary combinations of
 nested callbacks remain open.
 
+In a generic `for` loop, the caller retains the generator, state and
+closing value while the iterator runs. The differential corpus checks that
+the old control value becomes collectible when the Lua iterator edits its
+argument, including a callable generator and a suspended iterator. Previous
+extra results also become collectible before the next iterator returns.
+The source compiler still keeps loop-variable names active at `TFORCALL`,
+so `debug.getlocal` can expose a loop-variable slot during the iterator call.
+
 In a resumed coroutine, recovery from recursive `pcall` overflow within
 `__pairs` restores the resumer's native depth. If the method then throws,
 the outer `xpcall` handler can enter 195 recursive protected calls, or
@@ -86,7 +94,9 @@ recursion through a table's `__call`, and chains alternating with
 thread and 195 in a resumed coroutine. The pending lookup owns the
 editable arguments and incremented index. A successful return uses the
 edited index and the first lookup result. A nil lookup result
-leaves the index visible to the return hook. The C host and the test API
+leaves the index visible to the return hook. A hook installed by the
+lookup also sees the edited arguments below the result and can clear
+their only references before collecting. The C host and the test API
 still use their synchronous callback path.
 
 The mixed-callback regression exercises both entry orders for
@@ -604,3 +614,10 @@ For executable chunks each long debug string retains the wire definition
 it references, including backreferences to constants. Standalone debug
 vectors in the public Proto remain owned copies. Source-local names with
 no retained owner remain estimates.
+
+In direct standalone calls to `pairs`, `ipairsaux`, `math.min` and `math.max`,
+the editable native slots take over temporary string arguments. After a
+callback overwrites an unaliased 257-byte string and collects, the
+reported count drops by 290 bytes, including its header. The regression
+covers that drop, the charge for a replacement string and the case
+where a caller local still holds the original string.

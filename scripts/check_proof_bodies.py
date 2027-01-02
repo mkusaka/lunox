@@ -4603,6 +4603,11 @@ impl Sweeping for Lua {
                             Some(Activation::Pairs(row)) => {
                                 if let Some(IteratorLookup { mark, prefix }) = row.2 {
                                     let index = row.0.last().unwrap().1.borrow().clone();
+                                    let prefix = iterator_prefix(
+                                        row.0.len(),
+                                        self.debug_state.return_slots(),
+                                    )
+                                    .unwrap_or(prefix);
                                     let frame = self.debug_state.locals.last_mut().unwrap();
                                     Rc::make_mut(&mut frame.bindings).truncate(prefix);
                                     values = self.iterator_result(index, super::at(&values, 0));
@@ -4660,7 +4665,11 @@ impl Sweeping for Lua {
                     self.library_dispatches -= 1;
                     result
                 };
-                slots.finish(self);
+                let prefix = iterator_prefix(
+                    args.len(),
+                    results.is_ok() && self.debug_state.return_slots(),
+                );
+                slots.finish_with_prefix(self, prefix);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
         if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);") != 1
@@ -6361,7 +6370,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count(".invoke_evaluated(") != 1
                 or bytevm.count(".enumerate().skip(first).take(args.len())") != 1
                 or bytevm.count("let first = *a + 1;") != 1
-                or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
+                or bytevm.count("if !retire || !vm.roots.temporary(mark, i, cell) {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
                 or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2

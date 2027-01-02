@@ -12,6 +12,7 @@ use crate::kernels::handler_frames::{
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
+use crate::kernels::iterator_return::iterator_prefix;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{normal_close_depth, recovery_handler, resume_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
@@ -1783,6 +1784,11 @@ impl Lua {
                             Some(Activation::Pairs(row)) => {
                                 if let Some(IteratorLookup { mark, prefix }) = row.2 {
                                     let index = row.0.last().unwrap().1.borrow().clone();
+                                    let prefix = iterator_prefix(
+                                        row.0.len(),
+                                        self.debug_state.return_slots(),
+                                    )
+                                    .unwrap_or(prefix);
                                     let frame = self.debug_state.locals.last_mut().unwrap();
                                     Rc::make_mut(&mut frame.bindings).truncate(prefix);
                                     values = self.iterator_result(index, super::at(&values, 0));

@@ -1213,6 +1213,12 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   success for a valid iterator loop target. Removing allocation,
   ignoring iterator rejection, or dropping the TFORLOOP branch fails
   the opcode postcondition (206/1 each).
+- Successful TFORCALL exposes and preserves the register prefix below A+3.
+  The dispatch postcondition takes the state and control arguments from the
+  old frame, clears its register suffix and parks fixed results at A+3.
+  Collection of overwritten arguments and previous results is covered by
+  `generic-iterator-gc.lua` in source and stripped bytecode. The dispatch
+  model abstracts the collector and the callee's editable slots.
 - `call_then_resume` starts at an already selected `Operation::Call` and
   uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
   delivery fails its postcondition (202/1). It does not compose the
@@ -4667,6 +4673,13 @@ The model assumes accurate identity tokens and separate domains for short
 and long strings. It does not verify pointer provenance, set internals,
 closure slot enumeration or the total returned to Lua by GC.
 
+`library-string-count.lua` covers the standalone frame census while a
+callback edits arguments to `pairs`, `ipairsaux`, `math.min` or
+`math.max`. It compares long-string deltas after full collection on the
+main thread and after resumption, in source and stripped bytecode. A
+caller local that still holds the string keeps its bytes in the census.
+The census theorem takes the walk's input occurrences as given.
+
 For resolved Lua closures, `account` models the collector's additional
 40 bytes per newly encountered upvalue. Every pointer slot contributes
 to the closure cost, including repeated references. The history may
@@ -5800,16 +5813,21 @@ Standalone `ipairsaux` uses the same native level accounting as
 repayment and stack position of the parked frame. It treats the saved
 root mark and editable operand row as opaque. The [iterator return
 unit](iterator_return.rs) composes the shared first-result read with
-the result-shaping kernel used by both iterator paths. An empty return
-or a nil first value produces exactly one nil and keeps the live index
-as a separate temporary when return slots are enabled. Any other first
-value, including false, returns exactly the live index and that value.
-The proof takes the live index, callback results and hook flag as
-inputs. The differential tests check the protected callable path with
-an edited index, empty results and discarded extra results. They also
+the prefix selection and result shaping used by both iterator paths.
+An enabled return hook keeps all editable arguments below the index
+and reply. An empty return or a nil first value produces exactly one
+nil and keeps the live index as a separate temporary when return slots
+are enabled. Any other first value, including false, returns exactly
+the live index and that value. The proof takes the live index, callback
+results, live slot count and hook flag as inputs. The differential tests
+check the protected callable path with an edited index, empty results
+and discarded extra results. They also
 check exhaustion, callback names, edited result indices and
-collection of discarded operands. A separate mixed callback case
-checks recovery and close order through 96 callbacks. These tests
+collection of discarded operands. The late-hook test enables the hook
+inside the lookup and checks the transfer offsets and collection of an
+overwritten long argument in direct and substitution-nested calls.
+A separate mixed callback case checks recovery and close order through
+96 callbacks. These tests
 cover source and stripped bytecode. They leave full refinement of
 native callback effects open.
 

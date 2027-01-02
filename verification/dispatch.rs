@@ -3173,10 +3173,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         } else {
             out is Err && r1 == r0 && silent
         },
-        // A generic for call publishes the call site and parks C results at
-        // A+3 without writing any register.
+        // The iterator owns both arguments after admission. The caller keeps
+        // its prefix, and C results will replace the cleared suffix at A+3.
         Opcode::Tforcall => {
-            let expose = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, ins.ra));
+            let expose = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, (a + 3) as usize));
             match got(r0.regs@, a) {
                 Err(e) => v1.log@ == expose && out == Err::<Option<Step>, Error>(e) && r1 == r0,
                 Ok(f) => v1.log@ == expose.push(Ev::CheckIterator(f)) && match v0.unit {
@@ -3185,7 +3185,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
                         out == Err::<Option<Step>, Error>(raw()) && r1 == r0
                     } else {
                         let dest = Destination::Results((a + 3) as usize, (ins.rc + 1) as usize);
-                        r1 == Frame { suspension: Suspension { waiting: Some(dest), ..r0.suspension }, ..r0 }
+                        r1.regs@ == cleared(r0.regs@, a + 3)
+                            && r1 == Frame {
+                                regs: r1.regs, suspension: Suspension { waiting: Some(dest), ..r0.suspension }, ..r0
+                            }
                             && iterates(out, f, seq![r0.regs@[a + 1], r0.regs@[a + 3]])
                     },
                 },

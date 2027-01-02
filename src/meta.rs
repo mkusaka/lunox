@@ -112,6 +112,10 @@ impl NativeCallbackSlots {
     }
 
     pub(super) fn finish(self, vm: &mut Lua) {
+        self.finish_with_prefix(vm, None);
+    }
+
+    pub(super) fn finish_with_prefix(self, vm: &mut Lua, prefix: Option<usize>) {
         if let Some((owner, base, cells)) = self.live {
             drop(cells);
             // A failed callee still sits above a native that ended its
@@ -119,7 +123,7 @@ impl NativeCallbackSlots {
             if vm.debug_state.locals.len() == owner + 1
                 && let Some(frame) = vm.debug_state.locals.last_mut()
             {
-                std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
+                std::rc::Rc::make_mut(&mut frame.bindings).truncate(prefix.unwrap_or(base));
             }
         }
     }
