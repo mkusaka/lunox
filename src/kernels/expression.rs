@@ -52,12 +52,13 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
         *out!=bare(*expr) ==> bare(*expr) is Chain || bare(*expr) is Binary && logical(bare(*expr)->Binary_0@),
         negation_tail(*out) ==> negation_tail(*expr),
         statement::source_layout::simple_operand(*expr) ==> *out==bare(*expr),
+        raised::fault_refines(*expr,*out),
     decreases expr, 1int,
 ))]
 pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
     let key = unparen(expr);
     #[cfg(verus_keep_ghost)]
-    proof! { stands_bare(*expr); negation_at_bare(*expr); not_paren_bare(*expr); operand_bare(*expr); words(); }
+    proof! { stands_bare(*expr); negation_at_bare(*expr); not_paren_bare(*expr); operand_bare(*expr); raised::bare_fault_refines(*expr); words(); }
     match key {
         Expr::Binary(op, lhs, rhs, _) if *op == "and" || *op == "or" => {
             let truth = key_truth(lhs);
@@ -70,6 +71,7 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                     stands_trans(*out, **rhs, *key);
                     stands_trans(*out, *key, *expr);
                     assert(operand_syntax(*key)==operand_syntax(**rhs));
+                    raised::right_fault_refines(*expr,*out);
                 }
                 return out;
             }
@@ -88,7 +90,7 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                     *lhs==if i==0 { **first } else { steps@[i as int-1].1 },
                     decreases_to!(*key => *lhs), within(*key, *expr), *key == bare(*expr),
                     stands_for(*key, *expr), negation_tail(*key)==negation_tail(*expr),
-                    operand_syntax(*key)==operand_syntax(*expr),
+                    operand_syntax(*key)==operand_syntax(*expr), raised::fault_refines(*expr,*key),
                 decreases steps.len() - i,
             ))]
             while i < steps.len() {
@@ -119,6 +121,7 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                 assert(operand_syntax(*key)==operand_syntax(*lhs));
                 stands_trans(*out, *lhs, *key);
                 stands_trans(*out, *key, *expr);
+                raised::chain_fault_refines(*expr,*out);
             }
             out
         }
@@ -302,6 +305,7 @@ pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> R
         &&& old(g)@.top <= dest ==> yields(old(g)@.code.len() as int, final(g)@, m, dest as int, dest as int, false)
         &&& reads_local(*expr, old(g)@.scope) ==> yields(old(g)@.code.len() as int, final(g)@, m, dest as int, 255, true)
         &&& negation_tail(*expr) ==> tail_for(old(g)@.code.len() as int,final(g)@,m,dest as int,final(g)@.code.len()-1)
+        &&& raised::negation_faults(old(g)@,final(g)@,*expr,dest as int)
     }),
     decreases expr, 5int,
 ))]
@@ -311,7 +315,7 @@ pub(crate) fn logical_not(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Re
     if let Some(b) = literal_truth(expr) {
         g.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0)?;
         #[cfg(verus_keep_ghost)]
-        proof! { negated_literal(start, g@, *expr, b, dest as int); }
+        proof! { negated_literal(start, g@, *expr, b, dest as int); raised::negated_literal_no_fault(start,g@,*expr,dest as int); }
         return Ok(());
     }
     match unparen(expr) {
@@ -334,13 +338,17 @@ pub(crate) fn logical_not(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Re
             #[cfg(verus_keep_ghost)]
             proof! {
                 negated_logical(start, first, test, second, g@, *expr, op@, **left, **right, dest as int);
+                raised::demorgan_fault(start,first,test,second,g@,*expr,**left,**right,op@,dest as int);
             }
             Ok(())
         }
         Expr::Unary(op, inner) if *op == "not" && is_comparison(unparen(inner)) => {
             expression(g, inner, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { negation_at_bare(*expr); double_negation(start, g@, *expr, **inner, dest as int); }
+            proof! {
+                negation_at_bare(*expr); double_negation(start, g@, *expr, **inner, dest as int);
+                raised::double_negation_fault(start,g@,*expr,**inner,dest as int);
+            }
             Ok(())
         }
         _ => {
@@ -350,7 +358,11 @@ pub(crate) fn logical_not(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Re
             proof_decl! { let ghost read = g@; }
             g.emit(Op::Not, dest, source, 0)?;
             #[cfg(verus_keep_ghost)]
-            proof! { negated_operand(start, read, g@, *expr, source as int, dest as int, next as int); }
+            proof! {
+                negated_operand(start, read, g@, *expr, source as int, dest as int, next as int);
+                if dest<start.top { super::local_operand(*expr,start.scope); }
+                raised::negated_operand_fault(start,read,g@,*expr,source as int,dest as int);
+            }
             Ok(())
         }
     }
@@ -487,7 +499,8 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
-        emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+        *expr is Binary && event(expr->Binary_0@).is_some() && !known(expr->Binary_0@) && !logical(expr->Binary_0@)
+            && emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
             && tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
             && raised::arithmetic_faults(old(g)@,final(g)@,*expr,dest as int)
     } else { final(g)@.code == old(g)@.code },
@@ -503,6 +516,8 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
     let Some(op) = arithmetic(op) else {
         return Ok(false);
     };
+    #[cfg(verus_keep_ghost)]
+    proof! { words(); }
     match (local_operand(g, left), local_operand(g, right)) {
         (Some(lhs), Some(rhs)) => {
             #[cfg(verus_keep_ghost)]
@@ -543,6 +558,7 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         final(g)@.code.len()>old(g)@.code.len()
             && tests(old(g)@.code.len() as int,final(g)@,meaning(*expr,old(g)@.scope),scratch as int,jump)
             && comparison_source(final(g)@,*expr)
+            && raised::comparison_faults(old(g)@,final(g)@,*expr,scratch as int)
     } else {final(g)@.code==old(g)@.code},
     decreases expr, 0int,
 ))]
@@ -649,6 +665,7 @@ fn compare_left_literal(
                 grown(first,pool,reserve); grown(first,reserve,read);
                 same(first);
                 rebase_read(start,ready,first,first,**right,reg as int,scratch as int,next as int);
+                raised::extend_operand_fault(start,ready,first,first,**right,reg as int,scratch as int);
                 late_equality_test(start,first,read,g@,*expr,literal,true,reg as int,next as int,scratch as int,jump,w);
             }
             return Ok(true);
@@ -674,6 +691,7 @@ fn compare_left_literal(
         words(); branch::small_tags(op@); literal_constant(**left,literal); literal_no_slot(**left,start.scope);
         assert(against_encoded(w,read,op@,reg as int,literal,jump));
         rebase_read(start,ready,first,read,**right,reg as int,scratch as int,next as int);
+        raised::extend_operand_fault(start,ready,first,read,**right,reg as int,scratch as int);
         literal_test(start,read,g@,*expr,op@,**right,**left,true,literal,reg as int,scratch as int,jump,w);
     }
     Ok(true)
@@ -687,6 +705,7 @@ fn compare_left_literal(
         final(g)@.code.len()>old(g)@.code.len()
             && tests(old(g)@.code.len() as int,final(g)@,meaning(*expr,old(g)@.scope),scratch as int,jump)
             && comparison_source(final(g)@,*expr)
+            && raised::comparison_faults(old(g)@,final(g)@,*expr,scratch as int)
     } else { final(g)@ == old(g)@ },
     decreases expr, 0int,
 ))]
@@ -787,6 +806,7 @@ fn compare_index_literal(
                 grown(first,pool,reserve); grown(first,reserve,read);
                 same(first);
                 rebase_read(start,ready,first,first,**left,reg as int,scratch as int,next as int);
+                raised::extend_operand_fault(start,ready,first,first,**left,reg as int,scratch as int);
                 late_equality_test(start,first,read,g@,*expr,constant,false,reg as int,next as int,scratch as int,jump,word);
             }
             return Ok(true);
@@ -810,6 +830,7 @@ fn compare_index_literal(
     #[cfg(verus_keep_ghost)]
     proof! {
         rebase_read(start,ready,first,read,**left,reg as int,scratch as int,next as int);
+        raised::extend_operand_fault(start,ready,first,read,**left,reg as int,scratch as int);
         literal_test(start,read,g@,*expr,op@,**left,**right,false,constant,reg as int,scratch as int,jump,word);
     }
     Ok(true)
@@ -824,6 +845,7 @@ fn compare_index_literal(
         && final(g)@.code.len() > old(g)@.code.len()
         && tests(old(g)@.code.len() as int, final(g)@, meaning(*expr, old(g)@.scope), scratch as int, jump_on_true)
         && comparison_source(final(g)@,*expr)
+        && raised::comparison_faults(old(g)@,final(g)@,*expr,scratch as int)
     } else { final(g)@.code == old(g)@.code },
     decreases expr, 1int,
 ))]
@@ -981,6 +1003,12 @@ pub(crate) fn compare(
             branch::relation_word_fields(op@,a as u8,scratch as u8,jump_on_true);
         }
         assert(tag(word)!=79);
+        if let Some(i)=captured {
+            grown(bound,ready,read);
+            captures_later(bound,read,name@,i as int);
+        }
+        grown(start,ready,read);
+        raised::bound_operand_no_fault(start,read,var,a as int,scratch as int,match captured {Some(i)=>Some(i as int),None=>None});
         comparison(start, ready, read, g@, *expr, op@, var, *literal, swap, value, local, a as int, scratch as int,
             jump_on_true, word, small.is_some() || pooled.is_some());
     }
@@ -1175,7 +1203,9 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         && (*expr is Binary && event(expr->Binary_0@).is_some() ==>
-            tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2))
+        && (known(expr->Binary_0@) ==> raised::comparison_faults(old(g)@,final(g)@,*expr,dest as int))
+        && (logical(expr->Binary_0@) ==> raised::faults(old(g)@,final(g)@,*expr,dest as int,dest as int,false)),
     decreases expr, 1int,
 ))]
 fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -1221,7 +1251,10 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
         proof_decl! { let ghost second = g@; }
         g.patch(skip)?;
         #[cfg(verus_keep_ghost)]
-        proof! { logical_binary(start, first, test, second, g@, *expr, lhs as int, dest as int, next as int); }
+        proof! {
+            logical_binary(start, first, test, second, g@, *expr, lhs as int, dest as int, next as int);
+            raised::logical_emitted_fault(start,first,test,second,g@,*expr,lhs as int,dest as int,next as int);
+        }
         return Ok(());
     }
     if let Some((_, line)) = span {
@@ -1248,6 +1281,10 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
             pair_binary(start, first, second, g@, *expr, lhs as int, low as int, dest as int);
         } else {
             operand_pair(start,start,first,second,g@,*expr,lhs as int,rhs as int,dest as int,low as int,next as int);
+            if known(op@) {
+                same(start);
+                raised::canonical_binary_fault(start,start,first,second,g@,*expr,lhs as int,rhs as int,dest as int,low as int,next as int);
+            }
         }
     }
     Ok(())
@@ -1259,7 +1296,8 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
         && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         && (event(expr->Binary_0@).is_some() ==>
             tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
-                && raised::arithmetic_faults(old(g)@,final(g)@,*expr,dest as int)),
+                && raised::arithmetic_faults(old(g)@,final(g)@,*expr,dest as int))
+        && (known(expr->Binary_0@) || logical(expr->Binary_0@) ==> raised::faults(old(g)@,final(g)@,*expr,dest as int,dest as int,false)),
         out.is_ok() && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
             emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false),
         out.is_ok() && statement::source_layout::arithmetic_table_rhs(*expr) ==>
@@ -1280,6 +1318,8 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
         proof! {
             words();
             materialized(start, test, g@, *expr, dest as int);
+            reveal(boolean_tail);
+            raised::finish_comparison_fault(start,test,g@,*expr,dest as int);
             binary_span_erasure(start,g@,*expr,dest as int);
         }
         return Ok(());
@@ -1375,7 +1415,7 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
         proof! {
             math_operated(second, g@, op@, event, dest as int, lhs as int, rhs as int);
             operand_pair(start, begin, first, second, g@, *expr, lhs as int, rhs as int, dest as int, low as int, next as int);
-            raised::canonical_arithmetic_fault(start,begin,first,second,g@,*expr,lhs as int,rhs as int,dest as int,low as int,next as int);
+            raised::canonical_binary_fault(start,begin,first,second,g@,*expr,lhs as int,rhs as int,dest as int,low as int,next as int);
             if statement::source_layout::arithmetic_table_rhs(*expr) {
                 grown(start, begin, first);
                 statement::source_layout::record_rhs_table_width(start,first,second,g@,*expr,dest as int);
@@ -1389,6 +1429,14 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
     proof! {
         grown(start, unread, g@);
         if event(op@).is_some() { tail_same_entry(start,unread,g@,*expr,dest as int,g@.code.len()-2); }
+        if known(op@) {
+            raised::rebase_comparison_fault(start,unread,g@,*expr,dest as int);
+            same(g@);
+            raised::finish_comparison_fault(start,g@,g@,*expr,dest as int);
+        } else if logical(op@) {
+            same(g@);
+            raised::extend_operand_fault(start,unread,g@,g@,*expr,dest as int,dest as int);
+        }
         if span.is_some() { binary_span_erasure(start,g@,*expr,dest as int); }
     }
     Ok(())
@@ -1667,7 +1715,7 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                     captured_first(start, framed, read, g@, *expr, *key, id as int, k as int, lo, *next as int);
                     grown(framed,read,g@);
                     captures_later(framed,g@,(**table)->Var_0@,id as int);
-                    raised::captured_pure_target(start,g@,*expr,id as int,lo);
+                    raised::captured_pure_target(start,g@,*expr,*key,id as int,lo);
                 }
                 return Ok(Place::Index(reg, k));
             }
@@ -1750,7 +1798,8 @@ pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires !(*expr is Paren),
     ensures *expr is Var ==> out, out && !(*expr is Var) ==> pure_key(*expr),
-        out && !(*expr is Var) ==> !raised::fault_form(*expr) || folding::unfolded_number(*expr).is_some(),
+        out && !(*expr is Var) ==> !raised::fault_form(*expr) || folding::unfolded_number(*expr).is_some()
+            || operand_syntax(*expr).truth.is_some(),
 ))]
 fn deferred_key(expr: &Expr) -> bool {
     match expr {
@@ -1763,7 +1812,10 @@ fn deferred_key(expr: &Expr) -> bool {
         Expr::Unary(op, value) if *op == "not" => {
             if let Some(_truth) = key_truth(value) {
                 #[cfg(verus_keep_ghost)]
-                proof! { pure_not_key(*expr,_truth); }
+                proof! {
+                    pure_not_key(*expr,_truth);
+                    reveal_with_fuel(operand_syntax,2); reveal_with_fuel(operand_leaf_syntax,2);
+                }
                 true
             } else {
                 folded_number(expr).is_some()
@@ -1856,6 +1908,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
     expression_with_folding(g, expr, dest, true)
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@) || (pending_slot(old(g)@) && dest+1==old(g)@.top && *expr is Function),
         old(g)@.top <= dest || direct(*expr, old(g)@.scope),
@@ -1995,7 +2048,7 @@ fn expression_with_folding(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     not_operand(start, begin, g@, *expr, dest as int);
-                    raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
+                    raised::not_expression_fault(start,begin,g@,*expr,dest as int);
                     assert(relocation_shape(*expr) ==> tail_reached(start,g@,*expr,dest as int,g@.code.len()-1));
                 }
                 return Ok(());
@@ -2036,15 +2089,7 @@ fn expression_with_folding(
         Expr::Binary(..) => {
             binary_expression(g, expr, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! {
-                grown(start, begin, g@);
-                if event(expr->Binary_0@).is_some() {
-                    tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2);
-                    raised::rebase_arithmetic_fault(start,begin,g@,*expr,dest as int);
-                    raised::finish_arithmetic_fault(start,g@,*expr,dest as int);
-                } else { raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false); }
-                if *expr matches Expr::Binary(_,_,_,Some(_)) { binary_span_erasure(start,g@,*expr,dest as int); }
-            }
+            proof! { finish_binary_emission(start,begin,g@,*expr,dest as int); }
             Ok(())
         }
         Expr::Concat(..) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => {

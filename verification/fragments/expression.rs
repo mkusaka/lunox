@@ -3038,6 +3038,28 @@ proof fn narrow_tail(start:int,b:Gen,m:M,source:M,dest:int,at:int)
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn finish_binary_emission(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
+    requires e is Binary, extended(a,m), grows(m,b), a.top<=dest<b.stack, dest<255,
+        emits(m,b,e,dest,dest,false),
+        event(e->Binary_0@).is_some() ==> tail_reached(m,b,e,dest,b.code.len()-2)
+            && statement::raised::arithmetic_faults(m,b,e,dest),
+        known(e->Binary_0@) || logical(e->Binary_0@) ==> statement::raised::faults(m,b,e,dest,dest,false),
+    ensures expression_emitted(a,b,e,dest), statement::raised::faults(a,b,e,dest,dest,false),
+        event(e->Binary_0@).is_some() ==> tail_reached(a,b,e,dest,b.code.len()-2),
+{
+    grown(a,m,b);
+    if event(e->Binary_0@).is_some() {
+        tail_same_entry(a,m,b,e,dest,b.code.len()-2);
+        statement::raised::rebase_arithmetic_fault(a,m,b,e,dest);
+        statement::raised::finish_arithmetic_fault(a,b,e,dest);
+    } else if known(e->Binary_0@) || logical(e->Binary_0@) {
+        same(b);
+        statement::raised::extend_operand_fault(a,m,b,b,e,dest,dest);
+    } else { statement::raised::no_expression_fault(a,b,e,dest,dest,false); }
+    if e matches Expr::Binary(_,_,_,Some(_)) { binary_span_erasure(a,b,e,dest); }
+}
+
 proof fn tail_same_entry(a:Gen,m:Gen,b:Gen,e:Expr,dest:int,at:int)
     requires grows(a,m), a.code==m.code, tail_reached(m,b,e,dest,at),
     ensures tail_reached(a,b,e,dest,at),
@@ -4396,7 +4418,8 @@ proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: 
         pushed(a, t, w), boolean_tail(t, b, dest), 0 <= dest < b.stack,
     ensures operated(a, b, op, dest, l, r), statement::raised::relation_faults(a,b,op,l,r),
 {
-    statement::raised::relation_faults_emitted(a,t,b,op,dest,l,r,w);
+    reveal(boolean_tail);
+    statement::raised::relation_faults_emitted(a,t,b,op,true,l,r,w);
     grown(a, t, b);
     words();
     branch::relation_word_fields(op, l as u8, r as u8, true);
@@ -5330,10 +5353,14 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
     requires
         swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k),
         operand_slot(literal,a.scope).is_none(), grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
+        statement::raised::quiet_literal(literal), statement::raised::faults(a,read,var,reg,scratch,false),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump), comparison_source(b,e),
+        statement::raised::comparison_faults(a,b,e,scratch),
 {
+    reveal(pushed);
+    statement::raised::literal_compare_fault(a,read,b,e,op,var,literal,swap,k,reg,scratch,jump);
     grown(a, read, b);
     if tag(w)==60 { certify_comparison(read,b,literal,op,reg,k,jump,w); }
     let start = a.code.len() as int;
@@ -5384,10 +5411,15 @@ proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,swa
         operand_slot(if swap {*e->Binary_1} else {*e->Binary_2},a.scope).is_none(),
         grows(a,first), grows(first,read), pushed(read,b,w),
         placed(a,first,if swap {*e->Binary_2} else {*e->Binary_1},r,scratch,l), a.top<=scratch, 0<=l<read.stack,
+        statement::raised::quiet_literal(if swap {*e->Binary_1} else {*e->Binary_2}),
+        statement::raised::faults(a,first,if swap {*e->Binary_2} else {*e->Binary_1},r,scratch,false),
         yields(first.code.len() as int,read,constant(k),l,255,true),
         0<=r<=255, 0<=l<=255, w==branch::relation_word(e->Binary_0@,r as u8,l as u8,jump),
     ensures grows(a,b), tests(a.code.len() as int,b,meaning(e,a.scope),scratch,jump),
+        statement::raised::comparison_faults(a,b,e,scratch),
 {
+    reveal(pushed);
+    grown(first,read,b);
     let start=a.code.len() as int;
     let op=e->Binary_0@;
     let m=meaning(e,a.scope);
@@ -5407,6 +5439,7 @@ proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,swa
             }
         }
     }
+    statement::raised::late_equality_fault(a,first,b,e,k,swap,r,scratch);
     ordered_meaning(e,a.scope,op,input,literal,swap,k);
     branch::relation_word_fields(op,r as u8,l as u8,jump);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
@@ -5438,8 +5471,10 @@ proof fn register_test(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, op: Seq<cha
         swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
         operand_slot(literal,a.scope).is_none(), sane(a), extended(a, mid), grows(mid, read), pushed(read, b, w), 0 <= reg <= 255, 0 <= scratch <= 255,
         slot(var->Var_0@, a.scope) == Some(reg as usize), emits(mid, read, literal, scratch, scratch, false),
-        w == branch::relation_word(op, reg as u8, scratch as u8, jump), a.top <= scratch,
+        w == branch::relation_word(op, reg as u8, scratch as u8, jump), a.top <= scratch < b.stack,
+        statement::raised::quiet_literal(literal),
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
+        statement::raised::comparison_faults(a,b,e,scratch),
 {
     grown(a, mid, read);
     grown(a, read, b);
@@ -5453,6 +5488,9 @@ proof fn register_test(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, op: Seq<cha
     bare_local(a, var, var->Var_0@, reg, 0);
     assert(read.code.len() >= mid.code.len());
     pair(start, a, read, mv, ml, reg, scratch, 255, scratch, scratch);
+    same(b);
+    statement::raised::relation_faults_emitted(read,b,b,op,jump,reg,scratch,w);
+    statement::raised::register_literal_compare_fault(a,read,b,e,op,var,literal,swap,k,reg,scratch);
     branch::relation_word_fields(op, reg as u8, scratch as u8, jump);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && m(x, store(b, x, c)).is_some() implies
@@ -6798,6 +6836,7 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
     requires
         sane(a), a.top <= scratch, carried || scratch <= 255, swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap),
         stands_constant(literal, k), operand_slot(literal,a.scope).is_none(), var is Var,
+        statement::raised::quiet_literal(literal), statement::raised::faults(a,read,var,reg,scratch,false),
         extended(a, ready), grows(ready, read), pushed(read, b, w),
         0 <= reg <= 255, slot(var->Var_0@, a.scope) == local,
         match local {
@@ -6805,11 +6844,11 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
             None => carried && reg == scratch && emits(a, read, var, scratch, scratch, false),
         },
         if carried { against_encoded(w,read,op,reg,k,jump) } else {
-            emits(ready, read, literal, scratch, scratch, false)
+            emits(ready, read, literal, scratch, scratch, false) && scratch<b.stack
                 && w == branch::relation_word(op, reg as u8, scratch as u8, jump)
         },
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump), b.code.len() > a.code.len(),
-        comparison_source(b,e),
+        comparison_source(b,e), statement::raised::comparison_faults(a,b,e,scratch),
 {
     grown(a, ready, read);
     if carried {
