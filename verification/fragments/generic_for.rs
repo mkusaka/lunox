@@ -307,7 +307,7 @@ proof fn iterator_fetch(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(70)]
+#[verifier::rlimit(150)]
 proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
                        x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int, n: nat,
                        f: Value, state: Value, close: Value, ctrl: Value)

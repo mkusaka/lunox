@@ -111,13 +111,22 @@ pub(crate) closed spec fn drain_scope(level: usize, regs: Seq<Value>, h: Heap, i
     } else { None }
 }
 
-pub(crate) enum Ref { Slot(int), Outside(int), Field(Address) }
+pub(crate) enum Ref { Slot(int), Outside(int), Field(Address), Index(Value,Value) }
+
+pub(crate) closed spec fn is_index(r:Ref) -> bool { r is Field || r is Index }
+pub(crate) closed spec fn receiver(r:Ref) -> Value {
+    match r { Ref::Field(at)=>Value::Table(at.table), Ref::Index(v,_)=>v, _=>Value::Nil }
+}
+pub(crate) closed spec fn ref_key(r:Ref) -> Value {
+    match r { Ref::Field(at)=>at.key, Ref::Index(_,k)=>k, _=>Value::Nil }
+}
 
 pub(crate) closed spec fn deref(r: Ref, s: Store) -> Value {
     match r {
         Ref::Slot(i) => s.locals[i],
         Ref::Outside(i) => s.outside[i],
         Ref::Field(at) => raw(s.log, at),
+        Ref::Index(..) => Value::Nil,
     }
 }
 
@@ -139,7 +148,7 @@ pub(crate) closed spec fn text(l: Layout, bytes: Seq<u8>) -> Value {
 pub(crate) closed spec fn field(table: Value, key: Value) -> Option<Ref> {
     if table is Table {
         Some(Ref::Field(Address { table: table->Table_0, key }))
-    } else { None }
+    } else { Some(Ref::Index(table,key)) }
 }
 
 pub(crate) closed spec fn binding(name: Seq<char>, locals: Seq<(String, usize)>, x: Ctx, s: Store) -> Option<Ref> {
@@ -688,19 +697,21 @@ pub(crate) closed spec fn read_ref(x: Ctx, r: Ref, s: Store) -> Option<(Value, S
         Ref::Field(at) => if needs_field(Request::Index, at, store_heap(s)) {
             request_value(x, Request::Index, seq![Value::Table(at.table), at.key], s)
         } else { Some((deref(r, s), s)) },
+        Ref::Index(v,k) => request_value(x,Request::Index,seq![v,k],s),
         _ => Some((deref(r, s), s)),
     }
 }
 
-pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: Heap) -> Option<Heap> {
-    if needs_field(Request::NewIndex, at, h) {
-        if super::super::capture::detached(&l, 0) {
-            match ask(Request::NewIndex, seq![Value::Table(at.table), at.key, value], h) {
-                Some((_, t)) => Some(t), None => None,
-            }
-        } else { None }
-    } else if supported_key(at.key) { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
-    else { None }
+pub(crate) closed spec fn write_index(l:Layout,r:Ref,value:Value,h:Heap) -> Option<Heap> {
+    if r is Field && !needs_field(Request::NewIndex,r->Field_0,h) {
+        let at=r->Field_0;
+        if supported_key(at.key) { Some(Heap { log:h.log.push(Entry::Write { at,value }),..h }) }
+        else { None }
+    } else if is_index(r) && super::super::capture::detached(&l,0) {
+        match ask(Request::NewIndex,seq![receiver(r),ref_key(r),value],h) {
+            Some((_,t))=>Some(t), None=>None,
+        }
+    } else { None }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -1200,8 +1211,10 @@ pub(crate) closed spec fn needs_index_reply(l:Layout, a:Snapshot, w:u32) -> bool
             bind::Action::Store(base, key, _) => (Request::NewIndex, base, key),
             _ => (Request::Index, bind::Source::Reg(0), bind::Source::Reg(0)),
         };
-        let v = bind::read(&l,a.0,base);
-        v is Table && needs_field(req, Address { table:v->Table_0, key:bind::read(&l,a.0,key) }, heap(l,a))
+        bind::readable(&l,a.0,base) && bind::readable(&l,a.0,key) && ({
+            let v=bind::read(&l,a.0,base);
+            !(v is Table) || needs_field(req,Address { table:v->Table_0,key:bind::read(&l,a.0,key) },heap(l,a))
+        })
     }
 }
 
@@ -1211,13 +1224,13 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
     else {
         let act = bind::decode_spec(w);
         match act {
-            bind::Action::Load(dest, base, key, copy) if bind::valid(&l, a.0, act) => {
+            bind::Action::Load(dest,base,key,copy) if bind::readable(&l,a.0,base) && bind::readable(&l,a.0,key)
+                && lindex_within(l,dest as int) && (!copy || lindex_within(l,dest as int+1)) => {
                 let v = bind::read(&l, a.0, base);
                 let k = bind::read(&l, a.0, key);
                 let at = Address { table: v->Table_0, key: k };
                 let h = heap(l, a);
-                if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
-                    || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
+                if v is Table && !needs_field(Request::Index,at,h) { None } else {
                     match ask(Request::Index, seq![v, k], h) {
                         Some((vs, t)) => {
                             let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
@@ -1228,14 +1241,13 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
                 }
             },
             bind::Action::Store(base, key, value) if bind::readable(&l, a.0, base)
-                && bind::readable(&l, a.0, key) && bind::readable(&l, a.0, value)
-                && bind::read(&l, a.0, base) is Table => {
+                && bind::readable(&l, a.0, key) && bind::readable(&l, a.0, value) => {
                 let v = bind::read(&l, a.0, base);
                 let k = bind::read(&l, a.0, key);
                 let at = Address { table: v->Table_0, key: k };
                 let h = heap(l, a);
-                if !needs_field(Request::NewIndex, at, h) { None } else {
-                    match write_field(l, at, bind::read(&l, a.0, value), h) {
+                if v is Table && !needs_field(Request::NewIndex,at,h) { None } else {
+                    match write_index(l,field(v,k).unwrap(),bind::read(&l,a.0,value),h) {
                         Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
                         None => None,
                     }
@@ -3666,28 +3678,28 @@ pub(crate) closed spec fn lindex_within(l: Layout, i: int) -> bool {
     0 <= i < l.regs.len() && l.regs@[i] < l.regs.len()
 }
 
-proof fn read_binding(x: Ctx, code: Seq<u32>, d: Snapshot, dest: usize, at: Address, copy: bool, s: Store, out: (Value, Store))
-    -> (f: Snapshot)
+proof fn read_binding(x:Ctx,code:Seq<u32>,d:Snapshot,dest:usize,v:Value,k:Value,copy:bool,s:Store,out:(Value,Store))
+    -> (f:Snapshot)
     requires
-        0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), read_ref(x, Ref::Field(at), s) == Some(out),
+        0<=d.3<code.len(), x.l.regs.len()<=d.0.len(), read_ref(x,field(v,k).unwrap(),s)==Some(out),
         heap(x.l, d) == store_heap(s), 11 <= tag(code[d.3]) <= 14 || tag(code[d.3]) == 20,
         lindex_within(x.l, dest as int), copy ==> lindex_within(x.l, dest as int + 1),
         match bind::decode_spec(code[d.3]) {
-            bind::Action::Load(a, base, key, c) => a == dest && c == copy && bind::valid(&x.l, d.0, bind::decode_spec(code[d.3]))
-                && bind::read(&x.l, d.0, base) == Value::Table(at.table) && bind::read(&x.l, d.0, key) == at.key,
+            bind::Action::Load(a,base,key,c) => a==dest && c==copy
+                && bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key)
+                && bind::read(&x.l,d.0,base)==v && bind::read(&x.l,d.0,key)==k,
             _ => false,
         },
     ensures
         reaches(x.l, code, d, f), f.3 == d.3 + 1, f.0.len() == d.0.len(),
-        f.0.take(x.l.regs.len() as int) == index_registers(x.l, d.0.take(x.l.regs.len() as int), dest, copy,
-            Value::Table(at.table), out.0),
+        f.0.take(x.l.regs.len() as int) == index_registers(x.l,d.0.take(x.l.regs.len() as int),dest,copy,v,out.0),
         heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
 {
     let w = code[d.3];
     let n = x.l.regs.len() as int;
-    let regs = index_registers(x.l, d.0.take(n), dest, copy, Value::Table(at.table), out.0);
-    let f: Snapshot = (regs + out.1.outside, out.1.log, out.1.id, d.3 + 1);
-    if needs_field(Request::Index, at, store_heap(s)) {
+    let regs=index_registers(x.l,d.0.take(n),dest,copy,v,out.0);
+    let f:Snapshot=(regs+out.1.outside,out.1.log,out.1.id,d.3+1);
+    if needs_index_reply(x.l,d,w) {
         assert(indexed_answer(x.l, d, code) == Some(f));
         assert(world_trace(x.l, f, code, 0) == Some(f));
         assert(world_trace(x.l, d, code, 1) == Some(f));
@@ -4409,7 +4421,7 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
                 Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
                 _ => {},
             }
-            let f = read_binding(x, code, d, dest as usize, r->Field_0, false, s, out);
+            let f=read_binding(x,code,d,dest as usize,receiver(r),ref_key(r),false,s,out);
             let n = x.l.regs.len() as int;
             assert(f.0 =~= f.0.take(n) + f.0.skip(n));
             assert(f == after_value(x, d, out, dest, d.3 + 1));

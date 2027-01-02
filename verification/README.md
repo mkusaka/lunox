@@ -2850,6 +2850,17 @@ of cells outside the frame, and no closure may capture a frame register.
 Only the frame's locals are unchanged by evaluation; the heap, table log
 and allocation id are passed to the next expression.
 
+Only a table receiver can take a raw read or write. Reads, writes and
+method lookup on any other receiver request `__index` or `__newindex`
+with that receiver and the original key, even for nil and NaN keys.
+The reply covers selection, redirects and invocation; an unavailable
+reply remains outside the successful trace rather than becoming raw
+nil. SELF and its expanded form save the original receiver, and method
+arguments observe the heap after lookup. `non_table_nan_index`,
+`non_table_nil_write` and `string_receiver_method` witness these cases in
+ordinary evaluation. `non-table-lookups.lua` exercises the receiver kinds
+against Lua 5.5.1, including the default string method lookup.
+
 An unparenthesized final call or method call can request all results.
 `open_lands` records where the contiguous producer/consumer run begins
 and its dynamic top; `answer_open` consumes that top at CALL B=0, including
