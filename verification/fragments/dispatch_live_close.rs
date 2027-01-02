@@ -293,23 +293,23 @@ proof fn checked_return_commit(installed: LiveView, after: LiveView, offers: Seq
 }
 
 #[verifier::spinoff_prover]
-fn live_open_return(s: &mut Live, offers: &mut Vec<GuestOffer>) -> (out: (LiveCloseEnd, Ghost<LiveCloseTrace>))
+fn live_return_with_closers(s: &mut Live, offers: &mut Vec<GuestOffer>) -> (out: (LiveCloseEnd, Ghost<LiveCloseTrace>))
     requires ({
         let s = view(*old(s));
         let r = active(s);
         let i = r.code@[r.pc as int].1;
-        lua_top(s) && inv(r) && r.pc < r.code.len() && r.code@[r.pc as int].0 == Opcode::Return
-            && i.rb == 0 && !r.no_closers && r.captured is Ok && s.vm.unit is Ok && r.top is Some
-            && i.ra <= r.regs.len() < r.top->0 <= stack(r).len() <= usize::MAX
-            && ordered_slots(s.slots) && s.slots.registers.len() > 0
+        &&& lua_top(s) && inv(r) && r.pc < r.code.len() && r.code@[r.pc as int].0 == Opcode::Return
+        &&& !r.no_closers && r.captured is Ok && s.vm.unit is Ok && (i.rb == 0 ==> r.top is Some)
+        &&& in_stack(r, i.ra as int, return_end(r, i)) && stack(r).len() <= usize::MAX
+        &&& ordered_slots(s.slots) && s.slots.registers.len() > 0
     }),
     ensures ({
         let before = view(*old(s));
         let r = active(before);
-        let a = r.code@[r.pc as int].1.ra;
-        let count = (r.top->0 - a) as usize;
+        let i = r.code@[r.pc as int].1;
+        let count = (return_end(r, i) - i.ra) as usize;
         let visits = out.1@.visits;
-        &&& live_close_result(before, view(*final(s)), old(offers)@, final(offers)@, 0, Some((a, count)), out)
+        &&& live_close_result(before, view(*final(s)), old(offers)@, final(offers)@, 0, Some((i.ra, count)), out)
         &&& stack(active(out.1@.installed)) == stack(r)
         &&& visits.len() > 0 ==> same_materialized_cells(r, active(visits[0].run.trace@.admission.selected))
     }),
@@ -318,10 +318,10 @@ fn live_open_return(s: &mut Live, offers: &mut Vec<GuestOffer>) -> (out: (LiveCl
     let ghost origin = active(initial);
     let Some(Receiver::Lua(r)) = s.frames.last() else { unreachable!() };
     let a = r.code[r.pc].1.a();
-    let Some(end) = r.top else { unreachable!() };
-    let count = end - a;
     let step = selected_live_step(s, CallSource::Word);
     assert(step == Ok(None));
+    let Some(Receiver::Lua(r)) = s.frames.last() else { unreachable!() };
+    let Some((_, Some(count))) = r.closing else { unreachable!() };
     let ghost installed = view(*s);
     let (finish, visits) = advance_live_closes(s, offers, 0, Some((a, count)));
     let ghost result = finish;

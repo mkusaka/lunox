@@ -1426,17 +1426,19 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   then commits the original interval with the edits in call order. This
   includes formerly spilled slots and repeated writes to one slot.
   `example_spilled_closer_edits` checks that the last write to an initially
-  spilled slot wins, not either closer's return value. `live_open_return`
-  admits those edits through the same live-reply loop as CLOSE, including
-  yields, errors and refusals. The first materialization preserves the
-  logical window and existing model cell identities. On success the
-  shared commit reads saved A and count from the final live bank. On
-  interruption the exact stop and pending normal scope remain in the
-  visit history, and later offers are untouched. The A=8 witness relates
-  the live commit to `closer_edits` for the spilled-slot change 42 → 99;
-  its error counterpart retains the edit and leaves the older closer
-  unvisited. Actual alias projections, callback edits, handler lookup
-  and scheduling are adapter inputs.
+  spilled slot wins, not either closer's return value.
+  `live_return_with_closers` uses the same live-reply loop as CLOSE for
+  every valid fixed or open RETURN interval after successful setup.
+  It binds A from the fetched word and uses the pending count (`B - 1`
+  or saved top minus A). The first visit preserves the logical window
+  and existing model cell identities through materialization if needed.
+  The commit reads the saved interval from the edited live bank, not the
+  initial snapshot or the closer's reply values. On refusal, failure or
+  outstanding park, the visit records the exact stop and leaves later
+  normal slots and offers untouched. In addition to the spilled-slot
+  witness, the in-bank `RETURN 1 3 0k` and `RETURN 1 0 0k` witnesses yield
+  twice and return the edited 99 instead of 42. Actual alias projections,
+  callback edits, handler lookup and scheduling are inputs.
   `example_open_return` checks `[7, 42]` after each of three closers (one
   yields) and at commit, with `42` initially in spill. It also checks an
   error, an outstanding yield, overflow and a missing method at the second slot, while the
@@ -1527,7 +1529,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
 | 69 TAILCALL | `register_step`, `departing_tail_receiver` | R, T; actual receiver and fault handoff | `transfer_post` + E (preflight), `protected_recovery_enabled` | Cells, admission/refusal, caller retention, recovery search and outcome, blame |
-| 70 RETURN | `register_step`, `normal_close_step`, `live_open_return`, `spilled_closer_return` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
+| 70 RETURN | `register_step`, `normal_close_step`, `live_return_with_closers` | D; edited fixed, in-bank open and spilled open intervals | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
 | 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
 | 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | conditional on the numeric advance: no proof the loop iterates |

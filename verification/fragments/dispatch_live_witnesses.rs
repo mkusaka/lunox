@@ -335,7 +335,7 @@ fn witness_live_return(mut vm: Lua) {
         end: GuestEnd::Return(copy(&answer.reply), update),
     };
     let mut offers = vec![GuestOffer { budget: live_budget(), reply: script }];
-    let (end, Ghost(trace)) = live_open_return(&mut s, &mut offers);
+    let (end, Ghost(trace)) = live_return_with_closers(&mut s, &mut offers);
     proof {
         reveal_with_fuel(probe, 3);
         reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
@@ -363,7 +363,7 @@ fn witness_live_return_interrupt(mut vm: Lua) {
     let older = GuestOffer { budget: live_budget(), reply: guest_terminal(GuestEnd::Return(Vec::new(), no_live_edits())) };
     let newer = GuestOffer { budget: live_budget(), reply: guest_terminal(GuestEnd::Error(error, update)) };
     let mut offers = vec![older, newer];
-    let (end, Ghost(trace)) = live_open_return(&mut s, &mut offers);
+    let (end, Ghost(trace)) = live_return_with_closers(&mut s, &mut offers);
     proof {
         reveal_with_fuel(probe, 3);
         reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
@@ -374,6 +374,40 @@ fn witness_live_return_interrupt(mut vm: Lua) {
         assert(s.slots.registers@ =~= seq![0usize]);
         assert(active(view(s)).regs@[3] == Value::Int(99));
         assert(active(view(s)).closing == Some((0, Some(2))));
+    }
+}
+
+// independent.lua: RETURN 1 3 0k in three slots or RETURN 1 0 0k in ten.
+#[verifier::spinoff_prover]
+fn witness_live_return_in_bank(mut vm: Lua, open: bool) {
+    let t = Value::Table(10);
+    let f = Value::Function(6);
+    vm.unit = Ok(()); vm.methods = vec![(t, "__close", f)];
+    let regs = if open { vec![t, Value::Int(7), Value::Int(42), Value::Nil, Value::Nil,
+        Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil] }
+        else { vec![t, Value::Int(7), Value::Int(42)] };
+    let word = example_word(Opcode::Return, 1, if open { 0 } else { 3 }, 0);
+    let mut frame = example_frame(regs, vec![word]);
+    frame.no_closers = false;
+    if open { frame.top = Some(3); }
+    let mut s = Live { frames: vec![Receiver::Lua(frame)], vm,
+        slots: CloseStack { registers: vec![0usize], values: vec![t] } };
+    let mut edit = no_live_edits();
+    edit.regs = vec![t, Value::Int(7), Value::Int(99)];
+    let first = Exchange { yielded: vec![Value::Bytes(1)], state: no_live_edits(), resume: Vec::new() };
+    let second = Exchange { yielded: vec![Value::Bytes(2)], state: no_live_edits(), resume: Vec::new() };
+    let reply = GuestScript { stops: vec![second, first], end: GuestEnd::Return(vec![Value::Int(80)], edit) };
+    let mut offers = vec![GuestOffer { budget: live_budget(), reply }];
+    let (end, Ghost(trace)) = live_return_with_closers(&mut s, &mut offers);
+    proof {
+        reveal_with_fuel(probe, 3);
+        reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
+        assert(active(trace.installed).closing == Some((0, Some(2))));
+        let h = trace.visits;
+        assert(h.len() == 1 && h[0].run.end is Accepted);
+        assert(h[0].run.trace@.guest->0.yields.len() == 2);
+        assert(active(h[0].after).regs@[2] == Value::Int(99));
+        assert(end matches LiveCloseEnd::Committed(step) && returns(step, seq![Value::Int(7), Value::Int(99)]));
     }
 }
 
