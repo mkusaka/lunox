@@ -263,7 +263,7 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), immediate.op<=127, immediate.op!=79,
-        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && later(0, old(self)@, final(self)@)
+        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && grows(old(self)@, final(self)@)
             && final(self)@.code == lowering::emitted(old(self)@.code, immediate, dest as u8, reg as u8),
     ))]
     pub(crate) fn emit_immediate(
@@ -293,7 +293,7 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
         ensures out.is_ok() ==> 6 <= event <= 17 && dest <= 255 && lhs <= 255 && rhs <= 255
-            && later(0, old(self)@, final(self)@)
+            && grows(old(self)@, final(self)@)
             && final(self)@.code == old(self)@.code
                 .push(lowering::packed((event + 28) as u32, dest as u8, lhs as u8, rhs as u8))
                 .push(lowering::packed(46, lhs as u8, rhs as u8, event as u8)),

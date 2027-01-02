@@ -185,6 +185,29 @@ pub(super) proof fn closure_extensions_join(a:Gen,b:Gen,c:Gen)
     assert(prefix(a.children,c.children));
 }
 
+pub(super) proof fn patched_closures(a:Gen,b:Gen,c:Gen,pc:int)
+    requires closure_extension(a,b), patched(b,c,pc),
+    ensures closure_extension(a,c),
+{
+    assert forall |i:int| a.code.len()<=i<c.code.len() && tag(#[trigger] c.code[i])==79 implies c.code[i]==b.code[i] by {
+        assert(i!=pc);
+    }
+    kept_closures(a,b,c);
+}
+
+pub(super) proof fn loop_closures(a:Gen,b:Gen,c:Gen,pc:int,header:u32,back:u32)
+    requires closure_extension(a,b), 0<=pc<b.code.len(), b.children==c.children,
+        c.code==b.code.update(pc,header).push(back), tag(header)!=79, tag(back)!=79,
+    ensures closure_extension(a,c),
+{
+    let mid=Gen {code:b.code.update(pc,header),..b};
+    assert forall |i:int| a.code.len()<=i<mid.code.len() && tag(#[trigger] mid.code[i])==79 implies
+        mid.code[i]==b.code[i] by { assert(i!=pc); }
+    kept_closures(a,b,mid);
+    appended_plain_closures(mid,c,back);
+    closure_extensions_join(a,mid,c);
+}
+
 pub(super) proof fn extension_range(a:Gen,b:Gen)
     requires closure_extension(a,b),
     ensures closure_range(b.code,a.code.len() as int,b.code.len() as int,a.children.len() as int,b.children.len() as int),
@@ -200,7 +223,8 @@ pub(super) proof fn extension_range(a:Gen,b:Gen)
 
 pub(super) proof fn kept_closures(a:Gen,b:Gen,c:Gen)
     requires closure_extension(a,b), b.children==c.children, a.code.len()<=c.code.len()<=b.code.len(),
-        forall |i:int| a.code.len()<=i<c.code.len() && tag(#[trigger] c.code[i])==79 ==> c.code[i]==b.code[i],
+        forall |i:int| a.code.len()<=i<c.code.len() && tag(#[trigger] c.code[i])==79 ==>
+            tag(b.code[i])==79 && bx_of(c.code[i])==bx_of(b.code[i]),
     ensures closure_extension(a,c),
 {
     reveal(closures_marked);
@@ -210,7 +234,8 @@ pub(super) proof fn kept_closures(a:Gen,b:Gen,c:Gen)
     assert forall |i:int| 0<=i<words.len() && tag(#[trigger] words[i])==79 implies
         flags.first_child<=bx_of(words[i])<c.children.len() && marked_child(c.children[bx_of(words[i])],flags.close) by {
         let at=i+a.code.len();
-        assert(words[i]==c.code[at] && c.code[at]==b.code[at] && raw[i]==b.code[at]);
+        assert(words[i]==c.code[at] && raw[i]==b.code[at]);
+        assert(tag(raw[i])==79 && bx_of(words[i])==bx_of(raw[i]));
     }
 }
 

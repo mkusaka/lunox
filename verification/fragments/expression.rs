@@ -2338,12 +2338,11 @@ pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, dire
 pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len()
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && prefix(a.children,b.children)
     &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
-    &&& closure_lowering::closure_extension(a,b)
 }
 
-pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
+pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) && closure_lowering::closure_extension(a,b) }
 
 proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires later(start,a,b), starts(start,b,x,code,c),
@@ -2440,7 +2439,7 @@ pub(crate) closed spec fn mapped(m: M, f: spec_fn(Ctx, Value) -> Option<Value>) 
 }
 
 pub(crate) closed spec fn pushed(a: Gen, b: Gen, w: u32) -> bool {
-    a.code.push(w) == b.code && later(0, a, b)
+    a.code.push(w) == b.code && grows(a, b)
 }
 
 proof fn write_value(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value, pc: int)
@@ -6221,7 +6220,7 @@ proof fn relocated_place(a:Gen,mid:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,e:Expr,
 {
     use statement::assignment_places as targets;
     grown(mid,read,ready);
-    moved_result(mid,ready,edit);
+    moved_result(mid,ready,edit,lo,lo+1);
     grown(mid,edit,b);
     grown(a,mid,b);
     let name=(*e->Index_0)->Var_0@;
@@ -6372,13 +6371,15 @@ proof fn bare_twice(e: Expr)
 }
 
 // Moving the pending result keeps everything before it.
-proof fn moved_result(a: Gen, b: Gen, c: Gen)
-    requires grows(a, b), later(0, Gen { code: b.code.take(a.code.len() as int), ..b }, c),
-    ensures grows(a, c),
+proof fn moved_result(a: Gen, b: Gen, c: Gen, from:int, to:int)
+    requires grows(a,b), retargeted(b,c,a.code.len() as int,from,to),
+    ensures grows(a,c),
 {
-    let cut = Gen { code: b.code.take(a.code.len() as int), ..b };
-    assert(grows(a, cut));
-    grown(a, cut, c);
+    emitter::retarget_keeps_children(b,c,a.code.len() as int,from,to);
+    closure_lowering::kept_closures(a,b,c);
+    assert forall |i:int| 0<=i<a.code.len() implies #[trigger] c.code[i]==a.code[i] by {
+        assert(c.code[i]==b.code[i]);
+    }
 }
 }
 
@@ -6428,7 +6429,7 @@ pub(crate) closed spec fn captures(g: Gen, name: Seq<char>, id: int) -> bool {
         && forall |j: int| 0 <= j < id ==> #[trigger] g.captured[j]@ != name
 }
 
-pub(crate) closed spec fn extended(a: Gen, b: Gen) -> bool { later(0, a, b) && a.code == b.code }
+pub(crate) closed spec fn extended(a: Gen, b: Gen) -> bool { grows(a, b) && a.code == b.code }
 
 pub(crate) closed spec fn patched(a: Gen, b: Gen, pc: int) -> bool {
     &&& 0 <= pc < a.code.len() && sane(b)
@@ -6438,7 +6439,7 @@ pub(crate) closed spec fn patched(a: Gen, b: Gen, pc: int) -> bool {
 
 pub(crate) closed spec fn boolean_tail(a: Gen, b: Gen, dest: int) -> bool {
     let n = a.code.len() as int;
-    &&& later(0, a, b) && b.code.len() == n + 3
+    &&& grows(a, b) && b.code.len() == n + 3
     &&& tag(b.code[n]) == 56 && delta(b.code[n]) == 1
     &&& tag(b.code[n + 1]) == 6 && a_of(b.code[n + 1]) == dest
     &&& tag(b.code[n + 2]) == 7 && a_of(b.code[n + 2]) == dest
@@ -6446,7 +6447,7 @@ pub(crate) closed spec fn boolean_tail(a: Gen, b: Gen, dest: int) -> bool {
 
 pub(crate) closed spec fn index_load(a: Gen, b: Gen, dest: int, index: int) -> bool {
     let n = a.code.len() as int;
-    &&& later(0, a, b) && a.constants == b.constants && 0 <= dest < 255 && a_of(b.code[n]) == dest
+    &&& grows(a, b) && a.constants == b.constants && 0 <= dest < 255 && a_of(b.code[n]) == dest
     &&& if b.code.len() == n + 1 { tag(b.code[n]) == 3 && bx_of(b.code[n]) == index } else {
         b.code.len() == n + 2 && tag(b.code[n]) == 4 && tag(b.code[n + 1]) == 84
             && delta(b.code[n + 1]) + 16777215 == index

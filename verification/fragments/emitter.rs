@@ -309,6 +309,23 @@ pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: 
     } && sane(b) && 0 <= to <= 255
 }
 
+pub(super) proof fn retarget_keeps_children(a:Gen,b:Gen,start:int,from:int,to:int)
+    requires retargeted(a,b,start,from,to),
+    ensures b==(Gen {code:b.code,..a}), sane(b), b.code.len()==a.code.len(),
+        forall |i:int| 0<=i<start && i<b.code.len() ==> #[trigger] b.code[i]==a.code[i],
+        forall |i:int| 0<=i<b.code.len() && tag(#[trigger] b.code[i])==79 ==>
+            tag(a.code[i])==79 && bx_of(b.code[i])==bx_of(a.code[i]),
+{
+    let pc=choose |pc:int| pending_at(a,start,from,pc)
+        && b==(Gen {code:a.code.update(pc,b.code[pc]),..a})
+        && tag(b.code[pc])==tag(a.code[pc]) && a_of(b.code[pc])==to && b_of(b.code[pc])==b_of(a.code[pc])
+        && c_of(b.code[pc])==c_of(a.code[pc]) && bx_of(b.code[pc])==bx_of(a.code[pc]);
+    assert forall |i:int| 0<=i<b.code.len() && tag(#[trigger] b.code[i])==79 implies
+        tag(a.code[i])==79 && bx_of(b.code[i])==bx_of(a.code[i]) by {
+        if i!=pc { assert(b.code[i]==a.code[i]); }
+    }
+}
+
 pub(crate) proof fn moved_field(w: u32, a: u8)
     ensures tag(with_a(w, a)) == tag(w), a_of(with_a(w, a)) == a, b_of(with_a(w, a)) == b_of(w),
         c_of(with_a(w, a)) == c_of(w), bx_of(with_a(w, a)) == bx_of(w),

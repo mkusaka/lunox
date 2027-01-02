@@ -36,7 +36,7 @@ use statement_runs::*;
 use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope,label_stack,label_stack_extends,
     label_stack_kept,label_stack_same,kept_label_stack,marks_match,marks_append,marks_complete};
 use super::goto_lowering::kernels::Labels;
-use super::closure_lowering::{closure_extension,closure_extensions_join,extension_range,kept_closures,unchanged_closures};
+use super::closure_lowering::{appended_plain_closures,closure_extension,closure_extensions_join,extension_range,kept_closures,loop_closures,patched_closures,unchanged_closures};
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -4928,7 +4928,7 @@ impl Generator<'_> {
             !(*stmt is Local || *stmt is CloseLocal || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
                 || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return || *stmt is Label || *stmt is Goto),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
-            && final(self)@.exits == old(self)@.exits
+            && final(self)@.exits == old(self)@.exits && closure_extension(old(self)@,final(self)@)
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
     { failure("not modeled") }
 
