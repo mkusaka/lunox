@@ -11,14 +11,14 @@ verus! {
 
 // The constant layout is that of the enclosing function, not the size
 // of the literal alone: index 256 forces the indexed form even for "a".
-closed spec fn compact_key(x: Ctx, key: Value, spelling: Seq<u8>) -> bool {
+pub(super) open spec fn compact_key(x: Ctx, key: Value, spelling: Seq<u8>) -> bool {
     spelling.len() <= MAX_SHORT_STRING && exists |i: int| 0 <= i < 256 && i < x.l.constants@.len()
         && #[trigger] x.l.constants@[i] == key
 }
 
-pub(super) struct GlobalTarget { name: Seq<char>, key: Value, saved: Option<Value> }
+pub(super) struct GlobalTarget { pub(super) name: Seq<char>, pub(super) key: Value, pub(super) saved: Option<Value> }
 
-closed spec fn prepare(x: Ctx, env: Ref, s: Store, name: Seq<char>) -> GlobalTarget {
+pub(super) open spec fn prepare(x: Ctx, env: Ref, s: Store, name: Seq<char>) -> GlobalTarget {
     let spelling = vstd::utf8::encode_utf8(name);
     let key = text(x.l, spelling);
     GlobalTarget {
@@ -28,14 +28,14 @@ closed spec fn prepare(x: Ctx, env: Ref, s: Store, name: Seq<char>) -> GlobalTar
     }
 }
 
-closed spec fn get(x: Ctx, receiver: Value, key: Value, s: Store) -> Option<(Value, Store)> {
+pub(super) open spec fn get(x: Ctx, receiver: Value, key: Value, s: Store) -> Option<(Value, Store)> {
     match field(receiver, key) {
         Some(r) => read_ref(x, r, s),
         None => request_value(x, Request::Index, seq![receiver, key], s),
     }
 }
 
-closed spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) -> Option<Store> {
+pub(super) open spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) -> Option<Store> {
     match field(receiver, key) {
         Some(r) => put_ref(x, s, r, value),
         None => if crate::bindings::capture::detached(&x.l, 0) {
@@ -47,11 +47,11 @@ closed spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) 
     }
 }
 
-closed spec fn error_message(x:Ctx,name:Seq<u8>) -> Value {
+pub(super) open spec fn error_message(x:Ctx,name:Seq<u8>) -> Value {
     text(x.l,vstd::utf8::encode_utf8("global '"@)+name+vstd::utf8::encode_utf8("' already defined"@))
 }
 
-closed spec fn already_defined(x: Ctx, target: GlobalTarget) -> Value {
+pub(super) open spec fn already_defined(x: Ctx, target: GlobalTarget) -> Value {
     let fits = exists |i: int| 0 <= i < 131071 && i < x.l.constants@.len()
         && #[trigger] x.l.constants@[i] == target.key;
     let name = if fits { target.name } else { "?"@ };
@@ -60,7 +60,7 @@ closed spec fn already_defined(x: Ctx, target: GlobalTarget) -> Value {
 
 // Initializers finish before any check; each check sees the heap left by
 // the following name. A successful check can itself replace _ENV.
-closed spec fn checked_stores(x: Ctx, env: Ref, targets: Seq<GlobalTarget>, values: Seq<Value>, s: Store)
+pub(super) open spec fn checked_stores(x: Ctx, env: Ref, targets: Seq<GlobalTarget>, values: Seq<Value>, s: Store)
     -> Option<(Outcome, Store)>
     decreases targets.len(),
 {
@@ -80,7 +80,7 @@ closed spec fn checked_stores(x: Ctx, env: Ref, targets: Seq<GlobalTarget>, valu
     }
 }
 
-pub(super) closed spec fn globals(names: Seq<String>, es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Step {
+pub(super) open spec fn globals(names: Seq<String>, es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Step {
     match binding("_ENV"@, g.locals, x, s) {
         Some(env) => {
             let targets = Seq::new(names.len(), |i: int| prepare(x, env, s, names[i]@));

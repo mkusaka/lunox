@@ -111,6 +111,19 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_called(e:Ex
     reveal(store_heap);
 }
 
+pub(in crate::bindings::interleave::expression) proof fn checked_global_step(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool)
+    requires st is Global,
+    ensures step_in(st,g,x,s,resolve)==match super::super::global_declaration::globals(st->Global_0@,st->Global_1@,g,x,s) {
+        Some((q,o,t)) if !(o is Normal) || registrations(s)==registrations(t)=>Some((q,o,t)),_=>None,
+    },
+{
+    hide(super::super::global_declaration::globals);
+    reveal(no_live_exit);
+    reveal(checked_step);
+    reveal(step_direct);
+    reveal(step_in);
+}
+
 pub(in crate::bindings::interleave::expression) proof fn vararg_plan_call(e:Expr,g:Scope,x:Ctx,s:Store,resolve:bool)
     ensures step_in(Stmt::Call(e),g,x,s,resolve)==match called(e,g,x,s) {
         Some(t) if registrations(s)==registrations(t)=>Some((g,Outcome::Normal,t)),_=>None,

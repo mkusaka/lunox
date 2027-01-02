@@ -123,7 +123,7 @@ proof fn fixed_pair(v:Views,e:Expr,n:int,g:Scope,q:Scope,s:Store,t:Store)
 }
 
 #[verifier::spinoff_prover]
-proof fn given_pair(v:Views,es:Seq<Expr>,n:int,g:Scope,q:Scope,s:Store,t:Store)
+pub(super) proof fn given_pair(v:Views,es:Seq<Expr>,n:int,g:Scope,q:Scope,s:Store,t:Store)
     requires aligned(v), reachable_replies(v), related_scopes(v,g,q), related_stores(v,s,t), safe_list(v,g,es),
         forall |i:int| 0<=i<es.len() ==> expr_law(v,#[trigger] es[i]),
     ensures results(v,given(es,n,g,v.hidden,s),given(es,n,q,v.packed,t),public_values(v)),

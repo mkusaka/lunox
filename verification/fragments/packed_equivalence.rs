@@ -21,6 +21,8 @@ mod statements;
 mod branches;
 #[path = "packed_writes.rs"]
 mod writes;
+#[path = "packed_globals.rs"]
+mod globals;
 
 verus! {
 

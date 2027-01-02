@@ -6,7 +6,7 @@ use crate::bindings::strings;
 verus! {
 
 #[verifier::spinoff_prover]
-proof fn binding_pair(v:Views,name:Seq<char>,g:Scope,q:Scope,s:Store,t:Store)
+pub(super) proof fn binding_pair(v:Views,name:Seq<char>,g:Scope,q:Scope,s:Store,t:Store)
     requires aligned(v), related_scopes(v,g,q), related_stores(v,s,t),
     ensures binding(name,g.locals,v.hidden,s)==binding(name,q.locals,v.packed,t),
         binding(name,g.locals,v.hidden,s).is_some() ==> ({
