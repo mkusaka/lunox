@@ -1311,6 +1311,9 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   Search, handler execution and unwinding stay external. The witnesses
   cover `tail-self.lua`'s immediate `xpcall` bypass, a deeper pending
   catcher, downstream refusal and destination-acceptance failure.
+  A native target departs too when the next RETURN does not start at the
+  called slot, which only an edited chunk contains;
+  [native-tail-departure.lua](../tests/lua/native-tail-departure.lua) runs it.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil

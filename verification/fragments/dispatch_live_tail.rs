@@ -244,7 +244,9 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
         let before = view(*old(s));
         let r = active(before);
         &&& lua_top(before) && inv(r) && r.pc < r.code.len()
-        &&& r.code@[r.pc as int].0 == Opcode::Tailcall && !before.vm.keeps_caller
+        // A native target also departs unless the next word returns its slot.
+        &&& r.code@[r.pc as int].0 == Opcode::Tailcall
+        &&& before.vm.keeps_caller ==> r.tail_return == Ok::<bool, Error>(false)
         &&& ({ let i = r.code@[r.pc as int].1; i.ra < r.regs.len()
             && (i.rb == 0 ==> r.top is Some)
             && in_stack(r, i.ra + 1, if i.rb == 0 { r.top->0 as int } else { i.ra + i.rb })
