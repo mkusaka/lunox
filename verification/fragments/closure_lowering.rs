@@ -132,6 +132,88 @@ pub(super) proof fn closures_absorb(parent:Seq<u32>,child:Seq<u32>,before:Seq<cr
     }
 }
 
+pub(crate) open spec fn closure_extension(a:Gen,b:Gen) -> bool {
+    if a.code.len()==b.code.len() && a.children==b.children { true }
+    else {
+        a.code.len()<=b.code.len() && prefix(a.children,b.children)
+            && closures_marked(b.code.skip(a.code.len() as int),b.children,scanned_flags(b.children,a.children.len() as int))
+    }
+}
+
+pub(super) proof fn unchanged_closures(a:Gen,b:Gen)
+    requires a.children==b.children, a.code.len()==b.code.len(),
+    ensures closure_extension(a,b),
+{}
+
+pub(super) proof fn appended_plain_closures(a:Gen,b:Gen,w:u32)
+    requires b.children==a.children, b.code==a.code.push(w), tag(w)!=79,
+    ensures closure_extension(a,b),
+{
+    let flags=scanned_flags(b.children,a.children.len() as int);
+    closures_empty(a.children,flags);
+    closures_append(Seq::empty(),w,a.children,b.children,flags);
+    assert(b.code.skip(a.code.len() as int) =~= Seq::empty().push(w));
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn closure_extensions_join(a:Gen,b:Gen,c:Gen)
+    requires closure_extension(a,b), closure_extension(b,c), prefix(b.code,c.code),
+    ensures closure_extension(a,c),
+{
+    if a.code.len()==b.code.len() && a.children==b.children { return; }
+    if b.code.len()==c.code.len() && b.children==c.children {
+        assert(b.code =~= c.code);
+        return;
+    }
+    let first=a.children.len() as int;
+    let mid=b.children.len() as int;
+    let outer=scanned_flags(b.children,first);
+    let inner=scanned_flags(c.children,mid);
+    let kept=scanned_flags(c.children,first);
+    assert forall |r:int| 0<=r<outer.close.len() && #[trigger] outer.close[r]
+        implies r<kept.close.len() && kept.close[r] by {
+        super::statement::scan_mark_widens(b.children,c.children,first,first,r as usize);
+    }
+    assert forall |r:int| 0<=r<inner.close.len() && #[trigger] inner.close[r]
+        implies r<kept.close.len() && kept.close[r] by {
+        super::statement::scan_mark_widens(c.children,c.children,first,mid,r as usize);
+    }
+    let left=b.code.skip(a.code.len() as int);
+    let right=c.code.skip(b.code.len() as int);
+    closures_absorb(left,right,b.children,c.children,outer,inner,kept);
+    assert(c.code.skip(a.code.len() as int) =~= left+right);
+    assert(prefix(a.children,c.children));
+}
+
+pub(super) proof fn extension_range(a:Gen,b:Gen)
+    requires closure_extension(a,b),
+    ensures closure_range(b.code,a.code.len() as int,b.code.len() as int,a.children.len() as int,b.children.len() as int),
+{
+    reveal(closures_marked);
+    reveal(closure_range);
+    let words=b.code.skip(a.code.len() as int);
+    assert forall |pc:int| a.code.len()<=pc<b.code.len() && tag(#[trigger] b.code[pc])==79 implies
+        a.children.len()<=bx_of(b.code[pc])<b.children.len() by {
+        assert(words[pc-a.code.len()]==b.code[pc]);
+    }
+}
+
+pub(super) proof fn kept_closures(a:Gen,b:Gen,c:Gen)
+    requires closure_extension(a,b), b.children==c.children, a.code.len()<=c.code.len()<=b.code.len(),
+        forall |i:int| a.code.len()<=i<c.code.len() && tag(#[trigger] c.code[i])==79 ==> c.code[i]==b.code[i],
+    ensures closure_extension(a,c),
+{
+    reveal(closures_marked);
+    let raw=b.code.skip(a.code.len() as int);
+    let words=c.code.skip(a.code.len() as int);
+    let flags=scanned_flags(c.children,a.children.len() as int);
+    assert forall |i:int| 0<=i<words.len() && tag(#[trigger] words[i])==79 implies
+        flags.first_child<=bx_of(words[i])<c.children.len() && marked_child(c.children[bx_of(words[i])],flags.close) by {
+        let at=i+a.code.len();
+        assert(words[i]==c.code[at] && c.code[at]==b.code[at] && raw[i]==b.code[at]);
+    }
+}
+
 #[verifier::opaque]
 pub(crate) closed spec fn marked_range(code:Seq<u32>,lo:int,hi:int,
     children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>) -> bool {

@@ -37,6 +37,14 @@ impl Generator<'_> {
     pub(crate) fn install_child(&mut self, child: Proto, dest: usize, end_line: u32) -> Result<()> {
         let index = self.proto.protos.len();
         self.proto.protos.push(child);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let a=old(self)@;
+            let b=self@;
+            assert(sane(a));
+            assert(b==(Gen {children:a.children.push(child),..a}));
+            assert(sane(b)) by { reveal(sane); }
+        }
         // Only CLOSURE belongs to the closing token; a named assignment
         // after it can still fail on the declaration line.
         let outer_line = self.current_line();
@@ -46,7 +54,6 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             if result.is_ok() {
-                installed_range(old(self)@,self@,dest as int,index as int);
                 let before=old(self).proto.protos@;
                 let after=self.proto.protos@;
                 let i=index as int;
@@ -61,6 +68,8 @@ impl Generator<'_> {
                 assert(prefix(before,after));
                 closures_append(Seq::empty(),word,before,after,flags);
                 assert(self@.code.skip(old(self)@.code.len() as int) =~= Seq::empty().push(word));
+                assert(closure_extension(old(self)@,self@));
+                installed_range(old(self)@,self@,dest as int,index as int);
             }
         }
         result

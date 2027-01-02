@@ -36,6 +36,7 @@ use statement_runs::*;
 use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope,label_stack,label_stack_extends,
     label_stack_kept,label_stack_same,kept_label_stack,marks_match,marks_append,marks_complete};
 use super::goto_lowering::kernels::Labels;
+use super::closure_lowering::{closure_extension,closure_extensions_join,extension_range,kept_closures,unchanged_closures};
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -4828,6 +4829,14 @@ pub(crate) closed spec fn children_capture(children: Seq<Proto>, first: int, end
     exists |i: int| first <= i < end && #[trigger] has_capture(children[i],reg,children[i].upvalues.len() as int)
 }
 
+pub(super) proof fn scan_mark_widens(before:Seq<Proto>,after:Seq<Proto>,first:int,from:int,r:usize)
+    requires prefix(before,after), 0<=first<=from, children_capture(before,from,before.len() as int,Some(r)),
+    ensures children_capture(after,first,after.len() as int,Some(r)),
+{
+    let p=choose |p:int| from<=p<before.len() && #[trigger] has_capture(before[p],Some(r),before[p].upvalues.len() as int);
+    assert(after[p]==before[p]);
+}
+
 pub(super) proof fn scan_mark_child(children:Seq<Proto>,first:int,p:int,r:usize,i:int)
     requires 0<=first<=p<children.len(), 0<=i<children[p].upvalues.len(),
         children[p].upvalues@[i].in_stack, children[p].upvalues@[i].index==r,
@@ -5173,61 +5182,96 @@ proof fn scope_after_body(a:Gen,inner:Gen,closed:Gen,b:Gen,x:Ctx,code:Seq<u32>,c
     }
 }
 
+closed spec fn scope_block_shape(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block) -> bool {
+    &&& sane(a) && entered(a,inner) && housed(a,inner)
+    &&& !declares_label(body@) ==> steps(a,inner,upto(body@,a.scope,body@.len() as int))
+    &&& closed==inner || emitted(inner,closed,54,a.top,0,0,false)
+    &&& closed==inner ==> !declares_closer(body@,body@.len() as int)
+    &&& closed==inner && a.top<inner.top ==> super::closure_lowering::marked_range(
+        inner.code,a.code.len() as int,inner.code.len() as int,inner.children,
+        scope_owners(Seq::new(a.top as nat,|_:int| true),inner.top,false))
+    &&& empty_block(body) ==> inner==a && closed==a
+    &&& b.scope.locals==a.scope.locals
+    &&& b==(Gen {scope:Scope {locals:b.scope.locals,..closed.scope},top:a.top,..closed})
+}
+
 #[verifier::spinoff_prover]
-proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
-    requires
-        sane(a), entered(a, inner), housed(a,inner),
-        !declares_label(body@) ==> steps(a,inner,upto(body@,a.scope,body@.len() as int)),
-        closed == inner || emitted(inner, closed, 54, a.top, 0, 0, false),
-        closed == inner && a.top < inner.top ==> !declares_closer(body@,body@.len() as int),
-        empty_block(body) ==> inner == a && closed == a,
-        b.scope.locals == a.scope.locals,
-        b == (Gen { scope: Scope { locals: b.scope.locals, ..closed.scope }, top: a.top, ..closed }),
-    ensures widened(a, b), runs(a, b, block_meaning(body, a.scope)),
+proof fn scope_register_shape(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
+    requires scope_block_shape(a,inner,closed,b,body),
+    ensures widened(a,b), grown_scope_end(a,inner,b),
 {
-    let act = block_meaning(body, a.scope);
-    assert(b.scope == a.scope);
-    assert(sane(b));
-    assert(prefix(inner.code, closed.code));
-    assert forall |i: int| 0 <= i < a.code.len() implies #[trigger] b.code[i] == a.code[i] by {
-        assert(inner.code[i] == a.code[i]);
-        assert(closed.code[i] == inner.code[i]);
+    reveal(scope_block_shape);
+    assert(b.scope==a.scope && sane(b));
+    assert(prefix(inner.code,closed.code));
+    assert forall |i:int| 0<=i<a.code.len() implies #[trigger] b.code[i]==a.code[i] by {
+        assert(inner.code[i]==a.code[i]);
+        assert(closed.code[i]==inner.code[i]);
     }
-    assert(prefix(a.constants, b.constants));
-    assert(prefix(a.captured, b.captured));
-    assert(b.exits == inner.exits);
-    assert(widened(a, b));
-    let start = a.code.len() as int;
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
-        #[trigger] halts(a, b, x, code, c, to)
-            && act(x, store(a, x, c)).is_some() implies
-        ran(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
-        let s = store(a,x,c);
-        let (exit, post) = act(x,s).unwrap();
-        if empty_block(body) {
-            stay(x.l,code,c);
-            assert(arrived(a,b,x,code,c,c,exit,post,to));
-        } else {
-            scope_body_entry(a,inner,b,x,code,c,to);
-            assert(body@.take(body@.len() as int) =~= body@);
-            let out = stmt_run(body@, a.scope, x, s).unwrap();
-            let (g,o,t) = out;
-            assert(stepped(a, inner, x, code, c, to, out));
-            let d = choose |d: Snapshot| #[trigger] arrived(a, inner, x, code, c, d, o, t, to);
-            if o is Normal && closed==inner {
-                assert(super::super::super::capture::open_below(t.log,a.top)) by {
-                    assert(reflects(inner,x,d,t));
-                };
-                if a.top<inner.top {
-                    body_keeps_registrations(body@,a.scope,x,s,g,t);
-                    assert(!close_pending(t.log,a.top)) by { reveal(no_live_exit); }
-                } else {
-                    assert(!close_pending(t.log,a.top)) by { reveal(drain_scope); }
-                }
+    assert(prefix(a.constants,b.constants));
+    assert(prefix(a.captured,b.captured));
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_exit_cells(a:Gen,inner:Gen,body:Block,x:Ctx,s:Store,g:Scope,t:Store,d:Snapshot)
+    requires reflects(inner,x,d,t), stmt_run(body@,a.scope,x,s)==Some((g,Outcome::Normal,t)),
+        0<=a.top<=inner.top, !close_pending(s.log,a.top), !declares_closer(body@,body@.len() as int),
+        a.top<inner.top ==> super::closure_lowering::marked_range(
+            inner.code,a.code.len() as int,inner.code.len() as int,inner.children,
+            scope_owners(Seq::new(a.top as nat,|_:int| true),inner.top,false)),
+    ensures !close_pending(t.log,a.top), super::super::super::capture::open_below(t.log,a.top),
+{
+    body_keeps_registrations(body@,a.scope,x,s,g,t);
+    reveal(no_live_exit);
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_block_point(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires scope_block_shape(a,inner,closed,b,body), grown_scope_end(a,inner,b), halts(a,b,x,code,c,to),
+        block_meaning(body,a.scope)(x,store(a,x,c)).is_some(),
+    ensures ({let out=block_meaning(body,a.scope)(x,store(a,x,c)).unwrap(); ran(a,b,x,code,c,to,out.0,out.1)}),
+{
+    reveal(scope_block_shape);
+    let s=store(a,x,c);
+    let (exit,post)=block_meaning(body,a.scope)(x,s).unwrap();
+    if empty_block(body) {
+        stay(x.l,code,c);
+        witness(a,b,x,code,c,c,exit,post,to);
+    } else {
+        scope_body_entry(a,inner,b,x,code,c,to);
+        assert(body@.take(body@.len() as int) =~= body@);
+        let out=stmt_run(body@,a.scope,x,s).unwrap();
+        let (g,o,t)=out;
+        assert(stepped(a,inner,x,code,c,to,out));
+        let d=choose |d:Snapshot| #[trigger] arrived(a,inner,x,code,c,d,o,t,to);
+        if o is Normal && closed==inner {
+            assert(!close_pending(s.log,a.top)) by {
+                reveal(block_meaning); reveal(linear_block_run); reveal(run_block); reveal(block_steps);
             }
-            scope_after_body(a,inner,closed,b,x,code,c,d,o,t,exit,post,to);
+            scope_exit_cells(a,inner,body,x,s,g,t,d);
         }
+        scope_after_body(a,inner,closed,b,x,code,c,d,o,t,exit,post,to);
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_assembly(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
+    requires scope_block_shape(a,inner,closed,b,body), grown_scope_end(a,inner,b),
+    ensures runs(a,b,block_meaning(body,a.scope)),
+{
+    let act=block_meaning(body,a.scope);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
+        && act(x,store(a,x,c)).is_some() implies
+        ran(a,b,x,code,c,to,act(x,store(a,x,c)).unwrap().0,act(x,store(a,x,c)).unwrap().1) by {
+        scope_block_point(a,inner,closed,b,body,x,code,c,to);
+    }
+}
+
+proof fn left_block(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
+    requires scope_block_shape(a,inner,closed,b,body),
+    ensures widened(a,b), runs(a,b,block_meaning(body,a.scope)),
+{
+    scope_register_shape(a,inner,closed,b,body);
+    scope_assembly(a,inner,closed,b,body);
 }
 
 // A generator that has emitted nothing: these parameters, no literal, and

@@ -195,17 +195,21 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires sane(old(self)@),
-        ensures pushed(old(self)@, final(self)@, word),
+        ensures tag(word)!=79 ==> pushed(old(self)@,final(self)@,word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
             final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn push(&mut self, word: u32) {
         self.proto.code.push(word);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if tag(word)!=79 { closure_lowering::appended_plain_closures(old(self)@,self@,word); }
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), op.number()!=79,
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
             final(self)@.constants == old(self)@.constants,
@@ -217,7 +221,7 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), op.number()!=79,
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
             final(self)@.constants == old(self)@.constants,
@@ -234,7 +238,9 @@ impl Generator<'_> {
         ensures final(self).proto.protos@ == old(self).proto.protos@,
             out.is_ok() ==> ({
                 let w = final(self)@.code.last();
-                pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
+                &&& final(self)@==(Gen {code:old(self)@.code.push(w),..old(self)@})
+                &&& op.number()!=79 ==> pushed(old(self)@,final(self)@,w)
+                &&& tag(w)==op.number() && a_of(w)==dest && bx_of(w)==index
             }),
     ))]
     pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
@@ -256,7 +262,7 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), immediate.op<=127, immediate.op!=79,
         ensures out.is_ok() ==> dest <= 255 && reg <= 255 && later(0, old(self)@, final(self)@)
             && final(self)@.code == lowering::emitted(old(self)@.code, immediate, dest as u8, reg as u8),
     ))]
@@ -271,7 +277,16 @@ impl Generator<'_> {
         proof! { lowering::emitted_words(self@.code, immediate, dest, reg); }
         emit_immediate(&mut self.proto.code, immediate, dest, reg);
         #[cfg(verus_keep_ghost)]
-        proof! { kept(old(self)@, self@); }
+        proof! {
+            let a=old(self)@;
+            let w=self@.code[a.code.len() as int];
+            let mid=Gen {code:a.code.push(w),..a};
+            assert(self@.code =~= mid.code.push(self@.code.last()));
+            closure_lowering::appended_plain_closures(a,mid,w);
+            closure_lowering::appended_plain_closures(mid,self@,self@.code.last());
+            closure_lowering::closure_extensions_join(a,mid,self@);
+            kept(a,self@);
+        }
         Ok(())
     }
 
@@ -295,7 +310,18 @@ impl Generator<'_> {
             return failure("unknown arithmetic event");
         }
         #[cfg(verus_keep_ghost)]
-        proof! { kept(old(self)@, self@); }
+        proof! {
+            let a=old(self)@;
+            let op=(event+28) as u32;
+            let w=lowering::packed(op,dest,lhs,rhs);
+            let mid=Gen {code:a.code.push(w),..a};
+            lowering::fields(op,dest,lhs,rhs);
+            lowering::fields(46,lhs,rhs,event as u8);
+            closure_lowering::appended_plain_closures(a,mid,w);
+            closure_lowering::appended_plain_closures(mid,self@,self@.code.last());
+            closure_lowering::closure_extensions_join(a,mid,self@);
+            kept(a,self@);
+        }
         Ok(())
     }
 

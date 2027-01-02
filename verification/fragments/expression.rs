@@ -2174,6 +2174,7 @@ pub(crate) open spec fn word(w: u32, op: u32, a: int, b: int, c: int, k: bool) -
 // The state of the emitter that the theorems observe.
 pub(crate) struct Gen {
     pub(crate) code: Seq<u32>, pub(crate) constants: Seq<Constant>, pub(crate) captured: Seq<String>,
+    pub(crate) children: Seq<Proto>,
     pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
     // Jumps of breaks that the enclosing loop still has to patch.
     pub(crate) exits: Seq<usize>,
@@ -2321,6 +2322,7 @@ pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
     &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
     &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
+    &&& closure_lowering::closure_extension(a,b)
 }
 
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
@@ -2878,6 +2880,7 @@ proof fn grown(a: Gen, b: Gen, c: Gen)
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] c.captured[i] == a.captured[i] by {
         assert(b.captured[i] == a.captured[i]);
     }
+    closure_lowering::closure_extensions_join(a,b,c);
 }
 
 proof fn kept(a: Gen, b: Gen)
@@ -2885,6 +2888,7 @@ proof fn kept(a: Gen, b: Gen)
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
+        closure_lowering::closure_extension(a,b),
     ensures grows(a, b),
 {
 }
@@ -2893,6 +2897,7 @@ proof fn same(a: Gen)
     requires sane(a),
     ensures grows(a, a),
 {
+    closure_lowering::unchanged_closures(a,a);
 }
 
 pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct: bool) -> bool {
@@ -2983,7 +2988,7 @@ pub(crate) proof fn equivalent_operand(a: Gen, b: Gen, target: Expr, original: E
 }
 
 proof fn fixed_arg(a: Gen, m: Gen, b: Gen, dest: int)
-    requires grows(a, m), a.code == m.code, 0 <= dest < m.stack,
+    requires grows(a, m), a.code == m.code, 0 <= dest < m.stack, a.top<=dest,
         emitted(m, b, 80, dest, m.scope.fixed, 2, m.scope.flags == 2),
     ensures grows(a, b), emits(a, b, Expr::Vararg, dest, dest, false),
         tail_reached(a,b,Expr::Vararg,dest,b.code.len()-1),
@@ -6434,6 +6439,7 @@ impl View for Generator<'_> {
     closed spec fn view(&self) -> Gen {
         Gen {
             code: self.proto.code@, constants: self.proto.constants@, captured: self.captured@, outer: self.outer@,
+            children: self.proto.protos@,
             index: match self.literals { Some(m) => Some(m@), None => None },
             hashed: hash_set_inv(&self.outer),
             scope: Scope {

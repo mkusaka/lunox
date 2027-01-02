@@ -1007,7 +1007,8 @@ fn assign_places(
 // Evaluate the values before any of the new names is in scope.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= old(g)@.stack,
-    ensures out.is_ok() && close.is_none() ==> scoped(old(g)@, final(g)@, names@)
+    ensures out.is_ok() ==> closure_extension(old(g)@,final(g)@),
+        out.is_ok() && close.is_none() ==> scoped(old(g)@, final(g)@, names@)
         && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && final(g)@.exits == old(g)@.exits
         && performs(old(g)@, final(g)@, declaration(names@, exprs@, old(g)@.scope)),
@@ -1051,6 +1052,8 @@ pub(crate) fn local_declaration(
     proof! {
         assert(names@.take(i as int) =~= names@);
         all_declared(start, ready, g@, names@, exprs@);
+        assert(closure_extension(start,ready));
+        assert(closure_extension(start,g@));
     }
     g.begin_locals();
     if let Some(index) = close {
@@ -1062,7 +1065,10 @@ pub(crate) fn local_declaration(
         proof_decl! { let ghost bound = g@; }
         g.emit(Op::Tbc, base + index, 0, 0)?;
         #[cfg(verus_keep_ghost)]
-        proof! { declared_close(start,bound,g@,names@,exprs@,index); }
+        proof! {
+            declared_close(start,bound,g@,names@,exprs@,index);
+            closure_extensions_join(start,bound,g@);
+        }
     }
     Ok(())
 }
@@ -1142,7 +1148,9 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
             final(layout)@.jump.unwrap().level as int,final(layout)@.jump.unwrap().pc as int)
             && goto_lowering::emitted_site(old(g)@,final(g)@,old(stack)@,final(stack)@,stmt->Goto_0@))
         && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==>
-            final(g)@.exits == old(g)@.exits && final(stack)@==old(stack)@),
+            final(g)@.exits == old(g)@.exits && final(stack)@==old(stack)@)
+        && (*stmt is CloseLocal ==> old(g)@.top<final(g)@.top)
+        && closure_extension(old(g)@,final(g)@),
     decreases stmt, 5int,
 ))]
 pub(crate) fn statement(
@@ -1309,9 +1317,13 @@ pub(crate) fn statement(
         }
         Stmt::Break => {
             let pc = g.reserve_jump()?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost reserved=g@; }
             // lparser.c reserves an unreachable CLOSE after each jump.
             // A forward edge can later require closing captured locals.
             g.emit(Op::Close, 0, 1, 0)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { closure_extensions_join(start,reserved,g@); }
             g.exits.push(pc);
             #[cfg(verus_keep_ghost)]
             proof! { break_step(start, g@, *stmt); }
@@ -1322,6 +1334,7 @@ pub(crate) fn statement(
             #[cfg(verus_keep_ghost)]
             proof! {
                 marked_statement(start,*stmt);
+                unchanged_closures(start,g@);
                 active_mark_name(before_labels,stack@,name@,g.proto.code.len());
             }
             Ok(())
@@ -1376,6 +1389,8 @@ pub(crate) fn statement(
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, body_meaning(*body, old(g)@.scope))
         && out.unwrap() == declares_closer(body@, body@.len() as int)
+        && (out.unwrap() ==> old(g)@.top<final(g)@.top)
+        && closure_extension(old(g)@,final(g)@)
         && grouped_runs(body@,final(layout)@.sites,final(layout)@.runs,old(g)@,layout_image(final(layout)@,old(g)@))
         && layout_image(final(layout)@,old(g)@).code.len()==final(g)@.code.len()
         && goto_lowering::patched_scope(layout_image(final(layout)@,old(g)@).code,final(g)@.code,final(layout)@.labels)
@@ -1419,10 +1434,12 @@ pub(crate) fn statements(
     #[cfg(verus_keep_ghost)]
     proof! {
         no_statements(first,body@); no_groups(body@,first); label_stack_same(declared_stack); empty_recorded(declared_stack);
+        unchanged_closures(first,g@);
         if declared { goto_lowering::no_marks(body@,declared_stack.last()); }
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
+            closure_extension(first,g@), close_local ==> first.top<g@.top,
             steps(first, g@, upto(body@, first.scope, i as int)),
             sites.len() == i, ordered_sites(sites), tiled_sites(sites,first.code.len() as int,g@.code.len() as int),
             grouped_runs(body@,sites,groups,first,g@), block_recorded(sites,stack@),
@@ -1469,7 +1486,11 @@ pub(crate) fn statements(
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost new_gen = g@; }
         #[cfg(verus_keep_ghost)]
-        proof! { one_more(first, old_gen, new_gen, body@, i as int); }
+        proof! {
+            one_more(first, old_gen, new_gen, body@, i as int);
+            entered_sane(old_gen,new_gen);
+            closure_extensions_join(first,old_gen,new_gen);
+        }
         let current_nil = matches!(body[i], Stmt::Assign(..) | Stmt::Local(..))
             && g.proto.code.len() - pc == 1
             && g.proto.code[pc] & 127 == 8;
@@ -1485,6 +1506,13 @@ pub(crate) fn statements(
                 if fuse && g@ != new_gen {
                     let joined: spec_fn(Scope) -> Steps = |h: Scope| chain(last(h), next);
                     fused_step(first, m, old_gen, new_gen, g@, before, last, next, body@, i as int);
+                    let w=choose |w:u32| covers(w,new_gen.code[pc as int-1],new_gen.code[pc as int])
+                        && g@==(Gen {code:#[trigger] new_gen.code.take(pc as int-1).push(w),..new_gen});
+                    assert forall |at:int| first.code.len()<=at<g@.code.len() && tag(#[trigger] g@.code[at])==79
+                        implies g@.code[at]==new_gen.code[at] by {
+                        if at==pc-1 { assert(g@.code[at]==w && tag(w)==8); }
+                    }
+                    kept_closures(first,new_gen,g@);
                     group_image(body@,sites,groups,first,old_gen);
                     span_more(body@,groups.last().from,i as int,m.scope);
                     last = joined;
@@ -1541,6 +1569,7 @@ pub(crate) fn statements(
     proof_decl! { let ghost ran = g@; let ghost ran_stack=stack@; let ghost ran_depth=stack.len(); }
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(g.proto.code.len()<=usize::MAX);
         assert(body@.take(body@.len() as int) =~= body@);
         finished(first, ran, *body);
     }
@@ -1552,7 +1581,11 @@ pub(crate) fn statements(
         }
         g.close_labels(stack, start)?;
         #[cfg(verus_keep_ghost)]
-        proof! { relabelled(first, ran, g@, *body); }
+        proof! {
+            relabelled(first, ran, g@, *body);
+            goto_lowering::patch_keeps_closures(ran.code,g@.code,ran_stack.last().entries@.to_set());
+            kept_closures(first,ran,g@);
+        }
     } else {
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -1589,6 +1622,7 @@ pub(crate) fn statements(
         && pending_recorded(final(layout)@,final(stack)@) && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && final(layout)@.left == old(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
+        && closure_extension(old(g)@,final(g)@)
         && (exists |inner: Gen| #[trigger] scope_boundary(old(g)@,inner,final(g)@,old(g).proto.protos.len(),final(g).proto.protos@)),
     decreases body, 2int,
 ))]
@@ -1622,7 +1656,14 @@ pub(crate) fn scope(
         closed?;
     } else {
         #[cfg(verus_keep_ghost)]
-        proof! { assert(inner.top <= start.top || !children_capture(children,first_child as int,children.len() as int,None)); }
+        proof! {
+            assert(!declares_closer(body@,body@.len() as int));
+            if start.top<inner.top {
+                assert(!children_capture(children,first_child as int,children.len() as int,None));
+                extension_range(start,inner);
+                unmarked_scope_words(start,inner,first_child as int,children,Seq::new(start.top as nat,|_:int| true));
+            }
+        }
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1648,6 +1689,8 @@ pub(crate) fn scope(
         }
         assert(g@.scope.locals =~= start.scope.locals);
         left_block(start, inner, closed, g@, *body);
+        if closed!=inner { closure_extensions_join(start,inner,closed); }
+        assert(closure_extension(start,g@));
         label_stack_extends(stack@,inner.code.len() as int,g@.code.len() as int);
         assert(first_child == old(g).proto.protos.len() && children == g.proto.protos@);
         assert(scope_boundary(start,inner,g@,first_child,children));

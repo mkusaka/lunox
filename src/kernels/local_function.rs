@@ -11,7 +11,7 @@ use crate::{
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g).top<=255,
     ensures out.is_ok() ==> entered(old(g)@,final(g)@) && housed(old(g)@,final(g)@)
-        && final(g)@.exits==old(g)@.exits
+        && final(g)@.exits==old(g)@.exits && closure_extension(old(g)@,final(g)@)
         && steps(old(g)@,final(g)@,one(Stmt::LocalFunction(*name,*rhs),old(g)@.scope)),
     decreases rhs,4int,
 ))]
@@ -31,6 +31,10 @@ pub(crate) fn local_function(g: &mut Generator<'_>, name: &String, rhs: &Expr) -
     expression(g, rhs, base)?;
     g.begin_locals();
     #[cfg(verus_keep_ghost)]
-    proof! { installed_local(before,bound,g@,*name,*rhs); }
+    proof! {
+        installed_local(before,bound,g@,*name,*rhs);
+        assert(closure_extension(bound,g@));
+        assert(closure_extension(before,g@));
+    }
     Ok(())
 }

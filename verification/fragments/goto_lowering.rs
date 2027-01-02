@@ -964,13 +964,11 @@ pub(crate) closed spec fn patched_scope(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(St
     &&& forall |k:int| 0<=k<code.len() && !owns_site(pairs,k as usize) ==> #[trigger] code[k]==raw[k]
 }
 
-pub(super) proof fn patch_keeps_closure_range(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>,
-    lo:int,hi:int,first:int,end:int)
-    requires patched_scope(raw,code,pairs), super::closure_lowering::closure_range(raw,lo,hi,first,end),
-        0<=lo<=hi<=raw.len(), hi<=usize::MAX,
-    ensures super::closure_lowering::closure_range(code,lo,hi,first,end),
+pub(super) proof fn patch_keeps_closures(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>)
+    requires patched_scope(raw,code,pairs), raw.len()<=usize::MAX,
+    ensures forall |pc:int| 0<=pc<code.len() && tag(#[trigger] code[pc])==79 ==> code[pc]==raw[pc],
 {
-    assert forall |pc:int| lo<=pc<hi && tag(#[trigger] code[pc])==79 implies code[pc]==raw[pc] by {
+    assert forall |pc:int| 0<=pc<code.len() && tag(#[trigger] code[pc])==79 implies code[pc]==raw[pc] by {
         let site=pc as usize;
         assert(site as int==pc);
         if owns_site(pairs,site) {
@@ -979,6 +977,15 @@ pub(super) proof fn patch_keeps_closure_range(raw:Seq<u32>,code:Seq<u32>,pairs:S
             assert(tag(code[site as int])==56);
         }
     }
+}
+
+pub(super) proof fn patch_keeps_closure_range(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>,
+    lo:int,hi:int,first:int,end:int)
+    requires patched_scope(raw,code,pairs), super::closure_lowering::closure_range(raw,lo,hi,first,end),
+        0<=lo<=hi<=raw.len(), raw.len()<=usize::MAX,
+    ensures super::closure_lowering::closure_range(code,lo,hi,first,end),
+{
+    patch_keeps_closures(raw,code,pairs);
     super::closure_lowering::closure_range_preserved(raw,code,lo,hi,first,end);
 }
 

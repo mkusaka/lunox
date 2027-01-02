@@ -408,6 +408,8 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
             }
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost read = g@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { lowering::immediate_primary(encoded,op,flip,i); }
             g.emit_immediate(encoded, dest, reg)?;
             if let Some((_, end_line)) = *span {
                 g.move_to_line(end_line);
@@ -707,6 +709,8 @@ fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) ->
     proof_decl! { let ghost start = g@; let ghost k = value; }
     if let Constant::Int(n) = value {
         if let Some(encoded) = immediate(event, false, n) {
+            #[cfg(verus_keep_ghost)]
+            proof! { lowering::immediate_primary(encoded,event,false,n); }
             g.emit_immediate(encoded, dest, dest)?;
             #[cfg(verus_keep_ghost)]
             proof! { immediate_action(start,g@,op@,event,false,n,encoded,dest as int,dest as int); }
