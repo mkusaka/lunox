@@ -1191,13 +1191,15 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   and `accept_return` on the parked Lua frame, including the shared
   result store for fixed and open lists. `Err(e)` enters the recovery
   projection with the same `e`; acceptance failure enters with the
-  consumer's own error. If recovery reaches this frame's pop, the shared
-  `pop_frame` removes that exact frame and preserves the prefix; otherwise
-  recovery still has the frame. A supplied `Yield` exposes the unchanged
-  parked stack and yield values; a supplied later completion uses the
-  same receiver and routes. `example_call` checks an ordinary fixed CALL
-  that yields then either returns a value and nil padding or raises a
-  distinct object. `example_tail` checks the lower receiver's open list;
+  consumer's own error. The recovery projection runs through the shared
+  `pop_frame`: with a Lua receiver it must remove that exact frame and
+  preserve the prefix. This is the completed unwind, not a claim about
+  when the runtime reaches it (e.g. after closing a failed coroutine).
+  A supplied `Yield` exposes the unchanged parked stack and yield values;
+  a supplied later completion uses the same receiver and routes.
+  `example_call` checks an ordinary fixed CALL that yields then either
+  returns a value and nil padding or raises a distinct object.
+  `example_tail` checks the lower receiver's open list and its unwind;
   `example_refusal` checks both native-admission refusals on TFORCALL.
   Replacing the callee error with a raw token, skipping acceptance,
   dropping the later completion, retaining the departing tail frame,
@@ -1222,12 +1224,22 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   the pending close step (`register_close_outcome` links fetched CLOSE
   to D, and `example_close_error` checks the selected closer's error);
   **T** is `tail_call_outcome` for a fetched
-  TAILCALL. For a leaving tail call the Lua receiver is the next frame
-  in the same modeled stack, or there is no receiver at the root. For a
-  retained tail call the original frame still accepts open results.
-  Admission charge is an outgoing decision. Callee execution, recovery
-  boundary selection, intervening handlers and closes, repayment and
-  concrete frame/stack mapping are not proved by this composition.
+  TAILCALL. `Leave` removes the departing frame but is not admission:
+  a supplied downstream `DispatchRefusal::Overflow` or `InvalidCharge`
+  keeps the lower receiver unchanged and preserves the unused reply.
+  The downstream decision is an adapter answer. A bare Lua replacement
+  does not take a named charge on the departing frame. If admitted, the
+  leaving tail call uses the next
+  Lua frame in the same modeled stack, or no receiver at the root. A
+  retained tail call uses the original frame and still checks the
+  downstream decision. `example_tail_refusal` checks both refusals on
+  a fetched tail call to a callable object. Skipping the projected pop
+  fails `recover_call`; bypassing the downstream decision after `Leave`
+  or `Enter` fails `compose_call` (targeted checks, 0 verified / 1 error
+  each). Admission charge is an outgoing decision. Callee execution,
+  downstream admission checks, recovery boundary selection, intervening
+  handlers and closes, repayment and concrete frame/stack mapping are
+  not proved by this composition.
 - `register_concat_outcome` fetches CONCAT, binds its A and B to the
   installed window `[A, A+B)`, and feeds that window on the same frame
   into `reduce_concat`. The latter consumes one supplied answer per
@@ -1323,7 +1335,8 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   calls succeed, including yields with later success. A method error,
   missing method, admission refusal, or yield without a completion
   interrupts at that visit with its exact outcome and leaves the
-  remaining replies and slots unvisited. The result cells must not be edited by
+  remaining replies and slots unvisited by the normal-return sequence.
+  Recovery closers are separate. The result cells must not be edited by
   a closer or hook: the runtime reads the live cells, including
   `debug.setlocal` edits, at commit. Live slots, handler lookup, spare
   physical extent and scheduling are adapters.
@@ -1413,8 +1426,8 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 65 GEI | `register_step` | R | `compare_post` | binary answers |
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
-| 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
-| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
+| 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
+| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, caller retention, blame |
 | 70 RETURN | `register_step`, `normal_close_step`, `return_with_closers` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers; preserved result cells for the composed success theorem |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
@@ -1444,7 +1457,7 @@ The named executable checks exercise them; they are not refinement proofs.
 | Primitive and metamethod answers: concrete arithmetic, unary, comparison and CONCAT results, primitive suffix reduction/text charge, raw method fields and callable resolution. | `ltm-coverage.lua`, `unary-metamethod-errors.lua`, `pending_concat_fits_every_instruction_and_its_reductions` |
 | Variadics and select: the hidden list projects the actual arguments; packing, expansion, hidden argument lookup and select agree with the actual arguments and hooks. | `open_results_cross_calls_varargs_and_table_constructors`, `named_varargs_track_updates_across_both_execution_paths`, `select_open_suffix_and_rebound_callee` |
 | ScopeSlot/Closing: registration, live slots, detach/mark effects, pending close state and method lookup reflect the actual frame. | `backward_goto_rebinds_locals_and_unwinds_close_handlers`, `removed_close_method_dispatches_nil_or_raises_a_new_error`, `failed_close_discards_the_return_and_unwinds_outer_resources_once` |
-| Call driver: publish the caller site and live roots, retain the correct lower receiver, and supply actual callee/handler returns, yields, errors and effects. | `call_roots_follow_transfer_hooks_and_open_results`, `mutual_tail_calls_through_methods_reach_host_callbacks`, `protected_calls_preserve_error_objects_and_multiple_results`, `close_can_suspend_during_return_and_protected_error` |
+| Call driver: publish the caller site and live roots, retain the correct lower receiver, and supply actual downstream refusal decisions and callee/handler returns, yields, errors and effects. | `call_roots_follow_transfer_hooks_and_open_results`, `mutual_tail_calls_through_methods_reach_host_callbacks`, `protected_calls_preserve_error_objects_and_multiple_results`, `close_can_suspend_during_return_and_protected_error` |
 | Diagnostics: construct the actual error object and message, including blame/site and global or local names. | `binary_close_error_names_the_offending_local`, `unary-metamethod-errors.lua`, `protected_calls_preserve_error_objects_and_multiple_results` |
 | Surrounding VM: instruction hooks, intervening edits, budgets, GC and scheduling/repayment preserve the step and transfer adapter boundaries. | `hooks_and_budget_observe_each_iteration`, `band_helper_preserves_operand_order_after_count_hook_edits`, `resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick`, `cyclic_values_reachable_only_through_a_metatable_stay_live`, `protected_overflow_restores_the_full_caller_stack` |
 

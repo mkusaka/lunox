@@ -96,7 +96,7 @@ fn example_helper(vm: &mut Lua) {
     let mut frames = vec![f];
     let e = Error { blame: Blame::Raw, cause: 5, pc: 1 };
     let out = helper_call_outcome(vm, &mut frames, 0, 0, false, vec![Value::Int(5)],
-        CalleeReply::Complete(Completion::Err(e)), true);
+        CalleeReply::Complete(Completion::Err(e)));
     assert(out.0 matches Some(Follow::Enter(ByteExit::TailCall(Value::Function(6), args), _))
         && args@ == seq![live, y]);
     assert(out.2@.parked.last().suspension.paused_hook is None);
@@ -141,7 +141,8 @@ fn example_concat(vm: &mut Lua, errors: bool) {
         assert(b.out.0 matches Some(Follow::Enter(ByteExit::TailCall(Value::Function(6), args), _)) && args@ == seq![t,t]);
         if errors {
             assert(out is Interrupted);
-            assert(b.out.1 == CallEffect::Finished(CompletedCall::Recovery(e, None)));
+            assert(b.out.1 == CallEffect::Finished(CompletedCall::Recovery(e, Some(b.out.2@.parked.last()))));
+            assert(frames.len() == 0);
         } else {
             assert(out == ConcatStop::Value(Value::Bytes(123)));
         }
@@ -189,7 +190,7 @@ fn example_open_return(vm: &mut Lua, mode: u8) {
         callee: CalleeReply::Complete(Completion::Return(Vec::new())) };
     let mut replies = vec![last, second, first];
     vm.unit = Ok(());
-    let ((out, Ghost(h)), _) = return_with_closers(vm, &mut frames, &mut slots, &mut replies, false);
+    let ((out, Ghost(h)), _) = return_with_closers(vm, &mut frames, &mut slots, &mut replies);
     proof {
         reveal(close_visit);
         assert(h.len() > 0 && next_reduction(h[0].out));
@@ -202,7 +203,8 @@ fn example_open_return(vm: &mut Lua, mode: u8) {
         }
         if mode == 1 {
             assert(out matches DeferredReturn::Interrupted(run)
-                && run.1 == CallEffect::Finished(CompletedCall::Recovery(e, None)));
+                && run.1 == CallEffect::Finished(CompletedCall::Recovery(e, Some(run.2@.parked.last()))));
+            assert(frames.len() == 0);
         } else if mode == 2 {
             assert(out matches DeferredReturn::Interrupted(run)
                 && run.1 matches CallEffect::Yielded(y, None, parked)
@@ -228,7 +230,7 @@ fn example_close_error(vm: &mut Lua) {
     vm.unit = Ok(());
     let e = Error { blame: Blame::Raw, cause: 17, pc: 8 };
     let (run, _) = register_close_outcome(vm, &mut frames, &mut slots, Some(Value::Function(6)),
-        0, 0, false, CalleeReply::Complete(Completion::Err(e)), true);
+        0, 0, false, CalleeReply::Complete(Completion::Err(e)));
     assert(run.0 matches Some(Follow::Enter(ByteExit::TailCall(Value::Function(6), args), _))
         && args@ == seq![Value::Table(2)]);
     assert(run.1 == CallEffect::Finished(CompletedCall::Recovery(e, Some(run.2@.parked.last()))));
@@ -237,7 +239,7 @@ fn example_close_error(vm: &mut Lua) {
 
 // A tail transfer forwards to the waiting Lua frame below the one that left.
 #[verifier::spinoff_prover]
-fn example_tail(vm: &mut Lua) {
+fn example_tail(vm: &mut Lua, errors: bool) {
     reveal(result_contents);
     let word = example_word(Opcode::Tailcall, 0, 1, 0);
     let tail = example_frame(vec![Value::Function(22)], vec![word]);
@@ -245,12 +247,38 @@ fn example_tail(vm: &mut Lua) {
     parent.suspension.waiting = Some(Destination::Results(1, 0));
     let mut frames = vec![parent, tail];
     vm.keeps_caller = false;
-    let out = tail_call_outcome(vm, &mut frames, 1, 0, false,
-        CalleeReply::Complete(Completion::Return(vec![Value::Int(20), Value::Int(30)])), false);
+    let e = Error { blame: Blame::Raw, cause: 12, pc: 4 };
+    let reply = if errors { Completion::Err(e) } else { Completion::Return(vec![Value::Int(20), Value::Int(30)]) };
+    let out = tail_call_outcome(vm, &mut frames, 1, 0, false, CalleeReply::Complete(reply), None);
     assert(out.0 matches Some(Follow::Leave(ByteExit::TailCall(Value::Function(22), args))) && args@.len() == 0);
-    assert(out.1 == CallEffect::Finished(CompletedCall::Accepted));
-    assert(frames.len() == 1 && frames@.last().top == Some(3));
-    assert(stack(frames@.last()).subrange(0, 3) =~= seq![Value::Int(11), Value::Int(20), Value::Int(30)]);
+    if errors {
+        assert(out.1 == CallEffect::Finished(CompletedCall::Recovery(e, Some(parent))));
+        assert(frames.len() == 0);
+    } else {
+        assert(out.1 == CallEffect::Finished(CompletedCall::Accepted));
+        assert(frames.len() == 1 && frames@.last().top == Some(3));
+        assert(stack(frames@.last()).subrange(0, 3) =~= seq![Value::Int(11), Value::Int(20), Value::Int(30)]);
+    }
+}
+
+// A tail call to a callable object leaves before the driver decides entry.
+#[verifier::spinoff_prover]
+fn example_tail_refusal(vm: &mut Lua, invalid_charge: bool) {
+    let word = example_word(Opcode::Tailcall, 0, 1, 0);
+    let tail = example_frame(vec![Value::Table(22)], vec![word]);
+    let mut parent = example_frame(vec![Value::Int(11)], Vec::new());
+    parent.suspension.waiting = Some(Destination::Results(0, 0));
+    let mut frames = vec![parent, tail];
+    vm.keeps_caller = false;
+    vm.unit = Ok(());
+    let why = if invalid_charge { DispatchRefusal::InvalidCharge } else { DispatchRefusal::Overflow("C stack overflow", 1) };
+    let reply = CalleeReply::Complete(Completion::Err(Error { blame: Blame::Raw, cause: 3, pc: 7 }));
+    let ghost offered = reply;
+    let ghost refusal = why;
+    let out = tail_call_outcome(vm, &mut frames, 199, 0, false, reply, Some(why));
+    assert(out.0 matches Some(Follow::Leave(ByteExit::TailCall(Value::Table(22), args))) && args@.len() == 0);
+    assert(out.1 == CallEffect::DispatchRefused(refusal, offered));
+    assert(frames@ =~= seq![parent]);
 }
 
 // An ordinary generic-for iterator Call is refused before executing it.
@@ -262,7 +290,7 @@ fn example_refusal(vm: &mut Lua, charged: bool) {
     vm.unit = Ok(());
     let e = Error { blame: Blame::Raw, cause: 17, pc: 21 };
     let out = register_call_outcome(vm, &mut frames, 199, 0, charged,
-        CalleeReply::Complete(Completion::Err(e)), true);
+        CalleeReply::Complete(Completion::Err(e)), None);
     if charged { assert(out.0 == Some(Follow::InvalidCharge)); }
     else { assert(out.0 == Some(Follow::Overflow("C stack overflow", 2))); }
     assert(out.1 == CallEffect::NotEntered(CalleeReply::Complete(Completion::Err(e))));
@@ -296,7 +324,7 @@ fn example_call(vm: &mut Lua, errors: bool) {
     let e = Error { blame: Blame::Raw, cause: 17, pc: 21 };
     let end = if errors { Completion::Err(e) } else { Completion::Return(vec![Value::Int(42)]) };
     let out = register_call_outcome(vm, &mut frames, 0, 0, false,
-        CalleeReply::Yield(vec![Value::Int(5)], Some(end)), true);
+        CalleeReply::Yield(vec![Value::Int(5)], Some(end)), None);
     let ghost parked = out.2@.parked;
     assert(out.0 matches Some(Follow::Enter(ByteExit::TailCall(Value::Function(6), args), None))
         && args@ == seq![Value::Int(4)]);

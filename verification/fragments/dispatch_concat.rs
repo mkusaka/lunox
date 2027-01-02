@@ -49,7 +49,7 @@ spec fn reduction_effect(s: Reduction, answer: ConcatAnswer, depth: usize, pendi
     &&& s.vm.run == answer.run && s.vm.made == answer.primitive && s.vm.miss == answer.miss
     &&& pending_concat(s.vm, s.before.last())
     &&& pending_concat_post(s.vm, s.next_vm, s.before.last(), s.out.2@.parked.last(), s.out.2@.step)
-    &&& call_run(s.before, s.after, depth, pending, false, answer.callee, false, s.out)
+    &&& call_run(s.before, s.after, depth, pending, false, answer.callee, None, s.out)
     &&& next_reduction(s.out) ==> {
         let a = s.after.last();
         &&& s.after.len() == 1 && a.regs.len() == s.before.last().regs.len()
@@ -72,7 +72,7 @@ fn reduce_pair(vm: &mut Lua, frames: &mut Vec<Frame>, answer: ConcatAnswer, dept
     vm.miss = answer.miss;
     let ghost before = frames@;
     let ghost oracle = *vm;
-    let out = concat_call_outcome(vm, frames, depth, pending, false, answer.callee, false);
+    let out = concat_call_outcome(vm, frames, depth, pending, false, answer.callee);
     proof {
         if next_reduction(out) {
             let r0 = before.last();

@@ -14,10 +14,10 @@ spec fn close_returns(reply: CloseReply) -> bool {
 struct CloseVisit { before: Seq<Frame>, after: Seq<Frame>, out: CallRun }
 
 #[verifier::opaque]
-spec fn close_visit(v: CloseVisit, target: Value, reply: CloseReply, unwind: bool) -> bool {
+spec fn close_visit(v: CloseVisit, target: Value, reply: CloseReply) -> bool {
     let parked = v.out.2@.parked.last();
     &&& v.before.len() == 1
-    &&& call_run(v.before, v.after, reply.depth, reply.pending, reply.charged, reply.callee, unwind, v.out)
+    &&& call_run(v.before, v.after, reply.depth, reply.pending, reply.charged, reply.callee, None, v.out)
     &&& match reply.method {
         None => v.out.2@.step == Err::<Option<Step>, Error>(blamed(Blame::MissingClose, raw(), 0)),
         Some(f) => v.out.2@.step matches Ok(Some(Step::Call(callee, args, name)))
@@ -35,13 +35,13 @@ spec fn close_visit(v: CloseVisit, target: Value, reply: CloseReply, unwind: boo
 }
 
 #[verifier::spinoff_prover]
-fn run_close_reply(frames: &mut Vec<Frame>, slots: &mut CloseStack, reply: CloseReply, count: usize, unwind: bool)
+fn run_close_reply(frames: &mut Vec<Frame>, slots: &mut CloseStack, reply: CloseReply, count: usize)
     -> (out: CallRun)
     requires old(frames).len() == 1, old(frames)@.last().closing == Some((0, Some(count))),
         saved_return(old(frames)@.last()) is Some, stack(old(frames)@.last()).len() <= usize::MAX,
         0 < old(slots).values.len() == old(slots).registers.len(),
     ensures close_visit(CloseVisit { before: old(frames)@, after: final(frames)@, out },
-            old(slots).values@.last(), reply, unwind),
+            old(slots).values@.last(), reply),
         final(slots).values@ == old(slots).values@.drop_last(),
         final(slots).registers@ == old(slots).registers@.drop_last(),
 {
@@ -49,11 +49,11 @@ fn run_close_reply(frames: &mut Vec<Frame>, slots: &mut CloseStack, reply: Close
     let ghost before = frames@;
     let ghost offered = reply;
     let out = closer_call_outcome(frames, slots, reply.method, vec![Value::Nil; count],
-        reply.depth, reply.pending, reply.charged, reply.callee, unwind);
+        reply.depth, reply.pending, reply.charged, reply.callee);
     proof {
         let parked = out.2@.parked.last();
         if out.0 matches Some(Follow::Enter(..)) {
-            assert(received(out.2@.parked, frames@, offered.callee, unwind, out.1));
+            assert(received(out.2@.parked, frames@, offered.callee, out.1));
             if next_reduction(out) {
                 assert(frames@.last() == Frame {
                     suspension: Suspension { waiting: None, ..parked.suspension }, ..parked
@@ -71,7 +71,7 @@ type CloseRun = (DeferredReturn, Ghost<Seq<CloseVisit>>);
 // On interruption the still-unused replies and registered slots remain
 // with the caller. Each visited slot has exactly the outcome of D.
 spec fn close_history(initial: Seq<Frame>, rest: Seq<Frame>, targets: Seq<Value>, replies: Seq<CloseReply>,
-                      left: Seq<CloseReply>, h: Seq<CloseVisit>, unwind: bool) -> bool {
+                      left: Seq<CloseReply>, h: Seq<CloseVisit>) -> bool {
     &&& left.len() + h.len() == replies.len() == targets.len()
     &&& left == replies.take(left.len() as int)
     &&& if h.len() == 0 { rest == initial } else { rest == h.last().after }
@@ -79,18 +79,18 @@ spec fn close_history(initial: Seq<Frame>, rest: Seq<Frame>, targets: Seq<Value>
         let v = #[trigger] h[k];
         let i = replies.len() - 1 - k;
         &&& v.before == if k == 0 { initial } else { h[k - 1].after }
-        &&& close_visit(v, targets[i], replies[i], unwind)
+        &&& close_visit(v, targets[i], replies[i])
         &&& k + 1 < h.len() ==> next_reduction(v.out)
     }
 }
 
 #[verifier::spinoff_prover]
 proof fn append_close_visit(initial: Seq<Frame>, targets: Seq<Value>, replies: Seq<CloseReply>,
-                            left: Seq<CloseReply>, h: Seq<CloseVisit>, v: CloseVisit, unwind: bool)
-    requires close_history(initial, v.before, targets, replies, left, h, unwind),
+                            left: Seq<CloseReply>, h: Seq<CloseVisit>, v: CloseVisit)
+    requires close_history(initial, v.before, targets, replies, left, h),
         h.len() > 0 ==> next_reduction(h.last().out), left.len() > 0,
-        close_visit(v, targets[left.len() - 1], left.last(), unwind),
-    ensures close_history(initial, v.after, targets, replies, left.drop_last(), h.push(v), unwind),
+        close_visit(v, targets[left.len() - 1], left.last()),
+    ensures close_history(initial, v.after, targets, replies, left.drop_last(), h.push(v)),
 {
     let next = h.push(v);
     assert(left.drop_last() =~= replies.take(left.len() - 1));
@@ -99,7 +99,7 @@ proof fn append_close_visit(initial: Seq<Frame>, targets: Seq<Value>, replies: S
         let item = #[trigger] next[k];
         let i = replies.len() - 1 - k;
         &&& item.before == if k == 0 { initial } else { next[k - 1].after }
-        &&& close_visit(item, targets[i], replies[i], unwind)
+        &&& close_visit(item, targets[i], replies[i])
         &&& k + 1 < next.len() ==> next_reduction(item.out)
     } by {
         if k < h.len() {
@@ -113,13 +113,12 @@ proof fn append_close_visit(initial: Seq<Frame>, targets: Seq<Value>, replies: S
 }
 
 spec fn closed_return(start: usize, count: usize, initial: Seq<Frame>, final_frames: Seq<Frame>, slots: CloseStack,
-                      new_slots: CloseStack, offered: Seq<CloseReply>, left: Seq<CloseReply>,
-                      unwind: bool, result: CloseRun) -> bool {
+                      new_slots: CloseStack, offered: Seq<CloseReply>, left: Seq<CloseReply>, result: CloseRun) -> bool {
     let h = result.1@;
     &&& h.len() > 0
     &&& new_slots.values@ == slots.values@.take(left.len() as int)
     &&& new_slots.registers@ == slots.registers@.take(left.len() as int)
-    &&& close_history(initial, h.last().after, slots.values@, offered, left, h, unwind)
+    &&& close_history(initial, h.last().after, slots.values@, offered, left, h)
     &&& if next_reduction(h.last().out) {
         &&& result.0 matches DeferredReturn::Returned(step)
         &&& returns(step, stack(initial.last()).subrange(start as int, start + count))
@@ -135,13 +134,13 @@ spec fn closed_return(start: usize, count: usize, initial: Seq<Frame>, final_fra
 
 #[verifier::spinoff_prover]
 fn finish_open_return(frames: &mut Vec<Frame>, slots: &mut CloseStack, replies: &mut Vec<CloseReply>,
-                      count: usize, unwind: bool) -> (out: CloseRun)
+                      count: usize) -> (out: CloseRun)
     requires old(frames).len() == 1, old(frames)@.last().closing == Some((0, Some(count))),
         saved_return(old(frames)@.last()) is Some,
         saved_return(old(frames)@.last())->0 + count <= stack(old(frames)@.last()).len() <= usize::MAX,
         old(slots).values.len() == old(slots).registers.len() == old(replies).len(), old(replies).len() > 0,
     ensures closed_return(saved_return(old(frames)@.last())->0, count, old(frames)@, final(frames)@,
-        *old(slots), *final(slots), old(replies)@, final(replies)@, unwind, out),
+        *old(slots), *final(slots), old(replies)@, final(replies)@, out),
 {
     let ghost initial = frames@;
     let ghost origin = initial.last();
@@ -155,7 +154,7 @@ fn finish_open_return(frames: &mut Vec<Frame>, slots: &mut CloseStack, replies: 
     while !replies.is_empty()
         invariant initial == old(frames)@, offered == old(replies)@, offered.len() > 0,
             registered == old(slots).values@, order == old(slots).registers@, order.len() == offered.len(),
-            close_history(initial, frames@, registered, offered, replies@, h@, unwind),
+            close_history(initial, frames@, registered, offered, replies@, h@),
             h@.len() > 0 ==> next_reduction(h@.last().out),
             slots.values@ == registered.take(replies.len() as int), slots.registers@ == order.take(replies.len() as int),
             frames.len() == 1, frames@.last().closing == Some((0, Some(count))),
@@ -170,11 +169,11 @@ fn finish_open_return(frames: &mut Vec<Frame>, slots: &mut CloseStack, replies: 
         let ghost target = slots.values@.last();
         let supplied = replies.pop().unwrap();
         let ghost reply = supplied;
-        let call = run_close_reply(frames, slots, supplied, count, unwind);
+        let call = run_close_reply(frames, slots, supplied, count);
         let ghost visit = CloseVisit { before, after: frames@, out: call };
         proof {
             assert(target == registered[was.len() - 1]);
-            append_close_visit(initial, registered, offered, was, h@, visit, unwind);
+            append_close_visit(initial, registered, offered, was, h@, visit);
             assert(slots.values@ =~= registered.take(replies.len() as int));
             assert(slots.registers@ =~= order.take(replies.len() as int));
         }
@@ -200,7 +199,7 @@ spec fn return_end(r: Frame, i: Instruction) -> int {
 // Fetch the originating RETURN. Both the count and A come from this step.
 #[verifier::spinoff_prover]
 fn return_with_closers(vm: &mut Lua, frames: &mut Vec<Frame>, slots: &mut CloseStack,
-                       replies: &mut Vec<CloseReply>, unwind: bool) -> (out: (CloseRun, Ghost<Seq<Frame>>))
+                       replies: &mut Vec<CloseReply>) -> (out: (CloseRun, Ghost<Seq<Frame>>))
     requires old(frames).len() == 1, inv(old(frames)@.last()), old(vm).unit is Ok,
         ({
             let r = old(frames)@.last();
@@ -216,7 +215,7 @@ fn return_with_closers(vm: &mut Lua, frames: &mut Vec<Frame>, slots: &mut CloseS
             let end = return_end(r, i);
             &&& fetched_post(*old(vm), *final(vm), r, out.1@.last(), r.code@, Ok(None))
             &&& closed_return(i.ra, (end - i.ra) as usize, out.1@, final(frames)@,
-                  *old(slots), *final(slots), old(replies)@, final(replies)@, unwind, out.0)
+                  *old(slots), *final(slots), old(replies)@, final(replies)@, out.0)
             &&& out.0.0 matches DeferredReturn::Returned(step) ==> returns(step, stack(r).subrange(i.ra as int, end))
         }),
 {
@@ -228,7 +227,7 @@ fn return_with_closers(vm: &mut Lua, frames: &mut Vec<Frame>, slots: &mut CloseS
     let Some((_, Some(count))) = r.closing else { unreachable!() };
     assert(stack(*r) == stack(origin));
     let ghost installed = frames@;
-    (finish_open_return(frames, slots, replies, count, unwind), Ghost(installed))
+    (finish_open_return(frames, slots, replies, count), Ghost(installed))
 }
 
 }
