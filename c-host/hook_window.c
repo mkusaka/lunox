@@ -660,46 +660,59 @@ static void run_refusal(int binary, enum window_route route, enum window_edit ed
 typedef struct {
     WindowAllocation allocation;
     int collect;
+    int automatic;
     int hooks;
 } FirstOpen;
 
-static void check_first_open_slots(lua_State *L, int collect) {
+static void check_first_open_strings(lua_State *L, int collect) {
     if (collect) {
-        for (int slot = 1; slot <= 8; ++slot) assert(lua_isnil(L, slot));
-    } else {
-        lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
-        assert(lua_istable(L, 1) && lua_rawequal(L, 1, -1));
-        lua_pop(L, 1);
-        lua_getglobal(L, LUA_UTF8LIBNAME);
-        for (int slot = 2; slot <= 5; ++slot)
-            assert(lua_istable(L, slot) && lua_rawequal(L, slot, -1));
-        lua_getfield(L, -1, "charpattern");
-        assert(lua_type(L, 6) == LUA_TSTRING && lua_rawequal(L, 6, -1));
-        lua_pop(L, 2);
-        lua_getglobal(L, LUA_STRLIBNAME);
-        assert(lua_istable(L, 7) && lua_rawequal(L, 7, -1));
-        lua_pop(L, 1);
-        lua_pushliteral(L, "");
-        assert(lua_getmetatable(L, -1));
-        assert(lua_istable(L, 8) && lua_rawequal(L, 8, -1));
-        lua_pop(L, 2);
+        assert(lua_isnil(L, 7) && lua_isnil(L, 8));
+        return;
     }
+    lua_getglobal(L, LUA_STRLIBNAME);
+    assert(lua_istable(L, 7) && lua_rawequal(L, 7, -1));
+    lua_pop(L, 1);
+    lua_pushliteral(L, "");
+    assert(lua_getmetatable(L, -1));
+    assert(lua_istable(L, 8) && lua_rawequal(L, 8, -1));
+    lua_pop(L, 2);
+}
+
+static void check_first_open_slots(lua_State *L, const FirstOpen *probe) {
+    if (!probe->automatic) {
+        if (probe->collect) {
+            for (int slot = 1; slot <= 6; ++slot) assert(lua_isnil(L, slot));
+        } else {
+            lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+            assert(lua_istable(L, 1) && lua_rawequal(L, 1, -1));
+            lua_pop(L, 1);
+            lua_getglobal(L, LUA_UTF8LIBNAME);
+            for (int slot = 2; slot <= 5; ++slot)
+                assert(lua_istable(L, slot) && lua_rawequal(L, slot, -1));
+            lua_getfield(L, -1, "charpattern");
+            assert(lua_type(L, 6) == LUA_TSTRING && lua_rawequal(L, 6, -1));
+            lua_pop(L, 2);
+        }
+    }
+    check_first_open_strings(L, probe->collect);
 }
 
 static void hook_first_open(lua_State *L, lua_Debug *ar) {
     FirstOpen *probe = *(FirstOpen **)lua_getextraspace(L);
     assert(ar->event == LUA_HOOKCALL && !probe->hooks++ && lua_gettop(L) == 8);
-    check_first_open_slots(L, probe->collect);
+    check_first_open_slots(L, probe);
     lua_setallocf(L, window_alloc, &probe->allocation);
     probe->allocation.active = 1;
     lua_newuserdatauv(L, 13, 0);
     probe->allocation.active = 0;
     assert(lua_gettop(L) == 9 && lua_isuserdata(L, 9));
-    check_first_open_slots(L, probe->collect);
+    check_first_open_slots(L, probe);
 }
 
-static void run_first_open(int binary, int collect, int wrapped, int refusals) {
-    FirstOpen probe = {.allocation = {.refusals = refusals}, .collect = collect};
+static void run_first_open(int binary, int automatic, int collect, int wrapped, int refusals) {
+    FirstOpen probe = {
+        .allocation = {.refusals = refusals}, .collect = collect, .automatic = automatic
+    };
     lua_State *L = wrapped ? lua_newstate(window_alloc, &probe.allocation, 42) : luaL_newstate();
     assert(L);
     *(FirstOpen **)lua_getextraspace(L) = &probe;
@@ -712,7 +725,9 @@ static void run_first_open(int binary, int collect, int wrapped, int refusals) {
         lua_pop(L, 1);
         assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=first-open", "b") == LUA_OK);
     }
+    if (automatic) lua_gc(L, LUA_GCRESTART);
     luaL_openlibs(L);
+    lua_gc(L, LUA_GCSTOP);
     assert(lua_gettop(L) == 1);
     if (collect) lua_gc(L, LUA_GCCOLLECT);
     lua_sethook(L, hook_first_open, LUA_MASKCALL, 0);
@@ -726,18 +741,19 @@ static void run_first_open(int binary, int collect, int wrapped, int refusals) {
     } else {
         assert(lua_gettop(L) == 0);
     }
-    printf("first open binary=%d collect=%d wrapped=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
-           binary, collect, wrapped, refusals, status, probe.allocation.requests,
+    printf("first open binary=%d automatic=%d collect=%d wrapped=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
+           binary, automatic, collect, wrapped, refusals, status, probe.allocation.requests,
            probe.allocation.old, probe.allocation.size);
     lua_close(L);
 }
 
 static void first_open_matrix(void) {
     for (int binary = 0; binary <= 1; ++binary)
-        for (int collect = 0; collect <= 1; ++collect)
-            for (int wrapped = 0; wrapped <= 1; ++wrapped)
-                for (int refusals = 0; refusals <= 2; ++refusals)
-                    run_first_open(binary, collect, wrapped, refusals);
+        for (int automatic = 0; automatic <= 1; ++automatic)
+            for (int collect = 0; collect <= 1; ++collect)
+                for (int wrapped = 0; wrapped <= 1; ++wrapped)
+                    for (int refusals = 0; refusals <= 2; ++refusals)
+                        run_first_open(binary, automatic, collect, wrapped, refusals);
 }
 
 enum nested_open_slots { NESTED_RETAIN, NESTED_COLLECT, NESTED_OVERWRITE };

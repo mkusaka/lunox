@@ -113,6 +113,9 @@ use unary_fallback_kernel::register_unary;
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, pop_frame, return_to};
+#[path = "../src/kernels/thread_state.rs"]
+mod thread_state;
+use thread_state::{State, begin_resume, publish};
 
 pub(crate) use continuation_kernel::*;
 
@@ -258,6 +261,10 @@ struct Frame {
     captured: Result<()>, tail_return: Result<bool>, dropped: Ghost<bool>,
     varargs: Values,
 }
+
+// Only the protected prefix and the Lua register frame participate here.
+enum ParkedActivation { Protected(Option<Value>), Lua(Frame) }
+type Stack = Vec<ParkedActivation>;
 spec fn stored_as(r: Frame, start: usize, count: usize, vals: Seq<Value>) -> bool {
     r.stored@ is Some && (r.stored@->0).0 == start && (r.stored@->0).1 == count && (r.stored@->0).2 =~= vals
 }
@@ -2984,6 +2991,41 @@ fn redirected_geti_native_reply(vm: &mut Lua, frames: &mut Vec<Frame>, ins: Inst
         &mut depth, pending, &mut charged, target, method);
     assert(frames@.drop_last() =~= old(frames)@.drop_last());
     (action, finish_native_register_reply(frames, ins.ra, edit, reply))
+}
+
+// The native __index yields without adding a frame of its own. The
+// projected stack holds one protected caller and the parked GETI frame.
+#[verifier::spinoff_prover]
+fn resume_parked_geti(stack: Stack, original: Ghost<Frame>, ins: Instruction,
+                      handler: Ghost<Option<Value>>, yielded: Values, args: Values)
+    -> (out: (Stack, Values, State, Result<()>))
+    requires original@.suspension.waiting is None, ins.ra < original@.regs.len(),
+        original@.pc < original@.code.len(),
+        original@.code@[original@.pc as int] == (Opcode::Geti, ins),
+        stack@ == seq![ParkedActivation::Protected(handler@),
+                       ParkedActivation::Lua(index_call_frame(original@, ins))],
+    ensures ({
+        let first = if args@.len() == 0 { Value::Nil } else { args@[0] };
+        &&& out.1 == yielded && out.2 is Active && out.3 is Ok
+        &&& out.0@.len() == 2 && out.0@[0] == ParkedActivation::Protected(handler@)
+        &&& out.0@[1] matches ParkedActivation::Lua(frame)
+            && written(fetched(original@), frame, ins.ra as int, first, true)
+    }),
+{
+    let (mut state, published) = publish(stack, Ok((yielded, true)));
+    let (mut resumed, action) = begin_resume(&mut state, args).unwrap();
+    let ByteExit::Return(values) = action else {
+        assert(false);
+        return (resumed, Vec::new(), state, fail());
+    };
+    let ParkedActivation::Lua(frame) = &mut resumed[1] else {
+        assert(false);
+        return (resumed, Vec::new(), state, fail());
+    };
+    let ghost first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+    let delivery = deliver_lua_return(frame, values);
+    assert(written(fetched(original@), *frame, ins.ra as int, first, delivery is Ok));
+    (resumed, published.ok().unwrap(), state, delivery)
 }
 
 spec fn immediate_order(name: Opcode) -> bool {
