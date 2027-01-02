@@ -3802,6 +3802,25 @@ proof fn constructor_local_returned(body:Block,names:Vec<String>,es:Vec<Expr>,re
 }
 
 #[verifier::spinoff_prover]
+proof fn return_arrival(a:Gen,b:Gen,es:Seq<Expr>,closing:bool,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,vs:Seq<Value>,t:Store)
+    requires grows(a,b), halts(a,b,x,code,c,to), returned_values(a,b,es,closing),
+        argument_values(es,a.scope,x,store(a,x,c))==Some((vs,t)),
+    ensures ran(a,b,x,code,c,to,Outcome::Returned(vs,t.locals),t),
+{
+    plain(a,b,x,code,c,to);
+    begins_frame(a.code.len() as int,b,x,code,c);
+    let s=store(a,x,c);
+    assert(s==store(b,x,c));
+    args_locals(es,a.scope,x,s);
+    let h=store_heap(t);
+    let d=choose |d:Snapshot| #[trigger] return_trace(x.l,code,c,d,vs,h)
+        && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
+        && return_bank(x.l,code,d,h).take(a.top)==t.locals;
+    assert(t.locals.take(a.top) =~= t.locals);
+    witness(a,b,x,code,c,d,Outcome::Returned(vs,t.locals),t,to);
+}
+
+#[verifier::spinoff_prover]
 proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     requires sane(a), st == Stmt::Return(es), grows(a, b), returned_values(a,b,es@,closing),
     ensures entered(a, b), steps(a, b, one(st, a.scope)),
@@ -3811,17 +3830,13 @@ proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
         #[trigger] halts(a, b, x, code, c, to)
             && act(x, store(a, x, c)).is_some() implies
         stepped(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap()) by {
-        plain(a, b, x, code, c, to);
-        let s = store(a, x, c);
-        let (vs, t) = argument_values(es@, a.scope, x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
-            && a.code.len()<=d.3<b.code.len() && d.0.len()==c.0.len()
-            && return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals;
-        let o = Outcome::Returned(vs,t.locals);
-        assert(t.locals.len() == a.top);
-        assert(clip(t, a.top).locals =~= t.locals);
-        assert(arrived(a, b, x, code, c, d, o, t, to));
-        witness(a, b, x, code, c, d, o, t, to);
+        let s=store(a,x,c);
+        assert(act(x,s)==stmt_step(st,a.scope,x,s));
+        let (vs,t)=argument_values(es@,a.scope,x,s).unwrap();
+        assert(act(x,s)==Some((a.scope,Outcome::Returned(vs,t.locals),t))) by {
+            reveal(stmt_step); reveal_with_fuel(step_in,1);
+        }
+        return_arrival(a,b,es@,closing,x,code,c,to,vs,t);
     }
 }
 
