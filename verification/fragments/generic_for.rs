@@ -409,11 +409,7 @@ proof fn prepend_generic_goto(a:Gen,p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,
     ensures generic_goto_entry(a,p,q,body,x,code,start,d,o,t,to),
 {
     let v=choose |v:Store| #[trigger] loop_goto_entry(p,q,body,x,code,c,d,o,v,to) && clip(v,a.top)==t;
-    let entry=choose |entry:Snapshot| #[trigger] arrived(p,q,x,code,entry,d,o,v,to)
-        && reaches(x.l,code,c,entry) && halts(p,q,x,code,entry,to)
-        && block_meaning(body,p.scope)(x,store(p,x,entry))==Some((o,v));
-    join(x.l,code,start,c,entry);
-    assert(loop_goto_entry(p,q,body,x,code,start,d,o,v,to));
+    prepend_loop_goto(p,q,body,x,code,start,c,d,o,v,to);
 }
 
 #[verifier::spinoff_prover]

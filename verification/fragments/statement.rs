@@ -5770,6 +5770,17 @@ closed spec fn loop_goto_entry(t:Gen,h:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snap
         && block_meaning(body,t.scope)(x,store(t,x,entry))==Some((o,out))
 }
 
+proof fn prepend_loop_goto(t:Gen,h:Gen,body:Block,x:Ctx,code:Seq<u32>,start:Snapshot,c:Snapshot,d:Snapshot,
+    o:Outcome,out:Store,to:int)
+    requires reaches(x.l,code,start,c), loop_goto_entry(t,h,body,x,code,c,d,o,out,to),
+    ensures loop_goto_entry(t,h,body,x,code,start,d,o,out,to),
+{
+    let entry=choose |entry:Snapshot| #[trigger] arrived(t,h,x,code,entry,d,o,out,to)
+        && reaches(x.l,code,c,entry) && halts(t,h,x,code,entry,to)
+        && block_meaning(body,t.scope)(x,store(t,x,entry))==Some((o,out));
+    join(x.l,code,start,c,entry);
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
 proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: nat, x: Ctx, code: Seq<u32>,
@@ -5878,13 +5889,7 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, f, x, code, again, z, o, out, to)
                 && (o is Goto ==> loop_goto_entry(t,h,body,x,code,again,z,o,out,to));
-            if o is Goto {
-                let entry=choose |entry:Snapshot|
-                    #[trigger] arrived(t,h,x,code,entry,z,o,out,to) && reaches(x.l,code,again,entry)
-                    && halts(t,h,x,code,entry,to) && block_meaning(body,t.scope)(x,store(t,x,entry))==Some((o,out));
-                join(x.l,code,c,again,entry);
-                assert(loop_goto_entry(t,h,body,x,code,c,z,o,out,to));
-            }
+            if o is Goto { prepend_loop_goto(t,h,body,x,code,c,again,z,o,out,to); }
             prepend_arrival(a, f, x, code, c, again, z, o, out, to);
             assert(arrived(a, f, x, code, c, z, o, out, to));
         }
@@ -7357,7 +7362,8 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
         reaches(x.l,code,origin,c), c.0.len()==origin.0.len(),
         c.0[a.top] == Value::Int(n as i64), c.0[a.top + 1] == Value::Int(k), c.0[a.top + 2] is Int,
         iterate(body, p.scope, x, a.top, n, k, store(p, x, c)) == Some((o, out)),
-    ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to),
+    ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to)
+        && (o is Goto ==> loop_goto_entry(p,q,body,x,code,c,d,o,out,to)),
     decreases n,
 {
     reveal_with_fuel(iterate_in,1);
@@ -7407,7 +7413,11 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
         assert(clip(clip(out, base), base).locals =~= clip(out, base).locals);
         if oc is Broke { assert(store(a, x, d) == clip(clip(out, base), base)); }
         else { assert(d.0.take(a.top) =~= clip(clip(out, base), base).locals); }
-        if o is Goto { widen_pause(p,q,a,v,d,o); }
+        if o is Goto {
+            widen_pause(p,q,a,v,d,o);
+            stay(x.l,code,c);
+            assert(loop_goto_entry(p,q,body,x,code,c,d,o,out,to));
+        }
         assert(arrived(a, v, x, code, c, d, o, clip(out, base), to));
     } else {
         assert(u.locals.len() == base + 3);
@@ -7455,7 +7465,9 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
             join(x.l,code,origin,c,e);
             counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, origin, e, (n - 1) as u64, k,
                 o, out, to);
-            let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, clip(out, base), to);
+            let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, clip(out, base), to)
+                && (o is Goto ==> loop_goto_entry(p,q,body,x,code,e,z,o,out,to));
+            if o is Goto { prepend_loop_goto(p,q,body,x,code,c,e,z,o,out,to); }
             prepend_arrival(a, v, x, code, c, e, z, o, clip(out, base), to);
             assert(arrived(a, v, x, code, c, z, o, clip(out, base), to));
         }

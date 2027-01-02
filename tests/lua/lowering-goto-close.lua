@@ -86,3 +86,11 @@ for i in next_index, nil, 0, close_with(function() iterator_closed = iterator_cl
 end
 ::after_iterator::
 assert(exit_value == 2 and iterator_closed == 1)
+
+local counted_closed = 0
+for i = 1, 3 do
+    local resource <close> = close_with(function() counted_closed = counted_closed + i end)
+    if i == 2 then goto after_counted end
+end
+::after_counted::
+assert(counted_closed == 3)
