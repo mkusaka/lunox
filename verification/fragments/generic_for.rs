@@ -405,6 +405,8 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     }),
 {
     hide(pending_loop_arrived);
+    // The iterator round supplies the reply; this proof does not inspect dispatch.
+    hide(response);
     let base = a.top;
     let count = names.len() as int;
     let round = iterable(body, p.scope, x);
