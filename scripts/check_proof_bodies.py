@@ -7590,7 +7590,11 @@ pub(crate) fn binary64(
         "<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),
         ">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),"""
     conditional_primitive_eq = """    let (field, event) = if op == "==" || op == "~=" {
-        if a == b
+        let same = a == b;
+        if same && matches!(a, Value::Userdata(_)) {
+            return Ok(Operation::Ready(Value::Bool(op == "==")));
+        }
+        if same
             || !matches!(
                 (&a, &b),
                 (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_))

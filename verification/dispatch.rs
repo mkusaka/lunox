@@ -1478,6 +1478,8 @@ spec fn ordered_types(left: Value, right: Value) -> Error {
 spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
     let (left, right) = if op@ == ">"@ || op@ == ">="@ { (b, a) } else { (a, b) };
     match binary_event(op, a, b) {
+        None if (op@ == "=="@ || op@ == "~="@) && a == b && a is Userdata =>
+            out == Ok::<Operation, Error>(Operation::Ready(Value::Bool(op@ == "=="@))),
         None => ready_result(vm.made, out),
         Some((field, event)) => {
             let f = match probe(vm.methods, left, field) {
@@ -3069,6 +3071,44 @@ fn raw_eq_on_method_miss(vm: &mut Lua, r: &mut Frame, ins: Instruction,
     assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
     assert(binary_event("==", left, right) == Some(("__eq", "eq")));
     assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(false))));
+    out
+}
+
+// Even with an installed __eq handler, aliasing userdata compare by
+// identity and complete the register test without entering a call.
+#[verifier::spinoff_prover]
+fn eq_on_identical_userdata(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                            depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: Option<Follow<Error>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let operand = old(r).regs@[ins.ra as int];
+            &&& operand is Userdata && operand == old(r).regs@[ins.rb as int]
+            &&& old(vm).meta@.contains(operand)
+            &&& probe(old(vm).methods@, operand, "__eq") is Some
+        }),
+        old(r).suspension.waiting is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        &&& out is None && final(vm).log@ == old(vm).log@
+        &&& *final(depth) == *old(depth) && *final(charged) == *old(charged)
+        &&& *final(r) == if ins.flag { paired(before) } else { moved(before, before.pc + 1) }
+    }),
+{
+    let ghost before = fetched(*old(r));
+    let (out, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step));
+    let ghost operand = before.regs@[ins.ra as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", operand, operand, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", operand, operand) == BinaryRoute::Fallback);
+    assert(binary_event("==", operand, operand) is None);
+    assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(true))));
     out
 }
 

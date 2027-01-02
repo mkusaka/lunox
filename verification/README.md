@@ -1727,6 +1727,14 @@ left-before-right method selection on both operand orders, and checks
 rejected and absent handlers. The compatibility corpus runs source and
 generated chunks.
 
+`eq_on_identical_userdata` composes a fetched EQ on two registers
+holding the same userdata, with an __eq field present. The shared
+fallback resolves identity before calling a handler. The register step
+takes or skips the paired jump without changing the waiting destination,
+publishing a call site, or charging native depth. The Lua fixture
+installs a counting handler on userdata and exercises both comparison
+polarities.
+
 `immediate_order_reply` starts with a fetched LTI, LEI, GTI or GEI and
 runs the comparison's shared binary routing and fallback kernels, the
 heap admission step, and native reply delivery. When both probes miss,

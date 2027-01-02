@@ -178,4 +178,23 @@ local function raw_miss()
     assert(probes == 0)
 end
 raw_miss()
+local function userdata_identity()
+    local file = io.stdout
+    assert(type(file) == "userdata")
+    local prior = debug.getmetatable(file)
+    local calls = 0
+    debug.setmetatable(file, {__eq = function()
+        calls = calls + 1
+        return false
+    end})
+
+    local function compare(left, right)
+        if left ~= right then return false end
+        return left == right
+    end
+    local equal = compare(file, file)
+    debug.setmetatable(file, prior)
+    assert(equal and calls == 0)
+end
+userdata_identity()
 print("yielding comparisons OK")

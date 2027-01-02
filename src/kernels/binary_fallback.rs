@@ -76,7 +76,11 @@ pub(crate) fn binary_fallback(vm: &Lua, op: &str, mut a: Value, mut b: Value) ->
         std::mem::swap(&mut a, &mut b);
     }
     let (field, event) = if op == "==" || op == "~=" {
-        if a == b
+        let same = a == b;
+        if same && matches!(a, Value::Userdata(_)) {
+            return Ok(Operation::Ready(Value::Bool(op == "==")));
+        }
+        if same
             || !matches!(
                 (&a, &b),
                 (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_))
