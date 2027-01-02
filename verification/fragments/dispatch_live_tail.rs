@@ -469,16 +469,7 @@ fn interrupted_native_tail(s: &mut Live, offer: GuestOffer, recovery: TailRecove
         assert(run.end is Accepted);
         reveal(result_contents);
         assert(ready.no_closers && ready.pc == r.pc + 1 && inv(ready));
-        let end = a + reply.len();
-        assert(in_stack(ready, j as int, end));
-        let bank = stack(ready);
-        assert(bank.take(a as int) == stack(frame).take(a as int));
-        assert forall |i: int| j <= i < a implies #[trigger] bank[i] == stack(frame)[i] by {
-            assert(bank.take(a as int)[i] == bank[i]);
-            assert(stack(frame).take(a as int)[i] == stack(frame)[i]);
-        }
-        assert(bank.subrange(j as int, a as int) =~= stack(frame).subrange(j as int, a as int));
-        assert(bank.subrange(j as int, end) =~= bank.subrange(j as int, a as int) + reply@);
+        open_tail_interval(frame, ready, a, reply@, j as int);
         observed_catcher_spine(trace.before_end, receipt, script.end->Return_1);
         assert(placed.frames.drop_last() =~= start.frames.drop_last());
     }

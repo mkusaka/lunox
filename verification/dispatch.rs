@@ -2242,7 +2242,8 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
     let rt = consumed(r0, b);
     let end = if b == 0 { r0.top->0 } else { (a + b) as usize };
     let exposed = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, a));
-    if b == 0 && r0.top is None {
+    &&& v1 == (Lua { log: v1.log, ..v0 })
+    &&& if b == 0 && r0.top is None {
         out is Err && r1 == r0 && v1.log@ == exposed
     } else if !(a < r0.regs@.len()) {
         out is Err && r1 == rt && v1.log@ == exposed
@@ -3576,6 +3577,7 @@ include!("fragments/dispatch_live.rs");
 mod tail_rebase;
 use tail_rebase::rebase_native_tails;
 include!("fragments/dispatch_live_tail.rs");
+include!("fragments/dispatch_live_unwind.rs");
 include!("fragments/dispatch_live_concat.rs");
 include!("fragments/dispatch_live_close.rs");
 include!("fragments/dispatch_live_witnesses.rs");

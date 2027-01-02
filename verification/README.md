@@ -1319,11 +1319,21 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   protected receiver, and check the synchronous path does not prepend
   `[5]`. [native-tail-departure.lua](../tests/lua/native-tail-departure.lua)
   compares patched RETURN, CALL and SETLIST trailers with pinned Lua.
-  It also exercises `pcall` and `xpcall` recovery without a yield: a
-  protected unwind back to coroutine resume uses the same open-delivery
-  kernel, unlike a synchronous protected call. The proof models reply
-  delivery and departure, not native execution, detection of yields or
-  protected unwinds, hooks or physical frame lifetimes.
+  The proof models reply delivery and departure, not native execution,
+  detection of yields, hooks or physical frame lifetimes.
+- `unwind_native_tail` uses the supplied catcher and recovery outcome.
+  The shared `rebase_native_tails` kernel converts every pending native
+  tail below the catcher to open delivery at its own A and changes no
+  other frame state. A pending recovery preserves the exact error, next
+  action and refusal without committing a reply; an uncaught error
+  leaves the stack unchanged. Completed recovery passes `[false, final_error]`
+  to the actual rebased caller and fetches its saved word. The witnesses
+  compose three rebased RETURNs and their intervening protected receivers
+  at root, under protection and into Lua; another witness feeds an open
+  CALL. Catcher search, handler and closer execution, and physical frames
+  are outside this proof. The three-tail fixture does not yield.
+  [native-tail-count.lua](../tests/lua/native-tail-count.lua) checks that
+  synchronous native completion also skips a matching trailer with hooks.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil
@@ -1553,7 +1563,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
-| 69 TAILCALL | `register_step`, `departing_tail_receiver`, `interrupted_native_tail` | R, T; departure vs. resume, actual receiver and fault handoff | `transfer_post` + E (preflight), `resume_native_tail`, `accept_call`, `protected_recovery_enabled` | Cells, actual suspension and frame lifetimes, recovery search and outcome, blame |
+| 69 TAILCALL | `register_step`, `departing_tail_receiver`, `interrupted_native_tail`, `unwind_native_tail` | R, T; synchronous departure, yield and protected unwind | `transfer_post` + E (preflight), `resume_native_tail`, `rebase_native_tails`, `accept_call` | Cells, suspension/unwind detection and frame lifetimes, supplied recovery search and outcome, blame |
 | 70 RETURN | `register_step`, `normal_close_step`, `live_return_with_closers` | D; edited fixed, in-bank open and spilled open intervals | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
 | 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
 | 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |
