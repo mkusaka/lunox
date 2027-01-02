@@ -248,7 +248,11 @@ last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
 `luaL_dofile` on an absolute path reports errors with the file name
-only, where Lua keeps the path as given.
+only, where Lua keeps the path as given. The standalone CLI also uses the
+file name for a script passed with a relative directory. For example, a file
+containing `for _ in error, nil, nil, {} do end` reports the same iterator
+admission error in both executables, but Lua keeps the relative directory
+in the diagnostic prefix.
 
 ## Reproduction and triage
 

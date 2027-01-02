@@ -896,12 +896,17 @@ def check(module, model, name):
     if name == "vararg_adjustment":
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         kernel = "".join((ROOT / "src/kernels/statement.rs").read_text().split())
+        body = "".join((ROOT / "src/kernels/function_body.rs").read_text().split())
+        child = "".join((ROOT / "src/kernels/child_prototype.rs").read_text().split())
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
-                or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("child.emit_implicit_return(child.return_adjustment())?;") != 1
-                or emitter.count("generator.emit_implicit_return(generator.return_adjustment())?;") != 1
+                or body.count("vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
+                or emitter.count("emit_child(") != 1
+                or child.count("lower_child_words(&mutchild,body,return_line)?;") != 1
+                or body.count("letadjustment=g.return_adjustment();lower_function_body(g,body,return_line,adjustment,false)?;") != 1
+                or body.count("lower_function_body(g,body,return_line,1,true)?;") != 1
+                or body.count("g.emit_implicit_return(adjustment)?;") != 1
                 or kernel.count("letadjustment=g.return_adjustment();") != 2
                 or kernel.count("emit_call(g,&exprs[0],base,argc,adjustment,true)") != 1):
             raise ValueError("review return and tail-call frame adjustment")
@@ -2059,12 +2064,13 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         }
         Ok(Some(bytes))
     }"""),
-            (codegen, "Origin::source(info, lowered.children)"),
+            (codegen, "Origin::source(info, children)"),
+            ((ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8"), "parent.record_child(info, lowered.children);"),
             (codegen, "children: Self::share(children),"),
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.install_child(lowered.proto, dest, info.last)"),
+            ((ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8"), "parent.install_child(lowered.proto, dest, info.last)?;"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
             (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
@@ -4135,16 +4141,7 @@ impl Sweeping for Lua {
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
     if model == "fragments/registration" and name == "needs_close":
-        compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        levels = "self.labels.push(collect_labels(body, self.top, repeat)?);"
-        jump = """let level = self.labels[scope][name].level;
-        let pc = self.reserve_goto(level)?;"""
-        kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
-        close = """if level < self.top {
-            self.emit(Op::Close, level, 0, 0)?;
-        }"""
-        if compiler.count(levels) != 1 or compiler.count(jump) != 1 or kernel.count(close) != 1:
-            raise ValueError("review nonterminal label level and CLOSE emission")
+        # The label level, lookup, and CLOSE reservation now use checked shared kernels.
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         if bytevm.count('return Err("out of order to-be-closed register".into());') != 1:
             raise ValueError("review close registration diagnostic for register order")
@@ -4930,16 +4927,16 @@ impl Sweeping for Lua {
         if any(chunk.count(block) != 1 for block in blocks) or dump.count(call) != 1:
             raise ValueError("review writer literal tags, callback order and directory bounds")
     if name == "constant_words":
-        emitter = "".join(rust.split())
+        globals_ = "".join((ROOT / "src/kernels/global_declaration.rs").read_text().split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
         table = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
                 or table.count("letindex=immediate_key(source)?;") != 1
                 or table.count("Some((Op::Seti,usize::from(index)))") != 1
                 or table.count("self.constructor_field(dest,field,next)?;") != 1
-                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
-                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
-                or emitter.count("read(self,temp,check)?;") != 1):
+                or globals_.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
+                or globals_.count("global(g,name,&mutscratch)?.0") != 1
+                or globals_.count("read(g,temp,check)?;") != 1):
             raise ValueError("review long names and global declarations")
     if name == "callback_target":
         resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
@@ -7873,8 +7870,16 @@ pub(crate) fn binary64(
             let value = r.read(a)?;
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }"""
+    function_body = (ROOT / "src/kernels/function_body.rs").read_text(encoding="utf8")
+    child_prototype = (ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8")
     if (closure_lowering.count(logical_return_emit) != 1
-            or codegen.count(".emit_implicit_return(") != 2
+            or function_body.count("g.emit_implicit_return(adjustment)?;") != 1
+            or function_body.count("lower_function_body(g, body, return_line, 1, true)?;") != 1
+            or codegen.count("    emit_child(") != 1
+            or child_prototype.count("lower_and_bind_child(parent, child, body, info.return_line,") != 1
+            or child_prototype.count("lower_child_words(&mut child, body, return_line)?;") != 1
+            or function_body.count("lower_function_body(g, body, return_line, adjustment, false)?;") != 1
+            or codegen.count("    lower_main_prototype(\n") != 1
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:

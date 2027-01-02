@@ -3,6 +3,7 @@ use super::{Key, Lua, Result, Value, Values, at, render, truth};
 use crate::kernels::table_move::{gap_edges, move_count, sequence_position};
 use crate::kernels::table_sort::{sort_halves, sort_pivot};
 use crate::kernels::unpack::unpack_offset;
+use crate::kernels::vararg_entry::PackedFields;
 
 #[cfg(kani)]
 #[path = "unpack_proofs.rs"]
@@ -1009,8 +1010,9 @@ impl Lua {
             }
             self.reserve_sequence(id, args.len(), 1, &args)?;
             let count = Value::Int(args.len() as i64);
-            for (index, value) in args.into_iter().enumerate() {
-                self.set(id, Key::Int(index as i64 + 1), value);
+            let mut fields = PackedFields::new(args);
+            while let Some((index, value)) = fields.next_field() {
+                self.set(id, Key::Int(index), value);
             }
             // The input slots are consumed by the time lua_setfield
             // interns "n". A refusal exposes the populated array and

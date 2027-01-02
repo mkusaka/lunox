@@ -134,7 +134,15 @@ by a pending list field. A complete batch commits immediately, while
 a final open list can span more than one batch. The model assumes
 successful reserve and stores and the supplied live register count.
 The evaluated-call fixture compares delayed writes at 49, 50 and 51
-entries in a fresh main chunk.
+entries in a fresh main chunk. Ordinary `eval` allocates table identities
+without passing a result register to the constructor or its fields.
+`table_expression_at` connects that evaluation to the emitted words
+when the source flush width agrees with each reached NEWTABLE. This is
+an explicit layout correspondence, not a consequence of the allocation
+succeeds premise. `lowering-constructor-context.lua` shows why the width
+matters: the same list and record fields yield `1` with no parameters but
+`record` with 180. Deriving the width independently from source layout
+and covering replies that write captured locals are separate obligations.
 The source-linked
 `register_overflow` check uses a projected scope with at most 200 live
 slots and checks the 55-slot shortcut against exact occupancy.
@@ -2862,8 +2870,37 @@ Arithmetic and its fallback carry the operator line, as does a binary
 concatenation; comparison and its jump carry the right operand's end
 line. `scripts/opcode_cases.py` compares the emitted words, decoded source
 lines and error lines against the reference across four line-break
-placements. The selection is not yet substituted into the ordinary
-lowering theorem.
+placements. Ordinary expression and statement lowering use the selected
+subtraction primitive and the original ordered fallback in the same
+model. `immediate_signed_zero_word` checks the source result and the
+emitted interval; `native_division_examples` checks folded, local,
+pooled and register operands. Integer results are concrete. The numbers
+adapter supplies binary64 results, including equality under exchange for
+addition and multiplication with at most one NaN; the model keeps the
+original order when both inputs are NaNs. A source numeral cannot spell
+a NaN, but the word model still accepts and preserves arbitrary
+binary64 literal bits. The string adapter identifies the selected
+built-in arithmetic method and parses its bytes; unsuccessful coercion
+or a replaced method uses the ordinary ordered reply, not an assumed
+number.
+
+Small comparisons, EQK and register comparisons decode to the same
+primitive comparison as source evaluation. The model uses byte equality
+and lexicographic byte order (the C locale); binary64 order uses the
+existing numeric adapter. NaN is unordered and unequal, signed zeros
+compare equal, and equality consults a handler only for distinct pairs
+of tables or full userdata. An order metamethod sees the normalized
+left/right order. `comparison_examples` witnesses all three word forms.
+
+For `#t` with no `__len`, the source and LEN consume the same raw storage
+observation without a call or a change to the visible heap. The observer
+may choose among valid borders for tables with holes. The model checks
+both adjacent raw entries, including the zero and `math.maxinteger`
+boundaries. An installed `__len` instead uses its ordered unary reply; an
+unanswered handler cannot use the raw observation. `raw_table_length`
+witnesses a length-one table. This does not prove which sparse border the
+storage algorithm chooses; its shared search kernel is checked separately
+in `verification/border.rs`.
 
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
@@ -2910,13 +2947,12 @@ logical exit results. Ineligible prototypes are unchanged.
 TFORCALL requests the loop-variable count with state and control, and
 TFORLOOP stops only on nil. Break skips the next iterator call, and
 Returned skips both that call and the fallthrough CLOSE. The theorem
-uses modeled initializers and terminating answered iterator runs with
-a nil or false closing value. For an admitted live closing value, the
-first nil iterator result reaches the terminal CLOSE without executing
-the body. `generic_live_initial` passes the iterator's reply heap to
-that CLOSE and preserves its normal continuation or raised error in
-the answered model. Admission failures and live closing values after
-the body runs remain outside this theorem.
+uses modeled initializers and terminating answered iterator runs. For an
+admitted live closing value, the first nil iterator result reaches the
+terminal CLOSE without executing the body. `generic_exited` passes the
+iterator's reply heap to that CLOSE and preserves its normal continuation
+or raised error. The same model handles exhaustion after iterations,
+break, and rejected admission.
 
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from
@@ -2993,8 +3029,8 @@ is in scope. Effects of each target and each value reach the next one.
 An already resolved field remains in scope only when those evaluations do
 not change a captured cell containing its receiver: an `Upfield` reads that
 cell at the store, and the premise also conservatively covers other field
-places that could alias it. To-be-closed locals and return execution remain
-outside these contracts.
+places that could alias it. Physical replacement of a tail caller's frame
+is separate from the logical return-window proof.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
@@ -3009,10 +3045,17 @@ ends the loop normally. Where no break is pending, `unbroken_runs` and
 `unbroken_steps` give the plain statement: the run reaches the end of the
 words. Fixed-argument call statements are covered by the world model
 with zero results. The remaining statements perform `other_step`, about
-which nothing is known. A block that declares a label has no meaning here. `goto` and
-`return` never fall through, so for them the `other_statement` assumption
-can only hold where `other_step` is nothing: bodies with a pending `goto`
-are outside these theorems.
+which nothing is known. The pre-patch emitter certificate still uses
+`linear_block_run` and excludes directly labelled blocks. Ordinary
+`block_run` instead walks source statement indices with an existential fuel;
+`walk_agrees` makes the result independent of which sufficient fuel is
+chosen. A goto carries the live frame past intermediate blocks until the
+nearest declaring block resolves it. The source walk closes to that label's
+lexical frontier before resuming; repeat-body labels retain the locals
+needed by the test. `source_goto_edge` projects this source step through a
+recorded, patched jump and its CLOSE reply. The surrounding emitter has
+not yet established that certificate from the entire statement list, nor
+has this edge theorem related the retained capture identities.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
@@ -3023,6 +3066,75 @@ under the `Detach` contract. `scope_continuation` does not constrain the
 contents of the reused suffix. While and repeat theorems cover runs that end
 within any number of tests.
 
+`chosen_first`, `conditional`, and `if_step` connect the first true source
+branch (or `else`) to its ordinary `block_run`. The selected branch alone
+adopts its CLOSE reply. It reaches the join on success and propagates a
+close error without running the continuation.
+
+[Checked global declarations](fragments/global_declaration.rs) refine the
+shared emitter to `block_run` for a singleton `Stmt::Global`. In the
+model, preparation and initializer evaluation follow the mixed machine;
+then the emitted loads, checks, and stores run in reverse declaration
+order. A wide captured receiver is saved before evaluating the values;
+the check rebuilds its lookup against the live binding. Direct field
+operands still use a live cell. Rejection stops at the reached `ERRNNIL`
+and reports the encoded global name (or `?` for a zero operand), without
+executing the store. This models the declaration's error exit, not the
+caller's protected unwind or its source-location prefix. The source
+premises are syntax, replies and resources; the frame relates the literal
+bytes to the VM string pool.
+
+[Function-body compilation](fragments/function_body.rs) uses the same
+body emitter for the main chunk and children. `lower_main_prototype`
+refines a main chunk to `block_run` at its hidden-argument entry frame:
+`VARARGPREP` leaves the cells intact, normal fallthrough reaches the
+implicit empty return and consumes the ordinary close reply, and an
+explicit return or a reached close error survives both finalization
+passes. The statement theorem uses the live-scope projection rather than
+requiring the child's descriptors to avoid stack captures. The model
+observes a return window or an error exit, not host stack unwinding;
+syntax, replies, closing, resources and observers delimit the claim.
+
+[Parameter entry](fragments/function_parameters.rs) pairs the compiler's
+parameter names and indices with the value prefix produced by the same
+iterator and sparse-prefix kernels used by `Frame::new`. Each formal
+receives its supplied argument or nil. The argument sequence may come
+from a fixed or open call window, and variadic functions use the same
+fixed prefix. The model observes the contents of the new register cells.
+
+The **replies** premise permits ordinary call and metamethod effects. A
+reply neither observes nor changes a fresh table unreachable from its
+operands, outside cells, globals, and the existing heap. The
+[reply frame](fragments/reply_frame.rs) states this as a relation on
+replies with and without the private table, not an axiom about `world`.
+Its witness writes to a table passed to the callee while leaving an
+unrelated private table untouched. Debugger-local interference is under
+**observers**, not this condition.
+
+[Variadic entry](fragments/vararg_entry.rs) checks the production argument
+binder and named-table packing cursor. Its frame model relates the packed
+and hidden entry states to `block_run` via the shared body theorem. The
+fresh packed fields agree with hidden indexed reads, including after a
+framed key reply. The production `indexed_only` scanner proves lexical
+confinement: only a direct indexed read uses the receiver itself, writes
+use only the evaluated key/base, and a nested function's capture list
+cannot include that binding. Shadowing starts after local initializers
+and also applies to a `repeat` condition. This is a lexical certificate,
+not a proof that every parser capture list or `world` satisfies its own
+contract.
+
+[Child prototypes](fragments/child_prototype.rs) checks the production
+body-lowering/descriptor/publication sequence. Ordinary `eval` allocates
+function values without a destination. Its context relates each fresh
+closure identity to the installed executable body; the `CLOSURE` proof
+uses the exact descriptor order and projects the live lexical cell
+addresses, not their current contents. The shared function-body theorem
+handles execution with the related child entry frame. Calls from other
+code remain under **replies**. A [local function](fragments/local_function.rs)
+uses the same emitter after binding its name at the old top. The recursive
+capture therefore names the exact cell `CLOSURE` writes, and a following
+ordinary source return reads the newly allocated closure from that cell.
+
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
 child index. Debug finalization moves the exact constants and children;
@@ -3031,24 +3143,43 @@ installs shared scanner owners for long literals, independently of debug
 names. That step preserves constant bytes, not pointer identity when
 compared to an unbound prototype. The trace model omits debug observers.
 
-`chosen_first`, `conditional`, and `if_step` connect the first true source
-branch (or `else`) to its ordinary `block_run`. The selected branch alone
-adopts its CLOSE reply. It reaches the join on success and propagates a
-close error without running the continuation.
+A loop passes the store after its test to the body or exit. For `while`,
+`looped_out` closes a break at the patched destination, not at a lexical
+CLOSE the jump bypassed. `body_without_tbc` shows that omitting the
+post-loop CLOSE cannot leave a registration in the exited suffix.
 
-A loop passes the store after its test to the body or exit. A repeat
-evaluates its condition in the scope the body ends
-in. A numeric for evaluates its three control expressions in order and
+A repeat reads its condition while the iteration locals are still in scope.
+`repeat_tested` drains the reached CLOSE before a retry and stops on a
+close error. For a true test or a break, `repeat_left` carries the live
+register prefix to the final CLOSE, then projects it out of the ordinary
+statement result. A break does not evaluate the condition.
+
+`break_step` carries the live register prefix to the destination selected
+by `finish_loop`. `exited` consumes it at the final CLOSE of a counted or
+generic loop, including a close-handler error. This does not establish
+admission of the iterator's fourth value; that belongs to generic for.
+
+An abrupt return keeps its live register prefix while lexical scopes pass
+it on. At the function boundary, `closing_executes` connects the emitted
+RETURN k to `finish_block_return` on ordinary `block_run`. The shared drain
+completes before `closing::returned` reads the selected window; a failed
+close produces no result list.
+
+A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two
 registers that no name refers to, and its meaning is defined only when the
 body leaves them alone and leaves an integer in the loop variable, because
-`other_step` is arbitrary.
+`other_step` is arbitrary. `generic_loop` evaluates all four inputs before
+TFORPREP. `iterator_prep_step` admits the fourth input at A+2 before the
+swap, or unwinds with the rejected admission's error without calling the
+iterator. Exhaustion and break reach the same final CLOSE; the loop body
+uses the shared lexical close before the next TFORCALL.
 
-The recursion over statements in statement.rs terminates by the structure
-of the statement tree. The recursions through closures behind
-`other_statement` remain outside that termination argument.
+Statement lowering, including the body of a generic for, recurses on the
+statement tree. The termination proof does not cover closure recursion
+behind `other_statement`.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in

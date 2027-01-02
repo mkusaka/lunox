@@ -11,7 +11,7 @@ use vstd::prelude::*;
 mod metamethod_dispatch;
 
 #[path = "expression.rs"]
-mod expression;
+pub(super) mod expression;
 
 verus! {
 spec fn coherent(l:&Layout, r:&Frame, s:&State) -> bool {
@@ -104,6 +104,28 @@ spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int
         let regs = cells.take(n);
         (crate::update(w,regs,l.constants@,code,pc) + cells.skip(n),
          log,id, crate::next_pc(w,pc,regs,l.constants@,code))
+    }
+}
+
+proof fn valid_pc_nonnegative(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>)
+    requires valid(l,cells,log,id,pc,code),
+    ensures 0<=transition(l,cells,log,id,pc,code).3,
+{
+    reveal(valid);
+    reveal(transition);
+    reveal(crate::valid);
+    reveal(crate::next_pc);
+}
+
+proof fn transition_keeps_registrations(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>)
+    ensures bind::close_slots(transition(l,cells,log,id,pc,code).1) == bind::close_slots(log),
+{
+    let w = code[pc];
+    if constructor::supported(w) {
+        constructor::effect_keeps_registrations(cells,log,id,w,constructor::high(w,code,pc));
+    }
+    if bind::supported(w) {
+        bind::stores_keep_registrations(l,cells,log,bind::decode_spec(w));
     }
 }
 

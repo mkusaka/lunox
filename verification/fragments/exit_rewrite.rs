@@ -115,7 +115,6 @@ proof fn rewritten_prefix(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, 
         unchanged(old, new, pc);
         still_valid(l, d, old, new);
         if pc + 1 < old.len() { unchanged(old, new, pc + 1); }
-        if tag(w) == 75 && pc + 1 + bx_of(w) < old.len() { unchanged(old, new, pc + 1 + bx_of(w)); }
         still_drains(l, d, old, new, None, (old.len() - pc) as nat);
         assert(drained(l, d, old) == drained(l, d, new));
         if exit_word(w) {
@@ -130,6 +129,8 @@ proof fn rewritten_prefix(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, 
         assert(old[pc] == new[pc]);
         assert(arithmetic_packet(l, d, old) == arithmetic_packet(l, d, new));
         assert(compare_answer(l, d, old) == compare_answer(l, d, new));
+        if tag(w) == 75 && pc+1+bx_of(w) < old.len() { unchanged(old,new,pc+1+bx_of(w)); }
+        assert(iterator_prep_answer(l,d,old) == iterator_prep_answer(l,d,new)) by { reveal(iterator_prep_answer); }
         assert(world_step(l, d, old) == world_step(l, d, new));
         rewritten_prefix(l, world_step(l, d, old), old, new, (n-1) as nat);
     }

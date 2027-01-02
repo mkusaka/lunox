@@ -56,12 +56,6 @@ address space. Run that file natively.
 
 ## Landing changes
 
-- Use hosted runners for the heavy checks of a topic branch. A push runs
-  CI, which covers the reference comparisons, the C ABI, macOS and Windows.
-  `gh workflow run verification.yml --ref <branch> -f suite=verus` adds the
-  proofs. Keep local runs to the unit or test being edited. Delete the
-  remote branch after it lands. A single suite is not release evidence.
-
 - When hosted runners are backed up, land on the checks above run locally
   at the merged revision. Do not wait for CI. This permits landing only.
   `OPEN` entries, performance results and release evidence still need

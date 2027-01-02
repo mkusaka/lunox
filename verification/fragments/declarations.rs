@@ -43,7 +43,7 @@ pub(crate) closed spec fn resolve_inner(b:Seq<Binding>,name:Seq<char>,n:nat,wild
     }
 }
 
-pub(crate) closed spec fn emits_global_check(a:Gen,b:Gen,dest:int,key:int) -> bool {
+pub(crate) open spec fn emits_global_check(a:Gen,b:Gen,dest:int,key:int) -> bool {
     let w=b.code.last();
     pushed(a,b,w) && tag(w)==82 && a_of(w)==dest && bx_of(w)==if key<131071 { key+1 } else { 0 }
 }
@@ -146,7 +146,8 @@ fn lower_plain_globals(g:&mut Generator<'_>, bindings:&mut Vec<Binding>, prefix:
 {
     let st=kernels::plain_globals(bindings,prefix,last);
     let Stmt::Do(body)=&st else { return failure("expected empty declaration"); };
-    statement::scope(g,body)?;
+    let mut layout = Ghost(statement::source_layout::empty_layout(0));
+    statement::scope(g,&mut Vec::new(),body,&mut layout)?;
     proof {
         assert forall |x:Ctx,s:Store| #[trigger] statement::block_run(st->Do_0,old(g)@.scope,x,s)
             ==Some((statement::Outcome::Normal,s)) by {
