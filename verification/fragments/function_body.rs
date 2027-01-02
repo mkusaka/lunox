@@ -53,6 +53,27 @@ pub(crate) closed spec fn function_body_words(a:Gen,b:Gen,body:Block,adj:int,mai
     sane(b) && exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
 }
 
+// The end of statement emission, before the implicit return and final passes.
+pub(super) closed spec fn emitted_body_words(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen) -> bool {
+    exists |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+}
+
+pub(super) proof fn finalized_body_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,pc:int)
+    requires emitted_body_words(a,b,body,adj,main,emitted), 0<=pc<emitted.code.len(),
+        tag(emitted.code[pc])!=56 && tag(emitted.code[pc])!=69 && tag(emitted.code[pc])!=70,
+    ensures prefix(emitted.constants,b.constants), 0<=pc<b.code.len(), b.code[pc]==emitted.code[pc],
+{
+    let (raw,special,layout)=choose |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout);
+    reveal(body_pipeline);
+    implicit_return_grows(emitted,raw,adj);
+    reveal(grows); reveal(later);
+    assert(raw.code[pc]==emitted.code[pc]);
+    assert(special[pc]==raw.code[pc]);
+    unchanged_non_jump(special,b.code,pc);
+}
+
 pub(super) proof fn body_frame(a:Gen,b:Gen,body:Block,adj:int,main:bool)
     requires function_body_words(a,b,body,adj,main),
     ensures sane(b),
@@ -67,7 +88,7 @@ proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool
         special.len()==raw.code.len(),
         special==raw.code || (forall |i:int| 0<=i<raw.code.len() ==> rewritten(raw.code[i],#[trigger] special[i])),
         same_jump_exits(special,b.code), b==(Gen {code:b.code,..raw}),
-    ensures function_body_words(a,b,body,adj,main),
+    ensures function_body_words(a,b,body,adj,main), emitted_body_words(a,b,body,adj,main,emitted),
 {
     reveal(body_pipeline);
     assert(layout.pending.is_empty()) by {

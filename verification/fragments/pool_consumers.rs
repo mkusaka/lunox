@@ -2,7 +2,7 @@
 //! prototype and the ordinary evaluator. Prototype and jump offsets are not
 //! constant indexes. In particular NEWTABLE's EXTRAARG is not LOADKX's Ax.
 use super::*;
-use super::function_body::{body_returns, body_supported, compiled_block_returns, function_body_words};
+use super::function_body::{body_returns, body_supported, compiled_block_returns, emitted_body_words, finalized_body_word, function_body_words};
 use super::statement::{begins, block_run};
 
 verus! {
@@ -307,13 +307,13 @@ pub(super) proof fn selected_slot(site:Gen,pc:int,use_:PoolUse,k:Constant)
     assert(site.constants[index]==after.constants[index]);
 }
 
-proof fn published_key(p:Proto,b:Gen,x:Ctx,site:Gen,pc:int,bytes:Seq<u8>)
-    requires pool_image(p,b), serves(x,b), selected_key_at(site,pc,bytes),
-        prefix(site.constants,b.constants), pool_index(site.code,pc,PoolUse::Key)==pool_index(b.code,pc,PoolUse::Key),
+proof fn published_key(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,site:Gen,pc:int,bytes:Seq<u8>)
+    requires pool_image(p,b), serves(x,b), selected_key_at(site,pc,bytes), emitted_body_words(a,b,body,adj,main,site),
     ensures pool_value(p,x.l,pc,PoolUse::Key)==Some(text(x.l,bytes)),
 {
     let k=choose |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Key,k) && constant_key(k)==Key::Bytes(bytes);
     selected_slot(site,pc,PoolUse::Key,k);
+    finalized_operand(a,b,body,adj,main,site,pc,PoolUse::Key);
     let i=pool_index(site.code,pc,PoolUse::Key).unwrap();
     assert(b.constants[i]==site.constants[i]);
     all_pool_reads(p,b,x);
@@ -335,6 +335,16 @@ proof fn published_operand(p:Proto,b:Gen,x:Ctx,site:Gen,pc:int,use_:PoolUse,e:Ex
     source_slot(p,b,x,pc,use_,e,k,g,s);
 }
 
+proof fn finalized_operand(a:Gen,b:Gen,body:Block,adj:int,main:bool,site:Gen,pc:int,use_:PoolUse)
+    requires emitted_body_words(a,b,body,adj,main,site), pool_index(site.code,pc,use_).is_some(),
+    ensures prefix(site.constants,b.constants), pool_index(site.code,pc,use_)==pool_index(b.code,pc,use_),
+{
+    finalized_body_word(a,b,body,adj,main,site,pc);
+    if use_ is Load && tag(site.code[pc])==4 {
+        finalized_body_word(a,b,body,adj,main,site,pc+1);
+    }
+}
+
 pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
     site:Gen,pc:int,use_:PoolUse,e:Expr,s:Store)
     requires
@@ -342,13 +352,15 @@ pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:i
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
-        selected_source_at(site,pc,use_,e), eval(e,a.scope,x,s).is_some(),
-        prefix(site.constants,b.constants), pool_index(site.code,pc,use_)==pool_index(b.code,pc,use_),
+        emitted_body_words(a,b,body,adj,main,site), selected_source_at(site,pc,use_,e), eval(e,a.scope,x,s).is_some(),
     ensures
         pool_value(p,x.l,pc,use_)==Some(eval(e,a.scope,x,s).unwrap().0),
         x.l.constants@[pool_index(b.code,pc,use_).unwrap()]==eval(e,a.scope,x,s).unwrap().0,
         body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    selected_slot(site,pc,use_,k);
+    finalized_operand(a,b,body,adj,main,site,pc,use_);
     statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     reveal(starts);
     published_operand(p,b,x,site,pc,use_,e,a.scope,s);
