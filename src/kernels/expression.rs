@@ -49,6 +49,7 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
         operand_syntax(*out)==operand_leaf_syntax(*out),
         operand_syntax(*out).name.is_some() == (*out is Var),
         !(bare(*expr) is Binary || bare(*expr) is Chain) ==> *out == bare(*expr),
+        *out!=bare(*expr) ==> bare(*expr) is Chain || bare(*expr) is Binary && logical(bare(*expr)->Binary_0@),
         negation_tail(*out) ==> negation_tail(*expr),
         statement::source_layout::simple_operand(*expr) ==> *out==bare(*expr),
     decreases expr, 1int,
@@ -387,6 +388,7 @@ fn local_operand(g: &Generator<'_>, expr: &Expr) -> Option<usize> {
             || reads_local(*expr->Binary_2, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
         &&& tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
+        &&& raised::arithmetic_faults(old(g)@,final(g)@,*expr,dest as int)
         &&& tag(final(g)@.code.last())==48 ==> arithmetic_sources(final(g)@,*expr->Binary_1)
             || arithmetic_sources(final(g)@,*expr->Binary_2)
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
@@ -487,6 +489,7 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
         emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
             && tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
+            && raised::arithmetic_faults(old(g)@,final(g)@,*expr,dest as int)
     } else { final(g)@.code == old(g)@.code },
     out.is_ok() && statement::source_layout::arithmetic_table_rhs(*expr) ==> !out.unwrap(),
     decreases expr, 1int,
@@ -516,6 +519,11 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
                 words();
                 math_operated(start, g@, expr->Binary_0@, op, dest as int, lhs as int, rhs as int);
                 local_pair(start, g@, *expr, lhs as int, rhs as int, dest as int);
+                super::local_operand(**left,start.scope);
+                super::local_operand(**right,start.scope);
+                slot_below(start,bare(**left)->Var_0@);
+                slot_below(start,bare(**right)->Var_0@);
+                raised::local_arithmetic_fault(start,g@,*expr,lhs as int,rhs as int,dest as int);
             }
             Ok(true)
         }
@@ -982,7 +990,9 @@ pub(crate) fn compare(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest<old(g)@.stack, lhs<old(g)@.stack, rhs<old(g)@.stack,
         op@ == ".."@ ==> old(g)@.top <= dest && lhs == dest && rhs == dest + 1,
-    ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int),
+    ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int)
+        && (event(op@).is_some() ==> raised::register_faults(old(g)@,final(g)@,op@,lhs as int,rhs as int))
+        && (known(op@) ==> raised::relation_faults(old(g)@,final(g)@,op@,lhs as int,rhs as int)),
 ))]
 pub(crate) fn binary(
     g: &mut Generator<'_>,
@@ -1248,7 +1258,8 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         && (event(expr->Binary_0@).is_some() ==>
-            tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
+                && raised::arithmetic_faults(old(g)@,final(g)@,*expr,dest as int)),
         out.is_ok() && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
             emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false),
         out.is_ok() && statement::source_layout::arithmetic_table_rhs(*expr) ==>
@@ -1281,6 +1292,7 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
             grown(start, untested, g@);
             settle(start, g@, *expr, dest as int, 255, true);
             tail_same_entry(start,untested,g@,*expr,dest as int,g@.code.len()-2);
+            raised::rebase_arithmetic_fault(start,untested,g@,*expr,dest as int);
             binary_span_erasure(start,g@,*expr,dest as int);
         }
         return Ok(());
@@ -1295,6 +1307,7 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
             proof! {
                 grown(start, unread, g@);
                 tail_same_entry(start,unread,g@,*expr,dest as int,g@.code.len()-2);
+                raised::rebase_arithmetic_fault(start,unread,g@,*expr,dest as int);
                 binary_span_erasure(start,g@,*expr,dest as int);
             }
             return Ok(());
@@ -1337,6 +1350,7 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
                 grown(first,reserve,second);
                 literal_no_slot(**left,start.scope);
                 late_numeral(start,begin,first,second,g@,*expr,literal,lhs as int,rhs as int,dest as int);
+                raised::late_arithmetic_fault(start,begin,first,second,g@,*expr,literal,lhs as int,rhs as int,dest as int);
                 binary_span_erasure(start,g@,*expr,dest as int);
             }
             return Ok(());
@@ -1361,6 +1375,7 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
         proof! {
             math_operated(second, g@, op@, event, dest as int, lhs as int, rhs as int);
             operand_pair(start, begin, first, second, g@, *expr, lhs as int, rhs as int, dest as int, low as int, next as int);
+            raised::canonical_arithmetic_fault(start,begin,first,second,g@,*expr,lhs as int,rhs as int,dest as int,low as int,next as int);
             if statement::source_layout::arithmetic_table_rhs(*expr) {
                 grown(start, begin, first);
                 statement::source_layout::record_rhs_table_width(start,first,second,g@,*expr,dest as int);
@@ -1733,8 +1748,9 @@ pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
 // These keys can be loaded after a captured receiver. An evaluated
 // call result instead occupies its register before GETUPVAL.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires !(*expr is Paren),
     ensures *expr is Var ==> out, out && !(*expr is Var) ==> pure_key(*expr),
-        out ==> !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index),
+        out && !(*expr is Var) ==> !raised::fault_form(*expr) || folding::unfolded_number(*expr).is_some(),
 ))]
 fn deferred_key(expr: &Expr) -> bool {
     match expr {
@@ -2003,7 +2019,7 @@ fn expression_with_folding(
             #[cfg(verus_keep_ghost)]
             proof! {
                 unary_operand(start, begin, first, g@, *expr, source as int, dest as int, next as int);
-                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
+                raised::finish_unary_fault(start,g@,*expr,dest as int,next as int);
             }
             Ok(())
         }
@@ -2022,8 +2038,11 @@ fn expression_with_folding(
             #[cfg(verus_keep_ghost)]
             proof! {
                 grown(start, begin, g@);
-                if event(expr->Binary_0@).is_some() { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
-                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
+                if event(expr->Binary_0@).is_some() {
+                    tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2);
+                    raised::rebase_arithmetic_fault(start,begin,g@,*expr,dest as int);
+                    raised::finish_arithmetic_fault(start,g@,*expr,dest as int);
+                } else { raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false); }
                 if *expr matches Expr::Binary(_,_,_,Some(_)) { binary_span_erasure(start,g@,*expr,dest as int); }
             }
             Ok(())

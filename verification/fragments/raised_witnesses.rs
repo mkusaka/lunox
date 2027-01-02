@@ -313,12 +313,13 @@ fn return_certificate_without_call(Ghost(err):Ghost<Value>)
                 let out=raised_list(vals,g,x,s,true).unwrap();
                 assert(faulted(a,b,x,code,c,out,4,0,false));
                 let (first,d,top,n,req,args,h)=choose |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-                    #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,req,args,(out.0,h))]
+                    #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h))]
                     reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
-                    && a.code.len()<=d.3<b.code.len() && fault_word(x,code,d,top,req,args,(out.0,h))
+                    && a.code.len()<=d.3<b.code.len() && fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h))
                     && reflects(b,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
                     && frame(x,c,fault_bank(x.l,d,h),4,0,false);
                 assert(d.3==0 && code[d.3]==w);
+                reveal(math_fault_packet);
                 assert(false);
             }
         }

@@ -274,6 +274,22 @@ proof fn computed_zero_is_not_a_foldable_literal()
     ensures literal_binary(7,Value::FloatImmediate(1),Value::FloatImmediate(1)).is_none(),
 {}
 
+pub(super) proof fn unfolded_children(e:Expr)
+    requires unfolded_number(e).is_some(),
+    ensures match e {
+        Expr::Paren(v)=>unfolded_number(*v).is_some(),
+        Expr::Unary(op,v)=>unfolded_number(*v).is_some() && numeric_unary(op@,unfolded_number(*v).unwrap()).is_some(),
+        Expr::Binary(op,l,r,_)=> {
+            let ev=event(op@).unwrap();
+            let a=unfolded_number(*l).unwrap();
+            let b=unfolded_number(*r).unwrap();
+            &&& event(op@).is_some() && unfolded_number(*l).is_some() && unfolded_number(*r).is_some()
+            &&& arithmetic_inputs(ev,a,b) && !((ev==9 || ev==12) && b==Value::Int(0))
+        },
+        _=>true,
+    },
+{}
+
 pub(super) proof fn unfolded_not_lookup(e:Expr)
     requires unfolded_number(e).is_some(),
     ensures !(bare(e) is Call || bare(e) is Method || bare(e) is Index || bare(e) is Var),

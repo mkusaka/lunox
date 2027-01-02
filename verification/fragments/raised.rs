@@ -39,6 +39,8 @@ pub(crate) closed spec fn raised_count(e:Expr,g:Scope,x:Ctx,s:Store,count:int) -
         Expr::Var(..) => load_reply_fault(e,g,x,s),
         Expr::Index(table,key) if hidden(*table,g) => if hidden_args(g,x.l) { raised_count(*key,g,x,s,2) } else { None },
         Expr::Index(..) => if place_of(e,g,x,s).is_some() { load_reply_fault(e,g,x,s) } else { raised_target(e,g,x,s) },
+        Expr::Unary(..) => unary_failure(e,g,x,s),
+        Expr::Binary(..) => raised_arithmetic_expr(e,g,x,s),
         _=>None,
     }
 }
@@ -92,12 +94,28 @@ pub(crate) open spec fn raised(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<(Value,St
     raised_count(e,g,x,s,2)
 }
 
+proof fn raised_ops(e:Expr,g:Scope,x:Ctx,s:Store)
+    ensures e is Unary ==> raised(e,g,x,s)==unary_failure(e,g,x,s),
+        e is Binary ==> raised(e,g,x,s)==raised_arithmetic_expr(e,g,x,s),
+{
+    reveal_with_fuel(raised_count,2);
+    reveal(unary_failure);
+    reveal(raised_arithmetic_expr);
+}
+
+#[verifier::spinoff_prover]
 pub(super) proof fn raised_conservative(e:Expr,g:Scope,x:Ctx,s:Store)
     ensures eval(e,g,x,s).is_some() ==> raised(e,g,x,s).is_none(),
         raised(e,g,x,s).is_some() ==> eval(e,g,x,s).is_none(),
     decreases e,
 {
     if let Expr::Paren(inner)=e { raised_conservative(*inner,g,x,s); }
+    if e is Binary || e is Unary {
+        raised_ops(e,g,x,s);
+        if e is Binary { arithmetic_expr_excludes_normal(e,g,x,s); }
+        else { unary_failure_excludes_normal(e,g,x,s); }
+        return;
+    }
     if let Expr::Index(table,key)=e {
         if hidden(*table,g) { raised_conservative(*key,g,x,s); }
     }
@@ -145,8 +163,236 @@ pub(crate) closed spec fn index_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,req:Re
     &&& raising_reply(req,args,heap(x.l,d))==Some(r)
 }
 
-pub(crate) closed spec fn fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
-    call_fault_word(x,code,d,top,req,args,r) || (top.is_none() && index_fault_word(x,code,d,req,args,r))
+pub(crate) closed spec fn fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,end:int,
+    req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
+    call_fault_word(x,code,d,top,req,args,r) || (top.is_none() && (index_fault_word(x,code,d,req,args,r)
+        || operation_fault_word(x,code,d,end,req,args,r)))
+}
+
+closed spec fn operation_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,end:int,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
+    match math_fault_packet(x.l,d,code) {
+        Some((pc,q,vs))=>d.3<=pc<end && q==req && vs==args && raising_reply(req,args,heap(x.l,d))==Some(r),
+        None=>false,
+    }
+}
+
+// The helper issues the fallback request; an integer zero divisor fails
+// in the primary word, without running that helper.
+closed spec fn zero_divisor_packet(l:Layout,d:Snapshot,code:Seq<u32>) -> Option<(Request,Seq<Value>)> {
+    let w=code[d.3];
+    let op=tag(w);
+    let n=l.regs.len();
+    if 0<=d.3 && d.3+1<code.len() && a_of(w)<n<=d.0.len() && b_of(w)<n {
+        let right=if op==25 || op==28 {
+            if c_of(w)<l.constants.len() && tag(code[d.3+1])==48 {Some(l.constants@[c_of(w)])} else {None}
+        } else if (op==37 || op==40) && c_of(w)<n && tag(code[d.3+1])==46 { Some(d.0[c_of(w)]) }
+        else {None};
+        let left=d.0[b_of(w)];
+        if left is Int && right==Some(Value::Int(0)) {
+            Some((Request::Arithmetic(if op==25 || op==37 {3} else {6}),seq![left,Value::Int(0)]))
+        } else {None}
+    } else {None}
+}
+
+closed spec fn zero_divisor(e:usize,a:Value,b:Value) -> bool {
+    (e==9 || e==12) && a is Int && b==Value::Int(0)
+}
+
+closed spec fn raised_arithmetic(x:Ctx,op:Seq<char>,a:Value,b:Value,s:Store) -> Option<(Value,Store)> {
+    if let Some(e)=event(op) {
+        if (zero_divisor(e,a,b) || !folding::arithmetic_inputs(e,a,b)) && binary_effect(x,op,a,b,s).is_none() {
+            raised_request(Request::Arithmetic((e-6) as usize),seq![a,b],s)
+        } else {None}
+    } else {None}
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn raised_arithmetic_expr(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+    decreases e, 1int,
+{
+    match e {
+        Expr::Binary(op,left,right,_) if event(op@).is_some() => match eval(*left,g,x,s) {
+            Some((v,t))=>match eval(*right,g,x,t) {
+                Some((w,u))=>raised_arithmetic(x,op@,operand_read(*left,g,u,v),w,u),
+                None=>raised_count(*right,g,x,t,2),
+            },
+            None=>raised_count(*left,g,x,s,2),
+        },
+        _=>None,
+    }
+}
+
+proof fn arithmetic_action_excludes_normal(x:Ctx,op:Seq<char>,a:Value,b:Value,s:Store,k:Option<Value>)
+    requires raised_arithmetic(x,op,a,b,s).is_some(),
+    ensures source_binary_effect(x,op,a,b,s,source_arithmetic::subtraction_literal(op,k)).is_none(),
+{
+    let e=event(op).unwrap();
+    assert(op=="-"@ ==> e==7);
+    assert(source_arithmetic::subtraction_literal(op,k).is_some() ==> op=="-"@);
+}
+
+proof fn arithmetic_expr_excludes_normal(e:Expr,g:Scope,x:Ctx,s:Store)
+    ensures raised_arithmetic_expr(e,g,x,s).is_some() ==> eval(e,g,x,s).is_none(),
+{
+    reveal(raised_arithmetic_expr);
+    if raised_arithmetic_expr(e,g,x,s).is_none() { return; }
+    let op=e->Binary_0@;
+    let left=*e->Binary_1;
+    let right=*e->Binary_2;
+    assert(!logical(op) && op!=".."@);
+    if let Some((v,t))=eval(left,g,x,s) {
+        assert(eval(e,g,x,s)==combine_operand(op,left,v,right,g,x,t));
+        if let Some((w,u))=eval(right,g,x,t) {
+            let a=operand_read(left,g,u,v);
+            arithmetic_action_excludes_normal(x,op,a,w,u,folding::unfolded_number(right));
+        }
+    }
+}
+
+proof fn arithmetic_expr_stops_left(e:Expr,g:Scope,x:Ctx,s:Store,err:Value,t:Store,v:Value,u:Store)
+    requires e is Binary, event(e->Binary_0@).is_some(), eval(*e->Binary_1,g,x,s).is_none(),
+        raised(*e->Binary_1,g,x,s)==Some((err,t)), eval(*e->Binary_2,g,x,t)==Some((v,u)), u!=t,
+    ensures raised_arithmetic_expr(e,g,x,s)==Some((err,t)),
+{ reveal(raised_arithmetic_expr); }
+
+closed spec fn arithmetic_fault_packet(l:Layout,d:Snapshot,code:Seq<u32>) -> Option<(int,Request,Seq<Value>)> {
+    if let Some((req,args))=zero_divisor_packet(l,d,code) { Some((d.3,req,args)) }
+    else if math_answer(l,d,code).is_none() {
+        match arithmetic_packet(l,d,code) {Some((req,args))=>Some((d.3+1,req,args)), None=>None}
+    } else {None}
+}
+
+#[verifier::opaque]
+closed spec fn math_fault_packet(l:Layout,d:Snapshot,code:Seq<u32>) -> Option<(int,Request,Seq<Value>)> {
+    if 0<=d.3<code.len() && unary_tag(code[d.3]) {
+        match unary_packet(l,d,code) {
+            Some((req,args)) if math_answer(l,d,code).is_none()
+                && unary(if req==Request::Unary(49) {"-"@} else if req==Request::Unary(50) {"~"@} else {"#"@},args[0]).is_none()
+                && !(req==Request::Unary(52) && args[0] is Table && !length_handler(args[0]->Table_0,heap(l,d)))
+                    =>Some((d.3,req,args)),
+            _=>None,
+        }
+    } else if 0<=d.3 && d.3+2<code.len() && 57<=tag(code[d.3])<=65 && tag(code[d.3+1])==56 {
+        if compare_vote(l,d,code[d.3]).is_none() {
+            match compare_packet(l,d,code[d.3]) {Some((req,args))=>Some((d.3,req,args)),None=>None}
+        } else { None }
+    } else if 0<=d.3 && d.3+1<code.len() && 21<=tag(code[d.3])<=45 {
+        arithmetic_fault_packet(l,d,code)
+    } else {None}
+}
+
+#[verifier::spinoff_prover]
+proof fn retained_math_packet(l:Layout,d:Snapshot,from:Seq<u32>,to:Seq<u32>,pc:int,req:Request,args:Seq<Value>)
+    requires math_fault_packet(l,d,from)==Some((pc,req,args)), 0<=d.3<from.len() && d.3<to.len(),
+        ({let a=from[d.3]; let b=to[d.3];
+            &&& tag(a)==tag(b) && b_of(a)==b_of(b) && c_of(a)==c_of(b)
+            &&& unary_tag(a) || 21<=tag(a)<=45 ==> a_of(a)<l.regs.len() && a_of(b)<l.regs.len()
+            &&& 21<=tag(a)<=45 ==> d.3+1<from.len() && d.3+1<to.len() && from[d.3+1]==to[d.3+1]
+            &&& 57<=tag(a)<=65 ==> d.3+2<to.len() && a==b && from[d.3+1]==to[d.3+1]
+        }),
+    ensures math_fault_packet(l,d,to)==Some((pc,req,args)),
+{
+    reveal(math_fault_packet);
+    let a=from[d.3];
+    if 21<=tag(a)<=45 {
+        assert(zero_divisor_packet(l,d,from)==zero_divisor_packet(l,d,to));
+        assert(arithmetic_packet(l,d,from)==arithmetic_packet(l,d,to));
+        assert(numeric_answer(l,d,from)==numeric_answer(l,d,to));
+        assert(math_answer(l,d,from)==math_answer(l,d,to));
+    } else if unary_tag(a) {
+        assert(unary_packet(l,d,from)==unary_packet(l,d,to));
+        assert(numeric_answer(l,d,from)==numeric_answer(l,d,to));
+        assert(math_answer(l,d,from)==math_answer(l,d,to));
+    }
+}
+
+proof fn integer_modulo_fault_word(l:Layout,d:Snapshot,code:Seq<u32>,left:int)
+    requires 0<=d.3 && d.3+1<code.len(), i64::MIN<=left<=i64::MAX,
+        word(code[d.3],37,0,1,2,false), tag(code[d.3+1])==46, 3<=l.regs.len()<=d.0.len(),
+        d.0[1]==Value::Int(left as i64), d.0[2]==Value::Int(0),
+    ensures math_fault_packet(l,d,code)==Some((d.3,Request::Arithmetic(3),seq![Value::Int(left as i64),Value::Int(0)])),
+{ reveal(math_fault_packet); }
+
+#[verifier::spinoff_prover]
+proof fn register_arithmetic_fault(x:Ctx,d:Snapshot,code:Seq<u32>,s:Store,op:Seq<char>,e:usize,dest:u8,l:u8,r:u8)
+    requires event(op)==Some(e), 6<=e<=17, 0<=d.3 && d.3+1<code.len(),
+        x.l.regs.len()<=d.0.len(), dest<x.l.regs.len(), l<x.l.regs.len(), r<x.l.regs.len(), heap(x.l,d)==store_heap(s),
+        code[d.3]==lowering::packed((e+28) as u32,dest,l,r),
+        code[d.3+1]==lowering::packed(46,l,r,e as u8),
+        raised_arithmetic(x,op,d.0[l as int],d.0[r as int],s).is_some(),
+    ensures math_fault_packet(x.l,d,code)==Some((
+        if zero_divisor(e,d.0[l as int],d.0[r as int]) {d.3} else {d.3+1},
+        Request::Arithmetic((e-6) as usize),seq![d.0[l as int],d.0[r as int]])),
+{
+    reveal(math_fault_packet);
+    register_request(x.l,d,code,e,dest,l,r);
+    lowering::fields((e+28) as u32,dest,l,r);
+    lowering::fields(46,l,r,e as u8);
+    let a=d.0[l as int];
+    let b=d.0[r as int];
+    let req=Request::Arithmetic((e-6) as usize);
+    let args=seq![a,b];
+    if zero_divisor(e,a,b) { assert(zero_divisor_packet(x.l,d,code)==Some((req,args))); }
+    else {
+        assert(zero_divisor_packet(x.l,d,code).is_none());
+        assert(numeric_answer(x.l,d,code).is_none());
+        assert(binary_reply(x.l,(e-6) as usize,args,store_heap(s)).is_none());
+        assert(math_answer(x.l,d,code).is_none());
+        assert(!world_enabled(x.l,d,code));
+    }
+}
+
+closed spec fn raised_unary(x:Ctx,op:Seq<char>,v:Value,s:Store) -> Option<(Value,Store)> {
+    if (op=="-"@ || op=="~"@ || op=="#"@) && unary_action(op)(x,v,s).is_none()
+        && !(op=="#"@ && v is Table && !length_handler(v->Table_0,store_heap(s))) {
+        raised_request(Request::Unary(unary_code(op)),seq![v,v],s)
+    } else {None}
+}
+
+#[verifier::spinoff_prover]
+proof fn unary_fault_decoded(x:Ctx,d:Snapshot,code:Seq<u32>,s:Store,op:Seq<char>,r:int,dest:int)
+    requires 0<=d.3<code.len(), 0<=r<x.l.regs.len()<=d.0.len(), 0<=dest<x.l.regs.len(),
+        word(code[d.3],unary_code(op),dest,r,0,false), heap(x.l,d)==store_heap(s),
+        raised_unary(x,op,d.0[r],s).is_some(),
+    ensures math_fault_packet(x.l,d,code)==Some((d.3,Request::Unary(unary_code(op)),seq![d.0[r],d.0[r]])),
+{
+    reveal(math_fault_packet);
+    let w=code[d.3];
+    let v=d.0[r];
+    assert(unary_tag(w));
+    assert(unary(op,v).is_none());
+    assert(numeric_answer(x.l,d,code).is_none());
+    assert(math_answer(x.l,d,code).is_none());
+    assert(!valid(&x.l,d.0,d.1,d.2,d.3,code));
+    assert(!world_enabled(x.l,d,code));
+}
+
+closed spec fn raised_comparison(x:Ctx,op:Seq<char>,a:Value,b:Value,s:Store) -> Option<(Value,Store)> {
+    if let Some(e)=comparison_event(op) {
+        let (l,r)=if op==">"@ || op==">="@ {(b,a)} else {(a,b)};
+        if comparison_pair(e,l,r) && binary_effect(x,op,a,b,s).is_none() {
+            raised_request(Request::Compare(e),seq![l,r],s)
+        } else {None}
+    } else {None}
+}
+
+#[verifier::spinoff_prover]
+proof fn comparison_fault_decoded(x:Ctx,d:Snapshot,code:Seq<u32>,s:Store,op:Seq<char>,a:Value,b:Value)
+    requires 0<=d.3 && d.3+2<code.len(), 57<=tag(code[d.3])<=65, tag(code[d.3+1])==56,
+        x.l.regs.len()<=d.0.len(), heap(x.l,d)==store_heap(s),
+        comparison_operands(x.l,d,code[d.3])==Some((comparison_event(op).unwrap(),
+            if op==">"@ || op==">="@ {b} else {a}, if op==">"@ || op==">="@ {a} else {b})),
+        raised_comparison(x,op,a,b,s).is_some(),
+    ensures math_fault_packet(x.l,d,code)==Some((d.3,Request::Compare(comparison_event(op).unwrap()),
+        if op==">"@ || op==">="@ {seq![b,a]} else {seq![a,b]})),
+{
+    reveal(math_fault_packet);
+    let (_,l,r)=comparison_operands(x.l,d,code[d.3]).unwrap();
+    let bank=d.0.take(x.l.regs.len() as int);
+    assert(!ready(code[d.3],bank,x.l.constants@));
+    assert(!valid(&x.l,d.0,d.1,d.2,d.3,code));
+    assert(compare_vote(x.l,d,code[d.3]).is_none());
+    assert(!world_enabled(x.l,d,code));
 }
 
 pub(crate) closed spec fn call_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
@@ -163,9 +409,9 @@ pub(crate) closed spec fn fault_bank(l:Layout,d:Snapshot,h:Heap) -> Snapshot {
 // Open windows carry the spill from the same prefix, not a guessed top.
 pub(crate) closed spec fn faulted(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store),lo:int,r:int,direct:bool) -> bool {
     exists |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,req,args,(out.0,h))]
+        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h))]
         reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
-        && a.code.len()<=d.3<b.code.len() && fault_word(x,code,d,top,req,args,(out.0,h))
+        && a.code.len()<=d.3<b.code.len() && fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h))
         && reflects(b,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
         && frame(x,c,fault_bank(x.l,d,h),lo,r,direct)
 }
@@ -195,10 +441,27 @@ pub(crate) open spec fn list_faults(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool)
     faulting(a,b,|x:Ctx,s:Store| raised_list(es,a.scope,x,s,tail),base,base,false)
 }
 
+pub(crate) open spec fn fault_form(e:Expr) -> bool {
+    e is Call || e is Method || e is Paren || e is Var || e is Index
+        || (e is Binary && event(e->Binary_0@).is_some())
+        || (e is Unary && (e->Unary_0@=="-"@ || e->Unary_0@=="~"@ || e->Unary_0@=="#"@))
+}
+
+proof fn no_form_raises(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires !fault_form(e),
+    ensures raised(e,g,x,s).is_none(),
+{
+    raised_ops(e,g,x,s);
+    reveal(unary_failure); reveal(raised_arithmetic_expr);
+}
+
 pub(crate) proof fn no_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
-    requires !(e is Call || e is Method || e is Paren || e is Var || e is Index),
+    requires !fault_form(e),
     ensures faults(a,b,e,r,lo,direct),
-{}
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        implies raised(e,a.scope,x,store(b,x,c)).is_none() by { no_form_raises(e,a.scope,x,store(b,x,c)); }
+}
 
 pub(crate) proof fn no_multiple_fault(a:Gen,b:Gen,e:Expr,base:int,count:int)
     requires e is Vararg,
@@ -213,21 +476,15 @@ pub(crate) proof fn bare_fault(e:Expr,g:Scope,x:Ctx,s:Store)
 }
 
 pub(crate) proof fn no_retained_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int)
-    requires !(bare(e) is Call || bare(e) is Method || bare(e) is Index),
-        bare(e) is Var ==> slot(bare(e)->Var_0@,a.scope).is_some(),
+    requires operand_slot(e,a.scope).is_some(),
     ensures faults(a,b,e,r,lo,false),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
-        implies raised(e,a.scope,x,store(b,x,c)).is_none() by {
-        bare_fault(e,a.scope,x,store(b,x,c));
-        not_paren_bare(e);
-        if bare(e) is Var { local_var_no_fault(bare(e),a.scope,x,store(b,x,c)); }
-    }
+        implies raised(e,a.scope,x,store(b,x,c)).is_none() by { no_reused_fault(e,a.scope,x,store(b,x,c)); }
 }
 
 pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,r:int,lo:int)
-    requires faults(a,b,target,r,lo,false), !(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index)
-        || target==bare(e),
+    requires faults(a,b,target,r,lo,false), !fault_form(bare(e)) || target==bare(e),
     ensures faults(a,b,e,r,lo,false),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
@@ -236,7 +493,7 @@ pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,r:int,lo:int
         let s=store(b,x,c);
         bare_fault(e,a.scope,x,s);
         not_paren_bare(e);
-        assert(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index);
+        if !fault_form(bare(e)) { no_form_raises(bare(e),a.scope,x,s); }
         assert(raised(e,a.scope,x,s)==fault_meaning(target,a.scope,2)(x,s));
     }
 }
@@ -251,13 +508,66 @@ pub(crate) proof fn no_folded_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
     }
 }
 
+proof fn folded_unary_no_leaf(e:Expr,g:Scope,x:Ctx,s:Store,v:Value,t:Store)
+    requires e is Unary, folding::unfolded_number(e).is_some(), eval(*e->Unary_1,g,x,s)==Some((v,t)),
+    ensures unary_failure(e,g,x,s).is_none(),
+{
+    reveal(unary_failure);
+    folding::unfolded_children(e);
+    folding::unfolded_agrees(*e->Unary_1,g,x,s,folding::unfolded_number(*e->Unary_1).unwrap());
+}
+
+proof fn folded_binary_no_leaf(e:Expr,g:Scope,x:Ctx,s:Store,v:Value,t:Store,w:Value,u:Store)
+    requires e is Binary, folding::unfolded_number(e).is_some(),
+        eval(*e->Binary_1,g,x,s)==Some((v,t)), eval(*e->Binary_2,g,x,t)==Some((w,u)),
+    ensures raised_arithmetic_expr(e,g,x,s).is_none(),
+{
+    reveal(raised_arithmetic_expr);
+    folding::unfolded_children(e);
+    let left=*e->Binary_1;
+    let right=*e->Binary_2;
+    folding::unfolded_agrees(left,g,x,s,folding::unfolded_number(left).unwrap());
+    folding::unfolded_agrees(right,g,x,t,folding::unfolded_number(right).unwrap());
+    folding::numeral_operand(left,g);
+}
+
+#[verifier::spinoff_prover]
 proof fn folded_cannot_raise(e:Expr,g:Scope,x:Ctx,s:Store)
     requires folding::unfolded_number(e).is_some(),
     ensures raised(e,g,x,s).is_none(),
+    decreases e,
 {
+    hide(eval);
     folding::unfolded_not_lookup(e);
-    bare_fault(e,g,x,s);
-    not_paren_bare(e);
+    folding::unfolded_children(e);
+    match e {
+        Expr::Paren(inner)=> {
+            folded_cannot_raise(*inner,g,x,s);
+            assert(raised(e,g,x,s)==raised(*inner,g,x,s));
+        },
+        Expr::Unary(_,inner)=> {
+            raised_ops(e,g,x,s);
+            if let Some((v,t))=eval(*inner,g,x,s) { folded_unary_no_leaf(e,g,x,s,v,t); }
+            else {
+                folded_cannot_raise(*inner,g,x,s);
+                assert(unary_failure(e,g,x,s).is_none()) by { reveal(unary_failure); }
+            }
+        },
+        Expr::Binary(_,left,right,_)=> {
+            raised_ops(e,g,x,s);
+            if let Some((v,t))=eval(*left,g,x,s) {
+                if let Some((w,u))=eval(*right,g,x,t) { folded_binary_no_leaf(e,g,x,s,v,t,w,u); }
+                else {
+                    folded_cannot_raise(*right,g,x,t);
+                    assert(raised_arithmetic_expr(e,g,x,s).is_none()) by { reveal(raised_arithmetic_expr); }
+                }
+            } else {
+                folded_cannot_raise(*left,g,x,s);
+                assert(raised_arithmetic_expr(e,g,x,s).is_none()) by { reveal(raised_arithmetic_expr); }
+            }
+        },
+        _=>{ no_form_raises(e,g,x,s); },
+    }
 }
 
 pub(crate) proof fn no_list_fault(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool)
@@ -269,7 +579,15 @@ pub(crate) proof fn no_list_fault(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool)
 proof fn widen_fault(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store),lo:int,r:int,direct:bool)
     requires faulted(a,m,x,code,c,out,lo,r,direct), m.code.len()<=b.code.len(), m.top==b.top,
     ensures faulted(a,b,x,code,c,out,lo,r,direct),
-{}
+{
+    let (first,d,top,n,req,args,h)=choose |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
+        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,m.code.len() as int,req,args,(out.0,h))]
+        reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
+        && a.code.len()<=d.3<m.code.len() && fault_word(x,code,d,top,m.code.len() as int,req,args,(out.0,h))
+        && reflects(m,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
+        && frame(x,c,fault_bank(x.l,d,h),lo,r,direct);
+    assert(fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h)));
+}
 
 proof fn prepend_fault(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,out:(Value,Store),lo:int,hi:int)
     requires a.code.len()<=m.code.len(), reaches(x.l,code,c,d), frame(x,c,d,lo,0,false), lo<=hi,
@@ -277,9 +595,9 @@ proof fn prepend_fault(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapsh
     ensures faulted(a,b,x,code,c,out,lo,0,false),
 {
     let (first,f,top,n,req,args,h)=choose |first:Snapshot,f:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,f,top,req,args,(out.0,h))]
+        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,f,top,b.code.len() as int,req,args,(out.0,h))]
         reaches(x.l,code,d,first) && open_run(x.l,first,code,None,n)==Some((f,top))
-        && m.code.len()<=f.3<b.code.len() && fault_word(x,code,f,top,req,args,(out.0,h))
+        && m.code.len()<=f.3<b.code.len() && fault_word(x,code,f,top,b.code.len() as int,req,args,(out.0,h))
         && reflects(b,x,fault_bank(x.l,f,h),out.1) && heap(x.l,fault_bank(x.l,f,h))==h
         && frame(x,d,fault_bank(x.l,f,h),hi,0,false);
     join(x.l,code,c,d,first);
@@ -403,18 +721,19 @@ pub(crate) proof fn no_target_fault(a:Gen,b:Gen,e:Expr,lo:int)
 {}
 
 proof fn constant_key_cannot_raise(source:Expr,key:Expr,g:Scope,x:Ctx,s:Store)
-    requires key==bare(source) || bare(source) is Binary || bare(source) is Chain,
+    requires key==bare(source) || bare(source) is Chain || (bare(source) is Binary && logical(bare(source)->Binary_0@)),
         key is Bytes || folding::unfolded_number(key).is_some(),
     ensures raised(source,g,x,s).is_none(),
 {
     bare_fault(source,g,x,s);
     if key==bare(source) && !(key is Bytes) { folded_cannot_raise(key,g,x,s); }
+    else { no_form_raises(bare(source),g,x,s); }
 }
 
 #[verifier::spinoff_prover]
 pub(crate) proof fn constant_target_fault(a:Gen,begin:Gen,read:Gen,b:Gen,e:Expr,key:Expr,r:int,lo:int,id:Option<int>)
     requires extended(a,begin), grows(begin,read), grows(read,b), e is Index,
-        key==bare(*e->Index_1) || bare(*e->Index_1) is Binary || bare(*e->Index_1) is Chain,
+        key==bare(*e->Index_1) || bare(*e->Index_1) is Chain || (bare(*e->Index_1) is Binary && logical(bare(*e->Index_1)->Binary_0@)),
         key is Bytes || folding::unfolded_number(key).is_some(),
         match id {
             Some(i)=> *e->Index_0 is Var && slot((*e->Index_0)->Var_0@,a.scope).is_none()
@@ -501,14 +820,15 @@ pub(crate) proof fn captured_target_fault(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,id:
 pub(crate) proof fn captured_pure_target(a:Gen,b:Gen,e:Expr,id:int,lo:int)
     requires e is Index, *e->Index_0 is Var, slot((*e->Index_0)->Var_0@,a.scope).is_none(),
         captures(b,(*e->Index_0)->Var_0@,id),
-        !(bare(*e->Index_1) is Call || bare(*e->Index_1) is Method || bare(*e->Index_1) is Var || bare(*e->Index_1) is Index),
+        !fault_form(bare(*e->Index_1)) || folding::unfolded_number(bare(*e->Index_1)).is_some(),
     ensures target_faults(a,b,e,lo),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
         implies raised_target(e,a.scope,x,store(b,x,c)).is_none() by {
         super::super::served(x,b,(*e->Index_0)->Var_0@,id);
         bare_fault(*e->Index_1,a.scope,x,store(b,x,c));
-        not_paren_bare(*e->Index_1);
+        if fault_form(bare(*e->Index_1)) { folded_cannot_raise(bare(*e->Index_1),a.scope,x,store(b,x,c)); }
+        else { no_form_raises(bare(*e->Index_1),a.scope,x,store(b,x,c)); }
     }
 }
 
@@ -569,6 +889,464 @@ proof fn publish_fault(g:Gen,x:Ctx,d:Snapshot,s:Store,h:Heap)
 }
 
 #[verifier::spinoff_prover]
+proof fn publish_operation_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int,lo:int,
+    s:Store,req:Request,args:Seq<Value>,err:Value,h:Heap)
+    requires a.code.len()<=d.3<=pc<b.code.len(), reaches(x.l,code,c,d), frame(x,c,d,lo,0,false), reflects(b,x,d,s),
+        math_fault_packet(x.l,d,code)==Some((pc,req,args)), raising_reply(req,args,store_heap(s))==Some((err,h)),
+    ensures faulted(a,b,x,code,c,(err,reply_store(s,h)),lo,0,false),
+{
+    reflected_heap(b,x,d,s);
+    publish_fault(b,x,d,s,h);
+    let f=fault_bank(x.l,d,h);
+    assert(frame(x,d,f,lo,0,false));
+    compose_frame(x,c,d,f,lo,lo,lo);
+    let out=(err,reply_store(s,h));
+    assert(fault_word(x,code,d,None,b.code.len() as int,req,args,(out.0,h)));
+    assert(open_run(x.l,d,code,None,0nat)==Some((d,None)));
+    assert(a.code.len()<=d.3<b.code.len());
+    assert(reaches(x.l,code,c,d) && reflects(b,x,f,out.1) && heap(x.l,f)==h && frame(x,c,f,lo,0,false));
+    assert(faulted(a,b,x,code,c,out,lo,0,false));
+}
+
+pub(crate) type ActionFault = spec_fn(Ctx,Value,Store) -> Option<(Value,Store)>;
+
+pub(crate) closed spec fn action_faults(a:Gen,b:Gen,f:ActionFault,r:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,d)
+        && 0<=r<x.l.regs.len() && f(x,d.0[r],store(b,x,d)).is_some()
+        ==> faulted(a,b,x,code,d,f(x,d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false)
+}
+
+pub(crate) closed spec fn against_fault(op:Seq<char>,flip:bool,k:Constant) -> ActionFault {
+    |x:Ctx,v:Value,s:Store| if flip { raised_arithmetic(x,op,constant_value(k,x.l),v,s) }
+        else { raised_arithmetic(x,op,v,constant_value(k,x.l),s) }
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn unary_failure(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+    decreases e, 1int,
+{
+    match e {
+        Expr::Unary(op,v) if op@=="-"@ || op@=="~"@ || op@=="#"@ => match eval(*v,g,x,s) {
+            Some((value,t))=>raised_unary(x,op@,value,t), None=>raised_count(*v,g,x,s,2),
+        },
+        _=>None,
+    }
+}
+
+proof fn unary_failure_excludes_normal(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Unary,
+    ensures unary_failure(e,g,x,s).is_some() ==> eval(e,g,x,s).is_none(),
+{ reveal(unary_failure); }
+
+proof fn no_reused_fault(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires operand_slot(e,g).is_some(),
+    ensures raised(e,g,x,s).is_none(),
+{
+    reveal(operand_slot);
+    reveal_with_fuel(operand_syntax,2);
+    reveal_with_fuel(operand_leaf_syntax,2);
+    operand_bare(e);
+    bare_fault(e,g,x,s);
+    not_paren_bare(e);
+    let inner=bare(e);
+    assert(!fault_form(inner) || inner is Var);
+    if inner is Var { local_var_no_fault(inner,g,x,s); }
+    else { no_form_raises(inner,g,x,s); }
+}
+
+#[verifier::spinoff_prover]
+proof fn operand_action_fault(a:Gen,begin:Gen,m:Gen,b:Gen,child:Expr,act:ActionFault,f:M,r:int,dest:int,next:int)
+    requires extended(a,begin), grows(begin,m), grows(m,b), placed(begin,m,child,r,dest,next),
+        faults(begin,m,child,r,dest,false), 0<=dest<b.stack, action_faults(m,b,act,r),
+        forall |x:Ctx,s:Store| #[trigger] f(x,s).is_some() ==> f(x,s)==match eval(child,a.scope,x,s) {
+            Some((v,t))=>act(x,v,t), None=>raised(child,a.scope,x,s),
+        },
+    ensures faulting(a,b,f,dest,dest,false), next==dest ==> faulting(a,b,f,dest,255,true),
+{
+    grown(a,begin,m); grown(a,m,b);
+    let start=a.code.len() as int;
+    let low=if next==dest {255int} else {dest};
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies {
+            let out=f(x,store(b,x,c)).unwrap();
+            &&& faulted(a,b,x,code,c,out,dest,0,false)
+            &&& next==dest ==> faulted(a,b,x,code,c,out,255,dest,true)
+        } by {
+        earlier(start,m,b,x,code,c);
+        let s=store(b,x,c);
+        let out=f(x,s).unwrap();
+        if let Some((v,t))=eval(child,a.scope,x,s) {
+            let d=run(start,m,meaning(child,a.scope),r,low,false,x,code,c);
+            landed_moved(m,x,code,c,(v,t),d,r,low);
+            carried_on(start,m,b,x,code,c,d,t,low);
+            assert(faulted(m,b,x,code,d,out,x.l.regs.len() as int,0,false));
+            fault_full_frame(m,b,x,code,d,out,low);
+            prepend_fault(a,m,b,x,code,c,d,out,low,low);
+            lower_fault_frame(a,b,x,code,c,out,low,dest);
+            if next==dest { allow_direct_fault(a,b,x,code,c,out,255,dest); }
+        } else {
+            if next==dest { no_reused_fault(child,a.scope,x,s); }
+            widen_fault(a,m,b,x,code,c,out,dest,0,false);
+        }
+    }
+}
+
+proof fn fault_full_frame(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store),lo:int)
+    requires faulted(a,b,x,code,c,out,x.l.regs.len() as int,0,false),
+    ensures faulted(a,b,x,code,c,out,lo,0,false),
+{}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn unary_faults_emitted(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,r:int,dest:int,next:int)
+    requires e is Unary, e->Unary_0@=="-"@ || e->Unary_0@=="~"@ || e->Unary_0@=="#"@,
+        extended(a,begin), grows(begin,m), placed(begin,m,*e->Unary_1,r,dest,next),
+        faults(begin,m,*e->Unary_1,r,dest,false), 0<=dest<b.stack,
+        emitted(m,b,unary_code(e->Unary_0@),dest,r,0,false),
+    ensures faulting(a,b,|x:Ctx,s:Store| unary_failure(e,a.scope,x,s),dest,dest,false),
+        next==dest ==> faulting(a,b,|x:Ctx,s:Store| unary_failure(e,a.scope,x,s),dest,255,true),
+{
+    reveal(emitted); reveal(pushed);
+    let op=e->Unary_0@;
+    let f=|x:Ctx,v:Value,s:Store| raised_unary(x,op,v,s);
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(m.code.len() as int,b,x,code,d)
+        && 0<=r<x.l.regs.len() && f(x,d.0[r],store(b,x,d)).is_some()
+        implies faulted(m,b,x,code,d,f(x,d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false) by {
+        let t=store(b,x,d);
+        let req=Request::Unary(unary_code(op));
+        let args=seq![d.0[r],d.0[r]];
+        let (err,h)=raising_reply(req,args,store_heap(t)).unwrap();
+        reflected_heap(b,x,d,t);
+        unary_fault_decoded(x,d,code,t,op,r,dest);
+        stay(x.l,code,d);
+        publish_operation_fault(m,b,x,code,d,d,d.3,x.l.regs.len() as int,t,req,args,err,h);
+    }
+    reveal(unary_failure);
+    operand_action_fault(a,begin,m,b,*e->Unary_1,f,|x:Ctx,s:Store| unary_failure(e,a.scope,x,s),r,dest,next);
+}
+
+proof fn allow_direct_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store),lo:int,r:int)
+    requires faulted(a,b,x,code,c,out,lo,0,false),
+    ensures faulted(a,b,x,code,c,out,lo,r,true),
+{}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn immediate_faults_emitted(a:Gen,b:Gen,op:Seq<char>,e:usize,flip:bool,k:i64,w:lowering::Immediate,r:int,dest:int)
+    requires event(op)==Some(e), lowering::encodable(e,flip,k), lowering::correct(w,e,flip,k), grows(a,b),
+        0<=dest<=255, 0<=r<=255, dest<b.stack, b.code==lowering::emitted(a.code,w,dest as u8,r as u8),
+    ensures action_faults(a,b,against_fault(op,flip,Constant::Int(k)),r),
+{
+    reveal(math_fault_packet);
+    lowering::emitted_words(a.code,w,dest as u8,r as u8);
+    lowering::immediate_fields(w,e,flip,k,dest as u8,r as u8);
+    let f=against_fault(op,flip,Constant::Int(k));
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,d)
+        && 0<=r<x.l.regs.len() && f(x,d.0[r],store(b,x,d)).is_some()
+        implies faulted(a,b,x,code,d,f(x,d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false) by {
+        let t=store(b,x,d);
+        let (left,right)=if flip {(Value::Int(k),d.0[r])} else {(d.0[r],Value::Int(k))};
+        let req=Request::Arithmetic((e-6) as usize);
+        let args=seq![left,right];
+        let (err,h)=raising_reply(req,args,store_heap(t)).unwrap();
+        reflected_heap(b,x,d,t);
+        immediate_request(x.l,d,code,e,flip,k,w,dest as u8,r as u8);
+        assert(binary_reply(x.l,(e-6) as usize,args,store_heap(t)).is_none());
+        assert(math_fault_packet(x.l,d,code)==Some((d.3+1,req,args)));
+        stay(x.l,code,d);
+        publish_operation_fault(a,b,x,code,d,d,d.3+1,x.l.regs.len() as int,t,req,args,err,h);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn indexed_faults_emitted(a:Gen,b:Gen,op:Seq<char>,e:usize,flip:bool,k:Constant,i:int,r:int,dest:int,w:u32,h:u32)
+    requires event(op)==Some(e), lowering::allowed(e,flip,k is Int), grows(a,b),
+        0<=dest<b.stack, 0<=r<=255, 0<=i<=255, i<a.constants.len(), same_constant(a.constants[i],k),
+        b.code==a.code.push(w).push(h), tag(w)==e+16, a_of(w)==dest, b_of(w)==r,c_of(w)==i,
+        tag(h)==48, a_of(h)==r,b_of(h)==i,c_of(h)==e,(h&(1u32<<15)!=0)==flip,
+    ensures action_faults(a,b,against_fault(op,flip,k),r),
+{
+    reveal(math_fault_packet);
+    let f=against_fault(op,flip,k);
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,d)
+        && 0<=r<x.l.regs.len() && f(x,d.0[r],store(b,x,d)).is_some()
+        implies faulted(a,b,x,code,d,f(x,d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false) by {
+        let t=store(b,x,d);
+        let v=constant_value(k,x.l);
+        let (left,right)=if flip {(v,d.0[r])} else {(d.0[r],v)};
+        let req=Request::Arithmetic((e-6) as usize);
+        let args=seq![left,right];
+        let (err,heap)=raising_reply(req,args,store_heap(t)).unwrap();
+        reflected_heap(b,x,d,t);
+        assert(b.constants[i]==a.constants[i]);
+        pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Arithmetic,i,k);
+        let site=if zero_divisor(e,left,right) {
+            assert(!flip);
+            assert(zero_divisor_packet(x.l,d,code)==Some((req,args)));
+            d.3
+        } else {
+            indexed_request(x.l,d,code,e,flip,dest,r,i);
+            assert(binary_reply(x.l,(e-6) as usize,args,store_heap(t)).is_none());
+            d.3+1
+        };
+        assert(math_fault_packet(x.l,d,code)==Some((site,req,args)));
+        stay(x.l,code,d);
+        publish_operation_fault(a,b,x,code,d,d,site,x.l.regs.len() as int,t,req,args,err,heap);
+    }
+}
+
+pub(crate) open spec fn arithmetic_faults(a:Gen,b:Gen,e:Expr,dest:int) -> bool {
+    faulting(a,b,|x:Ctx,s:Store| raised_arithmetic_expr(e,a.scope,x,s),dest,if dest<a.top {255int} else {dest},dest<a.top)
+}
+
+pub(crate) proof fn finish_arithmetic_fault(a:Gen,b:Gen,e:Expr,dest:int)
+    requires e is Binary, arithmetic_faults(a,b,e,dest),
+    ensures faults(a,b,e,dest,if dest<a.top {255int} else {dest},dest<a.top),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        implies raised(e,a.scope,x,store(b,x,c))==raised_arithmetic_expr(e,a.scope,x,store(b,x,c)) by {
+        raised_ops(e,a.scope,x,store(b,x,c));
+    }
+}
+
+pub(crate) proof fn finish_unary_fault(a:Gen,b:Gen,e:Expr,dest:int,next:int)
+    requires e is Unary, dest<a.top ==> next==dest,
+        faulting(a,b,|x:Ctx,s:Store| unary_failure(e,a.scope,x,s),dest,dest,false),
+        next==dest ==> faulting(a,b,|x:Ctx,s:Store| unary_failure(e,a.scope,x,s),dest,255,true),
+    ensures faults(a,b,e,dest,if dest<a.top {255int} else {dest},dest<a.top),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        implies raised(e,a.scope,x,store(b,x,c))==unary_failure(e,a.scope,x,store(b,x,c)) by {
+        raised_ops(e,a.scope,x,store(b,x,c));
+    }
+}
+
+pub(crate) proof fn rebase_arithmetic_fault(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
+    requires extended(a,m), grows(m,b), arithmetic_faults(m,b,e,dest),
+    ensures arithmetic_faults(a,b,e,dest),
+{
+    rebase_fault(a,m,b,|x:Ctx,s:Store| raised_arithmetic_expr(e,m.scope,x,s),dest,
+        if dest<a.top {255int} else {dest},dest<a.top);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn literal_arithmetic_fault(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,flip:bool,k:Constant,r:int,dest:int,next:int)
+    requires e is Binary, event(e->Binary_0@).is_some(), k is Int || k is Float,
+        folding::unfolded_number(if flip {*e->Binary_1} else {*e->Binary_2})==Some(folding::number_constant(k)),
+        extended(a,begin), grows(begin,m), grows(m,b), 0<=dest<b.stack,
+        placed(begin,m,if flip {*e->Binary_2} else {*e->Binary_1},r,dest,next),
+        faults(begin,m,if flip {*e->Binary_2} else {*e->Binary_1},r,dest,false), action_faults(m,b,against_fault(e->Binary_0@,flip,k),r),
+    ensures arithmetic_faults(a,b,e,dest),
+{
+    reveal(raised_arithmetic_expr);
+    let left=*e->Binary_1;
+    let right=*e->Binary_2;
+    let child=if flip {right} else {left};
+    let op=e->Binary_0@;
+    let f=|x:Ctx,s:Store| raised_arithmetic_expr(e,a.scope,x,s);
+    let act=against_fault(op,flip,k);
+    let g=a.scope;
+    let number=folding::number_constant(k);
+    assert forall |x:Ctx,s:Store| #[trigger] f(x,s).is_some() implies f(x,s)==match eval(child,g,x,s) {
+        Some((v,t))=>act(x,v,t), None=>raised(child,g,x,s),
+    } by {
+        assert(constant_value(k,x.l)==number);
+        if flip {
+            folded_cannot_raise(left,g,x,s);
+            folding::unfolded_agrees(left,g,x,s,number);
+            folding::numeral_operand(left,g);
+        } else if let Some((v,t))=eval(left,g,x,s) {
+            folded_cannot_raise(right,g,x,t);
+            folding::unfolded_agrees(right,g,x,t,number);
+            operand_syntax_agrees(left,g,x,s,v,t);
+        }
+    }
+    operand_action_fault(a,begin,m,b,child,act,f,r,dest,next);
+}
+
+pub(crate) closed spec fn register_faults(a:Gen,b:Gen,op:Seq<char>,l:int,r:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,d)
+        && 0<=l<x.l.regs.len() && 0<=r<x.l.regs.len()
+        && raised_arithmetic(x,op,d.0[l],d.0[r],store(b,x,d)).is_some()
+        ==> faulted(a,b,x,code,d,raised_arithmetic(x,op,d.0[l],d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false)
+}
+
+pub(crate) closed spec fn relation_faults(a:Gen,b:Gen,op:Seq<char>,l:int,r:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,d)
+        && 0<=l<x.l.regs.len() && 0<=r<x.l.regs.len()
+        && raised_comparison(x,op,d.0[l],d.0[r],store(b,x,d)).is_some()
+        ==> faulted(a,b,x,code,d,raised_comparison(x,op,d.0[l],d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn relation_faults_emitted(a:Gen,t:Gen,b:Gen,op:Seq<char>,dest:int,l:int,r:int,w:u32)
+    requires known(op), 0<=l<=255, 0<=r<=255, w==branch::relation_word(op,l as u8,r as u8,true),
+        pushed(a,t,w), boolean_tail(t,b,dest), 0<=dest<b.stack,
+    ensures relation_faults(a,b,op,l,r),
+{
+    reveal(pushed); reveal(boolean_tail);
+    grown(a,t,b);
+    branch::relation_word_fields(op,l as u8,r as u8,true);
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,d)
+        && 0<=l<x.l.regs.len() && 0<=r<x.l.regs.len()
+        && raised_comparison(x,op,d.0[l],d.0[r],store(b,x,d)).is_some()
+        implies faulted(a,b,x,code,d,raised_comparison(x,op,d.0[l],d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false) by {
+        let s=store(b,x,d);
+        let req=Request::Compare(comparison_event(op).unwrap());
+        let args=if op==">"@ || op==">="@ {seq![d.0[r],d.0[l]]} else {seq![d.0[l],d.0[r]]};
+        let (err,h)=raising_reply(req,args,store_heap(s)).unwrap();
+        reflected_heap(b,x,d,s);
+        comparison_fault_decoded(x,d,code,s,op,d.0[l],d.0[r]);
+        stay(x.l,code,d);
+        publish_operation_fault(a,b,x,code,d,d,d.3,x.l.regs.len() as int,s,req,args,err,h);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn register_faults_emitted(a:Gen,b:Gen,op:Seq<char>,e:usize,dest:int,l:int,r:int)
+    requires event(op)==Some(e), 6<=e<=17, grows(a,b), 0<=dest<b.stack, dest<=255, 0<=l<=255, 0<=r<=255,
+        b.code==a.code.push(lowering::packed((e+28) as u32,dest as u8,l as u8,r as u8))
+            .push(lowering::packed(46,l as u8,r as u8,e as u8)),
+    ensures register_faults(a,b,op,l,r),
+{
+    let start=a.code.len() as int;
+    assert forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(start,b,x,code,d)
+        && 0<=l<x.l.regs.len() && 0<=r<x.l.regs.len()
+        && raised_arithmetic(x,op,d.0[l],d.0[r],store(b,x,d)).is_some()
+        implies faulted(a,b,x,code,d,raised_arithmetic(x,op,d.0[l],d.0[r],store(b,x,d)).unwrap(),x.l.regs.len() as int,0,false) by {
+        let s=store(b,x,d);
+        let req=Request::Arithmetic((e-6) as usize);
+        let args=seq![d.0[l],d.0[r]];
+        let (err,h)=raising_reply(req,args,store_heap(s)).unwrap();
+        reflected_heap(b,x,d,s);
+        register_arithmetic_fault(x,d,code,s,op,e,dest as u8,l as u8,r as u8);
+        let pc=if zero_divisor(e,d.0[l],d.0[r]) {d.3} else {d.3+1};
+        stay(x.l,code,d);
+        publish_operation_fault(a,b,x,code,d,d,pc,x.l.regs.len() as int,s,req,args,err,h);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn local_arithmetic_fault(a:Gen,b:Gen,e:Expr,l:int,r:int,dest:int)
+    requires grows(a,b), e is Binary, event(e->Binary_0@).is_some(), 0<=dest<b.stack,
+        operand_slot(*e->Binary_1,a.scope)==Some(l as usize), 0<=l<a.top,
+        operand_slot(*e->Binary_2,a.scope)==Some(r as usize), 0<=r<a.top, register_faults(a,b,e->Binary_0@,l,r),
+    ensures arithmetic_faults(a,b,e,dest),
+{
+    reveal(raised_arithmetic_expr);
+    let start=a.code.len() as int;
+    let f=|x:Ctx,s:Store| raised_arithmetic_expr(e,a.scope,x,s);
+    let low=if dest<a.top {255int} else {dest};
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),low,
+            if dest<a.top {dest} else {0},dest<a.top) by {
+        let s=store(b,x,c);
+        let left=*e->Binary_1;
+        let right=*e->Binary_2;
+        no_reused_fault(left,a.scope,x,s);
+        let (v,t)=eval(left,a.scope,x,s).unwrap();
+        operand_syntax_agrees(left,a.scope,x,s,v,t);
+        no_reused_fault(right,a.scope,x,t);
+        let (w,u)=eval(right,a.scope,x,t).unwrap();
+        operand_syntax_agrees(right,a.scope,x,t,w,u);
+        assert(v==c.0[l] && w==c.0[r]);
+        let out=f(x,s).unwrap();
+        fault_full_frame(a,b,x,code,c,out,low);
+        if dest<a.top { allow_direct_fault(a,b,x,code,c,out,low,dest); }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn late_arithmetic_fault(a:Gen,begin:Gen,m:Gen,n:Gen,b:Gen,e:Expr,k:Constant,l:int,r:int,dest:int)
+    requires e is Binary, event(e->Binary_0@).is_some(), a.top<=dest<b.stack, dest<=l,
+        extended(a,begin), grows(begin,m), grows(m,n), grows(n,b),
+        k is Int || k is Float, folding::unfolded_number(*e->Binary_1)==Some(folding::number_constant(k)),
+        operand_slot(*e->Binary_1,a.scope).is_none(), faults(begin,m,*e->Binary_2,r,dest,false),
+        paired(a.code.len() as int,n,constant(k),meaning(*e->Binary_2,a.scope),l,r,dest),
+        register_faults(n,b,e->Binary_0@,l,r),
+    ensures arithmetic_faults(a,b,e,dest),
+{
+    reveal(raised_arithmetic_expr);
+    let start=a.code.len() as int;
+    let left=*e->Binary_1;
+    let right=*e->Binary_2;
+    let f=|x:Ctx,s:Store| raised_arithmetic_expr(e,a.scope,x,s);
+    grown(a,begin,m); grown(a,m,n); grown(a,n,b); grown(m,n,b);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),dest,0,false) by {
+        let s=store(b,x,c);
+        let out=f(x,s).unwrap();
+        folded_cannot_raise(left,a.scope,x,s);
+        assert(eval(left,a.scope,x,s).is_some());
+        folding::unfolded_agrees(left,a.scope,x,s,folding::number_constant(k));
+        if let Some((w,t))=eval(right,a.scope,x,s) {
+            earlier(start,n,b,x,code,c);
+            let v=constant_value(k,x.l);
+            assert(constant(k)(x,s)==Some((v,s)));
+            let d=choose |d:Snapshot| #[trigger] lands(n,x,code,c,(w,t),d,r,dest,false)
+                && 0<=l<x.l.regs.len() && d.0[l]==operand_value(t,l,v);
+            landed_moved(n,x,code,c,(w,t),d,r,dest);
+            carried_on(start,n,b,x,code,c,d,t,dest);
+            assert(a.top<=dest<=l);
+            assert(d.0[l]==v);
+            prepend_fault(a,n,b,x,code,c,d,out,dest,x.l.regs.len() as int);
+        } else {
+            earlier(start,m,b,x,code,c);
+            assert(faulted(a,m,x,code,c,out,dest,0,false));
+            widen_fault(a,m,b,x,code,c,out,dest,0,false);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn canonical_arithmetic_fault(a:Gen,begin:Gen,m:Gen,n:Gen,b:Gen,e:Expr,l:int,r:int,dest:int,hi:int,next:int)
+    requires e is Binary, event(e->Binary_0@).is_some(), a.top<=dest<=hi, dest<b.stack,
+        extended(a,begin), grows(begin,m), grows(m,n), grows(n,b),
+        placed(begin,m,*e->Binary_1,l,dest,hi), placed(m,n,*e->Binary_2,r,hi,next),
+        faults(begin,m,*e->Binary_1,l,dest,false), faults(m,n,*e->Binary_2,r,hi,false),
+        register_faults(n,b,e->Binary_0@,l,r),
+    ensures arithmetic_faults(a,b,e,dest),
+{
+    reveal(raised_arithmetic_expr);
+    let start=a.code.len() as int;
+    let left=*e->Binary_1;
+    let right=*e->Binary_2;
+    let low1=if hi==dest {255int} else {dest};
+    let low2=if next==hi {255int} else {hi};
+    grown(a,begin,m); grown(a,m,n); grown(a,n,b); grown(m,n,b);
+    pair(start,m,n,meaning(left,a.scope),meaning(right,a.scope),l,r,low1,low2,dest);
+    let f=|x:Ctx,s:Store| raised_arithmetic_expr(e,a.scope,x,s);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),dest,0,false) by {
+        let s=store(b,x,c);
+        let out=f(x,s).unwrap();
+        if let Some((v,t))=eval(left,a.scope,x,s) {
+            if let Some((w,u))=eval(right,a.scope,x,t) {
+                earlier(start,n,b,x,code,c);
+                let d=choose |d:Snapshot| #[trigger] lands(n,x,code,c,(w,u),d,r,dest,false)
+                    && 0<=l<x.l.regs.len() && d.0[l]==operand_value(u,l,v);
+                landed_moved(n,x,code,c,(w,u),d,r,dest);
+                carried_on(start,n,b,x,code,c,d,u,dest);
+                assert(operand_read(left,a.scope,u,v)==d.0[l]);
+                prepend_fault(a,n,b,x,code,c,d,out,dest,x.l.regs.len() as int);
+            } else {
+                earlier(start,m,b,x,code,c);
+                let d=run(start,m,meaning(left,a.scope),l,low1,false,x,code,c);
+                landed_moved(m,x,code,c,(v,t),d,l,low1);
+                moved_down(x,code,c,d,m.code.len() as int,low1,dest);
+                carried_on(start,m,b,x,code,c,d,t,dest);
+                earlier(m.code.len() as int,n,b,x,code,d);
+                assert(out==raised(right,a.scope,x,t).unwrap());
+                widen_fault(m,n,b,x,code,d,out,hi,0,false);
+                prepend_fault(a,m,b,x,code,c,d,out,dest,hi);
+            }
+        } else {
+            earlier(start,m,b,x,code,c);
+            assert(faulted(a,m,x,code,c,out,dest,0,false));
+            widen_fault(a,m,b,x,code,c,out,dest,0,false);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 proof fn index_leaf_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,r:Ref,s:Store,lo:int)
     requires a.code.len()<=d.3<b.code.len()<=code.len(),
         reaches(x.l,code,c,d), frame(x,c,d,lo,0,false), reflects(b,x,d,s), lo<=x.l.regs.len(),
@@ -591,7 +1369,7 @@ proof fn index_leaf_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,
     assert(index_fault_word(x,code,d,req,args,(err,h))) by { reveal(field); }
     publish_fault(b,x,d,s,h);
     compose_frame(x,c,d,fault_bank(x.l,d,h),lo,x.l.regs.len() as int,lo);
-    assert(fault_word(x,code,d,None,req,args,(out.0,h)));
+    assert(fault_word(x,code,d,None,b.code.len() as int,req,args,(out.0,h)));
     assert(open_run(x.l,d,code,None,0)==Some((d,None)));
     assert(faulted(a,b,x,code,c,out,lo,0,false));
 }
@@ -616,16 +1394,28 @@ pub(crate) proof fn retarget_fault(a:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,f:M,f
         let out=f(x,store(b,x,c)).unwrap();
         assert(faulted(a,read,x,probe,c,out,from,0,false));
         let (first,d,top,n,req,args,h)=choose |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-            #![trigger open_run(x.l,first,probe,None,n), fault_word(x,probe,d,top,req,args,(out.0,h))]
+            #![trigger open_run(x.l,first,probe,None,n), fault_word(x,probe,d,top,read.code.len() as int,req,args,(out.0,h))]
             reaches(x.l,probe,c,first) && open_run(x.l,first,probe,None,n)==Some((d,top))
-            && a.code.len()<=d.3<read.code.len() && fault_word(x,probe,d,top,req,args,(out.0,h))
+            && a.code.len()<=d.3<read.code.len() && fault_word(x,probe,d,top,read.code.len() as int,req,args,(out.0,h))
             && reflects(read,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
             && frame(x,c,fault_bank(x.l,d,h),from,0,false);
+        reveal(math_fault_packet);
         assert(d.3<=at);
         retarget::probe_fault_open(x.l,original,code,first,d,None,top,at,cut,n);
         let fuel=choose |fuel:nat| #[trigger] world_trace(x.l,c,probe,fuel)==Some(first);
         retarget::probe_fault_trace(x.l,original,code,c,first,at,cut,fuel);
-        if d.3==at {
+        if operation_fault_word(x,probe,d,read.code.len() as int,req,args,(out.0,h)) {
+            let (pc,_,_)=math_fault_packet(x.l,d,probe).unwrap();
+            let w=probe[d.3];
+            if d.3!=at { assert(w==code[d.3]); }
+            else { assert(a_of(code[at])<x.l.regs.len()); }
+            if 21<=tag(w)<=45 || 57<=tag(w)<=65 {
+                assert(d.3+1<read.code.len());
+                assert(d.3+1!=at);
+                assert(probe[d.3+1]==code[d.3+1]);
+            }
+            retained_math_packet(x.l,d,probe,code,pc,req,args);
+        } else if d.3==at {
             assert(!call_fault_word(x,probe,d,top,req,args,(out.0,h)));
             assert(index_fault_word(x,probe,d,req,args,(out.0,h)));
             assert(11<=tag(probe[at])<=14);
@@ -634,7 +1424,7 @@ pub(crate) proof fn retarget_fault(a:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,f:M,f
             assert(bind::decode_spec(code[at])==bind::Action::Load(to as usize,old->Load_1,old->Load_2,false));
             assert(index_fault_word(x,code,d,req,args,(out.0,h)));
         } else { assert(probe[d.3]==code[d.3]); }
-        assert(fault_word(x,code,d,top,req,args,(out.0,h)));
+        assert(fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h)));
         assert(faulted(a,b,x,code,c,out,from,0,false));
     }
 }
@@ -670,6 +1460,55 @@ pub(crate) proof fn located_read_fault(a:Gen,m:Gen,b:Gen,e:Expr,p:Place,lo:int)
 }
 
 #[verifier::spinoff_prover]
+proof fn method_lookup_after_receiver(a:Gen,m:Gen,named:Gen,b:Gen,r:int,base:int,k:int,
+    direct:bool,sized:Gen,loaded:Gen,copied:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,u:Store,rf:Ref)
+    requires a.top<=base, grows(a,m), grows(m,b), grows(a,b), extended(m,named),
+        0<=k<named.constants.len(), named.constants[k] is Bytes, 0<=r<=base, 0<=base, base+1<named.stack,
+        direct ==> emitted(named,b,20,base,r,k,false),
+        !direct ==> extended(named,sized) && base+2<sized.stack && index_load(sized,loaded,base+2,k)
+            && emitted(loaded,copied,0,base+1,r,0,false) && emitted(copied,b,12,base,r,base+2,false),
+        starts(a.code.len() as int,b,x,code,c), moved(x,code,c,d,m.code.len() as int,base),
+        reflects(m,x,d,u), allocation_schedule(x,code,d),
+        field(d.0[r],constant_value(named.constants[k],x.l))==Some(rf), raised_read(rf,u).is_some(),
+    ensures faulted(a,b,x,code,c,raised_read(rf,u).unwrap(),base,0,false),
+{
+    if !direct { grown(loaded,copied,b); grown(sized,loaded,b); grown(named,sized,b); }
+    let n=x.l.regs.len() as int;
+    let rec=d.0[r];
+    let key=constant_value(named.constants[k],x.l);
+    assert(x.l.regs@[base]==base && x.l.regs@[r]==r);
+    let at=if direct {
+        assert(word(code[d.3],20,base,r,k,false));
+        pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Key,k,named.constants[k]);
+        d
+    } else {
+        served(x,loaded,b);
+        assert forall |i:int| sized.code.len()<=i<loaded.code.len() implies #[trigger] code[i]==loaded.code[i] by {
+            assert(b.code[i]==copied.code[i] && copied.code[i]==loaded.code[i]);
+        }
+        assert(starts(sized.code.len() as int,loaded,x,code,d));
+        load_step(sized,loaded,x,code,d,base+2,k);
+        let h:Snapshot=(d.0.update(base+2,key),d.1,d.2,loaded.code.len() as int);
+        assert(word(code[h.3],0,base+1,r,0,false));
+        write_value(x,code,h,base+1,rec,h.3+1);
+        let p:Snapshot=(h.0.update(base+1,rec),h.1,h.2,h.3+1);
+        assert(p.0.take(b.top) =~= u.locals && p.0.skip(n) =~= u.outside);
+        join(x.l,code,d,h,p);
+        assert(frame(x,d,p,base,0,false));
+        join(x.l,code,c,d,p);
+        compose_frame(x,c,d,p,base,base,base);
+        assert(word(code[p.3],12,base,r,base+2,false));
+        assert(x.l.regs@[base+2]==base+2);
+        p
+    };
+    let w=code[at.3];
+    assert(((w>>7)&255u32) as usize==base && ((w>>16)&255u32) as usize==r
+        && ((w>>24)&255u32) as usize==if direct {k} else {base+2});
+    assert(x.l.regs@[base+1]==base+1);
+    index_leaf_fault(a,b,x,code,c,at,rf,u,base);
+}
+
+#[verifier::spinoff_prover]
 pub(crate) proof fn method_lookup_fault(a:Gen,m:Gen,named:Gen,b:Gen,e:Expr,r:int,base:int,next:int,k:int,
     direct:bool,sized:Gen,loaded:Gen,copied:Gen)
     requires e is Method, a.top<=base, grows(a,m), grows(m,b), grows(a,b), extended(m,named),
@@ -686,7 +1525,6 @@ pub(crate) proof fn method_lookup_fault(a:Gen,m:Gen,named:Gen,b:Gen,e:Expr,r:int
     let name=e->Method_1@;
     let f=method_head_fault(obj,name,a.scope);
     let start=a.code.len() as int;
-    if !direct { grown(loaded,copied,b); grown(sized,loaded,b); grown(named,sized,b); }
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),base,0,false) by {
         earlier(start,m,b,x,code,c);
@@ -694,40 +1532,11 @@ pub(crate) proof fn method_lookup_fault(a:Gen,m:Gen,named:Gen,b:Gen,e:Expr,r:int
         if let Some((rec,u))=eval(obj,a.scope,x,s) {
             let key=text(x.l,vstd::utf8::encode_utf8(name));
             let rf=field(rec,key).unwrap();
-            let d=run(start,m,meaning(obj,a.scope),r,if next==base {255int} else {base},false,x,code,c);
-            let n=x.l.regs.len() as int;
-            assert(base+1<n && 0<=r<=base && d.0[r]==rec);
-            assert(frame(x,c,d,base,0,false));
-            assert(x.l.regs@[base]==base && x.l.regs@[r]==r);
-            let at=if direct {
-                assert(word(code[d.3],20,base,r,k,false));
-                pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Key,k,named.constants[k]);
-                d
-            } else {
-                served(x,loaded,b);
-                assert forall |i:int| sized.code.len()<=i<loaded.code.len() implies #[trigger] code[i]==loaded.code[i] by {
-                    assert(b.code[i]==copied.code[i] && copied.code[i]==loaded.code[i]);
-                }
-                assert(starts(sized.code.len() as int,loaded,x,code,d));
-                load_step(sized,loaded,x,code,d,base+2,k);
-                let h:Snapshot=(d.0.update(base+2,key),d.1,d.2,loaded.code.len() as int);
-                assert(word(code[h.3],0,base+1,r,0,false));
-                write_value(x,code,h,base+1,rec,h.3+1);
-                let p:Snapshot=(h.0.update(base+1,rec),h.1,h.2,h.3+1);
-                assert(p.0.take(b.top) =~= u.locals && p.0.skip(n) =~= u.outside);
-                join(x.l,code,d,h,p);
-                assert(frame(x,d,p,base,0,false));
-                join(x.l,code,c,d,p);
-                compose_frame(x,c,d,p,base,base,base);
-                assert(word(code[p.3],12,base,r,base+2,false));
-                assert(x.l.regs@[base+2]==base+2);
-                p
-            };
-            let w=code[at.3];
-            assert(((w>>7)&255u32) as usize==base && ((w>>16)&255u32) as usize==r
-                && ((w>>24)&255u32) as usize==if direct {k} else {base+2});
-            assert(x.l.regs@[base+1]==base+1);
-            index_leaf_fault(a,b,x,code,c,at,rf,u,base);
+            let low=if next==base {255int} else {base};
+            let d=run(start,m,meaning(obj,a.scope),r,low,false,x,code,c);
+            landed_moved(m,x,code,c,(rec,u),d,r,low);
+            moved_down(x,code,c,d,m.code.len() as int,low,base);
+            method_lookup_after_receiver(a,m,named,b,r,base,k,direct,sized,loaded,copied,x,code,c,d,u,rf);
         } else { widen_fault(a,m,b,x,code,c,f(x,s).unwrap(),base,0,false); }
     }
 }
@@ -752,7 +1561,7 @@ proof fn call_leaf_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int,argc:int,count:int,ta
     compose_frame(x,c,d,fault_bank(x.l,d,h),base,x.l.regs.len() as int,base);
     let req=call_request(if tail {0} else {count});
     let out=(err,reply_store(t,h));
-    assert(fault_word(x,code,d,top,req,args,(out.0,h)));
+    assert(fault_word(x,code,d,top,b.code.len() as int,req,args,(out.0,h)));
     assert(reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top)));
     assert(reflects(b,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h);
     assert(frame(x,c,fault_bank(x.l,d,h),base,0,false));
