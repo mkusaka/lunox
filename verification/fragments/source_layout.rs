@@ -544,6 +544,59 @@ pub(crate) proof fn select_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrig
     l.routes[o]
 }
 
+#[verifier::spinoff_prover]
+proof fn site_goto_span(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
+    requires layout_site(st,p), site_goto(p,o),
+    ensures p.left<=goto_lowering::goto_entry(o) && goto_lowering::goto_entry(o)+2<=p.right,
+{
+    if p.jump!=Some(o) {
+        let j=choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o);
+        site_child(st,p,j);
+        let child=source_child(st,j).unwrap();
+        let image=p.blocks[j];
+        assert(block_goto(image.sites,o)) by { reveal(pending_at); }
+        let path=select_route(child,image,o);
+        layout_lookup(child,image,path);
+    }
+}
+
+proof fn wide_site_before(s:Seq<LayoutSite>,left:int,right:int,i:int,j:int)
+    requires ordered_sites(s), tiled_sites(s,left,right), 0<=i<j<s.len(), s[i].left+2<=s[i].right,
+    ensures s[i].right<=s[j].left,
+{
+    assert(adjoining(s[i],s[i+1]));
+    if i+1<j { assert(s[i+1].left<=s[j].left); }
+}
+
+// The physical two-word range identifies the source statement even when
+// other positions in the block alias one LOADNIL word.
+#[verifier::spinoff_prover]
+pub(super) proof fn route_from_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin) -> (path:Seq<int>)
+    requires layout_block(b,l), 0<=i<b.len(), site_goto(l.sites[i],o),
+    ensures path==l.routes[o], path.len()>0 && path[0]==i,
+        layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o),
+        l.pending.contains(o) || bound_goto(l.labels,o),
+        forall |k:int| 0<=k<scope_path(b,l,path).len() ==> label_index((#[trigger] scope_path(b,l,path)[k]).body@,o.name).is_none(),
+{
+    root_layout_site(b,l,i);
+    goto_in_block(l.sites,i,o);
+    let path=select_route(b,l,o);
+    let j=path[0];
+    layout_lookup(b,l,path);
+    root_layout_site(b,l,j);
+    if path.len()>1 {
+        selected_layout_child(b,l,path);
+        let child=source_child(b@[j],path[1]).unwrap();
+        layout_lookup(child,l.sites[j].blocks[path[1]],path.skip(2));
+    } else { assert(layout_at(l,path)==Some(l.sites[j])); }
+    site_goto_span(b@[i],l.sites[i],o);
+    let pc=goto_lowering::goto_entry(o);
+    assert(l.sites[j].left<=pc && pc+2<=l.sites[j].right);
+    if i<j { wide_site_before(l.sites,l.left,l.right,i,j); }
+    if j<i { wide_site_before(l.sites,l.left,l.right,j,i); }
+    path
+}
+
 pub(crate) proof fn one_child_route(b:Block,l:LayoutBlock,path:Seq<int>)
     requires b.len()==2, b@[0] is Do, b@[1] is Label,
         b@[0]->Do_0.len()>0 && b@[0]->Do_0@.last() is Goto,
