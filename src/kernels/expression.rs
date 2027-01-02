@@ -2,7 +2,7 @@
 // Verus reads kernels as edition 2021, which has no let chains.
 #![allow(clippy::collapsible_if)]
 #[cfg(verus_keep_ghost)]
-use super::statement::{call, called_value, concat, concat_expression};
+use super::statement::{call, called_value, concat, concat_expression, raised};
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
@@ -1727,7 +1727,8 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
-        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int)),
+        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
+        && raised::faults(old(g)@,final(g)@,*expr,dest as int,if dest<old(g)@.top {255} else {dest as int},dest<old(g)@.top),
     decreases expr, 3int, 1int,
 ))]
 pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -1739,7 +1740,8 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
         && (!fold && relocation_shape(*expr) ==>
-            tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int))),
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int)))
+        && raised::faults(old(g)@,final(g)@,*expr,dest as int,if dest<old(g)@.top {255} else {dest as int},dest<old(g)@.top),
     decreases expr, 3int, 0int,
 ))]
 fn expression_with_folding(
@@ -1762,6 +1764,7 @@ fn expression_with_folding(
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
                 if start.top<=dest && (*expr matches Expr::Binary(_,_,_,Some(_))) {
                     binary_span_erasure(start,g@,*expr,dest as int);
                 }
@@ -1778,7 +1781,10 @@ fn expression_with_folding(
             };
             g.emit(op, dest, 0, 0)?;
             #[cfg(verus_keep_ghost)]
-            proof! { simple_load(start, begin, g@, *expr, dest as int); }
+            proof! {
+                simple_load(start, begin, g@, *expr, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
+            }
             Ok(())
         }
         Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => {
@@ -1795,13 +1801,17 @@ fn expression_with_folding(
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
             }
             Ok(())
         }
         Expr::Vararg => {
             g.varargs(dest, 2)?;
             #[cfg(verus_keep_ghost)]
-            proof! { fixed_arg(start, begin, g@, dest as int); }
+            proof! {
+                fixed_arg(start, begin, g@, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
+            }
             Ok(())
         }
         Expr::Paren(inner) => {
@@ -1810,6 +1820,7 @@ fn expression_with_folding(
             proof! {
                 parenthesized(start, begin, g@, *expr, dest as int);
                 table_lowering::parenthesized_table(start,begin,g@,*expr,dest as int);
+                raised::paren_fault(start,begin,g@,*expr,dest as int);
             }
             Ok(())
         }
@@ -1820,6 +1831,7 @@ fn expression_with_folding(
                 grown(start,begin,g@);
                 table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
                 table_lowering::table_expression_at(start, begin, g@, *expr, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
             }
             Ok(())
         }
@@ -1833,6 +1845,7 @@ fn expression_with_folding(
                 grown(start, begin, read);
                 assert(emits(start, read, **key, dest as int, dest as int, false));
                 hidden_lookup(start, read, g@, *expr, **table, **key, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
             }
             Ok(())
         }
@@ -1843,7 +1856,10 @@ fn expression_with_folding(
             proof_decl! { let ghost located = g@; }
             read(g, dest, from)?;
             #[cfg(verus_keep_ghost)]
-            proof! { loaded_place(start, begin, located, g@, *expr, from, dest as int); }
+            proof! {
+                loaded_place(start, begin, located, g@, *expr, from, dest as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
+            }
             Ok(())
         }
         Expr::Unary(op, value) => {
@@ -1852,6 +1868,7 @@ fn expression_with_folding(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     not_operand(start, begin, g@, *expr, dest as int);
+                    raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
                     assert(relocation_shape(*expr) ==> tail_reached(start,g@,*expr,dest as int,g@.code.len()-1));
                 }
                 return Ok(());
@@ -1873,7 +1890,10 @@ fn expression_with_folding(
             proof_decl! { let ghost first = g@; }
             g.emit(op, dest, source, 0)?;
             #[cfg(verus_keep_ghost)]
-            proof! { unary_operand(start, begin, first, g@, *expr, source as int, dest as int, next as int); }
+            proof! {
+                unary_operand(start, begin, first, g@, *expr, source as int, dest as int, next as int);
+                raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
+            }
             Ok(())
         }
         Expr::Chain(..) => {
@@ -1882,6 +1902,7 @@ fn expression_with_folding(
             proof! {
                 grown(start, begin, g@);
                 if chain_math(*expr) { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
             }
             Ok(())
         }
@@ -1891,6 +1912,7 @@ fn expression_with_folding(
             proof! {
                 grown(start, begin, g@);
                 if event(expr->Binary_0@).is_some() { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
                 if *expr matches Expr::Binary(_,_,_,Some(_)) { binary_span_erasure(start,g@,*expr,dest as int); }
             }
             Ok(())
@@ -1907,10 +1929,13 @@ fn expression_with_folding(
             proof! {
                 if expr is Call || expr is Method {
                     called_value(start, begin, g@, *expr, dest as int);
+                    raised::rebase_fault(start,begin,g@,raised::fault_meaning(*expr,begin.scope,2),dest as int,dest as int,false);
                 } else if expr is Concat {
                     concat_expression(start, begin, g@, *expr, dest as int);
+                    raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
                 } else {
                     closure_expression(start, begin, g@, *expr, dest as int);
+                    raised::no_expression_fault(start,g@,*expr,dest as int,if dest<start.top {255} else {dest as int},dest<start.top);
                 }
             }
             Ok(())

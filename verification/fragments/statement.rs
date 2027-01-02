@@ -21,6 +21,9 @@ mod label_witnesses;
 #[path = "reply_witnesses.rs"]
 mod reply_witnesses;
 
+#[path = "raised.rs"]
+pub(crate) mod raised;
+
 #[path = "assignment_places.rs"]
 pub(super) mod assignment_places;
 
