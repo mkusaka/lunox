@@ -5016,6 +5016,7 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && eval(e,a.scope,x,store(a,x,c)).is_some() implies
         exists |n:nat| #[trigger] retarget::replied_prefix_to(x.l,code,c,at,n).is_some() by {
+        assert(code[at]==b.code.last());
         let probe=retarget::tail_probe(code,at);
         retarget::probe_starts(start,b,x,code,c,at);
         earlier(start,located,b,x,probe,c);
@@ -5023,7 +5024,6 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         let (r,u)=target(e,a.scope)(x,s).unwrap();
         let d=choose |d:Snapshot| #[trigger] moved(x,probe,c,d,at,dest) && denotes(x,d.0,p,r)
             && reflects(located,x,c,d,u);
-        assert(code[at]==b.code.last());
         retarget::lift_probe(x.l,code,c,at,d);
     }
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)

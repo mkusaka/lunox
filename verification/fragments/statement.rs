@@ -4779,6 +4779,21 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
     let at = m.code.len() as int;
     let probe = code.take(at).push(w).push(self_jump());
     assert(probe[at] == w && probe[at + 1] == self_jump());
+    nil_step(x.l,probe,c);
+    let e: Snapshot = (nil_filled(c.0, w), c.1, c.2, at + 1);
+    assert forall |d:Snapshot| #[trigger] reaches(x.l,probe,c,d) && x.l.regs.len()<=d.0.len()
+        && 0<=d.3<probe.len() implies allocation_word(x,probe,d) by {
+        let n=choose |n:nat| #[trigger] world_trace(x.l,c,probe,n)==Some(d);
+        if n==0 { assert(d==c); }
+        else {
+            assert(world_step(x.l,c,probe)==e);
+            held(x.l,probe,e,(n-1) as nat);
+            assert(d==e);
+        }
+        assert(tag(self_jump())==56) by(bit_vector);
+        reveal(allocation_word);
+    }
+    assert(allocation_schedule(x,probe,c)) by { reveal(allocation_schedule); }
     assert(begins(at, b, x, probe, c)) by {
         if x.l.hidden || b.scope.flags == 2 { assert(probe[0] == code[0]); }
         assert forall |i: int| at <= i < b.code.len() implies #[trigger] probe[i] == b.code[i] by {
@@ -4793,8 +4808,6 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
     let n = choose |n: nat| #[trigger] world_trace(x.l, c, probe, n) == Some(d);
     assert(d.3 == at + 1 || d.3 == -1);
     assert(n > 0);
-    nil_step(x.l, probe, c);
-    let e: Snapshot = (nil_filled(c.0, w), c.1, c.2, at + 1);
     held(x.l, probe, e, (n - 1) as nat);
     assert(d == e);
     assert(ended(b,x,probe,c,d,out.2));
@@ -5348,9 +5361,8 @@ pub(crate) closed spec fn loop_parts(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr,
     }
 }
 
-// Replay the body in a code buffer containing no TBC outside its words.
-// Pendings are relative jumps, so neither padding nor the destination word
-// is needed to justify the same source outcome.
+// Replay with unrelated registrations disabled, preserving the allocation
+// schedule even if the body reaches a word outside its own range.
 #[verifier::spinoff_prover]
 proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: int,act: Blocks,o: Outcome,t: Store)
     requires widened(a,b), halts(a,b,x,code,c,to), runs(a,b,act), act(x,store(a,x,c)) == Some((o,t)),
@@ -5358,17 +5370,12 @@ proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: in
         forall |i: int| a.code.len() <= i < b.code.len() ==> tag(#[trigger] code[i]) != 55 && tag(code[i]) != 75,
     ensures !close_pending(t.log,a.top),
 {
-    assert(tag(83u32) == 83) by {
-        assert((83u32 & 127u32) == 83u32) by (bit_vector);
-    }
-    let words = Seq::new(code.len(), |i: int| if a.code.len() <= i < b.code.len() { code[i] } else { 83u32 });
+    let words = Seq::new(code.len(), |i: int| world_threading::without_registration(code[i]));
     assert forall |i: int| a.code.len() <= i < b.code.len() implies #[trigger] words[i] == code[i] by {};
     assert(starts(a.code.len() as int,aim(a,b,code),x,code,c));
+    world_threading::masked_allocations(x,code,words,c);
     assert(words.len() == code.len());
-    if x.l.hidden || b.scope.flags == 2 {
-        assert(tag(code[0]) == 83);
-        assert(tag(words[0]) == 83) by { if words[0] == 83u32 { assert(tag(83u32)==83); } }
-    }
+    if x.l.hidden || b.scope.flags == 2 { assert(words[0]==code[0]); }
     assert(halts(a,b,x,words,c,to)) by {
         assert forall |j: int| a.exits.len() <= j < b.exits.len() implies
             jumps_to(words,#[trigger] b.exits[j] as int,to) by {
@@ -5383,7 +5390,7 @@ proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: in
     let d = choose |d: Snapshot| #[trigger] arrived(a,b,x,words,c,d,o,t,to);
     let n = choose |n: nat| #[trigger] world_trace(x.l,c,words,n) == Some(d);
     assert forall |i: int| 0 <= i < words.len() implies tag(#[trigger] words[i]) != 55 && tag(words[i]) != 75 by {
-        if !(a.code.len() <= i < b.code.len()) { assert(tag(83u32) == 83); }
+        assert(tag(127u32)==127) by (bit_vector);
     }
     trace_without_tbc(x.l,words,c,d,n,a.top);
 }
@@ -6453,6 +6460,7 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
             assert(clip(out,a.top).locals =~= out.locals);
             assert(pending_loop_arrived(a,v,x,code,c,e,o,out,to));
         } else {
+            allocation_schedule_reached(x,code,c,e);
             assert(halts(a, v, x, code, e, to));
             repeat_iterations(a, h, r, w, test, body, (n - 1) as nat, x, code, e, o, out, to);
             let z = choose |z: Snapshot| #[trigger] pending_loop_arrived(a,v,x,code,e,z,o,out,to);

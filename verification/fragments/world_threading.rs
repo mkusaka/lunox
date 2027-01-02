@@ -4,6 +4,112 @@ use crate::branch::threading::{after_edge,corresponding_exit,edge,exit_in,has_ex
 
 verus! {
 
+// A probe may stop before an unrelated registration. Mask only the two
+// registering opcodes, neither of which is a suffix or open-top word.
+pub(super) open spec fn without_registration(w:u32) -> u32 {
+    if tag(w)==55 || tag(w)==75 {127u32} else {w}
+}
+
+pub(super) open spec fn masked_registrations(a:Seq<u32>,b:Seq<u32>) -> bool {
+    a.len()==b.len() && forall |i:int| 0<=i<a.len() ==> #[trigger] b[i]==without_registration(a[i])
+}
+
+proof fn masked_word(a:Seq<u32>,b:Seq<u32>,i:int)
+    requires masked_registrations(a,b), 0<=i<a.len(),
+    ensures tag(a[i])==55 || tag(a[i])==75 ==> b[i]==127u32 && tag(b[i])==127,
+        tag(a[i])!=55 && tag(a[i])!=75 ==> a[i]==b[i],
+        tag(a[i])==83 <==> tag(b[i])==83,
+{
+    assert(b[i]==without_registration(a[i]));
+    assert(tag(127u32)==127) by(bit_vector);
+}
+
+proof fn masked_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,top:Option<OpenTop>,n:nat)
+    requires masked_registrations(a,b),
+    ensures drain_calls(l,s,a,top,n)==drain_calls(l,s,b,top,n),
+    decreases n,
+{
+    if n>0 && 0<=s.3<a.len() {
+        masked_word(a,b,0);
+        masked_word(a,b,s.3);
+        assert(open_step(l,s,a,top)==open_step(l,s,b,top));
+        if let Some((d,t))=open_step(l,s,a,top) {
+            masked_calls(l,a,b,d,Some(t),(n-1) as nat);
+        } else if let Some(t)=top {
+            if tag(a[s.3])==78 {
+                if s.3+1<a.len() { masked_word(a,b,s.3+1); }
+                table_lowering::same_settle_list(l,s,a,b,t);
+            } else if tag(a[s.3])==68 {
+                assert(call_args(l,s,a,Some(t))==call_args(l,s,b,Some(t)));
+            }
+            assert(close_open(l,s,a,t)==close_open(l,s,b,t));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn masked_step(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
+    requires masked_registrations(a,b), 0<=s.3<a.len(), l.regs.len()<=s.0.len(), world_enabled(l,s,b),
+    ensures world_enabled(l,s,a), world_step(l,s,a)==world_step(l,s,b),
+{
+    let pc=s.3;
+    masked_calls(l,a,b,s,None,(a.len()-pc) as nat);
+    masked_word(a,b,pc);
+    masked_word(a,b,0);
+    if tag(a[pc])==55 || tag(a[pc])==75 {
+        assert(!world_enabled(l,s,b)) by {
+            reveal(world_enabled);
+            reveal(super::super::valid);
+            reveal(crate::valid);
+        }
+    }
+    assert(a[pc]==b[pc]);
+    if pc+1<a.len() { masked_word(a,b,pc+1); }
+    assert(arithmetic_packet(l,s,a)==arithmetic_packet(l,s,b));
+    assert(compare_answer(l,s,a)==compare_answer(l,s,b));
+    assert(numeric_answer(l,s,a)==numeric_answer(l,s,b));
+    assert(super::super::valid(&l,s.0,s.1,s.2,pc,a)==super::super::valid(&l,s.0,s.1,s.2,pc,b)) by {
+        reveal(super::super::valid);
+        reveal(crate::valid);
+    }
+    if super::super::valid(&l,s.0,s.1,s.2,pc,b) {
+        assert(super::super::transition(&l,s.0,s.1,s.2,pc,a)==super::super::transition(&l,s.0,s.1,s.2,pc,b));
+    }
+    reveal(world_enabled);
+    reveal(world_step);
+}
+
+proof fn masked_trace(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot,n:nat)
+    requires masked_registrations(a,b), world_trace(l,s,b,n)==Some(d),
+    ensures world_trace(l,s,a,n)==Some(d),
+    decreases n,
+{
+    if n>0 {
+        trace_entry_size(l,b,s,n);
+        masked_step(l,a,b,s);
+        masked_trace(l,a,b,world_step(l,s,b),d,(n-1) as nat);
+    }
+}
+
+pub(super) proof fn masked_allocations(x:Ctx,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
+    requires masked_registrations(a,b), allocation_schedule(x,a,s),
+    ensures allocation_schedule(x,b,s),
+{
+    reveal(allocation_schedule);
+    assert forall |d:Snapshot| #[trigger] reaches(x.l,b,s,d) && x.l.regs.len()<=d.0.len()
+        && 0<=d.3<b.len() implies allocation_word(x,b,d) by {
+        if tag(b[d.3])==19 || tag(b[d.3])==79 {
+            masked_word(a,b,d.3);
+            let n=choose |n:nat| #[trigger] world_trace(x.l,s,b,n)==Some(d);
+            masked_trace(x.l,a,b,s,d,n);
+            assert(reaches(x.l,a,s,d));
+            assert(allocation_word(x,a,d));
+            assert(a[d.3]==b[d.3]);
+        }
+        reveal(allocation_word);
+    }
+}
+
 proof fn threaded_open_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,x:Snapshot,top:Option<OpenTop>,n:nat)
     requires same_jump_exits(a,b),
     ensures drain_calls(l,x,a,top,n)==drain_calls(l,x,b,top,n),
