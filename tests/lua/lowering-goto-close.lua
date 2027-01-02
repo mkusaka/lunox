@@ -94,3 +94,13 @@ for i = 1, 3 do
 end
 ::after_counted::
 assert(counted_closed == 3)
+
+local repeats, tests, repeat_closed = 0, 0, 0
+local function tested() tests = tests + 1; return false end
+repeat
+    local resource <close> = close_with(function() repeat_closed = repeat_closed + 1 end)
+    repeats = repeats + 1
+    if repeats == 2 then goto after_repeat end
+until tested()
+::after_repeat::
+assert(repeats == 2 and tests == 1 and repeat_closed == 2)

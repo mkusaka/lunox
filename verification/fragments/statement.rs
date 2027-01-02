@@ -6940,7 +6940,7 @@ proof fn repeat_body_run(a: Gen,h: Gen,r: Gen,w: Gen,test: Expr,body: Block,x: C
         halts(a,outside(a,w),x,code,c,to), !declares_label(body@),
         stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
     ensures ({ let (scope,o,t) = stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
-        arrived(a,h,x,code,c,d,o,t,to) && (o is Normal ==> scope == h.scope)
+        halts(a,h,x,code,c,to) && arrived(a,h,x,code,c,d,o,t,to) && (o is Normal ==> scope == h.scope)
     }),
 {
     let v = outside(a,w);
@@ -6959,13 +6959,52 @@ proof fn repeat_body_run(a: Gen,h: Gen,r: Gen,w: Gen,test: Expr,body: Block,x: C
 }
 
 #[verifier::spinoff_prover]
+proof fn repeat_goto_block(body:Block,test:Expr,g:Scope,x:Ctx,s:Store,last:Scope,o:Outcome,t:Store)
+    requires o is Goto, pass(body,test,g,x,s).is_some(), stmt_run(body@,g,x,s)==Some((last,o,t)),
+    ensures linear_block_run(body,g,x,s)==Some((o,clip(t,s.locals.len() as int))),
+{
+    hide(pass_in);
+    hide(pass_result);
+    hide(block_steps);
+    hide(step_in);
+    repeat_goto_pass_view(body,test,g,x,s,false);
+    assert(pass(body,test,g,x,s)==pass_in(body,test,g,x,s,false)) by { reveal(pass); }
+    assert(!declares_label(body@) && !close_pending(s.log,s.locals.len() as int));
+    assert(body.len()>0) by { reveal_with_fuel(stmt_run,1); }
+    reveal(linear_block_run);
+    reveal_with_fuel(run_block,1);
+}
+
+#[verifier::spinoff_prover]
+proof fn repeat_goto_entry(a:Gen,h:Gen,body:Block,test:Expr,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,
+    last:Scope,o:Outcome,t:Store,to:int)
+    requires sane(a), o is Goto, pass(body,test,a.scope,x,store(a,x,c)).is_some(),
+        stmt_run(body@,a.scope,x,store(a,x,c))==Some((last,o,t)),
+        halts(a,h,x,code,c,to), arrived(a,h,x,code,c,d,o,t,to),
+    ensures loop_goto_entry(a,h,body,x,code,c,d,o,clip(t,a.top),to),
+{
+    hide(run_block);
+    hide(pass_in);
+    hide(stmt_run);
+    let s=store(a,x,c);
+    let live=o->Goto_1;
+    assert(d.0.len()==c.0.len() && a.top<=live.locals.len() && d.0.take(live.locals.len() as int)==live.locals);
+    assert(s.locals.len()==a.top) by { reveal(store); }
+    repeat_goto_block(body,test,a.scope,x,s,last,o,t);
+    assert(clip(clip(t,a.top),a.top).locals =~= clip(t,a.top).locals);
+    assert(arrived(a,h,x,code,c,d,o,clip(t,a.top),to));
+    stay(x.l,code,c);
+}
+
+#[verifier::spinoff_prover]
 #[verifier::rlimit(100)]
 proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block, n: nat, x: Ctx,
                            code: Seq<u32>, c: Snapshot, o: Outcome, out: Store, to: int)
     requires
         sane(a), repeat_parts(a, h, r, w, test, body), widened(a, outside(a, w)),
         halts(a, outside(a, w), x, code, c, to), turns(passes(body, test, a.scope, x), n, store(a, x, c)) == Some((o, out)),
-    ensures exists |d: Snapshot| #[trigger] pending_loop_arrived(a,outside(a,w),x,code,c,d,o,out,to),
+    ensures exists |d: Snapshot| #[trigger] pending_loop_arrived(a,outside(a,w),x,code,c,d,o,out,to)
+            && (o is Goto ==> loop_goto_entry(a,h,body,x,code,c,d,o,out,to)),
         o is LoopDone && !declares_closer(body@,body@.len() as int) ==> !close_pending(out.log,a.top),
     decreases n,
 {
@@ -6983,6 +7022,7 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
         if o is Goto {
             assert(grows(h,w));
             widen_pause(a,h,a,v,d,o);
+            repeat_goto_entry(a,h,body,test,x,code,c,d,hs,o,t,to);
         }
         assert(pending_loop_arrived(a,v,x,code,c,d,o,out,to));
     } else {
@@ -7011,7 +7051,9 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
             allocation_schedule_reached(x,code,c,e);
             assert(halts(a, v, x, code, e, to));
             repeat_iterations(a, h, r, w, test, body, (n - 1) as nat, x, code, e, o, out, to);
-            let z = choose |z: Snapshot| #[trigger] pending_loop_arrived(a,v,x,code,e,z,o,out,to);
+            let z = choose |z: Snapshot| #[trigger] pending_loop_arrived(a,v,x,code,e,z,o,out,to)
+                && (o is Goto ==> loop_goto_entry(a,h,body,x,code,e,z,o,out,to));
+            if o is Goto { prepend_loop_goto(a,h,body,x,code,c,e,z,o,out,to); }
             prepend_pending(a,v,x,code,c,e,z,o,out,to);
             assert(pending_loop_arrived(a,v,x,code,c,z,o,out,to));
         }
