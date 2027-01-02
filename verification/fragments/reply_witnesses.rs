@@ -279,7 +279,7 @@ proof fn single_live_block(b:Block,st:Stmt,g:Scope,x:Ctx,s:Store,u:Store,entry:E
 fn assignment_reads_live_key(Ghost(x):Ghost<Ctx>)
     requires world(Request::Call(1),seq![Value::Closure(0,0)],store_heap(caller()))
         ==Some((seq![Value::Int(1)],incremented())),
-        !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},incremented()),
+        !needs_field(Request::NewIndex,Address {table:0,key:Value::Int(1)},incremented()),
 {
     let n="n".to_string();
     let table="t".to_string();
@@ -333,7 +333,7 @@ fn assignment_reads_live_key(Ghost(x):Ghost<Ctx>)
 fn singleton_reads_live_key(Ghost(x):Ghost<Ctx>)
     requires world(Request::Call(1),seq![Value::Closure(0,0)],store_heap(caller()))
         ==Some((seq![Value::Int(1)],incremented())),
-        !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},incremented()),
+        !needs_field(Request::NewIndex,Address {table:0,key:Value::Int(1)},incremented()),
 {
     let target=Expr::Index(Box::new(Expr::Var("t".to_string())),Box::new(Expr::Var("n".to_string())));
     let ghost first=target;

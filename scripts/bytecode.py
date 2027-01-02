@@ -38,6 +38,7 @@ CODEC_CASES = {
 
 
 COMPILER_CASES = {
+    "captured-index-suspension": (ROOT / "tests/lua/captured-index-suspension.lua").read_bytes(),
     "number": b"print(1 + 2)",
     "message": b"print('hello')",
     "sum": b"local n=0; for i=1,5 do n=n+i end print(n)",

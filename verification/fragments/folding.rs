@@ -212,6 +212,22 @@ pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
     }
 }
 
+pub(super) proof fn folded_binary_has_event(e:Expr)
+    requires e is Binary, unfolded_number(e).is_some(),
+    ensures event(e->Binary_0@).is_some(),
+{}
+
+pub(super) proof fn folded_chain_has_last_event(e:Expr)
+    requires e is Chain, e->Chain_1@.len()>0, unfolded_number(e).is_some(),
+    ensures event(e->Chain_1@.last().0@).is_some(),
+{
+    reveal_with_fuel(unfolded_number,1);
+    reveal_with_fuel(unfolded_chain,2);
+    let values=e->Chain_1@;
+    assert(unfolded_number(*e->Chain_0).is_some());
+    assert(unfolded_chain(unfolded_number(*e->Chain_0).unwrap(),values).is_some());
+}
+
 pub(super) proof fn folded_is_number(e:Expr)
     ensures unfolded_number(e).is_some() ==> model_number(unfolded_number(e).unwrap()),
     decreases e,
@@ -260,7 +276,7 @@ pub(super) proof fn unfolded_atom(e:Expr)
         Expr::Int(i)=>unfolded_number(e)==Some(Value::Int(i)),
         Expr::Float(f)=>unfolded_number(e)==Some(float_result(f.to_bits_spec())),
         Expr::Paren(inner)=>unfolded_number(e)==unfolded_number(*inner),
-        Expr::Call(..)=>unfolded_number(e).is_none(),
+        Expr::Call(..)|Expr::Table(..)=>unfolded_number(e).is_none(),
         _=>true,
     },
 {}

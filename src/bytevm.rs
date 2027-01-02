@@ -1207,6 +1207,15 @@ impl Lua {
         args: Values,
         name: Option<(&'static str, &'static str)>,
     ) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if name == Some(("__index", "metamethod"))
+            && let Some(peer) = &mut self.peer
+        {
+            // Calling an index metamethod can write above the fixed
+            // caller's registers, where the physical suffix was saved.
+            peer.windows
+                .discard_pending_api_suffix(self.threads.current);
+        }
         let previous = std::mem::replace(&mut self.debug_state.stack_func, frame.call_slot());
         let result = if name.is_some() || !frame.release_arguments(self, &callee, &args) {
             self.invoke_named(callee, args, name)

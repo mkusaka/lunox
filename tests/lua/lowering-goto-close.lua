@@ -75,3 +75,41 @@ do
     end
 end
 assert(order == "ioio" and saved_outer() == 10 and saved_inner() == 20)
+
+local exit_value, iterator_closed = 0, 0
+local function next_index(_, i) return i + 1 end
+for i in next_index, nil, 0, close_with(function() iterator_closed = iterator_closed + 1 end) do
+    if i == 2 then
+        exit_value = i
+        goto after_iterator
+    end
+end
+::after_iterator::
+assert(exit_value == 2 and iterator_closed == 1)
+
+local counted_closed = 0
+for i = 1, 3 do
+    local resource <close> = close_with(function() counted_closed = counted_closed + i end)
+    if i == 2 then goto after_counted end
+end
+::after_counted::
+assert(counted_closed == 3)
+
+local repeats, tests, repeat_closed = 0, 0, 0
+local function tested() tests = tests + 1; return false end
+repeat
+    local resource <close> = close_with(function() repeat_closed = repeat_closed + 1 end)
+    repeats = repeats + 1
+    if repeats == 2 then goto after_repeat end
+until tested()
+::after_repeat::
+assert(repeats == 2 and tests == 1 and repeat_closed == 2)
+
+local function skip_to_return()
+    goto last
+    local skipped = error("ran skipped initializer")
+    ::last::
+end
+assert(select('#', skip_to_return()) == 0)
+local main = assert(load('goto last; local skipped = error("ran skipped initializer"); ::last::'))
+assert(select('#', main()) == 0)

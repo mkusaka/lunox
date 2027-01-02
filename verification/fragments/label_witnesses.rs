@@ -10,21 +10,62 @@ fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
         reveal_strlit("done");
         assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
         assert(label_index(body@,"done"@)==Some(2));
-        source_goto(body,g,0,false,0,g,x,s,1,"done"@,2);
-        assert(label_frontier(body@,2,false)==0);
-        goto_lowering::no_declared_slots(body@);
-        leave_jump_view(0,s);
-        walk_end(body,g,0,false,g,x,s,0);
-        assert(label_walk(body,g,0,false,0,g,x,s,1)==Some((g,Outcome::Normal,s)));
-        completed_walk(body,g,x,s,false,1);
-        ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
-        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
-        super::super::super::super::capture::owners_initial(Seq::empty());
-        super::super::super::super::capture::owned_below(s.log,Seq::empty());
-        quiet_leave(s,s);
+        super::super::super::capture::no_open_cells();
+        terminal_goto_block(body,g,x,s);
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
+        reveal(linear_block_run);
+        reveal(run_block);
+        assert(linear_block_run(body,g,x,s).is_none());
     }
 }
+#[verifier::spinoff_prover]
+proof fn goto_terminal_after(body:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
+    requires body.len()==2, body@[1] is Label && body@[1]->Label_0@==name,
+        step_in(body@[0],g,x,s,true)==Some((g,Outcome::Goto(name,t),t)),
+        s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
+    ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
+{
+    assert(label_index(body@,name)==Some(1));
+    terminal_goto_result(body,g,x,s,t,name);
+}
+
+fn single_escaped_goto(Ghost(x):Ghost<Ctx>) {
+    let body=vec![Stmt::Do(vec![Stmt::Goto("done".to_string())]),Stmt::Label("done".to_string())];
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
+    let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
+    proof {
+        reveal_strlit("done");
+        assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
+        single_do_goto(body@[0],g,x,s,"done"@);
+        super::super::super::capture::no_open_cells();
+        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        goto_terminal_after(body,g,x,s,s,"done"@);
+    }
+}
+
+#[verifier::spinoff_prover]
+fn repeat_escapes_before_test(Ghost(x):Ghost<Ctx>) {
+    hide(step_in);
+    let body=vec![Stmt::Repeat(vec![Stmt::Goto("done".to_string())],Expr::Bool(false)),
+        Stmt::Label("done".to_string())];
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
+    let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
+    proof {
+        reveal_strlit("done");
+        assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
+        let child=body@[0]->Repeat_0;
+        label_index_view(child@,"done"@);
+        walk_outer_goto(child,g,0,true,0,g,x,s,1,"done"@);
+        completed_walk(child,g,x,s,true,1);
+        assert(clip(s,0)==s) by { assert(s.locals.take(0) =~= s.locals); }
+        repeat_goto_view(body@[0],g,x,s,g,"done"@,s,s);
+        super::super::super::capture::no_open_cells();
+        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        goto_terminal_after(body,g,x,s,s,"done"@);
+    }
+}
+
 proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
     requires st is Assign, st->Assign_0@.len()==1, st->Assign_0@[0] is Var,
         st->Assign_1@==seq![Expr::Bool(false)],
@@ -58,6 +99,7 @@ proof fn backward_body(back:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
         step_in(back@[0],g,x,s,true)==Some((g,Outcome::Normal,t)),
         s.locals.len()==1, t.locals.len()==1, !close_pending(s.log,1),
     ensures block_run(back,g,x,s)==Some((Outcome::Goto(name,t),t)),
+        block_steps(back,g,x,s,false)==Some((g,Outcome::Goto(name,t),t)),
 {
     assert(label_index(back@,name)==None) by {
         reveal_with_fuel(label_index,3);
@@ -73,6 +115,48 @@ proof fn backward_body(back:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
     assert(clip(t,1)==t) by {
         reveal(clip);
         assert(t.locals.take(1) =~= t.locals);
+    }
+}
+
+// The selected child's entry cannot be recovered from its jumping store.
+#[verifier::spinoff_prover]
+proof fn assignment_exit_head(st:Stmt,g:Scope,x:Ctx,s:Store,name:Seq<char>,live:Store)
+    requires st is Do, st->Do_0.len()==2, st->Do_0@[0] is Assign, st->Do_0@[1] is Goto,
+        block_run(st->Do_0,g,x,s)==Some((Outcome::Goto(name,live),live)), s!=live,
+    ensures step_in(st,g,x,s,true)==Some((g,Outcome::Goto(name,live),live)),
+{
+    hide(step_in);
+    do_goto_view(st,g,x,s,name,live,live);
+    let (_,_,i,entry,u)=do_escaping_head(st,g,x,s,name,live,live);
+    if i==0 { assignment_does_not_escape(st->Do_0@[i],entry,x,u); assert(false); }
+    direct_goto(st->Do_0@[i],entry,x,u);
+    assert(i==1 && u==live && u!=s);
+}
+
+#[verifier::spinoff_prover]
+fn escaping_goto_after_assignment(Ghost(x):Ghost<Ctx>) {
+    hide(step_in);
+    let flag="flag".to_string();
+    let child=vec![Stmt::Assign(vec![Expr::Var("flag".to_string())],vec![Expr::Bool(false)]),Stmt::Goto("done".to_string())];
+    let body=vec![Stmt::Do(child),Stmt::Label("done".to_string())];
+    proof {
+        reveal_strlit("flag");
+        reveal_strlit("done");
+        let b=body@[0]->Do_0;
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
+        let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
+        let dst=b@[0]->Assign_0@[0];
+        assert(dst is Var && dst->Var_0@=="flag"@ && b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
+        assert(variable("flag"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        let live=assign_false(b@[0],g,x,s);
+        assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
+        backward_body(b,g,x,s,live,"done"@);
+        assert(live.locals[0]==Value::Bool(false) && s.locals[0]==Value::Bool(true));
+        assert(live!=s);
+        super::super::super::capture::no_open_cells();
+        assignment_exit_head(body@[0],g,x,s,"done"@,live);
+        assert(no_live_exit(s,live)) by { reveal(no_live_exit); }
+        goto_terminal_after(body,g,x,s,live,"done"@);
     }
 }
 

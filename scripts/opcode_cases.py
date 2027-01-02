@@ -71,12 +71,44 @@ def check_code(chunk, case):
             raise ValueError(f"missing {name}")
 
 
+OPERATORS = "+ - * / % ^ // & | ~ << >> < <= > >= == ~= ..".split()
+
+
+def checked(cwd, exe, data, *flags):
+    run = invoke(cwd, exe, data, *flags, timeout=60)
+    if run.returncode or run.stderr:
+        raise ValueError(f"{exe.name}: {run.stderr.decode(errors='replace').strip()}")
+    return run.stdout
+
+
+def listings(cwd, luac, chunk):
+    # Use one disassembler for both chunk formats, including line records,
+    # operand fields and the K bit. Ignore only return scaffolding.
+    listing = checked(cwd, luac, chunk, "-l", "-p").decode()
+    return [
+        [(line, op, fields.strip()) for line, op, fields in re.findall(
+            r"^\s*\d+\s+\[(\d+)\]\s+(\w+)\s*([^;\n]*)", body, re.M
+        ) if not op.startswith("RETURN")]
+        for body in listing.split("\nfunction <")[1:]
+    ]
+
+
+def compare_listings(cwd, tools, compilers, source, expressions):
+    reference, candidate = [checked(cwd, exe, source, *flags) for _, exe, *flags in compilers]
+    expected, actual = [listings(cwd, tools.luac, chunk) for chunk in (reference, candidate)]
+    if len(expected) != len(expressions) or len(actual) != len(expressions):
+        raise ValueError("unexpected listing function count")
+    for expr, want, got in zip(expressions, expected, actual, strict=True):
+        if want != got:
+            raise ValueError(f"{expr!r}: reference {want}, Lunox {got}")
+    return reference, candidate
+
+
 def check_binary_lines(cwd, tools, compilers):
-    operators = "+ - * / % ^ // & | ~ << >> < <= > >= == ~= ..".split()
     literals = ("3", "128", "129", "3.0", "1.5", '"k"', "true")
     operands = [("x", "y"), *((v, "x") for v in literals), *(("x", v) for v in literals)]
     breaks = ((" ", " "), ("\n", " "), (" ", "\n"), ("\n", "\n"))
-    expressions = [f"{a}{before}{op}{after}{b}" for op in operators for a, b in operands for before, after in breaks]
+    expressions = [f"{a}{before}{op}{after}{b}" for op in OPERATORS for a, b in operands for before, after in breaks]
     # Only these child functions are listed below. Argument errors map to
     # a line number here, independently of VM-specific diagnostic wording.
     bodies = ",\n".join(f"function(x,y)\n return {expr}\nend" for expr in expressions)
@@ -86,40 +118,110 @@ def check_binary_lines(cwd, tools, compilers):
               " print(ok and 'ok' or assert(err:match(':(%d+):')))\n"
               "end\n").encode()
 
-    def checked(exe, data, *flags):
-        run = invoke(cwd, exe, data, *flags, timeout=60)
-        if run.returncode or run.stderr:
-            raise ValueError(f"{exe.name}: {run.stderr.decode(errors='replace').strip()}")
-        return run.stdout
-
-    def listings(chunk):
-        # Use one disassembler for both chunk formats, including the line
-        # deltas, operand fields and K bit. Ignore only return scaffolding.
-        listing = checked(tools.luac, chunk, "-l", "-p").decode()
-        return [
-            [(line, op, fields.strip()) for line, op, fields in re.findall(
-                r"^\s*\d+\s+\[(\d+)\]\s+(\w+)\s*([^;\n]*)", body, re.M
-            ) if not op.startswith("RETURN")]
-            for body in listing.split("\nfunction <")[1:]
-        ]
-
-    reference, candidate = [checked(exe, source, *flags) for _, exe, *flags in compilers]
-    expected, actual = listings(reference), listings(candidate)
-    if len(expected) != len(expressions) or len(actual) != len(expressions):
-        raise ValueError("unexpected binary line matrix function count")
-    for expr, want, got in zip(expressions, expected, actual, strict=True):
-        if want != got:
-            raise ValueError(f"{expr!r}: reference {want}, Lunox {got}")
-
-    lines = checked(tools.lua, source).splitlines()
+    reference, candidate = compare_listings(cwd, tools, compilers, source, expressions)
+    lines = checked(cwd, tools.lua, source).splitlines()
     if len(lines) != len(expressions):
         raise ValueError("unexpected binary line matrix result count")
     for vm, data in ((tools.lunox, source), (tools.lunox, reference),
                      (tools.lua, candidate), (tools.lunox, candidate)):
-        for expr, want, got in zip(expressions, lines, checked(vm, data).splitlines(), strict=True):
+        for expr, want, got in zip(expressions, lines, checked(cwd, vm, data).splitlines(), strict=True):
             if want != got:
                 raise ValueError(f"{expr!r}: {vm.name} reported line {got!r}, expected {want!r}")
     print(f"PASS {len(expressions)} binary instruction and error line cases")
+
+
+def check_left_literals(cwd, tools, compilers):
+    literals = ("3", "129", "1000", "3.0", "1.5", '"k"')
+    matrix = [f"{a} {op} {b}" for a in literals for op in OPERATORS for b in ("x", "x[1]")]
+    wide_params = "x,y," + ",".join(f"p{i}" for i in range(198))
+
+    def body(params, expr, pad):
+        value = expr if pad is None else f"y({'false,' * pad}{expr})"
+        return f"function({params})\n return {value}\nend"
+
+    def source(params, expressions, pad):
+        return ("return {\n" + ",\n".join(body(params, e, pad) for e in expressions) + "\n}").encode()
+
+    # Lua permits at most 200 lexical locals. Put the expression at register
+    # 250 using the callee and 49 previous arguments; at 254, only one slot is left.
+    fits_at_254 = ["3 + x[1]", "3 << x[1]", "3.0 < x[1]", '"k" == x[1]']
+    for params, expressions, pad in (("x,y", matrix, None), (wide_params, matrix, 49), (wide_params, fits_at_254, 53)):
+        compare_listings(cwd, tools, compilers, source(params, expressions, pad), expressions)
+
+    # A failed short-K selection must not change when the left operand is
+    # committed. EQ retains a numeral, but spills a string at infix.
+    full_pool = ["1000 + x[1]", "1000 == x[1]", '"k" == x[1]']
+    prefix = " ".join(f'y("k{i}");' for i in range(260))
+    pool_source = ("return {\n" + ",\n".join(
+        f"function(x,y)\n {prefix}\n return {e}\nend" for e in full_pool
+    ) + "\n}").encode()
+    compare_listings(cwd, tools, compilers, pool_source, full_pool)
+
+    too_many_locals = "return function() local " + ",".join(f"v{i}" for i in range(250)) + "; return 3-v0 end"
+    for name, exe, *flags in compilers:
+        for data, reason in (
+            (too_many_locals.encode(), b"too many local variables (limit is 200)"),
+            (source(wide_params, ["1000 - x[1]"], 53), b"registers (limit is 255)"),
+            (source(wide_params, ['"k" .. x[1]'], 53), b"registers (limit is 255)"),
+        ):
+            run = invoke(cwd, exe, data, *flags, timeout=60)
+            # Lua diagnoses the register limit while parsing. Lunox may
+            # instead reach its checked register allocation in lowering.
+            late_limit = (name == "Lunox" and reason.startswith(b"registers")
+                          and b"bytecode operand overflow" in run.stderr)
+            if not run.returncode or (reason not in run.stderr and not late_limit):
+                raise ValueError(f"{name} did not report {reason.decode()}: {run.stderr.decode(errors='replace')}")
+    total = 2 * len(matrix) + len(fits_at_254) + len(full_pool)
+    print(f"PASS {total} left literal instruction cases and register limits")
+
+
+def check_index_immediates(cwd, tools, compilers):
+    comparisons = ("<", "<=", ">", ">=", "==", "~=")
+    numbers = ("3", "(3.0)", "(1+2)", "128")
+    expressions = [
+        f"x[1]{before}{op}{after}{number}"
+        for op in comparisons
+        for number in numbers
+        for before, after in ((" ", " "), ("\n", "\n"))
+    ]
+    params = "x,y," + ",".join(f"p{i}" for i in range(198))
+    # One slot remains at register 254, which must hold the indexed operand.
+    args = "false," * 53
+    bodies = [
+        f"function({params})\n return y({args}{expr})\nend"
+        for expr in expressions
+    ]
+    source = ("return {\n" + ",\n".join(bodies) + "\n}").encode()
+    compare_listings(cwd, tools, compilers, source, expressions)
+    print(f"PASS {len(expressions)} indexed comparisons with small right literals")
+
+
+def check_index_pool(cwd, tools, compilers):
+    expressions = [
+        "x[1] == (129)", "x[1] ~= (129)", "x[1] == 'short'", "x[1] ~= 'short'",
+        "x[1] == nil", "x[1] ~= false", "x[1] == (true)", "x[1] == ('short')",
+    ]
+    params = "x,y," + ",".join(f"p{i}" for i in range(198))
+    # The short pool fits at 254. A full pool falls back to a second
+    # register, which fits at 253 but cannot fit at 254.
+    prefix = " ".join(f'y("k{i}");' for i in range(260))
+
+    def source(setup, pad):
+        args = "false," * pad
+        bodies = [
+            f"function({params})\n {setup}\n return y({args}{expr})\nend"
+            for expr in expressions
+        ]
+        return ("return {\n" + ",\n".join(bodies) + "\n}").encode()
+
+    compare_listings(cwd, tools, compilers, source("", 53), expressions)
+    compare_listings(cwd, tools, compilers, source(prefix, 52), expressions)
+    for name, exe, *flags in compilers:
+        run = invoke(cwd, exe, source(prefix, 53), *flags, timeout=60)
+        late_limit = name == "Lunox" and b"bytecode operand overflow" in run.stderr
+        if not run.returncode or (b"registers (limit is 255)" not in run.stderr and not late_limit):
+            raise ValueError(f"{name} accepted a full-pool indexed comparison without a register")
+    print(f"PASS {2 * len(expressions)} indexed equality pool cases and register limits")
 
 
 def main():
@@ -160,8 +262,11 @@ def main():
             print(f"PASS {case} with both compilers and both runtimes")
         try:
             check_binary_lines(cwd, tools, compilers)
+            check_left_literals(cwd, tools, compilers)
+            check_index_immediates(cwd, tools, compilers)
+            check_index_pool(cwd, tools, compilers)
         except (OSError, subprocess.TimeoutExpired, ValueError) as err:
-            raise SystemExit(f"binary lines failed ({err})") from None
+            raise SystemExit(f"binary opcode comparison failed ({err})") from None
 
 
 if __name__ == "__main__":

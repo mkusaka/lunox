@@ -1,5 +1,7 @@
 //! Kernels proved by verification/transitions.rs.
 #[cfg(verus_keep_ghost)]
+pub(crate) use super::return_route::pop_frame;
+#[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::accounting::{charge_substitution, enter_run, repay_boundary};
@@ -9,6 +11,8 @@ use crate::kernels::handler_frames::native_call_full;
 use crate::kernels::protected::{charged_depth, protected_boundary, repay_native, suspend_closer};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::return_route::FrameKind;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use crate::kernels::return_route::pop_frame;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
@@ -28,6 +32,10 @@ use crate::vm::coroutine::{ChildLoop, ProtectedHandler, RecoveryClosing, ResetCl
 use crate::vm::{NATIVE_LIMIT, Value};
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::BuildHasher;
+
+#[path = "thread_state.rs"]
+mod thread_state;
+pub(crate) use thread_state::{Failure, State, begin_resume, publish};
 
 #[cfg(verus_keep_ghost)]
 verus! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
@@ -50,16 +58,6 @@ pub(crate) fn kind(frame: Option<&Activation>) -> FrameKind {
         Some(Activation::Closing(..)) => FrameKind::Closing,
         Some(Activation::Closers(..)) => FrameKind::Closers,
     }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum Failure {
-    Runtime,
-    Memory,
-    // After lua_resume the API stack owns the ordinary error object.
-    // The host can pop it or supply a replacement before either close.
-    #[cfg(any(verus_keep_ghost, feature = "c-host"))]
-    Exposed,
 }
 
 #[path = "step_follow.rs"]
@@ -109,15 +107,6 @@ pub(crate) fn admit_substitution(
     }
     charge_substitution(sync, charged);
     None
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum State {
-    New(Value),
-    Active,
-    Suspended(Stack),
-    Failed(Stack, Value, Failure),
-    Dead,
 }
 
 // A remote main state uses the host's admission rule, not Lua's status
@@ -240,31 +229,6 @@ pub(crate) fn drive_children<C, A, R, S, E: ChildLoop<C, A, R, S>>(
     }
 }
 
-// Take the parked frames of a thread that can run. A refusal must leave
-// the state alone, since a failed thread still owns its close list.
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures match *old(state) {
-        State::New(target) => *final(state) is Active && out.is_some()
-            && out.unwrap().0@.len()==0 && out.unwrap().1==ByteExit::TailCall(target,args),
-        State::Suspended(stack) => *final(state) is Active && out.is_some()
-            && out.unwrap().0==stack && out.unwrap().1==ByteExit::Return(args),
-        _ => out.is_none() && *final(state)==*old(state),
-    },
-))]
-pub(crate) fn begin_resume(state: &mut State, args: Values) -> Option<(Stack, ByteExit)> {
-    if !matches!(state, State::New(_) | State::Suspended(_)) {
-        return None;
-    }
-    let mut parked = State::Active;
-    std::mem::swap(state, &mut parked);
-    match parked {
-        State::New(target) => Some((Vec::new(), ByteExit::TailCall(target, args))),
-        State::Suspended(stack) => Some((stack, ByteExit::Return(args))),
-        _ => None,
-    }
-}
-
 // Test admission and take the frames in the same state-slot operation.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -328,29 +292,6 @@ pub(crate) fn store_state<S: BuildHasher>(
     states.insert(id, state);
     #[cfg(verus_keep_ghost)]
     proof! { assert(states@ =~= before.insert(id, state)); }
-}
-
-// What a run leaves its thread as. A yield parks the frames as they are, so
-// protected calls keep their handlers, and an error keeps them for the reset.
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures match outcome {
-        Ok((values, yielded)) => out.1 == Ok::<Values, Value>(values)
-            && (yielded ==> out.0 == State::Suspended(stack))
-            && (!yielded ==> out.0 is Dead),
-        Err((error, kind)) => out.1 == Err::<Values, Value>(error)
-            && out.0 == State::Failed(stack, error, kind),
-    },
-))]
-#[inline]
-pub(crate) fn publish(
-    stack: Stack,
-    outcome: std::result::Result<(Values, bool), (Value, Failure)>,
-) -> (State, std::result::Result<Values, Value>) {
-    match outcome {
-        Ok((values, true)) => (State::Suspended(stack), Ok(values)),
-        Ok((values, false)) => (State::Dead, Ok(values)),
-        Err((error, kind)) => (State::Failed(stack, error.clone(), kind), Err(error)),
-    }
 }
 
 // Take the frames of a thread to reset, with the error they failed with.
@@ -418,18 +359,6 @@ pub(crate) fn host_entry(open: bool, handler: Option<ProtectedHandler>, base: us
 ))]
 pub(crate) fn push_frame(stack: &mut Stack, frame: Activation) {
     stack.push(frame);
-}
-
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures if old(stack).len() == 0 {
-        out.is_none() && final(stack)@ == old(stack)@
-    } else {
-        out == Some(old(stack)@.last()) && final(stack)@ == old(stack)@.drop_last()
-    },
-))]
-pub(crate) fn pop_frame(stack: &mut Stack) -> Option<Activation> {
-    stack.pop()
 }
 
 // The continuation stays below the frames of a callee that already ran.
@@ -509,7 +438,7 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     }
     #[cfg(verus_keep_ghost)]
     proof! { kept(old(stack)@,stack@); }
-    Some(Unwound::Frame(stack.pop()?))
+    Some(Unwound::Frame(pop_frame(stack)?))
 }
 
 // Leave frames above the catching call. A picked close method suspends

@@ -188,10 +188,10 @@ fn hidden_vararg_float_key() {
 }
 
 fn missing_nil_key(Ghost(x): Ghost<Ctx>)
-    requires !field_handler(Request::Index, Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }),
-        !field_handler(Request::NewIndex, Address { table:1, key:Value::Nil },
-            Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }),
+    requires table_world(Request::Index,Address { table:1, key:Value::Nil },
+        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }) is Raw,
+        table_world(Request::NewIndex,Address { table:1, key:Value::Nil },
+            Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }) is Raw,
 {
     let name = "t".to_string();
     let left = Expr::Var("t".to_string());
@@ -213,15 +213,13 @@ fn missing_nil_key(Ghost(x): Ghost<Ctx>)
         assert(!needs_field(Request::Index, at, store_heap(s)));
         assert(!needs_field(Request::NewIndex, at, store_heap(s)));
         assert(eval(index, g, x, s) == Some((Value::Nil, s)));
-        assert(write_field(x.l, at, Value::Int(7), store_heap(s)).is_none());
+        assert(write_index(x.l,Ref::Field(at),Value::Int(7),store_heap(s)).is_none());
     }
 }
 
 fn unanswered_table_index()
-    requires field_handler(Request::Index, Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }),
-        ask(Request::Index, seq![Value::Table(1), Value::Nil],
-            Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }).is_none(),
+    requires table_world(Request::Index,Address { table:1, key:Value::Nil },
+        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 })==TableAction::Handler(|_:Option<Value>| None),
 {
     let l = Layout { strings: Vec::new(), descriptors: Vec::new(), bodies: Vec::new(),
         arity: Vec::new(), budget: Vec::new(), hidden: false, fixed: 0, args: Vec::new(),
@@ -410,6 +408,86 @@ fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
         assert(eval(b,g,x,s)==Some((Value::Int(0),s)));
         assert(combine("-"@,Value::Bool(true),b,g,x,s)==Some((Value::Int(42),s))) by { reveal(combine); };
         binary_example(e,g,x,s,Value::Bool(true),(Value::Int(42),s));
+    }
+}
+
+proof fn unanswered_non_table_access(x:Ctx,s:Store,v:Value,k:Value,new:Value)
+    requires !(v is Table), ask(Request::Index,seq![v,k],store_heap(s)).is_none(),
+        ask(Request::NewIndex,seq![v,k,new],store_heap(s)).is_none(),
+    ensures field(v,k)==Some(Ref::Index(v,k)), read_ref(x,Ref::Index(v,k),s).is_none(),
+        write_index(x.l,Ref::Index(v,k),new,store_heap(s)).is_none(),
+{}
+
+fn non_table_nan_index(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
+    requires h==store_heap(Store {locals:seq![Value::Bool(false),Value::FloatBits(0x7ff8_0000_0000_0000u64)],
+            outside:h.outside,log:h.log,id:h.id}),
+        ask(Request::Index,seq![Value::Bool(false),Value::FloatBits(0x7ff8_0000_0000_0000u64)],h)
+            ==Some((seq![Value::Int(7)],h)),
+{
+    let tn="t".to_string();
+    let kn="k".to_string();
+    let t=Expr::Var("t".to_string());
+    let k=Expr::Var("k".to_string());
+    let ghost (a,b)=(t,k);
+    let e=Expr::Index(Box::new(t),Box::new(k));
+    proof {
+        reveal_strlit("t"); reveal_strlit("k");
+        let nan=Value::FloatBits(0x7ff8_0000_0000_0000u64);
+        let g=Scope { locals:seq![(tn,0usize),(kn,1usize)],vararg:None,fixed:0,flags:0 };
+        let s=Store { locals:seq![Value::Bool(false),nan],outside:h.outside,log:h.log,id:h.id };
+        assert(lookup(g.locals,"t"@,2)==Some(0usize)) by { reveal_with_fuel(lookup,3); };
+        assert(lookup(g.locals,"k"@,2)==Some(1usize));
+        assert(variable("t"@,g.locals,x,s)==Some(Ref::Slot(0)) && variable("k"@,g.locals,x,s)==Some(Ref::Slot(1)));
+        assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)) && place_of(b,g,x,s)==Some((Ref::Slot(1),s)));
+        assert(eval(a,g,x,s)==Some((Value::Bool(false),s)) && eval(b,g,x,s)==Some((nan,s)));
+        local_operand(a,g); local_operand(b,g);
+        super::super::super::capture::refresh_published(super::super::super::capture::open_slots(s.log),s.locals);
+        assert(reply_store(s,h)==s);
+        assert(!hidden(a,g) && !pending(a,b,g,x));
+        assert(place_of(e,g,x,s)==Some((Ref::Index(Value::Bool(false),nan),s))) by { reveal(place_of); };
+        assert(eval(e,g,x,s)==Some((Value::Int(7),s)));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn string_receiver_method(Ghost(h):Ghost<Heap>)
+    requires h==store_heap(Store {locals:seq![Value::Text(0,1)],outside:h.outside,log:h.log,id:h.id}),
+        ask(Request::Index,seq![Value::Text(0,1),Value::Text(2,1)],h)==Some((seq![Value::Opaque(1)],h)),
+        ask(Request::Call(1),seq![Value::Opaque(1),Value::Text(0,1)],h)==Some((seq![Value::Text(1,1)],h)),
+{
+    let key=vec!['m' as u8];
+    let ghost bytes=key@;
+    let l=Layout { strings:vec![vec![97u8],vec![65u8],key],descriptors:Vec::new(),bodies:Vec::new(),
+        arity:Vec::new(),budget:Vec::new(),hidden:false,fixed:0,args:Vec::new(),n_token:0,
+        regs:vec![0usize,1usize],up:Vec::new(),constants:Vec::new() };
+    let name="x".to_string();
+    let a=Expr::Var("x".to_string());
+    let ghost obj=a;
+    let args=Vec::new();
+    let ghost es=args@;
+    let e=Expr::Method(Box::new(a),"m".to_string(),args,1);
+    proof {
+        reveal_strlit("x"); reveal_strlit("m");
+        let x=Ctx { l,cap:Seq::empty(),child_at:Map::empty(),table_widths:Map::empty() };
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
+        let s=Store { locals:seq![Value::Text(0,1)],outside:h.outside,log:h.log,id:h.id };
+        super::super::super::capture::detached_without_children(&l,0);
+        assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(place_of(obj,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(eval(obj,g,x,s)==Some((Value::Text(0,1),s)));
+        assert(l.strings@.last()==l.strings@[2]);
+        assert(l.strings@[2]@ =~= bytes);
+        strings::named_last(&l,bytes);
+        assert(vstd::utf8::is_ascii_chars("m"@));
+        vstd::utf8::is_ascii_chars_encode_utf8("m"@);
+        assert(vstd::utf8::encode_utf8("m"@) =~= bytes);
+        assert(text(l,bytes)==Value::Text(2,1));
+        super::super::super::capture::refresh_published(super::super::super::capture::open_slots(s.log),s.locals);
+        assert(reply_store(s,h)==s);
+        assert(read_ref(x,field(Value::Text(0,1),Value::Text(2,1)).unwrap(),s)==Some((Value::Opaque(1),s)));
+        assert(argument_values(es,g,x,s)==Some((Seq::<Value>::empty(),s)));
+        assert(call_window(e,g,x,s)==Some((seq![Value::Opaque(1),Value::Text(0,1)],s)));
+        assert(eval(e,g,x,s)==Some((Value::Text(1,1),s)));
     }
 }
 

@@ -1,6 +1,6 @@
 //! Bridge the actual child body and installed descriptor vector to source functions.
 use super::*;
-use super::function_body::{body_adjustment,body_returns,child_fallthrough,compiled_block_returns,kernels::lower_child_words};
+use super::function_body::{body_adjustment,body_returns,body_supported,child_fallthrough,compiled_block_returns,kernels::lower_child_words};
 use crate::lowering::fixed::sequence::upvalues::{self,descriptors};
 use super::closure_lowering::{closure_opcode,closure_range,installed_closure,installs_child};
 use super::function_parameters::kernels::parameter_layout;
@@ -52,7 +52,7 @@ pub(crate) closed spec fn closure_bindings(parent:Gen,p:Proto,order:Seq<String>)
 pub(crate) closed spec fn prepared_child(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block) -> bool {
     &&& grows(before,parent) && parent==(Gen {captured:parent.captured,..before})
     &&& upvalues::extends(before.captured,parent.captured)
-    &&& exists |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && p.code@==finished.code
+    &&& exists |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
         && closure_bindings(parent,p,finished.captured)
 }
 
@@ -60,13 +60,14 @@ proof fn child_publication(before:Gen,parent:Gen,entry:Gen,finished:Gen,raw:Prot
     requires sane(before), parent.outer==outer@, parent==(Gen {captured:parent.captured,..before}),
         upvalues::extends(before.captured,parent.captured),
         forall |i:int| before.captured.len()<=i<parent.captured.len() ==> upvalues::visible(outer,(#[trigger] parent.captured[i])@),
-        child_fallthrough(entry,finished,body), raw.code@==finished.code, same_executable(raw,p),
+        child_fallthrough(entry,finished,body), raw.code@==finished.code, raw.constants@==finished.constants, same_executable(raw,p),
         raw.upvalues.len()==finished.captured.len(),
         forall |i:int| 0<=i<finished.captured.len() ==>
             upvalues::selects(parent.scope.locals,parent.captured,finished.captured[i]@,#[trigger] raw.upvalues@[i]),
     ensures prepared_child(before,parent,entry,p,body),
 {
     published_header(raw,p);
+    pool_consumers::publish_pool(raw,p,finished);
     reveal(sane);
     reveal(grows);
     reveal(later);
@@ -95,8 +96,10 @@ proof fn prepared_names(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block)
     requires prepared_child(before,parent,entry,p,body),
     ensures super::closure_lowering::captures_named(parent,p),
 {
-    let finished=choose |f:Gen| #[trigger] child_fallthrough(entry,f,body) && p.code@==f.code
+    reveal(prepared_child);
+    let finished=choose |f:Gen| #[trigger] child_fallthrough(entry,f,body) && pool_consumers::pool_image(p,f)
         && closure_bindings(parent,p,f.captured);
+    reveal(closure_bindings);
     let order=finished.captured;
     assert forall |i:int| 0<=i<p.upvalues.len() && (#[trigger] p.upvalues@[i]).in_stack
         && p.upvalues@[i].index<parent.top implies super::closure_lowering::named_slot(parent,p.upvalues@[i].index as int) by {
@@ -146,7 +149,7 @@ pub(super) proof fn compiled_child_closure(before:Gen,parent:Gen,after:Gen,entry
     reveal(eval);
     reveal(store);
     reveal(prepared_child);
-    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && p.code@==finished.code
+    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
         && closure_bindings(parent,p,finished.captured);
     reveal(closure_bindings);
     let order=b.captured;
@@ -176,15 +179,16 @@ proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:C
     requires prepared_child(before,parent,entry,p,body), 0<=entry.top<=255,
         (!x.l.hidden && entry.scope.flags!=2 || entry.code.len()>0 && tag(entry.code[0])==83),
         !close_pending(store(entry,x,c).log,entry.top), capture::open_below(c.1,entry.top),
-        statement::linear_block_run(body,entry.scope,x,store(entry,x,c)).is_some(),
+        body_supported(body,entry.scope,x,store(entry,x,c)),
         forall |b:Gen| #[trigger] child_fallthrough(entry,b,body) && p.code@==b.code && closure_bindings(parent,p,b.captured)
             ==> statement::begins(entry.code.len() as int,b,x,p.code@,c) && b.exits==entry.exits,
     ensures exists |b:Gen| b.code==p.code@ && #[trigger] body_returns(b,x,c,entry.top,
         statement::block_run(body,entry.scope,x,store(entry,x,c))),
 {
     reveal(prepared_child);
-    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && p.code@==finished.code
+    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
         && closure_bindings(parent,p,finished.captured);
+    pool_consumers::pool_code(p,b);
     super::function_body::child_word_body(entry,b,body);
     compiled_block_returns(entry,b,body,body_adjustment(entry),false,x,c);
 }

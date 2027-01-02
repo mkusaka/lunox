@@ -85,7 +85,7 @@ static void prepare(lua_State *L, unsigned id, int binary) {
 }
 
 enum query {
-    NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION,
+    NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION, TO_POINTER,
     RAW_GET_HIT, RAW_GET_MISS, RAW_GETI_HIT, RAW_GETI_MISS
 };
 
@@ -145,6 +145,10 @@ static void run(int binary, int resume, int precollect, int edit, enum query que
     case TO_C_FUNCTION:
         printf(" lua_tocfunction");
         assert(lua_tocfunction(hook_thread, -1) == NULL);
+        break;
+    case TO_POINTER:
+        printf(" lua_topointer");
+        assert(lua_topointer(hook_thread, -1) != NULL);
         break;
     case RAW_GET_HIT:
     case RAW_GET_MISS:
@@ -653,7 +657,238 @@ static void run_refusal(int binary, enum window_route route, enum window_edit ed
     lua_close(L);
 }
 
-int main(void) {
+typedef struct {
+    WindowAllocation allocation;
+    int collect;
+    int automatic;
+    int hooks;
+} FirstOpen;
+
+static void check_first_open_strings(lua_State *L, int collect) {
+    if (collect) {
+        assert(lua_isnil(L, 7) && lua_isnil(L, 8));
+        return;
+    }
+    lua_getglobal(L, LUA_STRLIBNAME);
+    assert(lua_istable(L, 7) && lua_rawequal(L, 7, -1));
+    lua_pop(L, 1);
+    lua_pushliteral(L, "");
+    assert(lua_getmetatable(L, -1));
+    assert(lua_istable(L, 8) && lua_rawequal(L, 8, -1));
+    lua_pop(L, 2);
+}
+
+static void check_first_open_slots(lua_State *L, const FirstOpen *probe) {
+    if (!probe->automatic) {
+        if (probe->collect) {
+            for (int slot = 1; slot <= 6; ++slot) assert(lua_isnil(L, slot));
+        } else {
+            lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+            assert(lua_istable(L, 1) && lua_rawequal(L, 1, -1));
+            lua_pop(L, 1);
+            lua_getglobal(L, LUA_UTF8LIBNAME);
+            for (int slot = 2; slot <= 5; ++slot)
+                assert(lua_istable(L, slot) && lua_rawequal(L, slot, -1));
+            lua_getfield(L, -1, "charpattern");
+            assert(lua_type(L, 6) == LUA_TSTRING && lua_rawequal(L, 6, -1));
+            lua_pop(L, 2);
+        }
+    }
+    check_first_open_strings(L, probe->collect);
+}
+
+static void hook_first_open(lua_State *L, lua_Debug *ar) {
+    FirstOpen *probe = *(FirstOpen **)lua_getextraspace(L);
+    assert(ar->event == LUA_HOOKCALL && !probe->hooks++ && lua_gettop(L) == 8);
+    check_first_open_slots(L, probe);
+    lua_setallocf(L, window_alloc, &probe->allocation);
+    probe->allocation.active = 1;
+    lua_newuserdatauv(L, 13, 0);
+    probe->allocation.active = 0;
+    assert(lua_gettop(L) == 9 && lua_isuserdata(L, 9));
+    check_first_open_slots(L, probe);
+}
+
+static void run_first_open(int binary, int automatic, int collect, int wrapped, int refusals) {
+    FirstOpen probe = {
+        .allocation = {.refusals = refusals}, .collect = collect, .automatic = automatic
+    };
+    lua_State *L = wrapped ? lua_newstate(window_alloc, &probe.allocation, 42) : luaL_newstate();
+    assert(L);
+    *(FirstOpen **)lua_getextraspace(L) = &probe;
+    lua_gc(L, LUA_GCSTOP);
+    assert(luaL_dostring(L,
+        "return function() local a,b,c,d,e,f,g,h=1,2,3,4,5,6,7,8 end") == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=first-open", "b") == LUA_OK);
+    }
+    if (automatic) lua_gc(L, LUA_GCRESTART);
+    luaL_openlibs(L);
+    lua_gc(L, LUA_GCSTOP);
+    assert(lua_gettop(L) == 1);
+    if (collect) lua_gc(L, LUA_GCCOLLECT);
+    lua_sethook(L, hook_first_open, LUA_MASKCALL, 0);
+    int status = lua_pcall(L, 0, 0, 0);
+    probe.allocation.active = 0;
+    lua_sethook(L, NULL, 0, 0);
+    assert(probe.hooks == 1 && status == (refusals == 2 ? LUA_ERRMEM : LUA_OK));
+    assert(probe.allocation.requests == (refusals ? 2 : 1));
+    if (status == LUA_ERRMEM) {
+        assert(lua_gettop(L) == 1 && !strcmp(lua_tostring(L, 1), "not enough memory"));
+    } else {
+        assert(lua_gettop(L) == 0);
+    }
+    printf("first open binary=%d automatic=%d collect=%d wrapped=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
+           binary, automatic, collect, wrapped, refusals, status, probe.allocation.requests,
+           probe.allocation.old, probe.allocation.size);
+    lua_close(L);
+}
+
+static void first_open_matrix(void) {
+    for (int binary = 0; binary <= 1; ++binary)
+        for (int automatic = 0; automatic <= 1; ++automatic)
+            for (int collect = 0; collect <= 1; ++collect)
+                for (int wrapped = 0; wrapped <= 1; ++wrapped)
+                    for (int refusals = 0; refusals <= 2; ++refusals)
+                        run_first_open(binary, automatic, collect, wrapped, refusals);
+}
+
+enum nested_open_slots { NESTED_RETAIN, NESTED_COLLECT, NESTED_OVERWRITE };
+
+static void check_nested_open_slots(lua_State *L, int mode) {
+    if (mode == NESTED_COLLECT) {
+        assert(lua_isnil(L, 1) && lua_isnil(L, 2));
+    } else if (mode == NESTED_OVERWRITE) {
+        assert(lua_tointeger(L, 1) == 51 && lua_tointeger(L, 2) == 52);
+    } else {
+        lua_getglobal(L, LUA_STRLIBNAME);
+        assert(lua_istable(L, 1) && lua_rawequal(L, 1, -1));
+        lua_pop(L, 1);
+        lua_pushliteral(L, "");
+        assert(lua_getmetatable(L, -1));
+        assert(lua_istable(L, 2) && lua_rawequal(L, 2, -1));
+        lua_pop(L, 2);
+    }
+}
+
+static void hook_nested_open(lua_State *L, lua_Debug *ar) {
+    FirstOpen *probe = *(FirstOpen **)lua_getextraspace(L);
+    assert(ar->event == LUA_HOOKCALL && !probe->hooks++ && lua_gettop(L) == 2);
+    check_nested_open_slots(L, probe->collect);
+    lua_setallocf(L, window_alloc, &probe->allocation);
+    probe->allocation.active = 1;
+    lua_newuserdatauv(L, 13, 0);
+    probe->allocation.active = 0;
+    assert(lua_gettop(L) == 3 && lua_isuserdata(L, 3));
+    check_nested_open_slots(L, probe->collect);
+}
+
+static int enter_nested_open(lua_State *L) {
+    FirstOpen *probe = *(FirstOpen **)lua_getextraspace(L);
+    assert(lua_gettop(L) == 2 && lua_isfunction(L, 2));
+    if (lua_type(L, 1) == LUA_TSTRING)
+        assert(!strcmp(luaL_checkstring(L, 1), "hook"));
+    if (probe->collect == NESTED_OVERWRITE) {
+        lua_pushinteger(L, 51);
+        lua_pushinteger(L, 52);
+        lua_pop(L, 2);
+    }
+    lua_sethook(L, hook_nested_open, LUA_MASKCALL, 0);
+    lua_call(L, 0, 0);
+    lua_sethook(L, NULL, 0, 0);
+    return 0;
+}
+
+enum nested_open_route { NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER };
+
+static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
+                            enum nested_open_route route) {
+    FirstOpen probe = {.allocation = {.refusals = refusals}, .collect = mode};
+    lua_State *L = lua_newstate(window_alloc, &probe.allocation, 42);
+    assert(L);
+    *(FirstOpen **)lua_getextraspace(L) = &probe;
+    lua_gc(L, LUA_GCSTOP);
+    static const char *const sources[] = {
+        [NESTED_CAPTURED] = "local c=...; local function target() end; return function() c(18,target) end",
+        [NESTED_LOOKUP] = "local _ENV=...; local function target() end; return function() c('hook',target) end",
+        [NESTED_REGISTER] = "local function target() end; return function() nested_open_probe('hook',target) end",
+    };
+    const char *source = sources[route];
+    assert(luaL_loadstring(L, source) == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=nested-open", "b") == LUA_OK);
+    }
+    if (route == NESTED_LOOKUP) {
+        lua_newtable(L);
+        lua_pushcfunction(L, enter_nested_open);
+        lua_setfield(L, -2, "c");
+    } else if (route == NESTED_CAPTURED) {
+        lua_pushcfunction(L, enter_nested_open);
+    }
+    lua_call(L, route != NESTED_REGISTER, 1);
+    int closure = luaL_ref(L, LUA_REGISTRYINDEX);
+    if (automatic) lua_gc(L, LUA_GCRESTART);
+    luaL_openlibs(L);
+    if (automatic) lua_gc(L, LUA_GCSTOP);
+    assert(lua_gettop(L) == 0);
+    if (route == NESTED_REGISTER) lua_register(L, "nested_open_probe", enter_nested_open);
+    assert(lua_gettop(L) == 0);
+    lua_pushinteger(L, 27);
+    lua_pushinteger(L, 38);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, closure);
+    if (mode == NESTED_COLLECT) lua_gc(L, LUA_GCCOLLECT);
+    int status = lua_pcall(L, 0, 0, 0);
+    probe.allocation.active = 0;
+    lua_sethook(L, NULL, 0, 0);
+    assert(probe.hooks == 1 && status == (refusals == 2 ? LUA_ERRMEM : LUA_OK));
+    assert(probe.allocation.requests == (refusals ? 2 : 1));
+    assert(lua_tointeger(L, 1) == 27 && lua_tointeger(L, 2) == 38);
+    if (status == LUA_ERRMEM) {
+        assert(lua_gettop(L) == 3 && !strcmp(lua_tostring(L, 3), "not enough memory"));
+    } else {
+        assert(lua_gettop(L) == 2);
+    }
+    static const char *const routes[] = {
+        [NESTED_CAPTURED] = "open", [NESTED_LOOKUP] = "lookup", [NESTED_REGISTER] = "register",
+    };
+    printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
+           routes[route], binary, automatic, mode, refusals, status,
+           probe.allocation.requests,
+           probe.allocation.old, probe.allocation.size);
+    lua_close(L);
+}
+
+static void nested_open_matrix(void) {
+    for (int binary = 0; binary <= 1; ++binary)
+        for (int automatic = 0; automatic <= 1; ++automatic)
+            for (enum nested_open_slots mode = NESTED_RETAIN; mode <= NESTED_OVERWRITE; ++mode)
+                for (int refusals = 0; refusals <= 2; ++refusals)
+                    run_nested_open(binary, automatic, mode, refusals, NESTED_CAPTURED);
+    for (int binary = 0; binary <= 1; ++binary)
+        for (int refusals = 0; refusals <= 2; ++refusals) {
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOOKUP);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_REGISTER);
+        }
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "first-open")) {
+        first_open_matrix();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "nested-open")) {
+        nested_open_matrix();
+        return 0;
+    }
+    assert(argc == 1);
+    first_open_matrix();
+    nested_open_matrix();
     static const FreshLibrary libraries[] = {
         {LUA_STRLIBNAME, NULL, LUA_STRLIBK},
         {LUA_COLIBNAME, "close", LUA_COLIBK},

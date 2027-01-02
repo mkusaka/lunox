@@ -736,6 +736,12 @@ pub(crate) closed spec fn constructor_header(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
     exists |h:Gen| #[trigger] header_written(a,h,fs,dest) && grows(h,b)
 }
 
+pub(crate) open spec fn header_slot(a:Gen,b:Gen,dest:int) -> bool {
+    let pc=a.code.len() as int;
+    &&& pc<b.code.len()
+    &&& tag(b.code[pc])==19 && a_of(b.code[pc])==dest
+}
+
 // The allocation premise applies at every reached NEWTABLE, not only
 // to the first allocation in a nested constructor.
 pub(super) closed spec fn fresh_path(l:Layout,code:Seq<u32>,c:Snapshot) -> bool {
@@ -798,7 +804,8 @@ pub(crate) closed spec fn constructed(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,de
 pub(super) proof fn constructor_expression(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int)
     requires grows(a,m), a.code==m.code, constructor_header(m,b,fs,dest),
         !open_field(fs) ==> constructed(m,b,fs,dest),
-    ensures constructor_header(a,b,fs,dest), !open_field(fs) ==> constructed(a,b,fs,dest),
+    ensures constructor_header(a,b,fs,dest), header_slot(a,b,dest),
+        !open_field(fs) ==> constructed(a,b,fs,dest),
 {
     let h=choose |h:Gen| header_written(m,h,fs,dest) && grows(h,b);
     let array=array_fields(fs,fs.len());
@@ -811,6 +818,10 @@ pub(super) proof fn constructor_expression(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr
     assert(table_tail(a,h,words));
     assert(table_emitted(a,h,true,dest,bits,fixed));
     assert(header_written(a,h,fs,dest));
+    reveal(table_emitted);
+    reveal(table_tail);
+    reveal(table_words_shape);
+    assert(b.code[a.code.len() as int]==h.code[a.code.len() as int]);
     if open_field(fs) { return; }
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
         && source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).is_some() implies

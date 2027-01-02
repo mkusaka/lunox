@@ -798,9 +798,9 @@ proof fn written_agrees(g:Gen,x:Ctx,d:Snapshot,r:Ref,v:Value,pc:int,t:Store)
             assert(e.0.take(g.top) =~= s.locals);
             assert(e.0.skip(n) =~= s.outside.update(i,v));
         },
-        Ref::Field(at)=>{
-            let h=write_field(x.l,at,v,store_heap(s)).unwrap();
-            write_keeps_registrations(x.l,at,v,store_heap(s),h);
+        Ref::Field(_) | Ref::Index(..)=>{
+            let h=write_index(x.l,r,v,store_heap(s)).unwrap();
+            write_keeps_registrations(x.l,r,v,store_heap(s),h);
             reply_projection(x.l,d,s,h);
             let regs=reply_regs(x.l,d,h);
             assert(h.open.dom()==store_heap(s).open.dom());
@@ -970,7 +970,7 @@ pub(super) proof fn one_field_live(a:Gen,b:Gen,ps:Seq<Place>,values:Seq<Expr>,lo
         let (v,u)=eval(e,a.scope,x,s).unwrap();
         if table_lowering::table_expr(e) { table_lowering::started_fresh(start,b,x,code,c); }
         let r=resolve(x,u,q).unwrap();
-        assert(r is Field && formed(x,p) && field_target_ref(b,x,c,p,u)==Some(r));
+        assert(is_index(r) && formed(x,p) && field_target_ref(b,x,c,p,u)==Some(r));
         assert(eval(e,table_lowering::at_slot(e,a.scope,lo),x,s)==Some((v,u)));
         let d=run_field_store(a,b,x,code,c,p,r,e,lo,v,u);
         assert(ended(b,x,code,c,d,put_ref(x,u,r,v).unwrap()));
@@ -1221,12 +1221,12 @@ proof fn witness_rhs(g:Scope,x:Ctx,s:Store,u:Store,rhs:Expr,vs:Seq<Expr>)
 
 #[verifier::spinoff_prover]
 pub(super) proof fn witness_write(x:Ctx,s:Store)
-    requires !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},store_heap(s)),
+    requires !needs_field(Request::NewIndex,Address {table:0,key:Value::Int(1)},store_heap(s)),
     ensures put_ref(x,s,Ref::Field(Address {table:0,key:Value::Int(1)}),Value::Int(1))==Some(Store {
         log:s.log.push(Entry::Write {at:Address {table:0,key:Value::Int(1)},value:Value::Int(1)}),..s }),
 {
     let at=Address {table:0,key:Value::Int(1)};
-    let h=write_field(x.l,at,Value::Int(1),store_heap(s)).unwrap();
+    let h=write_index(x.l,Ref::Field(at),Value::Int(1),store_heap(s)).unwrap();
     use super::super::super::super::capture;
     capture::published(capture::open_slots(s.log),s.locals);
     capture::refresh_length(s.locals,h.open);
@@ -1243,7 +1243,7 @@ proof fn witness_stores(x:Ctx,u:Store,out:Store,index:TargetPlace,other:TargetPl
         other==TargetPlace::Name(BindingName::Local(2)),
         u.locals.len()==3 && u.locals[0]==Value::Int(1) && u.locals[1]==Value::Table(0),
         super::super::super::super::capture::open_slots(u.log)==Set::empty().insert(0int),
-        !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},store_heap(u)),
+        !needs_field(Request::NewIndex,Address {table:0,key:Value::Int(1)},store_heap(u)),
         out==(Store {locals:u.locals.update(2,Value::Int(7)),log:u.log.push(Entry::Write {
             at:Address {table:0,key:Value::Int(1)},value:Value::Int(1)}),..u}),
     ensures put_places(x,u,seq![index,other],seq![Value::Int(1),Value::Int(7)],0)==Some(out),
@@ -1276,7 +1276,7 @@ pub(super) proof fn two_local_targets(g:Scope,x:Ctx,s:Store,u:Store,first:Expr,s
         u.locals[0]==Value::Int(1), u.locals[1]==Value::Table(0),
         super::super::super::super::capture::open_slots(u.log)==Set::empty().insert(0int),
         es==seq![first,second], vs==seq![rhs,Expr::Int(7)], eval(rhs,g,x,s)==Some((Value::Int(1),u)),
-        !field_handler(Request::NewIndex,Address {table:0,key:Value::Int(1)},store_heap(u)),
+        !needs_field(Request::NewIndex,Address {table:0,key:Value::Int(1)},store_heap(u)),
         out==(Store {locals:u.locals.update(2,Value::Int(7)),log:u.log.push(Entry::Write {
             at:Address {table:0,key:Value::Int(1)},value:Value::Int(1)}),..u}),
     ensures assignment(es,vs,g)(x,s)==Some(out),

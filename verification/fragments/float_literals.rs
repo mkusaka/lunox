@@ -169,10 +169,10 @@ proof fn literal_in_mixed_frame(b:Gen,start:int,dest:int,bits:u64,x:Ctx,code:Seq
     assert(code[start]==b.code[start]);
     if immediate_float(bits).is_none() {
         let i=choose |i:int| pool_float_words(b,start,dest,bits,i);
-        assert(x.l.constants@[i]==constant_value(b.constants[i],x.l));
+        if b.code.len()==start+2 { assert(code[start+1]==b.code[start+1]); }
+        pool_consumers::read_pool(b,x,code,start,pool_consumers::PoolUse::Load,i,b.constants[i]);
         assert(b.constants[i] is Float && b.constants[i]->Float_0.to_bits_spec()==bits);
         assert(x.l.constants@[i]==float_result(bits));
-        if b.code.len()==start+2 { assert(code[start+1]==b.code[start+1]); }
     }
     write_value(x,code,c,dest,float_result(bits),b.code.len() as int);
     landed(b,x,code,c,start,dest,float_result(bits));

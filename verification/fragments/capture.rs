@@ -141,6 +141,10 @@ pub(super) proof fn owners_leave_unmarked(log:Seq<Entry>,owners:Seq<bool>,base:i
     reveal(cells_owned);
 }
 
+pub(super) proof fn no_open_cells()
+    ensures open_slots(Seq::empty())==Set::empty(),
+{ reveal_with_fuel(open_slots,1); }
+
 pub(super) proof fn open_after(log:Seq<Entry>,entry:Entry)
     ensures open_slots(log.push(entry))==match entry { Entry::OpenCells(slots)=>slots@, _=>open_slots(log) },
 {
@@ -324,6 +328,7 @@ spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<super::Entry>,id:usize) -> bool
         super::Entry::Closers(_) | super::Entry::OpenCells(_) => true,
         super::Entry::DetachedCells(cells) => forall |i:int| cells@.dom().contains(i) && #[trigger] cells@[i] is Closure
             ==> cells@[i]->Closure_0<id,
+        _ => true,
     }
     &&& forall |i:int| 0<=i<l.bodies.len() ==> prior(#[trigger] l.bodies@[i].constants@,id)
 }

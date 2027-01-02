@@ -1,6 +1,6 @@
 //! Shared register/upvalue bindings and raw table operations. A cell
-//! index represents slot identity. The append log models successful
-//! updates to tables with no metatable, weak keys or weak values.
+//! index represents slot identity. The append log models raw writes
+//! and known metatable changes; weak keys and values are not modeled.
 use vstd::prelude::*;
 
 verus! {
@@ -12,10 +12,30 @@ struct Address { table:usize, key:Value }
 #[derive(Clone, Copy)]
 enum Entry {
     Write { at: Address, value: Value },
+    Metatable { table: usize, meta: Option<usize> },
     Closers(Ghost<Seq<usize>>),
     OpenCells(Ghost<Set<int>>),
     DetachedCells(Ghost<Map<int,Value>>),
     CloseError(Value),
+}
+
+// No metadata observation is different from a known absent metatable.
+closed spec fn no_metatable(log:Seq<Entry>,table:usize) -> bool
+    decreases log.len(),
+{
+    if log.len()==0 { false }
+    else if let Entry::Metatable {table:t,meta}=log.last() {
+        if t==table {meta.is_none()} else {no_metatable(log.drop_last(),table)}
+    } else { no_metatable(log.drop_last(),table) }
+}
+
+proof fn no_metatable_after(log:Seq<Entry>,e:Entry,table:usize)
+    ensures no_metatable(log.push(e),table)==match e {
+        Entry::Metatable {table:t,meta} if t==table => meta.is_none(),
+        _ => no_metatable(log,table),
+    },
+{
+    assert(log.push(e).drop_last() =~= log);
 }
 
 // A snapshot and its source Store share the close stack. Raw table

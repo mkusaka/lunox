@@ -101,7 +101,25 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The parser attaches
   these reservations to their parent prototypes. Guest retries use the
-  constructor acknowledgment path. C and guest text loads resize the lexer
+  constructor acknowledgment path. A variadic child reserves its initial
+  16-byte instruction vector and 4-byte line-info vector for `VARARGPREP`.
+  The quota matrix covers C and guest loads with contiguous and split
+  input. A second refusal prevents a reader refill for the function body.
+  An empty variadic child shrinks its instruction vector from 16 to 8
+  bytes and its line-info vector from 4 to 2 bytes after consuming
+  `end`. The matrix covers both reallocations for contiguous and split
+  C and guest loads. It checks emergency reclamation before retry, release
+  of the original block after a second refusal, and retention of a resized
+  block while the child closure survives. The split reader provides the
+  token after `end` before either reallocation and reaches EOF only
+  when both succeed. A single-line child with only a variadic parameter
+  and a return of two small integers fills both initial vectors. After
+  consuming `end`, its implicit return grows them from 16 to 32 and 4 to
+  8 bytes, then closing the prototype shrinks them to 20 and 5 bytes.
+  The quota matrix compares all four reallocations with Lua 5.5.1 for
+  contiguous and split C and guest loads, including a successful retry,
+  permanent refusal and the child closure's lifetime.
+  C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes
   and normalize newlines. Long comments count scanned delimiters and reset the buffer
@@ -187,8 +205,9 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   Pre-collection clears both windows before hook entry. The fixture
   checks source and binary closures, consecutive pops, and a caller
   slot below the protected function. Before entering the hook, it also
-  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, or `lua_tocfunction`
-  on the closure and checks that the two slots remain available.
+  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, `lua_tocfunction`,
+  or `lua_topointer` on the closure and checks that the two slots remain
+  available.
   An allocation refusal matrix compares the raw hook traces for direct
   calls, initial resumes, and calls from a C callback. It checks the
   identity of the exposed userdata, preservation of the untouched slots
@@ -218,8 +237,36 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   the hook after opening the library. It checks four combinations of
   spare hash capacity, retained values beyond the written slots, and
   clearing by full collection, with source and binary closures and an
-  optional caller slot. Other fresh library opens can leave deeper scratch
-  values from table growth and library initializers.
+  optional caller slot. The first full library open from an empty state
+  with collection stopped leaves `_PRELOAD`, four copies of the UTF-8
+  table, `utf8.charpattern`, the string table, and the string metatable in
+  the next eight slots. A direct C call hook on a source or binary closure
+  checks these identities before allocation and after emergency retry.
+  The fixture covers default and wrapped allocators during library open
+  and verifies that explicit collection before the call clears all eight
+  slots. With incremental collection running during the first full open,
+  the string initializer leaves the same table and metatable in slots seven
+  and eight. The direct hook fixture checks both identities, their survival
+  after emergency retry, and clearing by explicit precollection. A fixed
+  Lua frame can also carry the two deepest values into
+  a C callback that calls a second Lua function. The nested fixture parks
+  a two-slot caller prefix so the hooked function exposes the string table
+  and metatable at physical slots seven and eight. It compares their
+  identities, explicit precollection, overwriting both cells, and
+  allocation retry for source and binary input. The nested comparison
+  runs the first library open with incremental GC running or stopped.
+  The root function is prepared before opening libraries, so the
+  comparison isolates the nested transfer from later loader scratch
+  writes. One automatic-GC route loads the C function through a raw
+  environment lookup and reads an existing string argument in the
+  callback. A second route registers the C function once in the plain
+  global table after opening libraries. The light C function uses the
+  first slot. A slow assignment can write the name and the global
+  table into the next two slots. The saved string table and metatable
+  are deeper in the stack. An index metamethod invalidates the saved
+  suffix because it can write above the caller's registers. Other
+  fresh library opens can leave deeper scratch values from table
+  growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native
