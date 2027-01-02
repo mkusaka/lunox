@@ -1330,10 +1330,10 @@ pub(crate) fn statement(
             // A forward edge can later require closing captured locals.
             g.emit(Op::Close, 0, 1, 0)?;
             #[cfg(verus_keep_ghost)]
-            proof! { closure_extensions_join(start,reserved,g@); }
+            proof_decl! { let ghost closed=g@; }
             g.exits.push(pc);
             #[cfg(verus_keep_ghost)]
-            proof! { break_step(start, g@, *stmt); }
+            proof! { emitted_break(start,reserved,closed,g@,*stmt); }
             Ok(())
         }
         Stmt::Label(name) => {
@@ -1549,6 +1549,10 @@ pub(crate) fn statements(
             if i>0 { assert(sites.last()==sites[i as int-1]); }
             if current_nil { assert(p.left+1==p.right && p.right==g@.code.len()); }
             assert(p.right==g@.code.len());
+            assert(p.jump_words.is_some() ==> p.jump_words==Some((old_gen,g@)) && p.right==p.left+2) by {
+                reveal(layout_site);
+                assert(layout_site(body@[i as int],p));
+            }
             if fuse { label_stack_extends(stack@,old_gen.code.len() as int,g@.code.len() as int); }
             label_stack_kept(declared_stack,before_stmt,stack@);
             if declared {
@@ -1567,7 +1571,13 @@ pub(crate) fn statements(
                 groups=groups.push(RunGroup {from:i as int,to:i as int+1,pre:old_gen,post:g@});
                 if current_nil { span_one(body@,i as int,m.scope); }
             }
-            if fuse && g@!=new_gen { record_site(p,stack@); }
+            if fuse && g@!=new_gen {
+                assert(p.jump.is_none() && p.blocks.len()==0) by {
+                    reveal(layout_site);
+                    assert(layout_site(body@[i as int],p));
+                }
+                record_site(p,stack@);
+            }
             record_append(sites,p,before_stmt,stack@);
             let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p),runs:groups,
                 labels:Set::empty(),owner:None,pending:ISet::empty()};

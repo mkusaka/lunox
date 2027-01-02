@@ -1405,13 +1405,19 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
     }),
 {
     use super::statement::{leave_jump_view,source_goto,label_index_view};
-    use super::statement::source_layout::root_goto_bound;
+    use super::statement::source_layout::{layout_site,root_goto_bound};
     use super::statement::statement_runs::{goto_group_image,layout_image};
     let raw=layout_image(l,first).code;
-    let s=l.sites[at]; let (a,b)=s.jump_words.unwrap(); let o=s.jump.unwrap();
+    let s=l.sites[at];
+    assert(s.jump.is_some() && s.jump_words.is_some() && s.jump.unwrap().name==ast@[at]->Goto_0@) by {
+        reveal(layout_site);
+        assert(layout_site(ast@[at],s));
+    }
+    let (a,b)=s.jump_words.unwrap(); let o=s.jump.unwrap();
     let pc=o.pc as int;
     root_goto_bound(ast,l,at,o);
     label_index_view(ast@,o.name);
+    assert(ast@[to] is Label && ast@[to]->Label_0@==o.name);
     let p=choose |p:(String,kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
     let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
     site_origin_at(l.labels,raw,first.code.len() as usize,p,i);

@@ -334,7 +334,8 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
         ensures out.is_ok() ==> out.unwrap() == old(self)@.code.len()
-            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56,
+            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56
+            && final(self).proto.protos@ == old(self).proto.protos@,
     ))]
     pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
         let pc = self.proto.code.len();

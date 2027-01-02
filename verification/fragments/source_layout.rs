@@ -30,6 +30,7 @@ pub(crate) open spec fn child_at(l:LayoutBlock,lo:int,hi:int) -> bool {
     lo<=l.left<=l.right<=hi
 }
 
+#[verifier::opaque]
 pub(crate) open spec fn layout_site(st:Stmt,p:LayoutSite) -> bool
     decreases st,
 {
@@ -285,6 +286,7 @@ pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
             && layout_map(l)[path]==site.left }),
     decreases path.len(),
 {
+    reveal(layout_site);
     if path.len()>1 && 0<=path[0]<b@.len() {
         let st=b@[path[0]];
         let site=l.sites[path[0]];
@@ -312,6 +314,7 @@ pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(S
         layout_map(l).dom().contains(path) && pair.1.pc as int==layout_map(l)[path] && pair.1.marked@==Some(pair.1.pc),
 {
     layout_lookup(b,l,path);
+    reveal(layout_site);
     layout_at(l,path).unwrap().mark.unwrap()
 }
 
@@ -378,11 +381,13 @@ pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
         }),
     ensures layout_block(b,l),
 {
+    reveal(layout_site);
 }
 
 pub(super) proof fn layout_fused(st:Stmt,p:LayoutSite)
     requires st is Local || st is Assign, layout_site(st,p), p.left+1==p.right,
     ensures layout_site(st,LayoutSite {left:p.left-1,right:p.right-1,..p}),
 {
+    reveal(layout_site);
 }
 }

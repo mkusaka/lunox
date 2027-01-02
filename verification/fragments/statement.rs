@@ -4471,6 +4471,18 @@ proof fn break_step(a: Gen, b: Gen, st: Stmt)
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn emitted_break(a:Gen,p:Gen,q:Gen,b:Gen,st:Stmt)
+    requires sane(a), st is Break, pushed(a,p,p.code.last()), tag(p.code.last())==56,
+        emitted(p,q,54,0,1,0,false), q.children==p.children, p.children==a.children,
+        b==(Gen {exits:a.exits.push(a.code.len() as usize),..q}), a.code.len()<=usize::MAX,
+    ensures entered(a,b), housed(a,b), steps(a,b,one(st,a.scope)), closure_extension(a,b),
+{
+    grown(a,p,q);
+    assert(q.code[a.code.len() as int]==p.code.last());
+    break_step(a,b,st);
+}
+
 // A loop that ends does so the same way with more tests allowed.
 proof fn same_loop(test: Expr, g: Scope, round: spec_fn(Store) -> Run, m: nat, n: nat, x: Ctx, s: Store)
     requires whirl(test, g, round, m, x, s).is_some(), whirl(test, g, round, n, x, s).is_some(),
