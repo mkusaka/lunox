@@ -441,6 +441,15 @@ pub(super) proof fn next_declared_slots(ss:Seq<Stmt>,i:nat)
     },
 {}
 
+pub(super) proof fn declared_slots_include(ss:Seq<Stmt>,i:nat,n:nat)
+    requires i<n<=ss.len(), ss[i as int] is CloseLocal,
+    ensures ss[i as int]->CloseLocal_0.len()<=declared_slots(ss,n),
+    decreases n,
+{
+    next_declared_slots(ss,(n-1) as nat);
+    if i+1<n { declared_slots_include(ss,i,(n-1) as nat); }
+}
+
 pub(crate) type LabelEntries = Seq<(String,kernels::Label)>;
 
 pub(crate) open spec fn has_label(a:LabelEntries,name:Seq<char>) -> bool {

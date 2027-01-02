@@ -1435,6 +1435,8 @@ pub(crate) fn statement(
         && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && out.unwrap() == declares_closer(body@, body@.len() as int)
+        && (out.unwrap() ==> old(g)@.top < final(g)@.top)
+        && final(g)@ == (Gen {code:final(g)@.code,..layout_image(final(layout)@,old(g)@)})
         && final(layout)@.image==Some(BlockImage {entry:old(g)@,patched:final(g)@.code,repeat})
         && grouped_runs(body@,final(layout)@.sites,final(layout)@.runs,old(g)@,layout_image(final(layout)@,old(g)@))
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
@@ -1706,6 +1708,13 @@ pub(crate) fn statements(
             record_close(*body,layout@,ran_stack,stack@,ran.code.len() as int);
             patched_parks(layout@,ran.code,stack@);
             group_image(body@,sites,groups,first,ran);
+            assert(layout_image(layout@,first)==ran);
+            if close_local {
+                let j=choose |j:int| 0<=j<body.len() && (#[trigger] body@[j]) is CloseLocal;
+                assert(layout_site(body@[j],sites[j]));
+                goto_lowering::declared_slots_include(body@,j as nat,body.len() as nat);
+                assert(first.top<ran.top);
+            }
             assert(!declares_label(body@) ==> layout_image(layout@,first)==g@);
             child_block_history(layout@,first,ran);
             layout_finish(*body,layout@);
@@ -1812,6 +1821,13 @@ pub(crate) fn scope(
         }
         pending_in_image(*body,layout@);
         pending_parks_slice(layout@,layout@.image.unwrap().patched,g@.code);
+        let raw=layout_image(layout@,start);
+        assert(scope_storage(start,raw,g@)) by {
+            reveal(housed);
+            if closed!=inner { reveal(emitted); reveal(pushed); reveal(later); }
+            else { reveal(prefix); }
+        }
+        assert(declares_closer(body@,body.len() as int) ==> layout@.right<g@.code.len());
         layout_left_scope(*body,layout@,g@);
     }
     #[cfg(verus_keep_ghost)]

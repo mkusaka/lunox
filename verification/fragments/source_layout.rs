@@ -77,6 +77,7 @@ pub(crate) open spec fn layout_site(st:Stmt,p:LayoutSite) -> bool
     decreases st,
 {
     &&& p.left<=p.right
+    &&& (st is CloseLocal ==> st->CloseLocal_2<st->CloseLocal_0.len())
     &&& match st {
         Stmt::Label(name) => p.mark.is_some() && p.left==p.right
             && p.mark.unwrap().0@==name@ && p.mark.unwrap().1.pc==p.left
@@ -414,6 +415,12 @@ pub(super) proof fn record_close(body:Block,l:LayoutBlock,before:Seq<goto_loweri
     }
 }
 
+// Patching keeps the register, constant and capture layout of the body.
+pub(crate) open spec fn scope_storage(entry:Gen,raw:Gen,done:Gen) -> bool {
+    prefix(raw.constants,done.constants) && prefix(raw.captured,done.captured) && raw.outer==done.outer
+        && (raw.top==entry.top || raw.top<=raw.stack) && raw.stack<=done.stack
+}
+
 // Keep the child image before a parent patches its breaks or adds its
 // epilogue. Its run and label certificates remain usable after nesting.
 pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
@@ -436,7 +443,8 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     &&& l.closed.is_some() ==> widened(m.entry,l.closed.unwrap()) && scope_departures(m.entry,l.closed.unwrap(),b)
         && goto_lowering::jump_ownership(m.entry,l.closed.unwrap())
         && (l.closed.unwrap().goto_sites==ran.goto_sites && l.closed.unwrap().exits==ran.exits)
-        && scope_ending(m.entry,l.right,l.closed.unwrap())
+        && scope_storage(m.entry,ran,l.closed.unwrap()) && scope_ending(m.entry,l.right,l.closed.unwrap())
+        && (declares_closer(b@,b.len() as int) ==> l.right<l.closed.unwrap().code.len())
         && (!declares_label(b@) ==> scope_raw_entry(m.entry,layout_image(l,m.entry),l.closed.unwrap()))
 }
 
@@ -1168,7 +1176,10 @@ pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
 pub(super) proof fn layout_left_scope(body:Block,l:LayoutBlock,done:Gen)
     requires layout_block(body,l), widened(l.image.unwrap().entry,done), scope_departures(l.image.unwrap().entry,done,body),
         scope_ending(l.image.unwrap().entry,l.right,done), goto_lowering::jump_ownership(l.image.unwrap().entry,done),
-        ({let raw=layout_image(l,l.image.unwrap().entry); done.goto_sites==raw.goto_sites && done.exits==raw.exits}),
+        ({let raw=layout_image(l,l.image.unwrap().entry);
+            scope_storage(l.image.unwrap().entry,raw,done) && done.goto_sites==raw.goto_sites && done.exits==raw.exits
+        }),
+        declares_closer(body@,body.len() as int) ==> l.right<done.code.len(),
         pending_parks(l,done.code),
         !declares_label(body@) ==> scope_raw_entry(l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry),done),
     ensures layout_block(body,LayoutBlock {closed:Some(done),..l}),
