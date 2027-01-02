@@ -1600,7 +1600,7 @@ def check(module, model, name):
                 or gc.count("self.slots.push(slot.clone());") != 1
                 or gc.count("for slot in &self.slots {\n            visit(&slot.borrow());") != 1
                 or gc.count("self.slots.truncate(mark.slots);") != 1
-                or locals_rs.count("let Some((name, slot)) = frame.bindings.get(index) else {") != 1
+                or locals_rs.count("let Some((name, slot)) = binding else {") != 1
                 or locals_rs.count("""        let value = if let Some(v) = replacement {
             slot.replace(v);
             None
@@ -3900,12 +3900,12 @@ impl Sweeping for Lua {
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {
-        let site = self.sites.iter().rev().nth(level)?;
-        if let Position::Byte(function, pc) = &site.position {
+        let frame = self.sites.len().checked_sub(level + 1)?;
+        if let Some((function, pc)) = self.byte_position(frame) {
             return function
                 .proto
                 .debug
-                .active_locals(*pc as u32)
+                .active_locals(pc as u32)
                 .nth(index)?
                 .name
                 .as_deref();
@@ -3951,7 +3951,7 @@ impl Sweeping for Lua {
                 slot.clone(),
             ));
         }
-        let visible = limit.min(regs.len());
+        let visible = visible_registers(bindings.len(), limit, regs.len());
         if visible > bindings.len() {
             let label: Rc<str> = Rc::from("(temporary)");
             bindings.extend(
@@ -3960,8 +3960,7 @@ impl Sweeping for Lua {
                     .map(|slot| (label.clone(), slot.clone())),
             );
         }"""
-        address = """        frame.materialize();
-        if n < 0 {
+        address = """        if n < 0 {
             let Some(extra) = &frame.extra else {
                 return Ok(vec![Value::Nil]);
             };
@@ -3971,8 +3970,16 @@ impl Sweeping for Lua {
             };
             return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
-        let Some((name, slot)) = frame.bindings.get(index) else {
-            let live = frame.bindings.len();
+        if let Some((name, slot)) = frame.register_local(index) {
+            return Ok(edit_local(name, &mut slot.borrow_mut(), replacement));
+        }
+        let binding = if frame.view.is_some() {
+            None
+        } else {
+            frame.bindings.get(index)
+        };
+        let Some((name, slot)) = binding else {
+            let live = frame.visible_len();
             if n > 0
                 && let Some(window) = &mut state.hook_window
                 && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)
@@ -4032,8 +4039,7 @@ impl Sweeping for Lua {
                 Rc::from("(C temporary)"),
                 Rc::new(RefCell::new(Value::Bool(true))),
             ));
-        }
-        frame.materialize();"""
+        }"""
         varargs = "self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"
         if (coroutine.count(select_state) != 1 or locals_rs.count(frame) != 1
                 or locals_rs.count(varargs) != 1):
@@ -5242,9 +5248,8 @@ impl Sweeping for Lua {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.
                     if self.debug_state.stack.len() > before
-                        && let Some(frame) = self.debug_state.locals.last_mut()
+                        && let Some(frame) = self.debug_state.materialize_last()
                     {
-                        frame.materialize();
                         frame.root_for_hook(&mut self.roots);
                     }
                     // The handler stays live. Restore children above it

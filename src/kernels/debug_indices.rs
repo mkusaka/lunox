@@ -25,6 +25,18 @@ pub(crate) fn temporary(index: usize, argc: usize, write: bool, thread: bool) ->
     index < argc && (!write || index < if thread { 4 } else { 3 })
 }
 
+// Named locals remain visible above the temporary-slot cutoff.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == {
+        let end = if named > limit { named } else { limit };
+        if end < width { end } else { width }
+    },
+))]
+pub(crate) fn visible_registers(named: usize, limit: usize, width: usize) -> usize {
+    let end = if named > limit { named } else { limit };
+    if end < width { end } else { width }
+}
+
 // ldebug.c:getfuncname declines attribution for a tail-call frame even
 // when the caller has a name. The caller has already located the frame.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

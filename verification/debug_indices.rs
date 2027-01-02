@@ -64,6 +64,12 @@ spec fn paired(bindings:Seq<Binding>,names:Seq<Option<usize>>,regs:Seq<Slot>) ->
         && bindings[j].0==if j<names.len() {names[j]} else {None})
 }
 
+// Direct lookup exposes exactly the same indices as the row built for transfers.
+proof fn direct_register_rank(named:nat,limit:nat,width:nat,index:nat)
+    ensures (index<size(named,limit,width)) == (index<width && (index<named || index<limit)),
+{
+}
+
 // Project Locals::materialize. None represents the temporary label.
 // The visible limit may be below the count of active debug entries.
 fn materialize(locals:&[Local],pc:u32,regs:&[Slot],limit:usize) -> (out:Vec<Binding>)
@@ -102,10 +108,11 @@ fn materialize(locals:&[Local],pc:u32,regs:&[Slot],limit:usize) -> (out:Vec<Bind
         }
     }
     let ghost names=labels(locals@,pc,locals@.len());
-    let visible=limit.min(regs.len());
+    let visible=visible_registers(bindings.len(),limit,regs.len());
+    assert(visible==size(names.len(),limit as nat,regs@.len()));
     while bindings.len()<visible
         invariant
-            visible==if limit<=regs.len() {limit} else {regs.len()},
+            visible==size(names.len(),limit as nat,regs@.len()),
             size(names.len(),0,regs@.len())<=bindings.len()<=size(names.len(),limit as nat,regs@.len()),
             paired(bindings@,names,regs@),
         decreases visible-bindings.len(),

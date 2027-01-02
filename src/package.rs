@@ -388,8 +388,7 @@ impl Lua {
     fn require_slot(&mut self, value: Value) -> super::Slot {
         let slot = Rc::new(RefCell::new(value));
         self.roots.slot(&slot);
-        if let Some(frame) = self.debug_state.locals.last_mut() {
-            frame.materialize();
+        if let Some(frame) = self.debug_state.materialize_last() {
             Rc::make_mut(&mut frame.bindings).push((Rc::from("(C temporary)"), slot.clone()));
         }
         slot

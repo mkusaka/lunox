@@ -25,7 +25,7 @@ impl FailedRows<FailedFrame> for RestoredRows<'_> {
         };
         // Materialize shared slots first so the handler can edit a binding
         // and still inspect it after collection.
-        frame.locals.materialize();
+        frame.site.materialize(&mut frame.locals);
         frame.locals.root_for_hook(self.roots);
         self.roots.value(&frame.function);
         self.stack.push(frame.function);
@@ -216,16 +216,16 @@ impl Lua {
 
     fn describe_frame(&self, debug: &DebugState, index: usize, out: &mut Vec<u8>) {
         let position = &debug.sites[index].position;
-        let location = match position {
-            Position::Byte(f, _) => Some((f.proto.source.as_deref(), f.proto.line_defined)),
-            _ => None,
-        };
+        let locals = debug.locals.get(index);
+        let location = position
+            .byte(locals)
+            .map(|(f, _)| (f.proto.source.as_deref(), f.proto.line_defined));
         let resolved = self.display_name(debug, index, matches!(location, Some((_, 0))));
         let name = resolved
             .as_ref()
             .map(|(label, kind)| (label.as_ref(), *kind));
         if let Some((source, first)) = location {
-            describe_lua(source, first, position, name, out);
+            describe_lua(source, first, position.line(locals), name, out);
         } else if let Some((label, kind)) = name {
             out.extend_from_slice(format!("[C]: in {kind} '").as_bytes());
             out.extend_from_slice(label);
@@ -256,7 +256,7 @@ impl DebugState {
             describe_lua(
                 f.proto.source.as_deref(),
                 f.proto.line_defined,
-                &Position::Byte(f.clone(), pc),
+                Position::Byte(f.clone(), pc).line(None),
                 name,
                 &mut line,
             );
@@ -264,7 +264,7 @@ impl DebugState {
                 Some(Box::new(FailedActivation {
                     function: Value::Function(id),
                     site: super::CallSite {
-                        position: Position::Byte(f, pc),
+                        position: Position::Registers,
                         name: name.map(|(key, kind)| (super::Cow::Owned(key.to_owned()), kind)),
                     },
                     locals: frame.failed_locals(pc),
@@ -283,13 +283,12 @@ impl DebugState {
 fn describe_lua(
     source: Option<&[u8]>,
     first: u32,
-    position: &Position,
+    line: i64,
     name: Option<(&[u8], &'static str)>,
     out: &mut Vec<u8>,
 ) {
     let source = error_source(source.unwrap_or(b"=?"));
     out.extend_from_slice(&source);
-    let line = position.line();
     if line > 0 {
         out.extend_from_slice(format!(":{line}").as_bytes());
     }

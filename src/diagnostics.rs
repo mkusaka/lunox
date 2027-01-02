@@ -142,9 +142,8 @@ impl Lua {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.
                     if self.debug_state.stack.len() > before
-                        && let Some(frame) = self.debug_state.locals.last_mut()
+                        && let Some(frame) = self.debug_state.materialize_last()
                     {
-                        frame.materialize();
                         frame.root_for_hook(&mut self.roots);
                     }
                     // The handler stays live. Restore children above it

@@ -5642,17 +5642,18 @@ conversion sites and the stack levels for getinfo, getlocal and
 setlocal. This assumes Lua's 32-bit C int conversion on supported hosts.
 The conversion proof does not establish which stack frame is active.
 
-For a selected register frame the materialization model filters the
-debug entries at the current PC, pairs them in order with register
-addresses and extends them with temporary labels. It derives the
-visible count as the larger of the active count and the temporary
-limit, capped by the number of registers. Lookup after narrowing
-selects the corresponding register for a positive visible index or
-the corresponding extra slot for an in-range negative index. Zero
-and out-of-range positions select none. Varargs are supplied after
-visibility filtering. The checker guards the materialization and
-access code. String decoding and mutation of shared cells are outside
-this projection.
+A saved register view supplies the ordinary call's PC, temporary
+limit and live cells. Inspection selects one active label and cell
+without materializing the row. A transfer hook or retained failure
+may still need a full row; the materialization model pairs the active
+labels with register addresses and extends them with temporaries.
+The shared `visible_registers` kernel computes the capped visible
+count. `direct_register_rank` shows that lookup selects the same
+indices as that full row, including a named local above the temporary
+limit. Negative indices select only in-range extras; zero and
+out-of-range positions select none. The checker guards the adapters.
+This does not prove saved-PC propagation, byte-label rendering, or
+mutation through the runtime's shared cells.
 
 A hidden-vararg callee moves its function and fixed arguments past
 the extras. Beyond the caller's ordinary slots, `hidden_offset` and

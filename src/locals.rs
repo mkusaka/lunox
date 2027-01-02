@@ -1,7 +1,7 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, bytes};
-use crate::kernels::debug_indices::{hidden_offset, temporary};
+use crate::kernels::debug_indices::{hidden_offset, temporary, visible_registers};
 use crate::kernels::hook_count::{edit_local, hook_cell};
 use crate::kernels::selection::{extra_count_key, extra_index};
 
@@ -381,16 +381,48 @@ impl Locals {
         .then_some(view.limit)
     }
 
-    pub(super) fn materialize(&mut self) {
-        let Some(RegisterView {
+    pub(super) fn register_position(&self) -> Option<(&Rc<super::bytevm::ByteFn>, usize)> {
+        let view = self.view.as_ref()?;
+        Some((&view.function, view.pc))
+    }
+
+    fn register_local(&self, index: usize) -> Option<(Value, &Slot)> {
+        let view = self.view.as_ref()?;
+        let slot = view.regs.get(index)?;
+        let local = view
+            .function
+            .proto
+            .debug
+            .active_locals(view.pc as u32)
+            .nth(index);
+        if index >= view.limit && local.is_none() {
+            return None;
+        }
+        let name = local
+            .and_then(|local| local.name.as_deref())
+            .unwrap_or(b"(temporary)");
+        Some((Value::bytes(name.to_vec()), slot))
+    }
+
+    fn visible_len(&self) -> usize {
+        self.view.as_ref().map_or(self.bindings.len(), |view| {
+            let named = view
+                .function
+                .proto
+                .debug
+                .active_locals(view.pc as u32)
+                .count();
+            visible_registers(named, view.limit, view.regs.len())
+        })
+    }
+
+    pub(super) fn materialize(&mut self) -> Option<(Rc<super::bytevm::ByteFn>, usize)> {
+        let RegisterView {
             function,
             pc,
             regs,
             limit,
-        }) = self.view.take()
-        else {
-            return;
-        };
+        } = self.view.take()?;
         let proto = &function.proto;
         let bindings = Rc::make_mut(&mut self.bindings);
         bindings.clear();
@@ -402,7 +434,7 @@ impl Locals {
                 slot.clone(),
             ));
         }
-        let visible = limit.min(regs.len());
+        let visible = visible_registers(bindings.len(), limit, regs.len());
         if visible > bindings.len() {
             let label: Rc<str> = Rc::from("(temporary)");
             bindings.extend(
@@ -411,6 +443,7 @@ impl Locals {
                     .map(|slot| (label.clone(), slot.clone())),
             );
         }
+        Some((function, pc))
     }
 }
 
@@ -548,7 +581,6 @@ impl Lua {
                 Rc::new(RefCell::new(Value::Bool(true))),
             ));
         }
-        frame.materialize();
         if n < 0 {
             let Some(extra) = &frame.extra else {
                 return Ok(vec![Value::Nil]);
@@ -559,8 +591,16 @@ impl Lua {
             };
             return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
-        let Some((name, slot)) = frame.bindings.get(index) else {
-            let live = frame.bindings.len();
+        if let Some((name, slot)) = frame.register_local(index) {
+            return Ok(edit_local(name, &mut slot.borrow_mut(), replacement));
+        }
+        let binding = if frame.view.is_some() {
+            None
+        } else {
+            frame.bindings.get(index)
+        };
+        let Some((name, slot)) = binding else {
+            let live = frame.visible_len();
             if n > 0
                 && let Some(window) = &mut state.hook_window
                 && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)

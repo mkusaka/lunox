@@ -316,14 +316,9 @@ impl Frame {
             }
             message.ends_with(&label).then(|| super::bytes(&label))
         });
+        debug.retain_position();
         if let Some(locals) = debug.locals.last_mut() {
-            locals.registers(
-                &self.function,
-                pc,
-                &self.regs,
-                self.varargs.as_ref(),
-                self.regs.len(),
-            );
+            self.observe_locals(pc, self.regs.len(), locals);
         }
         self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
         Some((slots, label))
@@ -401,6 +396,15 @@ impl Frame {
             .map(Instruction)
             .filter(|ins| matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall)))
             .map_or(self.regs.len(), Instruction::a);
+        self.observe_locals(pc, limit, locals);
+    }
+
+    pub(super) fn observe_locals(
+        &self,
+        pc: usize,
+        limit: usize,
+        locals: &mut super::locals::Locals,
+    ) {
         locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
     }
 
@@ -1579,10 +1583,7 @@ impl Lua {
                 self.prepare_call_window(owner, base, nargs, &r.regs);
             }
         }
-        if let Some(locals) = self.debug_state.locals.last_mut() {
-            locals.registers(&r.function, pc, &r.regs, r.varargs.as_ref(), limit);
-        }
-        self.debug_state.byte_line(r.function.clone(), pc);
+        self.debug_state.observe_registers(r, pc, limit);
     }
 
     pub(crate) fn hooked(&self) -> bool {
@@ -1596,12 +1597,16 @@ impl Lua {
     // Run the count and line hooks of an arithmetic helper. The result
     // tells whether a hook yielded.
     pub(crate) fn helper_hook(&mut self, r: &Frame) -> Result<bool> {
-        if let Some(locals) = self.debug_state.locals.last_mut() {
-            let extra = r.varargs.as_ref();
-            locals.registers(&r.function, r.pc - 1, &r.regs, extra, r.regs.len());
-        }
+        self.save_hook_registers(r, r.pc - 1, r.regs.len());
         self.frame_line_hook(r, r.pc - 1)?;
         Ok(std::mem::take(&mut self.debug_state.hook_yield))
+    }
+
+    fn save_hook_registers(&mut self, r: &Frame, pc: usize, limit: usize) {
+        self.debug_state.retain_position();
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            r.observe_locals(pc, limit, locals);
+        }
     }
 
     #[inline(always)]
@@ -1823,8 +1828,6 @@ impl Lua {
         r.refresh(self);
         let f = r.function.clone();
         let p = &f.proto;
-        let varargs = r.varargs.clone();
-        let extra = varargs.as_ref();
         let mut skip_hook = match r.suspension.paused_hook.take() {
             Some(Pause::Arithmetic(helper, target)) => {
                 if let Some(step) = retry_arithmetic(self, r, helper, target)? {
@@ -1870,10 +1873,7 @@ impl Lua {
                         // A close method can inspect the locals live at CLOSE
                         // or RETURN, which need not match the preceding CALL.
                         let pc = r.pc - 1;
-                        if let Some(locals) = self.debug_state.locals.last_mut() {
-                            locals.registers(&f, pc, &r.regs, extra, r.regs.len());
-                        }
-                        self.debug_state.byte_line(f.clone(), pc);
+                        self.debug_state.observe_registers(r, pc, r.regs.len());
                         return close_call(r, self.close_metamethod(&value), value);
                     }
                     CloseAction::Return(count) => {
@@ -1885,10 +1885,8 @@ impl Lua {
                             .ok_or("invalid return registers")?;
                         // The return hook reports these values, not the locals
                         // published for the last close method.
-                        if self.debug_state.hook_enabled
-                            && let Some(locals) = self.debug_state.locals.last_mut()
-                        {
-                            locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                        if self.debug_state.hook_enabled {
+                            self.save_hook_registers(r, r.pc - 1, start);
                         }
                         return Ok(Step::End(ByteExit::Return(values)));
                     }
@@ -1907,9 +1905,7 @@ impl Lua {
                         r.materialize_spill();
                         r.refresh(self);
                     }
-                    if let Some(l) = self.debug_state.locals.last_mut() {
-                        l.registers(&f, r.pc, &r.regs, extra, r.regs.len());
-                    }
+                    self.save_hook_registers(r, r.pc, r.regs.len());
                     // Already counted and inspected before a hook suspension.
                     if !skip {
                         self.frame_line_hook(r, r.pc)?;
@@ -1924,10 +1920,9 @@ impl Lua {
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
             if matches!(name, Opcode::Return | Opcode::Return0 | Opcode::Return1)
                 && self.debug_state.hook_enabled
-                && let Some(locals) = self.debug_state.locals.last_mut()
             {
                 // The returned values begin at A, not at maxstacksize.
-                locals.registers(&f, r.pc - 1, &r.regs, extra, a);
+                self.save_hook_registers(r, r.pc - 1, a);
             }
             dispatch_word!(self, r, name, ins, (a, b, c), step => return Ok(step));
         }

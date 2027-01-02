@@ -175,8 +175,7 @@ impl Lua {
         // The hook sees the interrupted frame rather than an extra
         // two-argument C call. The client consumes the event suffix.
         let mut values = vec![];
-        if let Some(frame) = self.debug_state.locals.last_mut() {
-            frame.materialize();
+        if let Some(frame) = self.debug_state.materialize_last() {
             values.extend(frame.bindings.iter().map(|(_, slot)| slot.borrow().clone()));
         }
         // Lua protects the interrupted registers and reserves LUA_MINSTACK

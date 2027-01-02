@@ -135,8 +135,16 @@ impl Default for CallSite {
 }
 
 impl CallSite {
-    fn line(&self) -> i64 {
-        self.position.line()
+    fn line(&self, locals: Option<&super::locals::Locals>) -> i64 {
+        self.position.line(locals)
+    }
+
+    fn materialize(&mut self, locals: &mut super::locals::Locals) {
+        if let Some((function, pc)) = locals.materialize()
+            && matches!(self.position, Position::Registers)
+        {
+            self.position = Position::Byte(function, pc);
+        }
     }
 }
 
@@ -144,41 +152,47 @@ impl CallSite {
 enum Position {
     Line(i64),
     Byte(std::rc::Rc<super::bytevm::ByteFn>, usize),
+    Registers,
 }
 
 impl Position {
-    fn called_name(&self) -> Option<(&[u8], &'static str)> {
+    fn byte<'a>(
+        &'a self,
+        locals: Option<&'a super::locals::Locals>,
+    ) -> Option<(&'a std::rc::Rc<super::bytevm::ByteFn>, usize)> {
         match self {
             Self::Line(_) => None,
-            Self::Byte(f, pc) => super::symbols::call_site(&f.proto, *pc),
+            Self::Byte(f, pc) => Some((f, *pc)),
+            Self::Registers => locals?.register_position(),
         }
     }
 
-    fn line(&self) -> i64 {
-        match self {
-            Self::Line(n) => *n,
-            Self::Byte(f, pc) => {
-                let p = &f.proto;
-                let debug = &p.debug;
-                let count = debug
-                    .absolute_lines
-                    .partition_point(|&(i, _)| i as usize <= *pc);
-                let (start, mut line) = match debug.absolute_lines[..count].last() {
-                    Some(&(index, line)) => (index as usize + 1, i64::from(line)),
-                    None => (0, i64::from(p.line_defined)),
-                };
-                let Some(deltas) = debug.line_deltas.get(start..(*pc + 1)) else {
-                    return -1;
-                };
-                for &delta in deltas {
-                    if delta == i8::MIN {
-                        return -1;
-                    }
-                    line += i64::from(delta);
-                }
-                line
-            }
+    fn line(&self, locals: Option<&super::locals::Locals>) -> i64 {
+        if let Self::Line(n) = self {
+            return *n;
         }
+        let Some((f, pc)) = self.byte(locals) else {
+            return -1;
+        };
+        let p = &f.proto;
+        let debug = &p.debug;
+        let count = debug
+            .absolute_lines
+            .partition_point(|&(i, _)| i as usize <= pc);
+        let (start, mut line) = match debug.absolute_lines[..count].last() {
+            Some(&(index, line)) => (index as usize + 1, i64::from(line)),
+            None => (0, i64::from(p.line_defined)),
+        };
+        let Some(deltas) = debug.line_deltas.get(start..(pc + 1)) else {
+            return -1;
+        };
+        for &delta in deltas {
+            if delta == i8::MIN {
+                return -1;
+            }
+            line += i64::from(delta);
+        }
+        line
     }
 }
 
@@ -317,14 +331,56 @@ impl DebugState {
         }
     }
 
-    // Publish the registers and position of a frame that stopped running.
     pub(super) fn publish_frame(&mut self, index: usize, frame: &super::bytevm::Frame) {
-        if let Some((function, pc)) = frame.last_instruction()
+        if let Some(pc) = frame.pc.checked_sub(1)
             && let Some(locals) = self.locals.get_mut(index)
         {
             frame.publish_locals(pc, locals);
-            self.sites[index].position = Position::Byte(function, pc);
+            self.sites[index].position = Position::Registers;
         }
+    }
+
+    pub(super) fn observe_registers(
+        &mut self,
+        frame: &super::bytevm::Frame,
+        pc: usize,
+        limit: usize,
+    ) {
+        if let Some(locals) = self.locals.last_mut() {
+            frame.observe_locals(pc, limit, locals);
+            self.sites.last_mut().unwrap().position = Position::Registers;
+        }
+    }
+
+    // Hooks compare to the previous instruction even after the live
+    // register view has moved to the next one.
+    pub(super) fn retain_position(&mut self) {
+        if let Some(site) = self.sites.last_mut()
+            && matches!(site.position, Position::Registers)
+            && let Some((function, pc)) = site.position.byte(self.locals.last())
+        {
+            site.position = Position::Byte(function.clone(), pc);
+        }
+    }
+
+    pub(super) fn materialize_last(&mut self) -> Option<&mut super::locals::Locals> {
+        let frame = self.locals.last_mut()?;
+        self.sites.last_mut().unwrap().materialize(frame);
+        Some(frame)
+    }
+
+    fn site_line(&self, index: usize) -> i64 {
+        self.sites
+            .get(index)
+            .map_or(-1, |site| site.line(self.locals.get(index)))
+    }
+
+    fn top_line(&self) -> i64 {
+        self.site_line(self.sites.len().wrapping_sub(1))
+    }
+
+    fn byte_position(&self, index: usize) -> Option<(&std::rc::Rc<super::bytevm::ByteFn>, usize)> {
+        self.sites.get(index)?.position.byte(self.locals.get(index))
     }
 
     pub(super) fn set_call_name(&mut self, name: Option<(&str, &'static str)>) {
@@ -360,12 +416,12 @@ impl DebugState {
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {
-        let site = self.sites.iter().rev().nth(level)?;
-        if let Position::Byte(function, pc) = &site.position {
+        let frame = self.sites.len().checked_sub(level + 1)?;
+        if let Some((function, pc)) = self.byte_position(frame) {
             return function
                 .proto
                 .debug
-                .active_locals(*pc as u32)
+                .active_locals(pc as u32)
                 .nth(index)?
                 .name
                 .as_deref();
@@ -565,22 +621,22 @@ impl Lua {
 
     fn run_hook(&mut self, f: Value, external: bool, event: &str) -> Result<()> {
         let line = if event == "line" {
-            self.debug_state
-                .sites
-                .last()
-                .map(CallSite::line)
-                .filter(|line| *line >= 0)
-                .map_or(Value::Nil, Value::Int)
+            let line = self.debug_state.top_line();
+            if line < 0 {
+                Value::Nil
+            } else {
+                Value::Int(line)
+            }
         } else {
             Value::Nil
         };
         // Register transfers already include the hook table. For
         // instruction events, keep the suffix apart.
         let instruction = matches!(event, "line" | "count")
-            && matches!(
-                self.debug_state.sites.last().map(|s| &s.position),
-                Some(Position::Byte(..))
-            );
+            && self
+                .debug_state
+                .byte_position(self.debug_state.sites.len().wrapping_sub(1))
+                .is_some();
         let previous_slot = self.debug_state.stack_func;
         if instruction {
             if !crate::kernels::stack_limit::stack_fits(previous_slot, 20, self.lua_stack_limit()) {
@@ -658,15 +714,18 @@ impl Lua {
             self.debug_state.byte_line(f.clone(), pc);
             return self.count_hook();
         }
-        let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
-        let back = matches!(self.debug_state.sites.last().map(|s| &s.position), Some(Position::Byte(_, last)) if pc <= *last);
+        let previous = self.debug_state.top_line();
+        let back = self
+            .debug_state
+            .byte_position(self.debug_state.sites.len().wrapping_sub(1))
+            .is_some_and(|(_, last)| pc <= last);
         self.debug_state.byte_line(f.clone(), pc);
         // Returning from the count hook restores Lua's saved PC to this
         // instruction. With both masks enabled, the line hook follows it
         // even if the previous instruction was on the same source line.
         let counted = self.debug_state.remaining == 1;
         self.count_hook()?;
-        let next = self.debug_state.sites.last().map_or(-1, CallSite::line);
+        let next = self.debug_state.top_line();
         if counted || back || previous != next || pc == usize::from(f.proto.flags & 3 != 0) {
             self.hook("line")?;
         }
@@ -681,7 +740,7 @@ impl Lua {
             .stack
             .len()
             .checked_sub(level.checked_add(1)?)?;
-        let line = self.debug_state.sites.get(index)?.line();
+        let line = self.debug_state.site_line(index);
         if line <= 0 {
             return None;
         }
@@ -741,7 +800,7 @@ impl Lua {
             register_top = Some(usize::from(f.proto.max_stack));
             if !returning {
                 let pc = usize::from(f.proto.flags & 3 != 0);
-                entry_line = Some(Position::Byte(f.clone(), pc).line());
+                entry_line = Some(Position::Byte(f.clone(), pc).line(None));
                 if pc != 0 && f.proto.line_defined != 0 {
                     let name = f
                         .proto
@@ -819,7 +878,7 @@ impl Lua {
         } else {
             None
         };
-        frame.materialize();
+        self.debug_state.sites[owner].materialize(frame);
         let slots = Rc::make_mut(&mut frame.bindings);
         let retained = slots.len();
         // Protected calls preserve slots for the message handler and
@@ -1319,11 +1378,8 @@ impl Lua {
             .as_ref()
             .map(|(s, k)| (s.as_ref(), *k))
             .or_else(|| {
-                state
-                    .sites
-                    .get(index.checked_sub(1)?)?
-                    .position
-                    .called_name()
+                let (caller, pc) = state.byte_position(index.checked_sub(1)?)?;
+                super::symbols::call_site(&caller.proto, pc)
             })?;
         // lua_Debug.name is a C string even for binary table keys.
         Some((crate::stdlib::option_name(name), kind))
@@ -1393,12 +1449,7 @@ impl Lua {
                     name = Value::Bytes(text);
                     namewhat = kind;
                 }
-                currentline = state
-                    .sites
-                    .iter()
-                    .rev()
-                    .nth(level as usize)
-                    .map_or(-1, CallSite::line);
+                currentline = state.site_line(index);
                 f.clone()
             }
         };
@@ -2192,6 +2243,39 @@ fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
 }
 
 #[test]
+fn register_observation_keeps_position_and_slot_aliases() -> Result<()> {
+    let source = br#"
+local function edit()
+    local site = debug.getinfo(2, 'ln')
+    local key, value = debug.getlocal(2, 1)
+    assert(key == 'value' and value == 4 and site.name == 'run')
+    assert(debug.setlocal(2, 1, value + 3) == key)
+    collectgarbage()
+    assert(debug.getinfo(2, 'l').currentline == site.currentline)
+end
+local function run(value)
+    edit()
+    return value
+end
+assert(run(4) == 7)
+local co = coroutine.create(function(value)
+    coroutine.yield()
+    return value
+end)
+assert(coroutine.resume(co, 10))
+local line = debug.getinfo(co, 1, 'l').currentline
+assert(debug.setlocal(co, 1, 1, 12) == 'value')
+assert(debug.getinfo(co, 1, 'l').currentline == line)
+local ok, value = coroutine.resume(co)
+assert(ok and value == 12)
+"#;
+    Lua::new().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"=observed")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
 fn suspended_call_sites_keep_names_with_positions() {
     let mut state = DebugState::default();
     state.push(Value::Native("xpcall"));
@@ -2204,7 +2288,7 @@ fn suspended_call_sites_keep_names_with_positions() {
     }
     let saved = state.suspend_failed().unwrap();
     assert_eq!(state.sites.len(), 1);
-    assert_eq!(state.sites[0].line(), 12);
+    assert_eq!(state.site_line(0), 12);
     state.push(Value::Native("warn"));
     state.sites.last_mut().unwrap().position = Position::Line(42);
     state.set_call_name(Some(("handler", "method")));
@@ -2213,7 +2297,7 @@ fn suspended_call_sites_keep_names_with_positions() {
     assert_eq!(state.sites.len(), state.stack.len());
     for i in (0..10).rev() {
         let site = state.sites.last().unwrap();
-        assert_eq!(site.line(), 90 + i);
+        assert_eq!(site.line(None), 90 + i);
         let (label, kind) = site.name.as_ref().unwrap();
         assert_eq!(label.as_ref(), format!("alias{i}").as_bytes());
         assert_eq!(*kind, "local");
