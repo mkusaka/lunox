@@ -328,6 +328,14 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
             assert(bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key) && bind::readable(&x.l,d.0,src));
             let (t,key,v0)=(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key),bind::read(&x.l,d.0,src));
             assert(field(t,key)==Some(r) && v0==v);
+            if p is Upfield || p is Field {
+                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(b_of(w)));
+                assert(x.l.constants@[b_of(w)]==ref_key(r));
+            }
+            if k {
+                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Stored)==Some(value));
+                assert(x.l.constants@[value]==v0);
+            }
             if needs_index_reply(x.l,d,w) {
                 assert(indexed_answer(x.l,d,code)==Some(f));
                 assert(world_trace(x.l,f,code,0)==Some(f));
@@ -428,7 +436,7 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
                 eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
             assert(code[c.3] == b.code[c.3]);
             assert(b.constants[at] == mid.constants[at]);
-            assert(x.l.constants@[at] == constant_value(b.constants[at], x.l));
+            pool_consumers::read_pool(b,x,code,c.3,pool_consumers::PoolUse::Stored,at,k);
             store_step(b, x, code, c, p, r, at, true);
             let d = written(x, c, r, x.l.constants@[at], c.3 + 1);
             let out = eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap();
@@ -1872,6 +1880,7 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
         let n = x.l.regs.len() as int;
         let end = if direct {
             assert(code[d.3] == ready.code[d.3]);
+            pool_consumers::read_pool(ready,x,code,d.3,pool_consumers::PoolUse::Key,k,m3.constants[k]);
             self_word(x, code, d, base, r, k, u, out)
         } else {
             grown(sized, loaded, ready);

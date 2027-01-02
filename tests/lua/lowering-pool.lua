@@ -1,0 +1,19 @@
+local t = {field = 'initial'}
+function t:method()
+    return self.field
+end
+
+local function exercise(_ENV, x)
+    local marker = 'loaded constant'
+    t.field = 'replacement'
+    t[7] = 'indexed value'
+    t[x] = 'register key'
+    local scaled = x * 1.25
+    local object = setmetatable({}, {__add = function(a, b) return b end})
+    return marker, t:method(), t[7], t[x], scaled == 2.5, object + 129.5
+end
+
+local marker, field, indexed, keyed, equal, fallback = exercise({t = t, setmetatable = setmetatable}, 2)
+assert(marker == 'loaded constant')
+assert(field == 'replacement' and indexed == 'indexed value' and keyed == 'register key')
+assert(equal and fallback == 129.5)

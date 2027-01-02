@@ -3273,6 +3273,18 @@ installs shared scanner owners for long literals, independently of debug
 names. That step preserves constant bytes, not pointer identity when
 compared to an unbound prototype. The trace model omits debug observers.
 
+[Constant-pool consumers](fragments/pool_consumers.rs) relate the emitted
+slot, the published key, and its runtime value. The roles are LOADK and
+LOADKX, field and method keys, constant stores, EQK, arithmetic K operands,
+and the MMBINK helper. A store can read two different slots. Publication
+retains the pool image in the main and child certificates.
+`published_pool_composes` composes a source-certified operand with the
+ordinary function return theorem, and `all_pool_reads` covers successful
+reads of all roles without a source-term hypothesis. `loadk_example` and
+`tests/lua/lowering-pool.lua` provide witnesses. The certificate concerns
+executed operand reads; it does not establish frame bounds or debug
+observer equivalence.
+
 A loop passes the store after its test to the body or exit. For `while`,
 `looped_out` closes a break at the patched destination, not at a lexical
 CLOSE the jump bypassed. `body_without_tbc` shows that omitting the

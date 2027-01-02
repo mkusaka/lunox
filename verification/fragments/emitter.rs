@@ -23,7 +23,7 @@ mod line_records;
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;
-pub(crate) use prototype_lines::{published_header, same_executable};
+pub(crate) use prototype_lines::{published_constants, published_header, same_executable};
 
 verus! {
 pub(crate) enum Op {
