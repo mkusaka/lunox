@@ -318,6 +318,27 @@ pub(crate) closed spec fn field_of(op: Op, t: usize, k: usize) -> Option<Place> 
     }
 }
 
+proof fn raw_field_bank(x:Ctx,d:Snapshot,at:Address,v:Value,pc:int)
+    requires x.l.regs.len()<=d.0.len(), !needs_field(Request::NewIndex,at,heap(x.l,d)),
+        write_field(x.l,at,v,heap(x.l,d)).is_some(),
+    ensures written(x,d,Ref::Field(at),v,pc).0==d.0,
+{
+    use super::super::super::capture;
+    let size=x.l.regs.len() as int;
+    let h=heap(x.l,d);
+    let k=write_field(x.l,at,v,h).unwrap();
+    let regs=d.0.take(size);
+    assert(k.open==h.open && k.outside==h.outside);
+    capture::published(capture::open_slots(d.1),d.0);
+    capture::refresh_length(regs,k.open);
+    assert(reply_regs(x.l,d,k) =~= regs) by {
+        assert forall |i:int| 0<=i<size implies #[trigger] capture::refresh(regs,k.open)[i]==regs[i] by {
+            capture::refreshed(regs,k.open,i);
+        }
+    }
+    assert(regs+d.0.skip(size) =~= d.0);
+}
+
 #[verifier::spinoff_prover]
 proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, value: int, k: bool)
     requires
@@ -352,7 +373,10 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
         } else {
             assert(bind::valid(&x.l, d.0, act));
             once(x.l, code, d);
-            if r is Field { assert(f.0 =~= d.0); }
+            if let Ref::Field(at)=r {
+                assert(!needs_field(Request::NewIndex,at,heap(x.l,d)));
+                raw_field_bank(x,d,at,v,d.3+1);
+            }
             assert(transition(&x.l, d.0, d.1, d.2, d.3, code) == f);
         }
     }
