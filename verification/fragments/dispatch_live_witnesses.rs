@@ -107,13 +107,15 @@ fn witness_live_f_resume(vm: Lua, refused: bool, raises: bool) {
 // The pcall and xpcall receivers from witness.lua:185–190, plus the
 // non-protected lower frame from audit_tail_destination and an API row.
 #[verifier::spinoff_prover]
-fn witness_live_t(mut vm: Lua, mode: u8) {
-    let f = Value::Function(6);
+fn witness_live_t(mut vm: Lua, mode: u8, native: bool) {
+    // native-tail-departure.lua: RETURN starts below the called slot.
+    let f = if native { Value::Native(7) } else { Value::Function(6) };
     let handler = Value::Function(8);
     let handled = Value::Bytes(30);
-    vm.keeps_caller = false;
+    vm.keeps_caller = native;
     let word = example_word(Opcode::Tailcall, 1, 1, 0);
-    let callee = example_frame(vec![Value::Nil, f], vec![word]);
+    let mut callee = example_frame(vec![Value::Nil, f], vec![word, example_word(Opcode::Return, 0, 0, 0)]);
+    callee.tail_return = Ok(false);
     let mut parent = example_frame(vec![Value::Int(1), Value::Nil, Value::Nil, Value::Nil], Vec::new());
     parent.suspension.waiting = Some(Destination::Results(2, 0));
     let receiver = if mode == 0 || mode == 1 { Receiver::Protected(99, if mode == 1 { Some(handler) } else { None }) }
