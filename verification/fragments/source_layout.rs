@@ -695,9 +695,10 @@ pub(crate) proof fn root_layout_site(b:Block,l:LayoutBlock,i:int)
         layout_map(l).dom().contains(seq![i]) && layout_map(l)[seq![i]]==l.sites[i].left,
 {}
 
-pub(super) proof fn do_layout(b:Block,l:LayoutBlock,i:int)
+pub(crate) proof fn do_layout(b:Block,l:LayoutBlock,i:int)
     requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do,
-    ensures layout_block(b@[i]->Do_0,l.sites[i].blocks[0]),
+    ensures layout_block(b@[i]->Do_0,l.sites[i].blocks[0]), l.sites[i].blocks.len()==1,
+        source_child(b@[i],0)==Some(b@[i]->Do_0),
 {
     root_layout_site(b,l,i);
 }

@@ -157,7 +157,7 @@ proof fn record_emitted_scope<R:crate::aliasing::Detach>(p:PendingGoto<R>,body:B
 #[verifier::spinoff_prover]
 proof fn indexed_do_record<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,
     to:int,g:Scope,s:Store,h:Scope,name:Seq<char>,live:Store,t:Store,entry_cells:R,jump_cells:R)
-    -> (out:(PendingGoto<R>,Seq<int>))
+    -> (out:(PendingGoto<R>,Seq<int>,ScopeInputs<R>))
     requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Do,
         super::statement::statement_runs::related_group_entry(ast,l,i,x,code,c,to,g,s),
         super::statement::statement_runs::span(ast@,i,l.runs[super::statement::statement_runs::group_index(l.runs,i)].to,g)(x,s)
@@ -165,19 +165,43 @@ proof fn indexed_do_record<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,i:
         super::statement::block_run(ast@[i]->Do_0,g,x,s)==Some((Outcome::Goto(name,live),t)),
         s.locals.len()<=entry_cells.ids().len(), jump_cells.ids().len()==x.l.regs.len(),
         entry_cells.ids().take(s.locals.len() as int)==jump_cells.ids().take(s.locals.len() as int),
-    ensures ({let (p,path)=out;
+    ensures ({let (p,path,input)=out;
         &&& pending_frame(p,x) && reaches(x.l,code,c,p.frame) && p.site.name==name && p.live==live
         &&& p.scopes.len()==1 && p.scopes[0].body==ast@[i]->Do_0 && p.scopes[0].store==s
         &&& p.scopes[0].cells==entry_cells.ids().take(s.locals.len() as int)
         &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(p.site)
+        &&& path.len()==3 ==> p.scopes==scope_records(ast,l,path,x,input)
     }),
 {
+    use super::statement::source_layout::{do_layout,scope_path_root,scope_path_step,selected_layout_child};
     hide(layout_block);
     let (e,d,site,path)=super::statement::statement_runs::indexed_do_entry(ast,l,i,x,code,c,to,g,s,h,name,live,t);
     let p=PendingGoto {site,frame:d,cells:jump_cells,live,visible:site.top as int,scopes:Seq::empty()};
     let record=ScopeEntry {cells:entry_cells.ids().take(s.locals.len() as int),..e};
-    record_pending_scope(p,record,x);
-    (push_scope(p,record),path)
+    let input=|id:ScopeId| EnteredScope {frame:c,cells:entry_cells};
+    if path.len()==3 {
+        selected_layout_child(ast,l,path);
+        do_layout(ast,l,i);
+        assert(path[1]==0);
+        let child=ast@[i]->Do_0;
+        let image=l.sites[i].blocks[0];
+        let id=ScopeId {body:child,pc:image.left};
+        let make=|id:ScopeId,image:LayoutBlock| entered_record(id,image,x,input);
+        stay(x.l,code,c);
+        assert(e.pc==id.pc && image.image.unwrap().entry.top==s.locals.len() && !image.image.unwrap().repeat);
+        assert(entered_record(id,image,x,input)==record);
+        assert(observed_scope(p,id,image,x,code,input));
+        scope_path_root(child,image,path.skip(2),make);
+        assert(path.skip(2).len()==1 && observed_route(p,child,image,path.skip(2),x,code,c,input));
+        assert(observed_route(p,ast,l,path,x,code,c,input));
+        let q=record_selected_scope(p,ast,l,path,x,code,c,input);
+        scope_path_step(ast,l,path,make);
+        assert(q.scopes =~= seq![record]);
+        (q,path,input)
+    } else {
+        record_pending_scope(p,record,x);
+        (push_scope(p,record),path,input)
+    }
 }
 
 struct EnteredScope<R> { frame:Snapshot, cells:R }

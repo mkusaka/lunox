@@ -42,7 +42,8 @@ pub(super) open spec fn group_site(r:RunGroup,p:LayoutSite) -> bool {
 }
 
 pub(crate) open spec fn group_child(st:Stmt,r:RunGroup,p:LayoutSite) -> bool {
-    st is Do ==> p.blocks.len()==1 && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post)
+    st is Do ==> p.blocks.len()==1 && p.blocks[0].image.is_some() && !p.blocks[0].image.unwrap().repeat
+        && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post)
 }
 
 closed spec fn grouped_width(r:RunGroup) -> bool {
@@ -430,7 +431,8 @@ proof fn do_group_input(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snap
 proof fn do_group_layout(ast:Block,l:LayoutBlock,i:int)
     requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Do,
     ensures ({let r=l.runs[group_index(l.runs,i)]; let image=l.sites[i].blocks[0];
-        layout_block(ast@[i]->Do_0,image) && image.image.unwrap().entry==r.pre && image.closed==Some(r.post)
+        layout_block(ast@[i]->Do_0,image) && image.image.is_some() && !image.image.unwrap().repeat
+            && image.image.unwrap().entry==r.pre && image.closed==Some(r.post)
     }),
 {
     hide(layout_block);
@@ -452,8 +454,12 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
         &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o) && heap(x.l,d)==store_heap(live)
         &&& o.name==name && o.level<=o.top==live.locals.len() && o.scope<o.depth
         &&& o.top<=x.l.regs.len()<=d.0.len() && e.store.locals.len()<=o.top && d.0.take(o.top as int)==live.locals
-        &&& layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
+        &&& path.len()>0 && path[0]==i && layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
         &&& source_at(ast,path).is_some() && source_at(ast,path).unwrap() is Goto
+        &&& l.sites[i].blocks[0].image.is_some() && !l.sites[i].blocks[0].image.unwrap().repeat
+        &&& c.3==e.pc==l.sites[i].blocks[0].left
+        &&& l.sites[i].blocks[0].image.unwrap().entry==l.runs[group_index(l.runs,i)].pre
+        &&& e.store.locals.len()==l.sites[i].blocks[0].image.unwrap().entry.top
     }),
 {
     hide(layout_block);
@@ -462,8 +468,12 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
     layout_lookup(ast,l,path);
     do_group_input(ast,l,i,x,code,c,to,g,s,h,name,live,t);
     do_group_layout(ast,l,i);
-    let e=emitted_scope_departure(ast@[i]->Do_0,l.sites[i].blocks[0],x,code,c,to,name,live,t);
+    let child=ast@[i]->Do_0;
+    let image=l.sites[i].blocks[0];
+    layout_emitted(child,image);
+    let e=emitted_scope_departure(child,image,x,code,c,to,name,live,t);
     assert(e.scope==g && e.store==s && e.store.locals.len()<=o.top);
+    assert(c.3==image.image.unwrap().entry.code.len());
     assert(o.level<=o.top && o.scope<o.depth);
     (e,d,o,path)
 }
