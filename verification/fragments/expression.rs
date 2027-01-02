@@ -3473,8 +3473,9 @@ proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
         assert(code[d.3] == b.code[d.3]);
         let w = code[d.3];
         let v = d.0[src];
+        let s=store(b,x,d);
+        reflected_heap(b,x,d,s);
         if let Some(result) = unary(op, v) {
-            let s=store(b,x,d);
             if op=="-"@ || op=="~"@ {
                 canonical_numeric_unary(x,code,d,s,op,dest,src,result);
             } else {
@@ -3490,6 +3491,16 @@ proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
             assert(!crate::valid(w, regs, x.l.constants@, d.3, code));
             assert(unary_packet(x.l, d, code) == Some((req, seq![v, v])));
             answer_unary(x.l, d, code, unary_code(op), v, dest, vs, h);
+            if op=="#"@ && v is Table && !length_handler(v->Table_0,store_heap(s)) {
+                assert(h==store_heap(s));
+                super::super::capture::refresh_published(super::super::capture::open_slots(s.log),s.locals);
+                assert(reply_store(s,h)==s);
+            } else {
+                assert(ask(req,seq![v,v],store_heap(s))==Some((vs,h)));
+            }
+            reply_keeps_locals(s,h);
+            assert(f(x,v,s)==Some((first_result(vs),reply_store(s,h))));
+            republish_reply(s,h);
         }
     }
 }
@@ -3515,6 +3526,12 @@ proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int,
         tail_reached(a,b,e,dest,b.code.len()-1),
 {
     let op = e->Unary_0@;
+    if direct(e,a.scope) {
+        reveal(direct);
+        reveal(reads_local);
+        local_operand(*e->Unary_1,a.scope);
+        assert(next==dest) by { reveal(placed); reveal(operand_index); reveal(grows); reveal(later); }
+    }
     unary_step(read, b, op, dest, src);
     operand_step(begin, read, b, *e->Unary_1, unary_action(op), src, dest, next);
     grown(a, begin, b);
@@ -4181,13 +4198,14 @@ proof fn materialize(t: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: 
         0 <= d.3, t.code.len() == d.3 + 1, boolean_tail(t, b, dest), b.code.len() < code.len(),
         forall |i: int| d.3 <= i < b.code.len() ==> #[trigger] code[i] == b.code[i],
         compare_vote(x.l, d, code[d.3]).is_some(), 0 <= dest < x.l.regs.len() <= d.0.len(),
-        super::super::capture::open_below(d.1,dest),
+        super::super::capture::open_below(d.1,x.l.regs.len() as int),
     ensures
         reaches(x.l, code, d, f), f.3 == b.code.len(), f.0.len() == d.0.len(),
         frame(x,d,f,dest,0,false),
-        f.0.take(x.l.regs.len() as int) == reply_regs(x.l,d,compare_vote(x.l,d,code[d.3]).unwrap().1)
-            .update(dest, Value::Bool(compare_vote(x.l, d, code[d.3]).unwrap().0)),
-        heap(x.l, f) == compare_vote(x.l, d, code[d.3]).unwrap().1,
+        ({let (vote,h)=compare_vote(x.l,d,code[d.3]).unwrap();
+            &&& f.0.take(x.l.regs.len() as int)==reply_regs(x.l,d,h).update(dest,Value::Bool(vote))
+            &&& f.0.skip(x.l.regs.len() as int)==h.outside && f.1==h.log && f.2==h.id
+        }),
 {
     let n = d.3;
     let (on, h) = compare_vote(x.l, d, code[n]).unwrap();
@@ -4200,18 +4218,13 @@ proof fn materialize(t: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: 
     compose_frame(x,d,e,f,x.l.regs.len() as int,dest,dest);
     assert(f.0.take(x.l.regs.len() as int) =~= reply_regs(x.l,d,h).update(dest, Value::Bool(on)));
     assert(f.0.skip(x.l.regs.len() as int) =~= e.0.skip(x.l.regs.len() as int));
-    assert(reply_shape(heap(x.l,d),h));
-    let slots=super::super::capture::open_slots(h.log);
-    super::super::capture::published(slots,e.0);
-    super::super::capture::published(slots,f.0);
-    assert(super::super::capture::publish(slots,e.0) =~= super::super::capture::publish(slots,f.0));
     f
 }
 
 proof fn decoded_vote(x:Ctx,d:Snapshot,w:u32,op:Seq<char>,l:Value,r:Value,jump:bool,s:Store,out:(Value,Store))
     requires
         known(op), binary_effect(x,op,l,r,s)==Some(out), heap(x.l,d)==store_heap(s),
-        x.l.regs.len()<=d.0.len(),
+        super::super::capture::open_below(s.log,s.locals.len() as int), x.l.regs.len()<=d.0.len(),
         comparison_operands(x.l,d,w)==Some((comparison_event(op).unwrap(),
             if op==">"@ || op==">="@ { r } else { l }, if op==">"@ || op==">="@ { l } else { r })),
         (w & 32768u32 != 0)==((op=="~="@)!=jump),
@@ -4244,6 +4257,8 @@ proof fn decoded_vote(x:Ctx,d:Snapshot,w:u32,op:Seq<char>,l:Value,r:Value,jump:b
         let req=Request::Compare(e);
         let (vs,h)=ask(req,args,heap(x.l,d)).unwrap();
         assert(request_value(x,req,args,s)==Some((first_result(vs),out.1)));
+        assert(out.1==reply_store(s,h));
+        republish_reply(s,h);
         assert(out.0==Value::Bool(live(first_result(vs))!=(op=="~="@)));
         assert(compare_vote(x.l,d,w)==Some((live(first_result(vs))==k,h)));
     }
@@ -4253,7 +4268,7 @@ proof fn register_vote(x: Ctx, d: Snapshot, w: u32, op: Seq<char>, l: int, r: in
     requires
         known(op), 0 <= l <= 255, 0 <= r <= 255, l < x.l.regs.len(), r < x.l.regs.len() <= d.0.len(),
         w == branch::relation_word(op, l as u8, r as u8, jump),
-        heap(x.l,d)==store_heap(s),
+        heap(x.l,d)==store_heap(s), super::super::capture::open_below(s.log,s.locals.len() as int),
         binary_effect(x, op, d.0[l], d.0[r], s) == Some(out),
     ensures
         out.0 is Bool, out.1.outside.len() == s.outside.len(),
@@ -4282,6 +4297,8 @@ proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: 
         assert(code[d.3] == w);
         let s = store(b, x, d);
         let out = binary_effect(x, op, d.0[l], d.0[r], s).unwrap();
+        reflected_heap(b,x,d,s);
+        binary_keeps_locals(x,op,d.0[l],d.0[r],s);
         register_vote(x, d, w, op, l, r, true, s, out);
         let f = materialize(t, b, x, code, d, dest);
         let n = x.l.regs.len() as int;
@@ -4600,6 +4617,7 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
             let operand=constant_value(value,x.l);
             assert(x.l.constants@[index] == operand);
             let s = store(b, x, d);
+            reflected_heap(b,x,d,s);
             let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
             if let Some(v) = folding::numeric_binary(event_id,left,right) {
                 if left is Int && right is Int && event_id!=10 && event_id!=11 {
@@ -5029,7 +5047,8 @@ spec fn against_encoded(w:u32,g:Gen,op:Seq<char>,a:int,k:Constant,jump:bool) -> 
 
 proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant,jump:bool,s:Store,out:(Value,Store))
     requires known(op), against_encoded(w,g,op,r,k,jump), serves(x,g), 0<=r<x.l.regs.len()<=d.0.len(),
-        heap(x.l,d)==store_heap(s), compared_with(op,constant_value(k,x.l))(x,d.0[r],s)==Some(out),
+        heap(x.l,d)==store_heap(s), super::super::capture::open_below(s.log,s.locals.len() as int),
+        compared_with(op,constant_value(k,x.l))(x,d.0[r],s)==Some(out),
     ensures out.0 is Bool, compare_vote(x.l,d,w)==Some((live(out.0)==jump,store_heap(out.1))),
 {
     words();
