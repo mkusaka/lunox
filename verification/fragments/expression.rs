@@ -662,14 +662,37 @@ pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
 // error: nothing is stated about such a run.
 pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
 
-// A reply may not change frame-local registrations or the extent of the outside cells.
-pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
-    match world(r, operands, h) {
-        Some(out) => if out.1.outside.len() == h.outside.len() && bind::close_slots(out.1.log) == bind::close_slots(h.log) {
-            Some(out)
-        } else { None },
-        None => None,
+pub(crate) enum Reply { Raw, Call(Option<(Seq<Value>,Heap)>) }
+
+// A table miss asks for both the handler decision and its reply. An
+// assignment supplies its new value only after selecting __newindex.
+pub(crate) enum TableAction { Raw, Handler(spec_fn(Option<Value>)->Option<(Seq<Value>,Heap)>) }
+pub(crate) uninterp spec fn table_world(r:Request,at:Address,h:Heap) -> TableAction;
+
+closed spec fn table_action(r:Request,at:Address,h:Heap) -> TableAction {
+    if raw(h.log,at)!=Value::Nil || bind::no_metatable(h.log,at.table) { TableAction::Raw }
+    else { table_world(r,at,h) }
+}
+
+pub(crate) closed spec fn response(r:Request,operands:Seq<Value>,h:Heap) -> Reply {
+    let reply=if (r is Index && operands.len()==2 || r is NewIndex && operands.len()==3)
+        && operands[0] is Table {
+        let at=Address {table:operands[0]->Table_0,key:operands[1]};
+        match table_action(r,at,h) {
+            TableAction::Raw => Reply::Raw,
+            TableAction::Handler(call) => Reply::Call(call(if r is NewIndex {Some(operands[2])} else {None})),
+        }
+    } else {Reply::Call(world(r,operands,h))};
+    // Replies preserve registration ownership and the extent of outside cells.
+    match reply {
+        Reply::Call(Some(out)) if out.1.outside.len()!=h.outside.len()
+            || bind::close_slots(out.1.log)!=bind::close_slots(h.log) => Reply::Call(None),
+        _ => reply,
     }
+}
+
+pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
+    match response(r,operands,h) {Reply::Raw=>None,Reply::Call(answer)=>answer}
 }
 
 // These are adapters for the selected string-library handler and the
@@ -732,12 +755,8 @@ pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, 
     } else { None }
 }
 
-// Whether a missing raw field has a handler. An installed handler with no
-// answer is outside the source domain; that is not a raw nil result.
-pub(crate) uninterp spec fn field_handler(req: Request, at: Address, h: Heap) -> bool;
-
 pub(crate) closed spec fn needs_field(req: Request, at: Address, h: Heap) -> bool {
-    raw(h.log, at) == Value::Nil && field_handler(req, at, h)
+    table_action(req,at,h) is Handler
 }
 
 pub(crate) closed spec fn store_heap(s: Store) -> Heap { Heap { outside: s.outside, log: s.log, id: s.id } }
@@ -1777,6 +1796,7 @@ pub(crate) struct Gen {
     pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
     // Jumps of breaks that the enclosing loop still has to patch.
     pub(crate) exits: Seq<usize>,
+    pub(crate) goto_sites: Seq<goto_lowering::SiteOrigin>,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -1903,11 +1923,15 @@ pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, dire
 pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len()
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && a.goto_sites==b.goto_sites
     &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
 }
 
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
+
+pub(crate) open spec fn control_grows(a:Gen,b:Gen) -> bool {
+    grows(a,Gen {goto_sites:a.goto_sites,..b}) && prefix(a.goto_sites,b.goto_sites)
+}
 
 proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires later(start,a,b), starts(start,b,x,code,c),
@@ -2348,6 +2372,7 @@ proof fn kept(a: Gen, b: Gen)
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
+        a.goto_sites==b.goto_sites,
     ensures grows(a, b),
 {
 }
@@ -2589,7 +2614,8 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
             if b.code.len() == start + 2 { assert(code[c.3 + 1] == b.code[c.3 + 1]); }
             let v = constant_value(value, x.l);
             assert(b.constants[index] == mid.constants[index]);
-            assert(x.l.constants@[index] == v);
+            pool_consumers::load_index(mid,b,code,dest,index);
+            pool_consumers::read_pool(b,x,code,c.3,pool_consumers::PoolUse::Load,index,value);
             write_value(x, code, c, dest, v, b.code.len() as int);
             landed(b, x, code, c, start, dest, v);
             assert(lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(),
@@ -3989,7 +4015,8 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
             assert(b.constants[index] == read.constants[index]);
             let operand=constant_value(value,x.l);
-            assert(x.l.constants@[index] == operand);
+            pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Arithmetic,index,value);
+            pool_consumers::read_pool(b,x,code,d.3+1,pool_consumers::PoolUse::Helper,index,value);
             let s = store(b, x, d);
             let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
             if let Some(v) = folding::numeric_binary(event_id,left,right) {
@@ -4410,8 +4437,7 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
 {
     words();
     if tag(w)==60 {
-        assert(x.l.constants@[b_of(w)]==constant_value(g.constants[b_of(w)],x.l));
-        assert(constant_value(g.constants[b_of(w)],x.l)==constant_value(k,x.l));
+        pool_consumers::read_pool(g,x,seq![w],0,pool_consumers::PoolUse::Compare,b_of(w),k);
     } else { branch::small_tags(op); }
     decoded_vote(x,d,w,op,d.0[r],constant_value(k,x.l),jump,s,out);
 }
@@ -4942,7 +4968,8 @@ proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: in
 {
     assert(code[d.3] == b.code[d.3]);
     if b.code.len() == a.code.len() + 2 { assert(code[d.3 + 1] == b.code[d.3 + 1]); }
-    assert(x.l.constants@[k] == constant_value(b.constants[k], x.l));
+    pool_consumers::load_index(a,b,code,dest,k);
+    pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Load,k,a.constants[k]);
     write_value(x, code, d, dest, constant_value(a.constants[k], x.l), b.code.len() as int);
 }
 
@@ -5125,6 +5152,10 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
                 Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
                 Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
                 _ => {},
+            }
+            if p is Field || p is Upfield {
+                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(c_of(w)));
+                assert(ref_key(r)==x.l.constants@[c_of(w)]);
             }
             let f=read_binding(x,code,d,dest as usize,receiver(r),ref_key(r),false,s,out);
             let n = x.l.regs.len() as int;
@@ -5715,6 +5746,7 @@ impl View for Generator<'_> {
     closed spec fn view(&self) -> Gen {
         Gen {
             code: self.proto.code@, constants: self.proto.constants@, captured: self.captured@, outer: self.outer@,
+            goto_sites:self.goto_sites@,
             index: match self.literals { Some(m) => Some(m@), None => None },
             hashed: hash_set_inv(&self.outer),
             scope: Scope {
@@ -5755,5 +5787,7 @@ mod primitive_witnesses;
 
 #[path = "source_arithmetic.rs"]
 mod source_arithmetic;
+#[path = "pool_consumers.rs"]
+mod pool_consumers;
 #[path = "comparison.rs"]
 mod comparison;
