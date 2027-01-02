@@ -528,14 +528,18 @@ pub(super) proof fn publish_literal(raw:Proto,p:Proto,b:Gen,e:Expr)
 
 // A reached LOADK(X) in a compiled singleton literal return has the
 // certificate from its real source emitter, not a premise on its slot.
-proof fn singleton_return_pool(p:Proto,e:Expr,g:Scope,x:Ctx,s:Store)
-    requires published_literal(p,e), eval(e,g,x,s).is_some(), pool_index(p.code@,1,PoolUse::Load).is_some(),
-    ensures pool_value(p,x.l,1,PoolUse::Load)==Some(eval(e,g,x,s).unwrap().0),
+pub(super) proof fn singleton_return_pool(p:Proto,e:Expr,g:Scope,x:Ctx,s:Store)
+    requires published_literal(p,e), eval(e,g,x,s).is_some(),
+    ensures pool_index(p.code@,1,PoolUse::Load).is_some() ==>
+        pool_value(p,x.l,1,PoolUse::Load)==Some(eval(e,g,x,s).unwrap().0),
 {
     let b=choose |b:Gen| #[trigger] pool_image(p,b) && literal_site(1,b,e);
-    let k=choose |k:Constant| #[trigger] selected_at(b,1,PoolUse::Load,k) && stands_constant(e,k);
-    selected_slot(b,1,PoolUse::Load,k);
-    reveal(pool_image); reveal(same_constant); reveal(stands_constant); reveal(constant_value);
+    reveal(pool_image);
+    if pool_index(p.code@,1,PoolUse::Load).is_some() {
+        let k=choose |k:Constant| #[trigger] selected_at(b,1,PoolUse::Load,k) && stands_constant(e,k);
+        selected_slot(b,1,PoolUse::Load,k);
+        reveal(eval); reveal(same_constant); reveal(stands_constant); reveal(constant_value);
+    }
 }
 
 // A source integer outside LOADI's range, loaded from slot zero.

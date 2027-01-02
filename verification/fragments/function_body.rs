@@ -531,6 +531,31 @@ closed spec fn main_frame(b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>) -> b
         && !close_pending(c.1,0) && super::super::super::capture::open_below(c.1,0)
 }
 
+// VARARGPREP reaches the singleton source expression. Selection at that
+// PC comes only from the production publication postcondition.
+proof fn reached_singleton_return_pool(p:Proto,body:Block,a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>)
+    requires main_refines(p,body), pool_consumers::literal_return_body(body),
+        pool_consumers::published_literal(p,body@[0]->Return_0@[0]),
+        main_seed(a), main_words(a,b,body), p.code@==b.code, main_frame(b,x,c,env,args),
+        body_supported(body,a.scope,x,store(a,x,c)),
+        eval(body@[0]->Return_0@[0],a.scope,x,store(a,x,c)).is_some(),
+    ensures reaches(x.l,p.code@,c,(c.0,c.1,c.2,1)),
+        pool_consumers::pool_index(p.code@,1,pool_consumers::PoolUse::Load).is_some() ==>
+            pool_consumers::pool_value(p,x.l,1,pool_consumers::PoolUse::Load)
+                ==Some(eval(body@[0]->Return_0@[0],a.scope,x,store(a,x,c)).unwrap().0),
+        body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))),
+{
+    reveal(main_refines); reveal(main_frame);
+    main_entry_words(a,b,body);
+    statement::begins_frame(0,b,x,b.code,c);
+    assert(c.3==0) by { reveal(starts); }
+    super::super::variadic::prep_keeps_cells(&x.l,c.0,c.1,b.code[0]);
+    assert(vm::valid(&x.l,c.0,c.1,c.2,0,b.code)) by { reveal(vm::valid); }
+    once(x.l,b.code,c);
+    pool_consumers::singleton_return_pool(p,body@[0]->Return_0@[0],a.scope,x,store(a,x,c));
+    published_main_returns(p,a,b,body,x,c,env,args);
+}
+
 // This is the postcondition of the shared production main emitter,
 // not a premise to be supplied about the already lowered body.
 pub(crate) closed spec fn main_refines(p:Proto,body:Block) -> bool {
