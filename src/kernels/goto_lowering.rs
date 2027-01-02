@@ -560,6 +560,7 @@ impl Generator<'_> {
         ensures out.is_ok() ==> emitted_site(old(self)@,final(self)@,old(stack)@,final(stack)@,name@)
             && final(site)@.name==name@ && final(site)@.top==old(self).top
             && final(site)@.scope<final(site)@.depth && stack_holds(final(stack)@,final(site)@)
+            && final(self)@.goto_sites==old(self)@.goto_sites.push(final(site)@)
             && goto_words(old(self)@,final(self)@,final(site)@.level as int,final(site)@.pc as int),
             out.is_ok() && label_stack(old(stack)@,old(self).proto.code.len() as int) ==>
                 label_stack(final(stack)@,final(self).proto.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@),
@@ -596,7 +597,14 @@ impl Generator<'_> {
             verus_exec_expr!(Ghost(site@)),
         );
         #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost reserved=self@; }
+        #[cfg(verus_keep_ghost)]
+        {
+            self.goto_sites = verus_exec_expr!(Ghost(old(self)@.goto_sites.push(site@)));
+        }
+        #[cfg(verus_keep_ghost)]
         proof! {
+            attach_origin(old(self)@,reserved,self@,site@);
             selected_site(old(self)@,self@,old(stack)@,stack@,name@,scope,index,level,pc);
             holds_recorded(old(stack)@,stack@,index,site@);
             if label_stack(old(stack)@,old(self).proto.code.len() as int) {

@@ -27,6 +27,7 @@ pub(super) open spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as i
 
 spec fn older(e: Entry, id: usize) -> bool {
     !(e matches Entry::Write { at, .. } && at.table >= id)
+        && !(e matches Entry::Metatable { table, meta } && (table>=id || meta.is_some() && meta.unwrap()>=id))
 }
 
 spec fn unused(log:Seq<Entry>,id:usize) -> bool {
@@ -46,7 +47,7 @@ pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
         Entry::Write { at, value } => (at.key is Table ==> at.key->Table_0 < id)
             && (value is Table ==> value->Table_0 < id),
         Entry::CloseError(v) => v is Table ==> v->Table_0 < id,
-        Entry::Closers(_) => true,
+        _ => true,
     }
 }
 
@@ -64,6 +65,41 @@ proof fn empty(log:Seq<Entry>,id:usize,key:Value)
             assert(log.drop_last()[i] == log[i]);
         }
         empty(log.drop_last(),id,key);
+    }
+}
+
+pub(super) proof fn fresh_refs(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
+    requires fresh(l,cells,log,id),
+    ensures !cells.contains(Value::Table(id)), !l.args@.contains(Value::Table(id)),
+        forall |i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
+            Entry::Write {at,value} => at.key!=Value::Table(id) && value!=Value::Table(id),
+            Entry::Metatable {meta,..} => meta!=Some(id),
+            Entry::CloseError(value) => value!=Value::Table(id),
+            _ => true,
+        },
+{
+    if cells.contains(Value::Table(id)) {
+        let i=choose |i:int| 0<=i<cells.len() && cells[i]==Value::Table(id);
+        assert(cells[i]->Table_0<id);
+    }
+    if l.args@.contains(Value::Table(id)) {
+        let i=choose |i:int| 0<=i<l.args.len() && l.args@[i]==Value::Table(id);
+        assert(l.args@[i]->Table_0<id);
+    }
+    assert forall |i:int| 0<=i<log.len() implies match #[trigger] log[i] {
+        Entry::Write {at,value} => at.key!=Value::Table(id) && value!=Value::Table(id),
+        Entry::Metatable {meta,..} => meta!=Some(id),
+        Entry::CloseError(value) => value!=Value::Table(id),
+        _ => true,
+    } by { assert(older(log[i],id)); }
+}
+
+pub(super) proof fn fresh_fields(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
+    requires fresh(l,cells,log,id),
+    ensures forall |key:Value| #[trigger] raw(log,Address {table:id,key})==Value::Nil,
+{
+    assert forall |key:Value| #[trigger] raw(log,Address {table:id,key})==Value::Nil by {
+        empty(log,id,key);
     }
 }
 

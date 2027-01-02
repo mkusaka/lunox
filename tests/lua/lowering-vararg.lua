@@ -61,3 +61,30 @@ local function check_repeated_reads(prefix)
 end
 check_repeated_reads('')
 check_repeated_reads('if false then return args end; ')
+
+-- The hidden table must not affect which public accesses dispatch.
+local dispatch_body = 'local i = t.key; t[i] = args[i]; return t[i], args[0]'
+for _, prefix in ipairs{'', 'if false then return args end; '} do
+  local f = assert(load('return function(t, ...args) ' .. prefix .. dispatch_body .. ' end'))()
+  local t = setmetatable({}, {
+    __index = function(_, key) assert(key == 'key'); return 2 end,
+    __newindex = function(h, key, value) rawset(h, key, value + 1) end,
+  })
+  local value, miss = f(t, 7, 11)
+  assert(value == 12 and miss == nil and t[2] == 12)
+end
+
+-- Allocating a fresh packed table must not inherit a recycled metatable.
+local function discard_with_handler()
+  return setmetatable({}, {__index = function() return 'old handler' end})
+end
+discard_with_handler()
+collectgarbage('collect')
+local function inspect_pack(...args)
+  assert(getmetatable(args) == nil)
+  local a, b = args[0], args[true]
+  setmetatable(args, {__index = function() return 'new handler' end})
+  return a, b, args.n, args[0]
+end
+local a, b, n, miss = inspect_pack(7, nil)
+assert(a == nil and b == nil and n == 2 and miss == 'new handler')

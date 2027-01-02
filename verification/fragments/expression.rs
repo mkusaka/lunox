@@ -662,14 +662,37 @@ pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
 // error: nothing is stated about such a run.
 pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
 
-// A reply may not change frame-local registrations or the extent of the outside cells.
-pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
-    match world(r, operands, h) {
-        Some(out) => if out.1.outside.len() == h.outside.len() && bind::close_slots(out.1.log) == bind::close_slots(h.log) {
-            Some(out)
-        } else { None },
-        None => None,
+pub(crate) enum Reply { Raw, Call(Option<(Seq<Value>,Heap)>) }
+
+// A table miss asks for both the handler decision and its reply. An
+// assignment supplies its new value only after selecting __newindex.
+pub(crate) enum TableAction { Raw, Handler(spec_fn(Option<Value>)->Option<(Seq<Value>,Heap)>) }
+pub(crate) uninterp spec fn table_world(r:Request,at:Address,h:Heap) -> TableAction;
+
+closed spec fn table_action(r:Request,at:Address,h:Heap) -> TableAction {
+    if raw(h.log,at)!=Value::Nil || bind::no_metatable(h.log,at.table) { TableAction::Raw }
+    else { table_world(r,at,h) }
+}
+
+pub(crate) closed spec fn response(r:Request,operands:Seq<Value>,h:Heap) -> Reply {
+    let reply=if (r is Index && operands.len()==2 || r is NewIndex && operands.len()==3)
+        && operands[0] is Table {
+        let at=Address {table:operands[0]->Table_0,key:operands[1]};
+        match table_action(r,at,h) {
+            TableAction::Raw => Reply::Raw,
+            TableAction::Handler(call) => Reply::Call(call(if r is NewIndex {Some(operands[2])} else {None})),
+        }
+    } else {Reply::Call(world(r,operands,h))};
+    // Replies preserve registration ownership and the extent of outside cells.
+    match reply {
+        Reply::Call(Some(out)) if out.1.outside.len()!=h.outside.len()
+            || bind::close_slots(out.1.log)!=bind::close_slots(h.log) => Reply::Call(None),
+        _ => reply,
     }
+}
+
+pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
+    match response(r,operands,h) {Reply::Raw=>None,Reply::Call(answer)=>answer}
 }
 
 // These are adapters for the selected string-library handler and the
@@ -732,12 +755,8 @@ pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, 
     } else { None }
 }
 
-// Whether a missing raw field has a handler. An installed handler with no
-// answer is outside the source domain; that is not a raw nil result.
-pub(crate) uninterp spec fn field_handler(req: Request, at: Address, h: Heap) -> bool;
-
 pub(crate) closed spec fn needs_field(req: Request, at: Address, h: Heap) -> bool {
-    raw(h.log, at) == Value::Nil && field_handler(req, at, h)
+    table_action(req,at,h) is Handler
 }
 
 pub(crate) closed spec fn store_heap(s: Store) -> Heap { Heap { outside: s.outside, log: s.log, id: s.id } }
@@ -1779,6 +1798,7 @@ pub(crate) struct Gen {
     // Jumps of breaks that the enclosing loop still has to patch.
     pub(crate) exits: Seq<usize>,
     pub(crate) protos: Seq<Proto>,
+    pub(crate) goto_sites: Seq<goto_lowering::SiteOrigin>,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -1920,11 +1940,15 @@ pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, dire
 pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len()
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && a.goto_sites==b.goto_sites
     &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
 }
 
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
+
+pub(crate) open spec fn control_grows(a:Gen,b:Gen) -> bool {
+    grows(a,Gen {goto_sites:a.goto_sites,..b}) && prefix(a.goto_sites,b.goto_sites)
+}
 
 proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires later(start,a,b), starts(start,b,x,code,c),
@@ -2365,7 +2389,7 @@ proof fn kept(a: Gen, b: Gen)
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
-        lowered_frame::frame_covers(b.code,b.stack), a.protos==b.protos,
+        lowered_frame::frame_covers(b.code,b.stack), a.protos==b.protos, a.goto_sites==b.goto_sites,
     ensures grows(a,b),
 {
     assert forall |i:int| 0<=i<b.protos.len() implies lowered_frame::framed(#[trigger] b.protos[i])
@@ -5743,6 +5767,7 @@ impl View for Generator<'_> {
     closed spec fn view(&self) -> Gen {
         Gen {
             code: self.proto.code@, constants: self.proto.constants@, captured: self.captured@, outer: self.outer@,
+            goto_sites:self.goto_sites@,
             index: match self.literals { Some(m) => Some(m@), None => None },
             hashed: hash_set_inv(&self.outer),
             scope: Scope {
