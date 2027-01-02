@@ -77,6 +77,13 @@ for _, prefix in ipairs{'', 'if false then return args end; '} do
   local arithmetic = assert(load('return function(...args) ' .. prefix ..
     'return (args[1] + args[2]) * args[3] + 1 end'))()
   assert(arithmetic('2', 3, 4) == 21)
+  local allocate_and_call = assert(load('return function(k, ...args) ' .. prefix ..
+    'local n = args[1]; return k(function() return n end, n) end'))()
+  local called, keyed = allocate_and_call(function(new, n)
+    local seen = {[new] = n}
+    return new(), seen[new]
+  end, 7)
+  assert(called == 7 and keyed == 7)
   local scope = assert(load('return function(t, ...args) ' .. prefix ..
     'do local guard <close> = t end; return args[1] end'))()
   local closer = setmetatable({closed = 0}, {__close = function(h)

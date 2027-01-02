@@ -81,6 +81,15 @@ pub(super) closed spec fn rename(r:Renaming,v:Value) -> Value {
     }
 }
 
+pub(super) proof fn rename_nil(r:Renaming)
+    ensures rename(r,Value::Nil)==Value::Nil,
+{}
+
+pub(super) proof fn preserves_external(r:Renaming,l:Layout,k:Layout,v:Value)
+    requires l.bodies.len()==k.bodies.len(),
+    ensures super::super::calls::external(&l,v)==super::super::calls::external(&k,rename(r,v)),
+{}
+
 pub(super) proof fn preserves_equality(r:Renaming,a:Value,b:Value)
     requires injective(r), names(r,a), names(r,b),
     ensures (rename(r,a)==rename(r,b))==(a==b),
@@ -396,7 +405,7 @@ spec fn names_request(r:Renaming,req:Request) -> bool {
     match req {Request::Close(_,_,Some(v))=>names(r,v),_=>true}
 }
 
-proof fn names_no_pack(r:Renaming,v:Value,private:usize)
+pub(super) proof fn names_no_pack(r:Renaming,v:Value,private:usize)
     requires injective(r), !in_range(r,Identity::Table(private)), names(r,v),
     ensures rename(r,v)!=Value::Table(private),
 {

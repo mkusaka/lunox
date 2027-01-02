@@ -15,6 +15,8 @@ mod operators;
 mod binary;
 #[path = "packed_variables.rs"]
 mod variables;
+#[path = "packed_lift.rs"]
+mod lift;
 #[path = "packed_statements.rs"]
 mod statements;
 #[path = "packed_branches.rs"]
