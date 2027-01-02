@@ -273,7 +273,12 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   still exposes slots seven and eight. The stripped binary dump case
   adds a writer that only copies bytes. Its string anchor uses slot
   four and leaves the two deep identities available after the dump
-  and pop. An index metamethod invalidates
+  and pop. A successful direct call of a straight-line setup chunk with
+  no arguments can also preserve the deep slots. In the source and
+  binary fixture, the function occupies slot three, the vararg
+  prologue copies it into slot four, and the two registers fit in slots
+  five and six. The caller verifies the result before popping it.
+  An index metamethod invalidates
   the saved suffix because it can write above the caller's registers.
   Other fresh library opens can leave deeper scratch values from
   table growth and library initializers.

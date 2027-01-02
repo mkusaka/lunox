@@ -1945,6 +1945,21 @@ impl Lua {
             #[cfg(target_os = "linux")]
             let api_frame = self.debug_state.stack.len();
             #[cfg(target_os = "linux")]
+            let leaf_call = if base_row
+                && current
+                && op == "call"
+                && a == 0
+                && matches!(b, 0 | 1)
+                && self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.windows.has_api(id, api_frame))
+            {
+                self.leaf_api_call_slots(stack)
+            } else {
+                None
+            };
+            #[cfg(target_os = "linux")]
             if base_row || api_frame > 0 {
                 let suffix = (current && api_frame == 2 && op == "call")
                     .then(|| self.nested_api_suffix(id, stack, count(a).ok()?))
@@ -2182,11 +2197,14 @@ impl Lua {
             };
             #[cfg(target_os = "linux")]
             if (base_row || api_frame > 0) && (direct || op == "resume") {
-                self.peer
-                    .as_mut()
-                    .unwrap()
-                    .windows
-                    .discard_api(id, api_frame);
+                let windows = &mut self.peer.as_mut().unwrap().windows;
+                if let Some((start, count)) = leaf_call
+                    && result.as_ref().is_ok_and(|(status, _)| *status == 0)
+                {
+                    windows.finish_api_call(id, api_frame, start, count);
+                } else {
+                    windows.discard_api(id, api_frame);
+                }
             }
             if let Some(indices) = exposed
                 && let Some(frame) = self.threads.direct_frame(id)
@@ -2688,6 +2706,52 @@ impl Lua {
             self.collector.recent_slots.clear();
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leaf_api_call_slots(&self, stack: &ApiStack) -> Option<(usize, usize)> {
+        use crate::opcode::{Instruction, Opcode};
+
+        // The wire includes the handler after the function, with no
+        // arguments for this call. Neither a hook nor the leaf may call Lua.
+        if self.debug_state.hook_mask != 0 || stack.get(-1) != Nil {
+            return None;
+        }
+        let start = stack.values.len().checked_sub(2)?;
+        let Function(owner) = stack.values.get(start)? else {
+            return None;
+        };
+        let proto = &self.byte_functions.get(owner)?.proto;
+        if proto.num_params != 0 {
+            return None;
+        }
+        let (code, relocated) = match (proto.flags & 3, proto.code.split_first()?) {
+            (0, _) => (proto.code.as_slice(), 0),
+            (1, (&prep, body)) if Instruction(prep).opcode() == Ok(Opcode::Varargprep) => (body, 1),
+            _ => return None,
+        };
+        let width = usize::from(proto.max_stack);
+        let returns = |ins: Instruction| {
+            matches!(
+                ins.opcode(),
+                Ok(Opcode::Return0 | Opcode::Return1 | Opcode::Return)
+            )
+        };
+        // In the supported straight-line subset all writes are confined
+        // to the frame. The hidden-vararg prologue copies the function.
+        let bounded = code.last().is_some_and(|&word| returns(Instruction(word)))
+            && code.iter().all(|&word| {
+                let ins = Instruction(word);
+                match ins.opcode() {
+                    Ok(Opcode::Loadi | Opcode::Loadk | Opcode::Return1) => ins.a() < width,
+                    Ok(Opcode::Return0) => true,
+                    Ok(Opcode::Return) => {
+                        ins.b() != 0 && !ins.k() && ins.a().saturating_add(ins.b() - 1) <= width
+                    }
+                    _ => false,
+                }
+            });
+        bounded.then_some((start, 1 + relocated + width))
     }
 
     #[cfg(target_os = "linux")]

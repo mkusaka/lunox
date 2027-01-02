@@ -804,7 +804,7 @@ static int enter_nested_open(lua_State *L) {
 
 enum nested_open_route {
     NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER, NESTED_METATABLE,
-    NESTED_LOAD_TEXT, NESTED_LOAD_BINARY, NESTED_DUMP
+    NESTED_LOAD_TEXT, NESTED_LOAD_BINARY, NESTED_DUMP, NESTED_SETUP_CALL
 };
 
 static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
@@ -816,7 +816,9 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     lua_gc(L, LUA_GCSTOP);
     const char *load_source = "return 16";
     struct chunk extra = {0};
-    if (route == NESTED_LOAD_BINARY || route == NESTED_DUMP) {
+    int load_binary = route == NESTED_LOAD_BINARY || route == NESTED_DUMP ||
+                      (route == NESTED_SETUP_CALL && binary);
+    if (load_binary) {
         assert(luaL_loadstring(L, load_source) == LUA_OK);
         assert(lua_dump(L, write_chunk, &extra, 0) == LUA_OK);
         lua_pop(L, 1);
@@ -857,16 +859,21 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     assert(lua_gettop(L) == 0);
     lua_pushinteger(L, 27);
     lua_pushinteger(L, 38);
-    if (route == NESTED_LOAD_TEXT || route == NESTED_LOAD_BINARY || route == NESTED_DUMP) {
-        int status = route == NESTED_LOAD_TEXT
-            ? luaL_loadbufferx(L, load_source, strlen(load_source), "=nested-extra", "t")
-            : luaL_loadbufferx(L, extra.bytes, extra.len, "=nested-extra", "b");
+    if (route == NESTED_LOAD_TEXT || route == NESTED_LOAD_BINARY ||
+        route == NESTED_DUMP || route == NESTED_SETUP_CALL) {
+        int status = load_binary
+            ? luaL_loadbufferx(L, extra.bytes, extra.len, "=nested-extra", "b")
+            : luaL_loadbufferx(L, load_source, strlen(load_source), "=nested-extra", "t");
         assert(status == LUA_OK && lua_gettop(L) == 3 && lua_isfunction(L, -1));
         if (route == NESTED_DUMP) {
             struct chunk dumped = {0};
             assert(lua_dump(L, write_chunk, &dumped, 1) == 0);
             assert(dumped.len > 4 && !memcmp(dumped.bytes, LUA_SIGNATURE, 4));
             assert(lua_gettop(L) == 3 && lua_isfunction(L, -1));
+        }
+        if (route == NESTED_SETUP_CALL) {
+            lua_call(L, 0, 1);
+            assert(lua_gettop(L) == 3 && lua_tointeger(L, 3) == 16);
         }
         lua_pop(L, 1);
     }
@@ -887,7 +894,7 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
         [NESTED_CAPTURED] = "open", [NESTED_LOOKUP] = "lookup",
         [NESTED_REGISTER] = "register", [NESTED_METATABLE] = "metatable",
         [NESTED_LOAD_TEXT] = "load-text", [NESTED_LOAD_BINARY] = "load-binary",
-        [NESTED_DUMP] = "dump",
+        [NESTED_DUMP] = "dump", [NESTED_SETUP_CALL] = "setup-call",
     };
     printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
            routes[route], binary, automatic, mode, refusals, status,
@@ -910,6 +917,7 @@ static void nested_open_matrix(void) {
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOAD_TEXT);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOAD_BINARY);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_DUMP);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_SETUP_CALL);
         }
 }
 

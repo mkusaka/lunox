@@ -77,6 +77,21 @@ impl Windows {
         *start = top;
     }
 
+    pub(super) fn has_api(&self, thread: usize, frame: usize) -> bool {
+        self.api.contains_key(&(thread, frame))
+    }
+
+    pub(super) fn finish_api_call(
+        &mut self,
+        thread: usize,
+        frame: usize,
+        start: usize,
+        count: usize,
+    ) {
+        self.entries.remove(&(thread, frame));
+        self.overwrite_api(thread, frame, start, count);
+    }
+
     pub(super) fn discard_api(&mut self, thread: usize, frame: usize) {
         self.api.remove(&(thread, frame));
         self.entries.remove(&(thread, frame));
