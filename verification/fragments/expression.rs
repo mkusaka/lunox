@@ -2639,6 +2639,23 @@ proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     settle(a, b, e, dest, 255, true);
 }
 
+proof fn indexed_primitive_load(a:Gen,b:Gen,k:Constant,dest:int)
+    requires sane(a), dest<a.stack,
+        k is Nil || k is Bool,
+        emitted(a,b,if k is Nil {8} else if k==Constant::Bool(true) {7} else {5},dest,0,0,false),
+    ensures grows(a,b), yields(a.code.len() as int,b,constant(k),dest,255,true),
+{
+    let e=if k is Nil {Expr::Nil} else {Expr::Bool(k->Bool_0)};
+    same(a);
+    simple_load(a,a,b,e,dest);
+    let source=meaning(e,a.scope);
+    assert forall |x:Ctx,s:Store| #[trigger] constant(k)(x,s).is_some()
+        implies source(x,s)==constant(k)(x,s) by {
+        assert(eval(e,a.scope,x,s)==source(x,s));
+    }
+    weaken(a.code.len() as int,b,source,constant(k),dest,255,true);
+}
+
 proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), e is Paren,
@@ -5519,6 +5536,25 @@ proof fn literal_constant(e: Expr, k: Constant)
         },
     ensures stands_constant(e, k),
 {
+}
+
+proof fn indexed_literal_constant(e:Expr,k:Constant)
+    requires folds_to(e,k) || match bare(e) {
+        Expr::Nil => k is Nil,
+        Expr::Bool(value) => k==Constant::Bool(value),
+        Expr::Bytes(bytes) => k is Bytes && k->Bytes_0@==bytes@,
+        _ => false,
+    },
+    ensures stands_constant(e,k),
+{
+    if !folds_to(e,k) {
+        literal_constant(bare(e),k);
+        bare_value(e);
+        assert forall |g:Scope,x:Ctx,s:Store| #[trigger] eval(e,g,x,s).is_some()
+            implies eval(e,g,x,s)==Some((constant_value(k,x.l),s)) by {
+            assert(eval(e,g,x,s)==eval(bare(e),g,x,s));
+        }
+    }
 }
 
 proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
