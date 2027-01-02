@@ -8,7 +8,7 @@ use super::super::super::statement::packed_steps::*;
 
 verus! {
 
-proof fn related_registrations(v:Views,s:Store,t:Store)
+pub(super) proof fn related_registrations(v:Views,s:Store,t:Store)
     requires related_stores(v,s,t),
     ensures registrations(s)==registrations(t),
 {

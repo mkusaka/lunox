@@ -1,7 +1,7 @@
 //! Local form laws for packed/hidden varargs in aligned logical coordinates.
 use super::*;
-use super::super::vararg_scan::{confined_expr, confined_stmt, confined_target};
-use super::super::statement::{Outcome,Step,step_in};
+use super::super::vararg_scan::{confined_block, confined_expr, confined_stmt, confined_target};
+use super::super::statement::{Outcome,Run,Step,block_run,block_steps,linear_block_run,step_in,stmt_run};
 
 #[path = "packed_values.rs"]
 mod values;
@@ -13,6 +13,8 @@ mod calls;
 mod operators;
 #[path = "packed_statements.rs"]
 mod statements;
+#[path = "packed_branches.rs"]
+mod branches;
 
 verus! {
 
@@ -134,6 +136,28 @@ spec fn stmt_law(v:Views,st:Stmt) -> bool {
         #[trigger] related_scopes(v,g,q) && #[trigger] related_stores(v,s,t)
         && (!live_name(v,g) || confined_stmt(v.name,st)) ==>
         #[trigger] steps(v,step_in(st,g,v.hidden,s,resolve),step_in(st,q,v.packed,t,resolve))
+}
+
+spec fn runs(v:Views,h:Run,p:Run) -> bool {
+    match (h,p) {
+        (None,None) => true,
+        (Some((a,s)),Some((b,t))) => outcomes(v,a,b) && related_stores(v,s,t),
+        _ => false,
+    }
+}
+
+spec fn block_inputs(v:Views,b:Block,g:Scope,q:Scope,s:Store,t:Store) -> bool {
+    related_scopes(v,g,q) && related_stores(v,s,t) && (!live_name(v,g) || confined_block(v.name,b,None))
+}
+
+spec fn block_law(v:Views,b:Block) -> bool {
+    &&& forall |g:Scope,q:Scope,s:Store,t:Store| #[trigger] block_inputs(v,b,g,q,s,t) ==> ({
+        &&& runs(v,block_run(b,g,v.hidden,s),block_run(b,q,v.packed,t))
+        &&& runs(v,linear_block_run(b,g,v.hidden,s),linear_block_run(b,q,v.packed,t))
+        &&& steps(v,stmt_run(b@,g,v.hidden,s),stmt_run(b@,q,v.packed,t))
+    })
+    &&& forall |g:Scope,q:Scope,s:Store,t:Store,repeat:bool| block_inputs(v,b,g,q,s,t) ==>
+        #[trigger] steps(v,block_steps(b,g,v.hidden,s,repeat),block_steps(b,q,v.packed,t,repeat))
 }
 
 } // verus!

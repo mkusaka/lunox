@@ -124,4 +124,72 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_call(e:Expr
     reveal_with_fuel(step_in,2);
 }
 
+pub(in crate::bindings::interleave::expression) open spec fn admitted_step(g:Scope,start:Store,run:Run) -> Step {
+    match run {
+        Some((o,t)) if !(o is Normal) || registrations(start)==registrations(t)=>Some((g,o,t)),
+        _=>None,
+    }
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_first_true(bs:Seq<(Expr,Block)>,g:Scope,x:Ctx,s:Store)
+    ensures first_true(bs,g,x,s)==if bs.len()==0 {Some((0,s))} else {
+        match eval(bs[0].0,g,x,s) {
+            Some((v,t)) if live(v)=>Some((0,t)),
+            Some((_,t))=>match first_true(bs.skip(1),g,x,t) {Some((i,u))=>Some((i+1,u)),None=>None},
+            None=>None,
+        }
+    },
+{
+    reveal(first_true);
+    reveal(meaning);
+}
+
+pub(in crate::bindings::interleave::expression) closed spec fn selected_run(bs:Seq<(Expr,Block)>,other:Block,g:Scope,x:Ctx,s:Store,resolve:bool) -> Run {
+    match first_true(bs,g,x,s) {
+        Some((i,t))=>{
+            let b=if 0<=i<bs.len() {bs[i].1} else {other};
+            if resolve {block_run(b,g,x,t)} else {linear_block_run(b,g,x,t)}
+        },
+        None=>None,
+    }
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_selection(bs:Seq<(Expr,Block)>,other:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures selected_run(bs,other,g,x,s,resolve)==match first_true(bs,g,x,s) {
+        Some((i,t))=>{
+            let b=if 0<=i<bs.len() {bs[i].1} else {other};
+            if resolve {block_run(b,g,x,t)} else {linear_block_run(b,g,x,t)}
+        },
+        None=>None,
+    },
+{ reveal(selected_run); }
+
+#[verifier::spinoff_prover]
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_if(bs:Vec<(Expr,Block)>,other:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures step_in(Stmt::If(bs,other),g,x,s,resolve)==({
+        let linear=admitted_step(g,s,selected_run(bs@,other,g,x,s,false));
+        if !resolve || linear.is_some() {linear} else {admitted_step(g,s,selected_run(bs@,other,g,x,s,true))}
+    }),
+{
+    reveal(block_run);
+    reveal(linear_block_run);
+    reveal(no_live_exit);
+    reveal(kept);
+    reveal(selected_run);
+    reveal_with_fuel(step_in,2);
+}
+
+pub(in crate::bindings::interleave::expression) proof fn vararg_plan_do(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures step_in(Stmt::Do(b),g,x,s,resolve)==({
+        let linear=admitted_step(g,s,linear_block_run(b,g,x,s));
+        if !resolve || linear.is_some() {linear} else {admitted_step(g,s,block_run(b,g,x,s))}
+    }),
+{
+    reveal(block_run);
+    reveal(linear_block_run);
+    reveal(no_live_exit);
+    reveal(kept);
+    reveal_with_fuel(step_in,2);
+}
+
 } // verus!

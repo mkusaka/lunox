@@ -134,6 +134,23 @@ pub(super) proof fn confined_method_args(name:Seq<char>,e:Expr)
     }
 }
 
+pub(super) proof fn confined_if_arms(name:Seq<char>,bs:Vec<(Expr,Block)>,other:Block)
+    requires confined_stmt(name,Stmt::If(bs,other)),
+    ensures confined_block(name,other,None), forall |i:int| 0<=i<bs.len() ==>
+        confined_expr(name,(#[trigger] bs@[i]).0) && confined_block(name,bs@[i].1,None),
+{
+    reveal(confined_stmt);
+    assert forall |i:int| 0<=i<bs.len() implies
+        confined_expr(name,(#[trigger] bs@[i]).0) && confined_block(name,bs@[i].1,None) by {
+        assert(bs@[i]==Stmt::If(bs,other)->If_0@[i]);
+    }
+}
+
+pub(super) proof fn confined_do_body(name:Seq<char>,b:Block)
+    requires confined_stmt(name,Stmt::Do(b)),
+    ensures confined_block(name,b,None),
+{ reveal(confined_stmt); }
+
 pub(super) proof fn confined_call_stmt(name:Seq<char>,e:Expr)
     requires confined_stmt(name,Stmt::Call(e)),
     ensures confined_expr(name,e),
