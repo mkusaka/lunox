@@ -11,7 +11,7 @@ use crate::{
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g).top<=255,
     ensures out.is_ok() ==> entered(old(g)@,final(g)@) && housed(old(g)@,final(g)@)
-        && final(g)@.exits==old(g)@.exits
+        && final(g)@.exits==old(g)@.exits && final(g)@.goto_sites==old(g)@.goto_sites
         && steps(old(g)@,final(g)@,one(Stmt::LocalFunction(*name,*rhs),old(g)@.scope)),
     decreases rhs,4int,
 ))]

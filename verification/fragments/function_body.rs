@@ -104,7 +104,7 @@ pub(crate) closed spec fn published_main(proto:Proto, body:Block) -> bool {
     &&& proto.flags==1 && proto.num_params==0
     &&& proto.upvalues@.len()==1 && proto.upvalues@[0].in_stack
     &&& proto.upvalues@[0].index==0 && proto.upvalues@[0].kind==0
-    &&& exists |a:Gen,b:Gen| #[trigger] main_words(a,b,body) && main_seed(a) && proto.code@==b.code
+    &&& exists |a:Gen,b:Gen| #[trigger] main_words(a,b,body) && main_seed(a) && pool_consumers::pool_image(proto,b)
 }
 
 proof fn main_word_fields(a:Gen,b:Gen,body:Block)
@@ -126,7 +126,7 @@ proof fn main_word_fields(a:Gen,b:Gen,body:Block)
 }
 
 proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
-    requires main_seed(a), main_words(a,b,body), p.code@==b.code,
+    requires main_seed(a), main_words(a,b,body), p.code@==b.code, p.constants@==b.constants,
         p.flags==b.scope.flags, p.num_params==b.scope.fixed, p.upvalues@.len()==1,
         p.upvalues@[0].in_stack, p.upvalues@[0].index==0, p.upvalues@[0].kind==0,
         same_executable(p,out),
@@ -134,6 +134,7 @@ proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
 {
     main_word_fields(a,b,body);
     published_header(p,out);
+    pool_consumers::publish_pool(p,out,b);
     reveal(published_main);
 }
 
@@ -348,6 +349,35 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         assert(store_heap(block_run(body,a.scope,x,s).unwrap().1)==reply.1);
         reveal(body_returns);
     }
+}
+
+// No successful linear execution or source trace is an input for this fragment.
+pub(super) proof fn compiled_flat_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
+    requires function_body_words(a,b,body,adj,main), statement::flat_returns::flat_body(body),
+        begins(a.code.len() as int,b,x,b.code,c),
+        0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        !close_pending(store(a,x,c).log,a.top),
+        block_run(body,a.scope,x,store(a,x,c)).is_some(),
+    ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
+{
+    statement::flat_returns::flat_ordinary_linear(body,a.scope,x,store(a,x,c));
+    compiled_block_returns(a,b,body,adj,main,x,c);
+}
+
+// Non-label control flow with flat branch and loop bodies. The ordinary
+// result survives both return specialization and source-generated jumps.
+pub(super) proof fn compiled_if_while_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
+    requires function_body_words(a,b,body,adj,main), statement::flat_returns::structured_body(body),
+        begins(a.code.len() as int,b,x,b.code,c),
+        0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        !close_pending(store(a,x,c).log,a.top),
+        block_run(body,a.scope,x,store(a,x,c)).is_some(),
+    ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
+{
+    statement::flat_returns::structured_ordinary_linear(body,a.scope,x,store(a,x,c));
+    compiled_block_returns(a,b,body,adj,main,x,c);
 }
 
 proof fn main_entry_words(a:Gen,b:Gen,body:Block) -> (e:Gen)

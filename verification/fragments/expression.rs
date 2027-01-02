@@ -1814,6 +1814,7 @@ pub(crate) struct Gen {
     pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
     // Jumps of breaks that the enclosing loop still has to patch.
     pub(crate) exits: Seq<usize>,
+    pub(crate) goto_sites: Seq<goto_lowering::SiteOrigin>,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -1940,11 +1941,15 @@ pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, dire
 pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len()
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && a.goto_sites==b.goto_sites
     &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
 }
 
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
+
+pub(crate) open spec fn control_grows(a:Gen,b:Gen) -> bool {
+    grows(a,Gen {goto_sites:a.goto_sites,..b}) && prefix(a.goto_sites,b.goto_sites)
+}
 
 proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires later(start,a,b), starts(start,b,x,code,c),
@@ -2385,6 +2390,7 @@ proof fn kept(a: Gen, b: Gen)
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
+        a.goto_sites==b.goto_sites,
     ensures grows(a, b),
 {
 }
@@ -2626,7 +2632,8 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
             if b.code.len() == start + 2 { assert(code[c.3 + 1] == b.code[c.3 + 1]); }
             let v = constant_value(value, x.l);
             assert(b.constants[index] == mid.constants[index]);
-            assert(x.l.constants@[index] == v);
+            pool_consumers::load_index(mid,b,code,dest,index);
+            pool_consumers::read_pool(b,x,code,c.3,pool_consumers::PoolUse::Load,index,value);
             write_value(x, code, c, dest, v, b.code.len() as int);
             landed(b, x, code, c, start, dest, v);
             assert(lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(),
@@ -2674,6 +2681,23 @@ proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
             (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
     }
     settle(a, b, e, dest, 255, true);
+}
+
+proof fn indexed_primitive_load(a:Gen,b:Gen,k:Constant,dest:int)
+    requires sane(a), dest<a.stack,
+        k is Nil || k is Bool,
+        emitted(a,b,if k is Nil {8} else if k==Constant::Bool(true) {7} else {5},dest,0,0,false),
+    ensures grows(a,b), yields(a.code.len() as int,b,constant(k),dest,255,true),
+{
+    let e=if k is Nil {Expr::Nil} else {Expr::Bool(k->Bool_0)};
+    same(a);
+    simple_load(a,a,b,e,dest);
+    let source=meaning(e,a.scope);
+    assert forall |x:Ctx,s:Store| #[trigger] constant(k)(x,s).is_some()
+        implies source(x,s)==constant(k)(x,s) by {
+        assert(eval(e,a.scope,x,s)==source(x,s));
+    }
+    weaken(a.code.len() as int,b,source,constant(k),dest,255,true);
 }
 
 proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
@@ -4009,7 +4033,8 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
             assert(b.constants[index] == read.constants[index]);
             let operand=constant_value(value,x.l);
-            assert(x.l.constants@[index] == operand);
+            pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Arithmetic,index,value);
+            pool_consumers::read_pool(b,x,code,d.3+1,pool_consumers::PoolUse::Helper,index,value);
             let s = store(b, x, d);
             let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
             if let Some(v) = folding::numeric_binary(event_id,left,right) {
@@ -4430,8 +4455,7 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
 {
     words();
     if tag(w)==60 {
-        assert(x.l.constants@[b_of(w)]==constant_value(g.constants[b_of(w)],x.l));
-        assert(constant_value(g.constants[b_of(w)],x.l)==constant_value(k,x.l));
+        pool_consumers::read_pool(g,x,seq![w],0,pool_consumers::PoolUse::Compare,b_of(w),k);
     } else { branch::small_tags(op); }
     decoded_vote(x,d,w,op,d.0[r],constant_value(k,x.l),jump,s,out);
 }
@@ -4962,7 +4986,8 @@ proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: in
 {
     assert(code[d.3] == b.code[d.3]);
     if b.code.len() == a.code.len() + 2 { assert(code[d.3 + 1] == b.code[d.3 + 1]); }
-    assert(x.l.constants@[k] == constant_value(b.constants[k], x.l));
+    pool_consumers::load_index(a,b,code,dest,k);
+    pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Load,k,a.constants[k]);
     write_value(x, code, d, dest, constant_value(a.constants[k], x.l), b.code.len() as int);
 }
 
@@ -5145,6 +5170,10 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
                 Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
                 Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
                 _ => {},
+            }
+            if p is Field || p is Upfield {
+                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(c_of(w)));
+                assert(ref_key(r)==x.l.constants@[c_of(w)]);
             }
             let f=read_binding(x,code,d,dest as usize,receiver(r),ref_key(r),false,s,out);
             let n = x.l.regs.len() as int;
@@ -5558,6 +5587,25 @@ proof fn literal_constant(e: Expr, k: Constant)
 {
 }
 
+proof fn indexed_literal_constant(e:Expr,k:Constant)
+    requires folds_to(e,k) || match bare(e) {
+        Expr::Nil => k is Nil,
+        Expr::Bool(value) => k==Constant::Bool(value),
+        Expr::Bytes(bytes) => k is Bytes && k->Bytes_0@==bytes@,
+        _ => false,
+    },
+    ensures stands_constant(e,k),
+{
+    if !folds_to(e,k) {
+        literal_constant(bare(e),k);
+        bare_value(e);
+        assert forall |g:Scope,x:Ctx,s:Store| #[trigger] eval(e,g,x,s).is_some()
+            implies eval(e,g,x,s)==Some((constant_value(k,x.l),s)) by {
+            assert(eval(e,g,x,s)==eval(bare(e),g,x,s));
+        }
+    }
+}
+
 proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
     requires grows(a,begin), a.code==begin.code, child_prototype::appended_closure(begin,b,dest),
         e is Function, 0<=dest<begin.stack,
@@ -5716,6 +5764,7 @@ impl View for Generator<'_> {
     closed spec fn view(&self) -> Gen {
         Gen {
             code: self.proto.code@, constants: self.proto.constants@, captured: self.captured@, outer: self.outer@,
+            goto_sites:self.goto_sites@,
             index: match self.literals { Some(m) => Some(m@), None => None },
             hashed: hash_set_inv(&self.outer),
             scope: Scope {
@@ -5756,5 +5805,7 @@ mod primitive_witnesses;
 
 #[path = "source_arithmetic.rs"]
 mod source_arithmetic;
+#[path = "pool_consumers.rs"]
+mod pool_consumers;
 #[path = "comparison.rs"]
 mod comparison;

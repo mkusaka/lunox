@@ -802,16 +802,21 @@ static int enter_nested_open(lua_State *L) {
     return 0;
 }
 
+enum nested_open_route { NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER };
+
 static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
-                            int raw_lookup) {
+                            enum nested_open_route route) {
     FirstOpen probe = {.allocation = {.refusals = refusals}, .collect = mode};
     lua_State *L = lua_newstate(window_alloc, &probe.allocation, 42);
     assert(L);
     *(FirstOpen **)lua_getextraspace(L) = &probe;
     lua_gc(L, LUA_GCSTOP);
-    const char *source = raw_lookup
-        ? "local _ENV=...; local function target() end; return function() c('hook',target) end"
-        : "local c=...; local function target() end; return function() c(18,target) end";
+    static const char *const sources[] = {
+        [NESTED_CAPTURED] = "local c=...; local function target() end; return function() c(18,target) end",
+        [NESTED_LOOKUP] = "local _ENV=...; local function target() end; return function() c('hook',target) end",
+        [NESTED_REGISTER] = "local function target() end; return function() nested_open_probe('hook',target) end",
+    };
+    const char *source = sources[route];
     assert(luaL_loadstring(L, source) == LUA_OK);
     if (binary) {
         struct chunk chunk = {0};
@@ -819,18 +824,20 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
         lua_pop(L, 1);
         assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=nested-open", "b") == LUA_OK);
     }
-    if (raw_lookup) {
+    if (route == NESTED_LOOKUP) {
         lua_newtable(L);
         lua_pushcfunction(L, enter_nested_open);
         lua_setfield(L, -2, "c");
-    } else {
+    } else if (route == NESTED_CAPTURED) {
         lua_pushcfunction(L, enter_nested_open);
     }
-    lua_call(L, 1, 1);
+    lua_call(L, route != NESTED_REGISTER, 1);
     int closure = luaL_ref(L, LUA_REGISTRYINDEX);
     if (automatic) lua_gc(L, LUA_GCRESTART);
     luaL_openlibs(L);
     if (automatic) lua_gc(L, LUA_GCSTOP);
+    assert(lua_gettop(L) == 0);
+    if (route == NESTED_REGISTER) lua_register(L, "nested_open_probe", enter_nested_open);
     assert(lua_gettop(L) == 0);
     lua_pushinteger(L, 27);
     lua_pushinteger(L, 38);
@@ -847,8 +854,11 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     } else {
         assert(lua_gettop(L) == 2);
     }
+    static const char *const routes[] = {
+        [NESTED_CAPTURED] = "open", [NESTED_LOOKUP] = "lookup", [NESTED_REGISTER] = "register",
+    };
     printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
-           raw_lookup ? "lookup" : "open", binary, automatic, mode, refusals, status,
+           routes[route], binary, automatic, mode, refusals, status,
            probe.allocation.requests,
            probe.allocation.old, probe.allocation.size);
     lua_close(L);
@@ -859,10 +869,12 @@ static void nested_open_matrix(void) {
         for (int automatic = 0; automatic <= 1; ++automatic)
             for (enum nested_open_slots mode = NESTED_RETAIN; mode <= NESTED_OVERWRITE; ++mode)
                 for (int refusals = 0; refusals <= 2; ++refusals)
-                    run_nested_open(binary, automatic, mode, refusals, 0);
+                    run_nested_open(binary, automatic, mode, refusals, NESTED_CAPTURED);
     for (int binary = 0; binary <= 1; ++binary)
-        for (int refusals = 0; refusals <= 2; ++refusals)
-            run_nested_open(binary, 1, NESTED_RETAIN, refusals, 1);
+        for (int refusals = 0; refusals <= 2; ++refusals) {
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOOKUP);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_REGISTER);
+        }
 }
 
 int main(int argc, char **argv) {

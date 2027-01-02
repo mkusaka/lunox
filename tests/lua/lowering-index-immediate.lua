@@ -36,6 +36,8 @@ end
 local equality = {
     {"==", "(129)", 129, true}, {"~=", "(129)", 129, false},
     {"==", "'short'", "short", true}, {"~=", "'short'", "short", false},
+    {"==", "nil", nil, true}, {"~=", "false", false, false},
+    {"==", "(true)", true, true}, {"==", "('short')", "short", true},
 }
 for _, case in ipairs(equality) do
     for _, exhausted in ipairs{false, true} do

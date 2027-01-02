@@ -37,7 +37,7 @@ pub(crate) closed spec fn closure_bindings(parent:Gen,p:Proto,order:Seq<String>)
 pub(crate) closed spec fn prepared_child(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block) -> bool {
     &&& grows(before,parent) && parent==(Gen {captured:parent.captured,..before})
     &&& upvalues::extends(before.captured,parent.captured)
-    &&& exists |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && p.code@==finished.code
+    &&& exists |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
         && closure_bindings(parent,p,finished.captured)
 }
 
@@ -45,13 +45,14 @@ proof fn child_publication(before:Gen,parent:Gen,entry:Gen,finished:Gen,raw:Prot
     requires sane(before), parent.outer==outer@, parent==(Gen {captured:parent.captured,..before}),
         upvalues::extends(before.captured,parent.captured),
         forall |i:int| before.captured.len()<=i<parent.captured.len() ==> upvalues::visible(outer,(#[trigger] parent.captured[i])@),
-        child_fallthrough(entry,finished,body), raw.code@==finished.code, same_executable(raw,p),
+        child_fallthrough(entry,finished,body), raw.code@==finished.code, raw.constants@==finished.constants, same_executable(raw,p),
         raw.upvalues.len()==finished.captured.len(),
         forall |i:int| 0<=i<finished.captured.len() ==>
             upvalues::selects(parent.scope.locals,parent.captured,finished.captured[i]@,#[trigger] raw.upvalues@[i]),
     ensures prepared_child(before,parent,entry,p,body),
 {
     published_header(raw,p);
+    pool_consumers::publish_pool(raw,p,finished);
     reveal(sane);
     reveal(grows);
     reveal(later);
@@ -113,7 +114,7 @@ pub(super) proof fn compiled_child_closure(before:Gen,parent:Gen,after:Gen,entry
     reveal(eval);
     reveal(store);
     reveal(prepared_child);
-    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && p.code@==finished.code
+    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
         && closure_bindings(parent,p,finished.captured);
     reveal(closure_bindings);
     let order=b.captured;
@@ -138,8 +139,9 @@ proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:C
         statement::block_run(body,entry.scope,x,store(entry,x,c))),
 {
     reveal(prepared_child);
-    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && p.code@==finished.code
+    let b=choose |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
         && closure_bindings(parent,p,finished.captured);
+    pool_consumers::pool_code(p,b);
     super::function_body::child_word_body(entry,b,body);
     compiled_block_returns(entry,b,body,body_adjustment(entry),false,x,c);
 }

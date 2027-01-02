@@ -71,6 +71,8 @@ pub(crate) fn main_generator(
         top: 0,
         locals: Vec::new(),
         exits: Vec::new(),
+        #[cfg(verus_keep_ghost)]
+        goto_sites: verus_exec_expr!(Ghost(Seq::empty())),
         inside_closing_scope: false,
         captured,
         outer: HashSet::new(),

@@ -421,7 +421,7 @@ pub(super) proof fn framed_public_write(id:usize,at:Address,value:Value,l:Layout
     reveal(framed_replies);
     reveal(inaccessible);
     reveal(ask);
-    reveal(write_index);
+    reveal(write_index); reveal(is_index); reveal(receiver); reveal(ref_key);
     if let Some(next)=write_index(l,Ref::Field(at),value,h) {
         if !needs_field(Request::NewIndex,at,h) {
             let e=Entry::Write {at,value};
