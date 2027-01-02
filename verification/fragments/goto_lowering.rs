@@ -162,7 +162,6 @@ proof fn indexed_do_record<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,i:
         super::statement::statement_runs::related_group_entry(ast,l,i,x,code,c,to,g,s),
         super::statement::statement_runs::span(ast@,i,l.runs[super::statement::statement_runs::group_index(l.runs,i)].to,g)(x,s)
             ==Some((h,Outcome::Goto(name,live),t)),
-        super::statement::block_run(ast@[i]->Do_0,g,x,s)==Some((Outcome::Goto(name,live),t)),
         s.locals.len()<=entry_cells.ids().len(), jump_cells.ids().len()==x.l.regs.len(),
         entry_cells.ids().take(s.locals.len() as int)==jump_cells.ids().take(s.locals.len() as int),
     ensures ({let (p,path,input)=out;

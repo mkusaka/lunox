@@ -451,6 +451,7 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
     ensures ({let (e,d,o,path)=out;
         &&& e==goto_lowering::scope_entry(l.runs[group_index(l.runs,i)].pre,ast@[i]->Do_0,x,c)
         &&& e.scope==g && e.store==s && goto_lowering::scope_entry_domain(e,x) && t==clip(live,s.locals.len() as int)
+        &&& block_run(ast@[i]->Do_0,g,x,s)==Some((Outcome::Goto(name,live),t))
         &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o) && heap(x.l,d)==store_heap(live)
         &&& o.name==name && o.level<=o.top==live.locals.len() && o.scope<o.depth
         &&& o.top<=x.l.regs.len()<=d.0.len() && e.store.locals.len()<=o.top && d.0.take(o.top as int)==live.locals
@@ -469,6 +470,7 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
     do_group_input(ast,l,i,x,code,c,to,g,s,h,name,live,t);
     do_group_layout(ast,l,i);
     let child=ast@[i]->Do_0;
+    linear_agrees(child,g,x,s);
     let image=l.sites[i].blocks[0];
     layout_emitted(child,image);
     let e=emitted_scope_departure(child,image,x,code,c,to,name,live,t);
