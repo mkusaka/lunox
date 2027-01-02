@@ -3707,6 +3707,52 @@ proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn late_numeral(a:Gen,begin:Gen,first:Gen,second:Gen,b:Gen,e:Expr,k:Constant,l:int,r:int,dest:int)
+    requires grows(a,begin), a.code==begin.code, grows(begin,first), grows(first,second),
+        e is Binary, !logical(e->Binary_0@), event(e->Binary_0@).is_some(),
+        stands_constant(*e->Binary_1,k), placed(begin,first,*e->Binary_2,r,dest,l),
+        yields(first.code.len() as int,second,constant(k),l,255,true),
+        operated(second,b,e->Binary_0@,dest,l,r), a.top<=dest<b.stack,
+        0<=l<second.stack, plain_binary(e->Binary_0@,*e->Binary_2),
+    ensures grows(a,b), emits(a,b,e,dest,dest,false), tail_reached(a,b,e,dest,b.code.len()-2),
+{
+    let start=a.code.len() as int;
+    let left=constant(k);
+    let right=meaning(*e->Binary_2,a.scope);
+    grown(a,begin,first);
+    grown(a,first,second);
+    grown(a,second,b);
+    relax(first.code.len() as int,second,left,l,255,true,l);
+    pair(start,first,second,right,left,r,l,if l==dest {255} else {dest},l,dest);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,second,x,code,c)
+        && left(x,store(second,x,c)).is_some() && right(x,left(x,store(second,x,c)).unwrap().1).is_some()
+        implies ({
+            let one=left(x,store(second,x,c)).unwrap();
+            let last=right(x,one.1).unwrap();
+            exists |d:Snapshot| #[trigger] lands(second,x,code,c,last,d,r,dest,false)
+                && 0<=l<x.l.regs.len() && d.0[l]==one.0
+        }) by {
+        let s=store(second,x,c);
+        let one=left(x,s).unwrap();
+        let last=right(x,s).unwrap();
+        let d=choose |d:Snapshot| #[trigger] lands(second,x,code,c,(one.0,last.1),d,l,dest,false)
+            && 0<=r<x.l.regs.len() && d.0[r]==last.0;
+        assert(lands(second,x,code,c,last,d,r,dest,false));
+    }
+    assert(paired(start,second,left,right,l,r,dest));
+    operate_pair(start,second,b,e->Binary_0@,left,right,l,r,dest,dest);
+    applied_meaning(e,a.scope);
+    let m=applied(e->Binary_0@,left,right);
+    assert forall |x:Ctx,s:Store| (#[trigger] meaning(e,a.scope)(x,s)).is_some() implies
+        m(x,s)==meaning(e,a.scope)(x,s) by {
+        assert(eval(*e->Binary_1,a.scope,x,s).is_some());
+    }
+    weaken(start,b,m,meaning(e,a.scope),dest,dest,true);
+    settle(a,b,e,dest,dest,true);
+    narrow_tail(start,b,m,meaning(e,a.scope),dest,b.code.len()-2);
+}
+
 proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, r: int, dest: int, n1: int, n2: int)
     requires
         grows(a, begin), a.code == begin.code, e is Binary, !logical(e->Binary_0@), grows(begin, first), grows(first, second),
@@ -4295,7 +4341,7 @@ proof fn reorder_literal_comparison(source: Seq<char>, op: Seq<char>, swap: bool
 }
 
 proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant)
-    requires swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+    requires swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k),
     ensures forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() ==>
         acted(meaning(var, g), compared_with(op, constant_value(k, x.l)))(x, s) == meaning(e, g)(x, s),
 {
@@ -4344,7 +4390,7 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
 proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant,
                       reg: int, scratch: int, jump: bool, w: u32)
     requires
-        swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+        swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k),
         grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
@@ -4368,6 +4414,66 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
         let result=m(x,store(b,x,c)).unwrap();
         literal_vote(x,d,w,read,op,reg,k,jump,out.1,result);
         assert(decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump));
+    }
+}
+
+proof fn rebase_read(a:Gen,ready:Gen,first:Gen,read:Gen,e:Expr,r:int,lo:int,next:int)
+    requires extended(a,ready), grows(ready,first), extended(first,read), placed(ready,first,e,r,lo,next),
+    ensures grows(a,read), placed(a,read,e,r,lo,next),
+{
+    grown(a,ready,first);
+    grown(a,first,read);
+    let start=a.code.len() as int;
+    let m=meaning(e,a.scope);
+    let low=if next==lo {255} else {lo};
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,read,x,code,c)
+        && m(x,store(read,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] lands(read,x,code,c,m(x,store(read,x,c)).unwrap(),d,r,low,false) by {
+        earlier(start,first,read,x,code,c);
+        let d=run(start,first,m,r,low,false,x,code,c);
+        assert(lands(read,x,code,c,m(x,store(read,x,c)).unwrap(),d,r,low,false));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,r:int,l:int,scratch:int,jump:bool,w:u32)
+    requires e is Binary, e->Binary_0@=="=="@ || e->Binary_0@=="~="@,
+        stands_constant(*e->Binary_1,k), grows(a,first), grows(first,read), pushed(read,b,w),
+        placed(a,first,*e->Binary_2,r,scratch,l), a.top<=scratch, 0<=l<read.stack,
+        yields(first.code.len() as int,read,constant(k),l,255,true),
+        0<=r<=255, 0<=l<=255, w==branch::relation_word(e->Binary_0@,r as u8,l as u8,jump),
+    ensures grows(a,b), tests(a.code.len() as int,b,meaning(e,a.scope),scratch,jump),
+{
+    let start=a.code.len() as int;
+    let op=e->Binary_0@;
+    let m=meaning(e,a.scope);
+    let rhs=meaning(*e->Binary_2,a.scope);
+    let lhs=constant(k);
+    grown(a,first,read);
+    grown(a,read,b);
+    relax(first.code.len() as int,read,lhs,l,255,true,l);
+    pair(start,first,read,rhs,lhs,r,l,if l==scratch {255} else {scratch},l,scratch);
+    words();
+    assert(reorders(op,op,true)) by {
+        assert forall |x:i64,y:i64| #[trigger] branch::holds(op,x,y)==branch::holds(op,y,x) by {
+            reveal(branch::holds);
+        }
+    }
+    ordered_meaning(e,a.scope,op,*e->Binary_2,*e->Binary_1,true,k);
+    branch::relation_word_fields(op,r as u8,l as u8,jump);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && m(x,store(b,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump) by {
+        earlier(start,read,b,x,code,c);
+        let s=store(b,x,c);
+        let fixed=constant_value(k,x.l);
+        assert(m(x,s)==acted(rhs,compared_with(op,fixed))(x,s));
+        let (v,t)=rhs(x,s).unwrap();
+        let d=choose |d:Snapshot| #[trigger] lands(read,x,code,c,lhs(x,t).unwrap(),d,l,scratch,false)
+            && 0<=r<x.l.regs.len() && d.0[r]==v;
+        assert(d.0[l]==fixed);
+        register_vote(x,d,w,op,r,l,jump,t,m(x,s).unwrap());
+        assert(decides(b,x,code,c,m(x,s).unwrap(),d,scratch,jump));
     }
 }
 
