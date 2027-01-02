@@ -248,4 +248,125 @@ fn return_with_closers(vm: &mut Lua, frames: &mut Vec<Frame>, slots: &mut CloseS
     (finish_open_return(frames, slots, replies, count), Ghost(installed))
 }
 
+struct SpillCloser {
+    handler: Value,
+    edit: usize,
+    value: Value,
+    reply: Values,
+}
+
+spec fn closer_edits(window: Seq<Value>, start: usize, answers: Seq<SpillCloser>) -> Seq<Value>
+    decreases answers.len(),
+{
+    if answers.len() == 0 { window } else {
+        let answer = answers.last();
+        closer_edits(window, start, answers.drop_last()).update(answer.edit - start, answer.value)
+    }
+}
+
+// One admitted closer edits a register after materialization and before
+// its supplied return is discarded. The model does not execute the closer.
+#[verifier::spinoff_prover]
+fn edit_with_closer(r: &mut Frame, slots: &mut CloseStack, answer: &SpillCloser, count: usize)
+    -> (target: Value)
+    requires 0 < old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing == Some((0, Some(count))), saved_return(*old(r)) is Some,
+        answer.edit < stack(*old(r)).len() <= usize::MAX,
+    ensures
+        target == old(slots).values@.last(),
+        final(slots).registers@ == old(slots).registers@.drop_last(),
+        final(slots).values@ == old(slots).values@.drop_last(),
+        final(r).regs@ == stack(*old(r)).update(answer.edit as int, answer.value),
+        final(r).spill.len() == 0, final(r).suspension.waiting is None,
+        final(r).pc == old(r).pc, final(r).code == old(r).code,
+        final(r).closing == old(r).closing, final(r).top == old(r).top,
+{
+    let (mut depth, mut charged) = (0, false);
+    let (action, _) = closer_follow(r, slots, Some(answer.handler), vec![Value::Nil; count],
+        &mut depth, 0, &mut charged);
+    let Some(Follow::Enter(ByteExit::TailCall(_, args), _)) = action else { unreachable!() };
+    let target = args[0];
+    assert(r.regs@ == stack(*old(r)));
+    apply_callback_edit(r, Some((answer.edit, answer.value)));
+    let ghost edited = *r;
+    let reply = copy(&answer.reply);
+    let out = deliver_lua_return(r, reply);
+    assert(edited.suspension.waiting == Some(Destination::Discard) && out is Ok);
+    target
+}
+
+// Fetch open RETURN over a spilled window, visit the admitted closers
+// newest first, and commit the same window with all callback edits applied.
+#[verifier::spinoff_prover]
+fn spilled_closer_return(vm: &mut Lua, r: &mut Frame, slots: &mut CloseStack,
+    answers: &Vec<SpillCloser>) -> (out: (Result<Option<Step>>, Vec<Value>))
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int].0 == Opcode::Return,
+        old(r).code@[old(r).pc as int].1.rb == 0,
+        !old(r).no_closers, old(r).captured is Ok, old(vm).unit is Ok,
+        old(r).top is Some,
+        old(r).code@[old(r).pc as int].1.ra <= old(r).regs.len() < old(r).top->0 <= stack(*old(r)).len() <= usize::MAX,
+        0 < answers.len() == old(slots).registers.len() == old(slots).values.len(),
+        forall |j: int| 0 <= j < answers.len() ==>
+            old(r).code@[old(r).pc as int].1.ra <= (#[trigger] answers@[j]).edit < old(r).top->0,
+    ensures ({
+        let start = old(r).code@[old(r).pc as int].1.ra;
+        let end = old(r).top->0;
+        &&& returns(out.0, closer_edits(stack(*old(r)).subrange(start as int, end as int), start, answers@))
+        &&& out.1@ == old(slots).values@.reverse()
+        &&& final(r).spill.len() == 0 && final(r).top is None && final(r).closing is None
+        &&& final(r).suspension.waiting is None
+        &&& final(slots).registers.len() == 0 && final(slots).values.len() == 0
+    }),
+{
+    let (_, ins) = r.code[r.pc];
+    let start = ins.a();
+    let Some(end) = r.top else { unreachable!() };
+    let count = end - start;
+    let ghost window = stack(*old(r)).subrange(start as int, end as int);
+    let ghost targets = slots.values@;
+    let started = register_step(vm, r);
+    assert(started == Ok(None));
+    let ghost installed = *r;
+    let mut calls = Vec::new();
+    let mut i = 0;
+    reveal_with_fuel(closer_edits, 2);
+    while i < answers.len()
+        invariant
+            i <= answers.len(), 0 < answers.len() == targets.len() == old(slots).values.len(),
+            targets == old(slots).values@,
+            slots.registers.len() == slots.values.len() == answers.len() - i,
+            slots.values@ == targets.take(answers.len() - i),
+            calls@ == targets.reverse().take(i as int),
+            start == old(r).code@[old(r).pc as int].1.ra, end == old(r).top->0, count == end - start,
+            window == stack(*old(r)).subrange(start as int, end as int),
+            forall |j: int| 0 <= j < answers.len() ==> start <= (#[trigger] answers@[j]).edit < end,
+            saved_return(installed) == Some(start), r.pc == installed.pc, r.code == installed.code,
+            r.top is None, r.closing == Some((0, Some(count))),
+            end <= stack(*r).len() <= usize::MAX,
+            stack(*r).subrange(start as int, end as int) == closer_edits(window, start, answers@.take(i as int)),
+            i > 0 ==> r.spill.len() == 0 && r.suspension.waiting is None,
+        decreases answers.len() - i,
+    {
+        let ghost preceding = answers@.take(i as int);
+        let ghost live = stack(*r);
+        let answer = &answers[i];
+        let target = edit_with_closer(r, slots, answer, count);
+        assert(target == targets[targets.len() - i - 1]);
+        assert(target == targets.reverse()[i as int]);
+        calls.push(target);
+        i += 1;
+        assert(calls@ =~= targets.reverse().take(i as int));
+        assert(slots.values@ =~= targets.take(answers.len() - i));
+        assert(answers@.take(i as int).drop_last() =~= preceding);
+        assert(answers@.take(i as int).last() == *answer);
+        assert(stack(*r).subrange(start as int, end as int) =~=
+            live.subrange(start as int, end as int).update(answer.edit - start, answer.value));
+    }
+    assert(answers@.take(i as int) =~= answers@);
+    assert(calls@ =~= targets.reverse());
+    assert(r.regs@ =~= stack(*r));
+    (normal_close_step(r, slots, None, vec![Value::Nil; count]), calls)
+}
+
 }

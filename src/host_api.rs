@@ -23,6 +23,16 @@ use crate::kernels::host_threads::continuation_boundary;
 use crate::stdlib::{as_float, integer};
 use Value::*;
 pub(super) use host_reply::Reply;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum ParserCode {
+    Initial,
+    FinishEmpty,
+    Grow,
+    FinishTwoIntegers,
+}
 use std::{
     cell::RefCell,
     io::{Read, Write},
@@ -89,6 +99,13 @@ pub(super) struct Peer {
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
     released_identities: Vec<i64>,
+    #[cfg(target_os = "linux")]
+    upvalue_cells:
+        std::collections::BTreeMap<*const RefCell<Value>, (i64, std::rc::Weak<RefCell<Value>>)>,
+    #[cfg(target_os = "linux")]
+    next_upvalue_cell: i64,
+    #[cfg(target_os = "linux")]
+    released_upvalue_cells: Vec<i64>,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
     pub(super) closing: std::collections::HashMap<usize, Vec<usize>>,
@@ -145,6 +162,18 @@ impl Peer {
         self.next_identity = id;
         self.identities.insert(object, id);
         Ok(id)
+    }
+
+    pub(super) fn record_sweep(&mut self) {
+        self.swept = true;
+        #[cfg(target_os = "linux")]
+        self.upvalue_cells.retain(|_, (id, slot)| {
+            if slot.strong_count() != 0 {
+                return true;
+            }
+            self.released_upvalue_cells.push(*id);
+            false
+        });
     }
 
     pub(super) fn forget_identity(&mut self, object: super::gc::Object) {
@@ -451,6 +480,12 @@ impl Lua {
             .into(),
             next_identity: 4,
             released_identities: vec![],
+            #[cfg(target_os = "linux")]
+            upvalue_cells: Default::default(),
+            #[cfg(target_os = "linux")]
+            next_upvalue_cell: 0,
+            #[cfg(target_os = "linux")]
+            released_upvalue_cells: vec![],
             swept: false,
             disposed: vec![],
             closing: Default::default(),
@@ -507,7 +542,7 @@ impl Lua {
     fn capture_native(&mut self, function: usize, name: &str, state: Value) -> Result<()> {
         let handle = self.native_id(name)?;
         #[cfg(target_os = "linux")]
-        self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
+        self.host_register_object(super::gc::Object::Function(function), [1, 1], None)?;
         self.callbacks.insert(function, Callback::Peer(handle));
         self.callback_slots
             .insert(function, vec![Rc::new(RefCell::new(state))]);
@@ -997,7 +1032,12 @@ impl Lua {
     // allocate and acknowledge, but must never issue a nested VM request
     // until this exchange completes. No Rust address crosses the channel.
     #[cfg(target_os = "linux")]
-    fn host_register_object(&mut self, object: super::gc::Object, layout: [u64; 2]) -> Result<()> {
+    fn host_register_object(
+        &mut self,
+        object: super::gc::Object,
+        layout: [u64; 2],
+        child: Option<[u64; 2]>,
+    ) -> Result<()> {
         if !CHANNEL.with(|ch| ch.get().is_some()) {
             return Ok(());
         }
@@ -1009,7 +1049,21 @@ impl Lua {
         };
         let peer = self.peer.as_mut().ok_or("no host")?;
         let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
+        let accepted = if let Some(child) = child {
+            let mut payload = [0; 32];
+            for (slot, field) in payload
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(layout.into_iter().chain(child))
+            {
+                slot.copy_from_slice(&field.to_le_bytes());
+            }
+            Self::host_reserve(status, wire, &payload)?
+        } else {
+            Self::host_approve(status, wire, layout)?
+        };
+        if !accepted {
             peer.identities.remove(&object);
             return self.host_quota_error();
         }
@@ -1210,7 +1264,7 @@ impl Lua {
     #[cfg(target_os = "linux")]
     pub(super) fn host_new_table(&mut self, id: usize, array: usize, hash: usize) -> Result<()> {
         let layout = super::storage::host_capacity(array, hash)?;
-        self.host_register_object(super::gc::Object::Table(id), layout)
+        self.host_register_object(super::gc::Object::Table(id), layout, None)
     }
 
     // lua_createtable publishes the empty table after the header
@@ -1249,8 +1303,23 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_new_closure(&mut self, id: usize, slots: usize) -> Result<()> {
-        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0])
+    pub(super) fn host_new_closure(
+        &mut self,
+        id: usize,
+        slots: usize,
+        child: Option<(usize, usize)>,
+    ) -> Result<()> {
+        // Lowering may place the closure at a different index from its
+        // source prototype's position in the parent's parser vector.
+        let child = child.and_then(|(owner, index)| {
+            let wire = self
+                .peer
+                .as_ref()?
+                .identities
+                .get(&super::gc::Object::Function(owner))?;
+            Some([*wire as u64, index as u64])
+        });
+        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0], child)
     }
 
     #[cfg(target_os = "linux")]
@@ -1268,21 +1337,154 @@ impl Lua {
         self.host_register_object(
             super::gc::Object::Function(id),
             [slots as u64, *wire as u64],
+            None,
         )
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_child(&mut self, closure: usize) -> Result<()> {
+    pub(super) fn host_parser_child(&mut self, closure: usize, close: bool) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
-        if !peer.custom_allocator {
-            return Ok(());
-        }
         let wire = *peer
             .identities
             .get(&super::gc::Object::Function(closure))
             .ok_or("missing parser closure")?;
-        if !Self::host_reserve(Reply::ParserChild, wire, &[])? {
-            return self.host_quota_error();
+        let payload = [u8::from(close)];
+        if Self::host_reserve(Reply::ParserChild, wire, &payload)? {
+            return Ok(());
+        }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserChild, wire, &payload)? {
+            return Ok(());
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_code(
+        &mut self,
+        closure: Option<usize>,
+        lineinfo: bool,
+        operation: ParserCode,
+    ) -> Result<()> {
+        let wire = if let Some(id) = closure {
+            *self
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.identities.get(&super::gc::Object::Function(id)))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // An unpublished C load uses the active reader's prototype.
+        };
+        let payload = [u8::from(lineinfo) | ((operation as u8) << 1)];
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
+            return Ok(());
+        }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
+            return Ok(());
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_finish_parser(
+        &mut self,
+        closure: Option<usize>,
+        instructions: usize,
+    ) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        let custom_allocator = peer.custom_allocator;
+        let small = (1..=4).contains(&instructions);
+        let wire = if let Some(id) = closure {
+            *peer
+                .identities
+                .get(&super::gc::Object::Function(id))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // An unpublished C load uses the active reader's prototype.
+        };
+        // The pointer vector is between line info and _ENV descriptors.
+        let vectors: &[u8] = if small && custom_allocator {
+            &[1, 2, 4, 3]
+        } else {
+            &[4]
+        };
+        for &vector in vectors {
+            let payload = [vector, if small { instructions as u8 } else { 1 }];
+            if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
+                self.host_parser_retry()?;
+                if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
+                    return self.host_quota_error();
+                }
+            }
+        }
+        if let Some(id) = closure
+            && !small
+            && custom_allocator
+        {
+            return self.host_parser_upvalues(id, true);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_cells(&mut self, slots: &[super::Slot]) -> Result<()> {
+        if !self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            return Ok(());
+        }
+        let mark = self.roots.mark();
+        for slot in slots {
+            self.roots.slot(slot);
+        }
+        let result = self.host_reserve_upvalue_cells(slots.iter());
+        self.roots.restore(mark);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_open_cells(&mut self, child: &super::bytevm::ByteFn) -> Result<()> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(());
+        }
+        // Inherited descriptors already point at a cell in the enclosing
+        // closure. Only a stack descriptor can create a new open cell.
+        let locals = child
+            .proto
+            .upvalues
+            .iter()
+            .zip(&child.upvalues)
+            .filter_map(|(capture, slot)| capture.in_stack.then_some(slot));
+        self.host_reserve_upvalue_cells(locals)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_reserve_upvalue_cells<'a>(
+        &mut self,
+        slots: impl Iterator<Item = &'a super::Slot>,
+    ) -> Result<()> {
+        for slot in slots {
+            let peer = self.peer.as_mut().ok_or("no host")?;
+            let key = Rc::as_ptr(slot);
+            // The identity is the register cell, not the capturing closure.
+            if peer.upvalue_cells.contains_key(&key) {
+                continue;
+            }
+            let id = peer
+                .next_upvalue_cell
+                .checked_add(1)
+                .ok_or("upvalue cell limit")?;
+            peer.next_upvalue_cell = id;
+            if !Self::host_reserve(Reply::UpvalueCell, id, &[])? {
+                self.host_parser_retry()?;
+                if !Self::host_reserve(Reply::UpvalueCell, id, &[])? {
+                    return self.host_quota_error();
+                }
+            }
+            self.peer
+                .as_mut()
+                .unwrap()
+                .upvalue_cells
+                .insert(key, (id, Rc::downgrade(slot)));
         }
         Ok(())
     }
@@ -1301,11 +1503,9 @@ impl Lua {
         if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
             return Ok(());
         }
-        if finish {
-            self.host_parser_retry()?;
-            if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
-                return Ok(());
-            }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+            return Ok(());
         }
         self.host_quota_error()
     }
@@ -1752,7 +1952,12 @@ impl Lua {
                                     windows.save_api(id, api_frame, size, popped);
                                 }
                                 Some(_) => {}
-                                None => windows.discard_api(id, api_frame),
+                                None => windows.overwrite_api(
+                                    id,
+                                    api_frame,
+                                    stack.values.len(),
+                                    size - stack.values.len(),
+                                ),
                             }
                         }
                     }
@@ -1772,10 +1977,16 @@ impl Lua {
                     "push" if matches!(a, 0 | 1 | 2 | 3 | 5) => {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
                     }
+                    "rawgeti" => {
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
                     "open" => {}
-                    "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
-                    | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
-                    | "truth" | "toint" | "tonum" | "checkstack" | "stackbytes" | "framebytes" => {}
+                    // These edits write only slots below the current top.
+                    "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"
+                    | "dbgethook" | "dbcount" | "dbmask" | "dbptr" | "status" | "gc"
+                    | "gcparam" | "emergency" | "type" | "integer" | "truth" | "toint"
+                    | "tonum" | "rawlen" | "equal" | "isc" | "cfunc" | "rawget" | "checkstack"
+                    | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }
@@ -2019,10 +2230,17 @@ impl Lua {
         parser_levels: usize,
         event: crate::lexer::ParseEvent,
     ) -> Result<LoadPiece> {
-        let child = matches!(event, crate::lexer::ParseEvent::ChildPrototype);
-        if child && self.peer.as_ref().is_none_or(|peer| !peer.custom_allocator) {
-            return Ok(ControlFlow::Continue(Rc::default()));
-        }
+        let event = match event {
+            crate::lexer::ParseEvent::Refill => 0,
+            crate::lexer::ParseEvent::ChildPrototype => 1,
+            crate::lexer::ParseEvent::CloseChild => 2,
+            crate::lexer::ParseEvent::ChildVarargPrep
+            | crate::lexer::ParseEvent::ChildVarargFinish
+            | crate::lexer::ParseEvent::ChildVarargFinishWithGrowth
+            | crate::lexer::ParseEvent::GrowLexer(_) => {
+                unreachable!()
+            }
+        };
         let mut response = FileReply {
             #[cfg(target_os = "linux")]
             marker: false,
@@ -2032,14 +2250,14 @@ impl Lua {
         self.roots.update_host_stack(s);
         self.sync_dispatches += parser_levels;
         self.depth += parser_levels / 2;
-        let outcome = send(Reply::ReadText, i64::from(child), &[])
+        let outcome = send(Reply::ReadText, event, &[])
             .and_then(|()| self.host_run(s, vec![], Some(&mut response)));
         self.depth -= parser_levels / 2;
         self.sync_dispatches -= parser_levels;
         self.roots.update_host_stack(s);
         let closing = outcome?;
         let result = match response.received {
-            Some((0, 0, data)) if !child || data.is_empty() => {
+            Some((0, 0, data)) if event == 0 || data.is_empty() => {
                 return Ok(ControlFlow::Continue(Rc::new(data)));
             }
             #[cfg(target_os = "linux")]
@@ -2150,6 +2368,10 @@ impl Lua {
 
     fn host_release_swept_identities(&mut self) -> Result<()> {
         let peer = self.peer.as_mut().ok_or("no host")?;
+        #[cfg(target_os = "linux")]
+        for id in peer.released_upvalue_cells.drain(..) {
+            send(Reply::ReleaseUpvalueCell, id, &[])?;
+        }
         for id in peer.released_identities.drain(..) {
             send(Reply::ReleaseIdentity, id, &[])?;
         }

@@ -127,6 +127,7 @@ fn example_concat(vm: &mut Lua, errors: bool) {
     assert(before.last().concat == Some((0, 3)) && before.last().regs@ =~= seq![t, t, t]);
     proof {
         reveal(reduction_effect);
+        reveal(prepared_binary);
         reveal_strlit("..");
         reveal_with_fuel(probe, 3);
         assert(h.len() > 0);
@@ -164,6 +165,30 @@ fn example_setupval(vm: &mut Lua, errors: bool) {
         assert(out == Err(e) && f.regs@ =~= seq![Value::Int(7), Value::Nil, Value::Int(42)]);
     } else {
         assert(out == Ok(None) && f.regs@ =~= seq![Value::Int(7), Value::Nil, Value::Int(7)]);
+    }
+}
+
+#[verifier::spinoff_prover]
+fn example_spilled_closer_edits(vm: &mut Lua) {
+    let word = example_word(Opcode::Return, 2, 0, 0);
+    let older = Value::Table(10);
+    let newer = Value::Table(11);
+    let mut f = example_frame(vec![older, newer, Value::Int(7)], vec![word]);
+    f.no_closers = false;
+    f.top = Some(4);
+    f.spill = vec![Value::Int(42)];
+    let mut slots = CloseStack { registers: vec![0usize, 1], values: vec![older, newer] };
+    let method = Value::Function(2);
+    let answers = vec![
+        SpillCloser { handler: method, edit: 3, value: Value::Int(80), reply: vec![Value::Nil] },
+        SpillCloser { handler: method, edit: 3, value: Value::Int(99), reply: vec![Value::Nil] },
+    ];
+    vm.unit = Ok(());
+    let (step, calls) = spilled_closer_return(vm, &mut f, &mut slots, &answers);
+    proof {
+        reveal_with_fuel(closer_edits, 3);
+        assert(calls@ =~= seq![newer, older]);
+        assert(returns(step, seq![Value::Int(7), Value::Int(99)]));
     }
 }
 

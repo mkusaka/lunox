@@ -23,42 +23,21 @@ for name in compare extra threads streams loader_matrix boundaries; do
             timeout 15 "$out/candidate" "$fallback" >"$out/$fallback.actual"
             diff -u "$out/$fallback.expected" "$out/$fallback.actual"
         done
-        # Refuse each allocation during every callback site in turn. The
-        # parser's own requests differ, so compare the distinct outcomes of
-        # the two reader rows, and compare the initial failed requests
-        # exactly. Lua exposes inactive registers before collection.
-        # The post-collection hook row compares without filtering.
+        # Compare every refused request and its retry in allocation order.
+        # Lua exposes two inactive library slots in the pre-collection
+        # hook, so omit only those slots. The post-collection row is exact.
         for exe in reference candidate; do
             timeout 60 "$out/$exe" alloc-callbacks >"$out/alloc-callbacks.$exe"
-            readers='^(load|api)-reader '
-            {
-                grep -Ev "$readers" "$out/alloc-callbacks.$exe" |
-                    sed -E '/^api-hook /s/(enter|leave)\[(table,table|nil,nil),?/\1[/g'
-                grep -E "$readers" "$out/alloc-callbacks.$exe" |
-                    sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
-            } >"$out/alloc-outcomes.$exe"
+            trace="$out/alloc-callbacks.$exe"
+            test "$(grep -c '^api-reader source #' "$trace")" = 25
+            test "$(grep -c '^api-reader binary #' "$trace")" = 25
+            test "$(grep -c '^load-reader source #' "$trace")" = 32
+            test "$(grep -c '^load-reader binary #' "$trace")" = 32
+            # Guest _ENV descriptor shrink must be refused in both modes.
+            test "$(grep -Ec '^load-reader (source|binary) .*denied=2 \(64,16\)' "$trace")" = 2
+            sed -E '/^api-hook /s/(enter|leave)\[(table,table|nil,nil),?/\1[/g' \
+                "$trace" >"$out/alloc-outcomes.$exe"
         done
-        # These hard refusals terminate before the respective traces diverge.
-        # Keep ordinal, request size, retry count and stack values.
-        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-8])|load-reader (source|binary) #([1-8]|1[2-9])):'
-        # The intermediate optional allocations recover. Later requests
-        # differ, so preserve the refused request and omit only the total.
-        reader_retry='^(api-reader (source|binary) #([89]|10)|load-reader (source|binary) #(9|1[01])):'
-        for exe in reference candidate; do
-            grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
-            test "$(wc -l <"$out/alloc-prefix.$exe")" = 62
-            grep -E "$reader_retry" "$out/alloc-callbacks.$exe" |
-                sed -E 's/ requests=[0-9]+//' >"$out/alloc-retries.$exe"
-            test "$(wc -l <"$out/alloc-retries.$exe")" = 12
-            # The guest _ENV descriptor shrink occurs after the EOF reader.
-            # Keep the request sizes, denial count, and slots in both modes.
-            grep -E '^load-reader (source|binary) .*denied=2 \(64,16\)' "$out/alloc-callbacks.$exe" |
-                sed -E 's/ #[0-9]+:/:/; s/ requests=[0-9]+//' >"$out/alloc-upvalues.$exe"
-            test "$(wc -l <"$out/alloc-upvalues.$exe")" = 2
-        done
-        diff -u "$out/alloc-prefix.reference" "$out/alloc-prefix.candidate"
-        diff -u "$out/alloc-retries.reference" "$out/alloc-retries.candidate"
-        diff -u "$out/alloc-upvalues.reference" "$out/alloc-upvalues.candidate"
         diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
     fi
     if [[ $name == streams ]]; then
@@ -74,8 +53,18 @@ for name in compare extra threads streams loader_matrix boundaries; do
     if [[ $name == loader_matrix ]]; then
         for exe in reference candidate; do
             timeout 15 "$out/$exe" guest-retry-gc >"$out/guest-retry-gc.$exe"
+            timeout 15 "$out/$exe" parser-cells >"$out/parser-cells.$exe"
+            timeout 15 "$out/$exe" runtime-cells >"$out/runtime-cells.$exe"
+            timeout 15 "$out/$exe" guest-finish-vectors >"$out/guest-finish-vectors.$exe"
+            timeout 15 "$out/$exe" child-code
+            timeout 15 "$out/$exe" child-finish-vectors
+            timeout 15 "$out/$exe" child-code-growth >"$out/child-code-growth.$exe"
         done
         diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
+        diff -u "$out/parser-cells.reference" "$out/parser-cells.candidate"
+        diff -u "$out/runtime-cells.reference" "$out/runtime-cells.candidate"
+        diff -u "$out/guest-finish-vectors.reference" "$out/guest-finish-vectors.candidate"
+        diff -u "$out/child-code-growth.reference" "$out/child-code-growth.candidate"
         tail -n 1 "$out/$name.actual"
     else
         cat "$out/$name.actual"
@@ -164,7 +153,25 @@ diff -u - "$out/hook-window-source.reference" <<'EOF'
 pcall precollect=0 enter=101,1/0 collect=101,1/2 return=2 exit=3
 pcall precollect=1 enter=0,0/3 collect=0,0/3 return=3 exit=3
 pcall precollect=0 edit enter=101,1/0 collect=101,0/3 return=3 exit=3
+pcall precollect=0 lua_rawlen enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawequal enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_iscfunction enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_tocfunction enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_topointer enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawget hit=1 enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawget hit=0 enter=0,1/0 collect=0,1/2 return=2 exit=3
+pcall precollect=0 lua_rawgeti hit=1 enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawgeti hit=0 enter=0,1/0 collect=0,1/2 return=2 exit=3
 resume precollect=0 enter=102,2/0 collect=102,2/1 return=1 exit=3
 resume precollect=1 enter=0,0/3 collect=0,0/3 return=3 exit=3
 resume precollect=0 edit enter=102,2/0 collect=102,0/3 return=3 exit=3
+resume precollect=0 lua_rawlen enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_rawequal enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_iscfunction enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_tocfunction enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_topointer enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_rawget hit=1 enter=101,2/0 collect=101,2/1 return=1 exit=3
+resume precollect=0 lua_rawget hit=0 enter=0,2/0 collect=0,2/1 return=1 exit=3
+resume precollect=0 lua_rawgeti hit=1 enter=101,2/0 collect=101,2/1 return=1 exit=3
+resume precollect=0 lua_rawgeti hit=0 enter=0,2/0 collect=0,2/1 return=1 exit=3
 EOF

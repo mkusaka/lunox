@@ -10,19 +10,23 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 207)
         return value != INT64_MIN && value != 0 && (length <= 1024 || value > 0);
     if (tag == 100) return length == 24;
-    if (tag == 233) return value >= 0 && value <= 1 && !length;
-    if (tag == 234) return value >= 1 && !length;
+    if (tag == 233) return value >= 0 && value <= 2 && !length;
+    if (tag == 234) return value >= 3 && length == 1;
     if (tag == 235) return value >= 1 && length == 1;
     if (tag == 236) return value >= 1 && value != 2 && length == 8;
     if (tag == 237) return value >= 3 && !length;
     if (tag == 238) return value >= 3 && length == 16;
+    if (tag == 239) return value >= 3 && length == 1;
+    if (tag == 240) return value >= 1 && value != 2 && length == 2;
+    if (tag == 241 || tag == 242) return value > 0 && !length;
     if (tag == 232) return value >= 1 && value <= 1000000 && length == 8;
     if ((tag >= 104 && tag <= 107) || tag == 111 || tag == 209)
         return length == 8;
     if ((tag >= 108 && tag <= 110) || (tag >= 112 && tag <= 115) ||
         tag == 122 || tag == 128 || tag == 203 || tag == 208)
         return length == 0;
-    if ((tag >= 117 && tag <= 119) || tag == 210) return length == 16;
+    if (tag == 118) return length == 16 || length == 32;
+    if (tag == 117 || tag == 119 || tag == 210) return length == 16;
     if (tag == 121 || tag == 123) return length == 32;
     if (tag == 103) return value >= 0 && value <= 1;
     if (tag == 116) return value >= 1 && !length;

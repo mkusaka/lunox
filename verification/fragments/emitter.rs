@@ -16,13 +16,14 @@ mod kernels;
 pub(crate) use kernels::*;
 
 #[path = "retarget.rs"]
-mod retarget;
+pub(crate) mod retarget;
 
 #[path = "line_records.rs"]
 mod line_records;
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;
+pub(crate) use prototype_lines::{published_header, same_executable};
 
 verus! {
 pub(crate) enum Op {
@@ -142,6 +143,7 @@ fn same_key(a: &Literal, b: &Literal) -> (out: bool)
 }
 
 pub(crate) struct Proto {
+    pub(crate) source: Option<Vec<u8>>,
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
     pub(crate) flags: u8,
     pub(crate) upvalues: Vec<crate::lowering::fixed::sequence::Upvalue>,
@@ -166,6 +168,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) literals: Option<HashMap>, pub(crate) indexed_vararg: Option<String>, pub(crate) proto: Proto,
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
+    pub(crate) last_label_pc: usize,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
     pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) last_line: u32, pub(crate) debug_slots: Vec<usize>,
 }
@@ -334,11 +337,22 @@ pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
 
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
+pub(super) fn child_source(parent:&Generator<'_>,info:&FunctionLines) -> Option<Vec<u8>> { None }
+
 impl Generator<'_> {
-    // Not modeled: these only promise to append code in the same scope.
+    // Source and literal owner metadata do not affect the emitted word.
+    pub(crate) fn record_child(&mut self,info:&FunctionLines,children:Vec<usize>)
+        ensures final(self)@==old(self)@, final(self).proto==old(self).proto,
+    { self.children.push(0); }
+
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+        requires sane(old(self)@), ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int),
+        decreases body, 6int,
+    {
+        let variadic=match vararg { Some(name)=>Some(name.as_str()),None=>None };
+        child_prototype::kernels::emit_child(self,params,variadic,body,info,dest,(|_| Vec::new(),|_| Vec::new()))
+    }
 }
 
 }

@@ -7,7 +7,7 @@ mod at_kernel;
 use at_kernel::at;
 #[path = "../src/kernels/iterator_return.rs"]
 mod iterator_kernel;
-use iterator_kernel::iterator_results;
+use iterator_kernel::{iterator_prefix, iterator_results};
 
 verus! {
 
@@ -20,17 +20,21 @@ pub enum Value {
 
 type Values = Vec<Value>;
 
-fn callback_return(index: Value, replies: &[Value], return_slots: bool)
-    -> (out: (Values, Option<Value>))
+fn callback_return(index: Value, replies: &[Value], callback_slots: usize, return_slots: bool)
+    -> (out: (Option<usize>, Values, Option<Value>))
+    requires callback_slots > 0,
     ensures
+        out.0 == if return_slots { Some((callback_slots - 1) as usize) } else { None },
         if replies.len() == 0 || replies@[0] is Nil {
-            out.0@ == seq![Value::Nil] &&
-            out.1 == if return_slots { Some(index) } else { None }
+            out.1@ == seq![Value::Nil] &&
+            out.2 == if return_slots { Some(index) } else { None }
         } else {
-            out.0@ == seq![index, replies@[0]] && out.1 is None
+            out.1@ == seq![index, replies@[0]] && out.2 is None
         }
 {
-    iterator_results(index, at(replies, 0), return_slots)
+    let prefix = iterator_prefix(callback_slots, return_slots);
+    let (values, temporary) = iterator_results(index, at(replies, 0), return_slots);
+    (prefix, values, temporary)
 }
 
 } // verus!

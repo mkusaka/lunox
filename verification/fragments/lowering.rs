@@ -251,6 +251,11 @@ pub(super) closed spec fn correct(i:Immediate,event:usize,flip:bool,v:i64) -> bo
     && i.fast == (if event == 7 || (event == 16 && !flip) { 127-v } else { v+127 })
 }
 
+pub(super) proof fn immediate_primary(i:Immediate,event:usize,flip:bool,v:i64)
+    requires correct(i,event,flip,v),
+    ensures i.op==21 || i.op==32 || i.op==33,
+{}
+
 pub(super) closed spec fn fallback(i:Immediate,reg:u8) -> u32 {
     packed(47,reg,i.original,i.event) | ((i.flip as u32) << 15)
 }
@@ -340,6 +345,7 @@ pub(super) proof fn immediate_fields(i:Immediate,event:usize,flip:bool,v:i64,des
         let words = emitted(Seq::empty(),i,dest,reg);
         let w = words[1];
         words.len() == 2 && a_of(words[0]) == dest && b_of(words[0]) == reg
+            && c_of(words[0])-127 == (if event==7 || (event==16 && !flip) { -(v as int) } else { v as int })
             && tag(words[0]) == (if event <= 7 { 21u32 } else if flip { 32u32 } else { 33u32 })
             && tag(w) == 47 && a_of(w) == reg && b_of(w)-127 == v
             && c_of(w) == event && (w & (1u32 << 15) != 0) == flip
@@ -371,7 +377,12 @@ pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
         forall |j:int| 0 <= j < code.len() ==> #[trigger] emitted(code,i,dest,reg)[j] == code[j],
         emitted(code,i,dest,reg)[code.len() as int] == emitted(Seq::empty(),i,dest,reg)[0],
         emitted(code,i,dest,reg)[code.len() as int + 1] == emitted(Seq::empty(),i,dest,reg)[1],
+        i.op<=127 ==> tag(emitted(code,i,dest,reg)[code.len() as int])==i.op
+            && a_of(emitted(code,i,dest,reg)[code.len() as int])==dest,
+        tag(emitted(code,i,dest,reg)[code.len() as int+1])==47,
 {
+    if i.op<=127 { fields(i.op,dest,reg,i.fast); }
+    fallback_fields(reg,i.original,i.event,i.flip);
 }
 
 // One dispatch of an emitted arithmetic pair, for any surrounding code.
@@ -437,7 +448,7 @@ pub(super) proof fn indexed_math(event:usize,flip:bool,dest:u8,reg:u8,index:u8,w
     assert(arithmetic_value(word,regs,constants) == binary(event,x,y));
 }
 
-proof fn commute(event:usize,x:i64,y:i64)
+pub(super) proof fn commute(event:usize,x:i64,y:i64)
     requires allowed(event,true,true),
     ensures binary(event,Value::Int(x),Value::Int(y)) == binary(event,Value::Int(y),Value::Int(x)),
 {

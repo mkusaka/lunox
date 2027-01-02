@@ -86,3 +86,17 @@ pub(crate) fn follow<E>(
         Err(error) => Follow::Raise(error),
     }
 }
+
+// A completed native call enters the return route only on success.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == match reply {
+        Ok(values) => Ok(ByteExit::Return(values)),
+        Err(error) => Err(error),
+    },
+))]
+pub(crate) fn native_reply<E>(
+    reply: std::result::Result<Values, E>,
+) -> std::result::Result<ByteExit, E> {
+    Ok(ByteExit::Return(reply?))
+}

@@ -2,23 +2,23 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::assignment::Place;
-use crate::kernels::branch::thread_jumps;
-use crate::kernels::closure_lowering::child_vararg_flags;
+use crate::kernels::child_prototype::emit_child;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
-use crate::kernels::emitter::byte;
+#[cfg(test)]
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
-use crate::kernels::main_lowering::main_environment;
+use crate::kernels::function_body::lower_main_prototype;
+use crate::kernels::global_declaration::global_declaration;
+#[cfg(test)]
+use crate::kernels::main_lowering::main_generator;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{adjust, parameter_slots, statements, store};
+#[cfg(test)]
+use crate::kernels::sequence::has_closer;
+#[cfg(test)]
+use crate::kernels::statement::statements;
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
-use crate::kernels::upvalues::descriptors;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -27,10 +27,18 @@ use std::collections::HashSet;
 mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
-const PF_VAHID: u8 = 1;
+pub(crate) const PF_VAHID: u8 = 1;
 pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn child_source(parent: &Generator<'_>, info: &FunctionLines) -> Option<Vec<u8>> {
+    parent
+        .proto
+        .source
+        .clone()
+        .or_else(|| info.source.as_deref().cloned())
+}
 
 #[cold]
 pub(crate) fn failure<T>(message: &str) -> Result<T> {
@@ -128,6 +136,8 @@ pub(crate) struct Origin {
     pub key: std::rc::Rc<Vec<u32>>,
     pub names: Vec<std::rc::Rc<Vec<u8>>>,
     pub children: Option<std::rc::Rc<Vec<Origin>>>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub parser_child_index: Option<usize>,
 }
 
 impl Origin {
@@ -152,6 +162,8 @@ impl Origin {
     pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
         Self {
             key: Default::default(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: if owners.is_empty() {
                 Vec::new()
             } else {
@@ -189,6 +201,12 @@ impl Lowered {
                 .bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());
             origin.bind_debug_identifiers(&self.proto, &ids.names);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(ids) = identifiers
+            && !ids.prototype_indices.is_empty()
+        {
+            origin.bind_parser_children(&ids.prototype_indices);
+        }
         (self.proto, origin)
     }
 }
@@ -197,6 +215,8 @@ impl Origin {
     fn source(info: &FunctionLines, children: Vec<Self>) -> Self {
         Self {
             key: info.statements.clone(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: info
                 .source
                 .iter()
@@ -204,6 +224,19 @@ impl Origin {
                 .cloned()
                 .collect(),
             children: Self::share(children),
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn bind_parser_children(
+        &mut self,
+        indices: &std::collections::HashMap<*const Vec<u32>, usize>,
+    ) {
+        self.parser_child_index = indices.get(&std::rc::Rc::as_ptr(&self.key)).copied();
+        if let Some(children) = &mut self.children {
+            for child in std::rc::Rc::make_mut(children) {
+                child.bind_parser_children(indices);
+            }
         }
     }
 
@@ -239,7 +272,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    labels: Vec<std::collections::HashMap<String, Label>>,
+    pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
@@ -253,7 +286,7 @@ impl Generator<'_> {
     // Statement lines exclude nested bodies. Estimate five instructions
     // per statement plus the implicit return, with a bounded reservation
     // even for a caller-supplied line table. Both vectors can still grow.
-    fn reserve_body(&mut self) {
+    pub(crate) fn reserve_body(&mut self) {
         if let Some(lines) = self.lines {
             let hint = lines
                 .len()
@@ -269,31 +302,9 @@ impl Generator<'_> {
         self.end_locals_encoded(top, String::into_bytes);
     }
 
+    #[cfg(test)]
     fn finish(self) -> Lowered {
-        self.finish_with_names(String::into_bytes, |captures| {
-            captures
-                .into_iter()
-                .map(|name| Some(name.into_bytes()))
-                .collect()
-        })
-    }
-
-    pub(crate) fn return_adjustment(&self) -> usize {
-        crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
-    }
-
-    // Specialize after lowering the whole body. Even a later closure can
-    // capture a local before a backwards jump reaches an earlier return.
-    fn specialize_returns(&mut self) -> Result<()> {
-        if specialize_code(self.proto.flags, &self.proto.protos, &mut self.proto.code) {
-            Ok(())
-        } else {
-            Err("invalid opcode".into())
-        }
-    }
-
-    fn thread_jumps(&mut self) -> Result<()> {
-        Ok(thread_jumps(&mut self.proto.code)?)
+        self.finish_with_names(String::into_bytes, capture_debug_bytes)
     }
 
     pub(crate) fn closure(
@@ -304,147 +315,30 @@ impl Generator<'_> {
         info: &FunctionLines,
         dest: usize,
     ) -> Result<()> {
-        let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = self.child_proto(
+        emit_child(
+            self,
             params,
             variadic.as_deref(),
             body,
             info,
-            self.proto.source.clone(),
-            outer,
-        )?;
-        self.children.push(Origin::source(info, lowered.children));
-        self.install_child(lowered.proto, dest, info.last)
+            dest,
+            (String::into_bytes, capture_debug_bytes),
+        )
     }
 
-    fn child_proto(
-        &mut self,
-        params: &[String],
-        variadic: Option<&str>,
-        body: &Block,
-        info: &FunctionLines,
-        source: Option<Vec<u8>>,
-        outer: HashSet<String>,
-    ) -> Result<Lowered> {
-        let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
-        let mut child = Generator {
-            children: Vec::new(),
-            literals: Default::default(),
-            debug_slots: Vec::new(),
-            indexed_vararg: indexed.map(str::to_owned),
-            lines: Some(&info.statements),
-            line: info.first,
-            previous_line: info.first,
-            last_line: info.first,
-            labels: Vec::new(),
-            proto: Proto {
-                source: source.or_else(|| info.source.as_deref().cloned()),
-                line_defined: info.first,
-                last_line_defined: info.last,
-                num_params: byte(params.len())?,
-                flags: child_vararg_flags(variadic, indexed.is_some()),
-                max_stack: byte(params.len().max(2))?,
-                ..Proto::default()
-            },
-            top: params.len(),
-            locals: parameter_slots(params),
-            exits: Vec::new(),
-            inside_closing_scope: false,
-            // First-use order is still determined by upvalue_slot. Only
-            // use the lexical count as a hint, bounded by the wire limit.
-            captured: Vec::with_capacity(info.captures.len().min(u8::MAX as usize)),
-            outer,
-        };
-        child.reserve_body();
-        // Fixed parameters are visible at PC zero to debug.getlocal(f,n).
-        // The vararg table is bound only once VARARGPREP has executed.
-        child.begin_locals();
-        if let Some(name) = variadic {
-            child.register(params.len())?;
-            child.emit_vararg_prep()?;
-            let label = if name.is_empty() {
-                "(vararg table)"
-            } else {
-                name
-            };
-            child.bind_child_slot(label);
-        }
-        child.begin_locals();
-        // The terminal RETURN belongs to the function scope. Leave
-        // local debug ranges open through that instruction. A pending
-        // to-be-closed slot prevents shortening this return.
-        statements(&mut child, body, false)?;
-        child.line = info.return_line;
-        // A also bounds the visible temporary registers in a stripped
-        // return hook, even though B=1 transfers no values.
-        child.emit_implicit_return(child.return_adjustment())?;
-        child.specialize_returns()?;
-        child.thread_jumps()?;
-        byte(child.captured.len())?;
-        child.proto.upvalues = descriptors(
-            &self.locals,
-            &mut self.captured,
-            &self.outer,
-            &child.captured,
-        )?;
-        Ok(child.finish())
-    }
-
-    // Labels of a block are declared only when it has some, which keeps the
-    // label stack unallocated in most functions.
-    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
-        // Empty label scopes never shadow an outer target.
-        let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
-        if declared {
-            self.labels.push(collect_labels(body, self.top, repeat)?);
-        }
-        Ok(declared)
-    }
-
-    #[cold]
-    pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
-        for label in self
-            .labels
-            .pop()
-            .ok_or("missing label scope")?
-            .into_values()
-        {
-            label.patch(&mut self.proto.code, start)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn child_count(&self) -> usize {
-        self.proto.protos.len()
-    }
-
-    // An earlier child cannot capture a later lexical slot. Children
-    // with only inherited upvalues need no stack detachment either.
-    pub(crate) fn captures_since(&self, first: usize) -> bool {
-        self.proto.protos[first..]
-            .iter()
-            .any(|child| captures_stack(&child.upvalues))
-    }
-
-    // Whether a closure made since `first` captures `reg`.
-    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool {
-        self.proto.protos[first..].iter().any(|child| {
-            child
-                .upvalues
-                .iter()
-                .any(|u| u.in_stack && usize::from(u.index) == reg)
-        })
+    pub(crate) fn record_child(&mut self, info: &FunctionLines, children: Vec<Origin>) {
+        self.children.push(Origin::source(info, children));
     }
 
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
-            Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Label(name) => self.mark_label(name),
-            Stmt::Goto(name) => self.jump_to(name),
-            Stmt::Local(..)
+            Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
+            Stmt::Label(..)
+            | Stmt::Goto(..)
+            | Stmt::Local(..)
+            | Stmt::LocalFunction(..)
             | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
@@ -457,69 +351,6 @@ impl Generator<'_> {
             | Stmt::Call(_)
             | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
-    }
-
-    #[inline(never)]
-    fn global_declaration(&mut self, names: &[String], exprs: &[Expr]) -> Result<()> {
-        let base = self.top;
-        let mut next = base;
-        let mut globals = Vec::with_capacity(names.len());
-        for name in names {
-            globals.push(global(self, name, &mut next)?);
-        }
-        adjust(self, exprs, next, names.len())?;
-        for (i, (place, key)) in globals.into_iter().enumerate().rev() {
-            // checkglobal builds a fresh access after the RHS. A long
-            // captured key has separate GETUPVALs for its check and store.
-            let temp = next + i + 1;
-            self.register(temp)?;
-            let check = if matches!(place, Place::Index(..)) {
-                let mut scratch = temp;
-                global(self, &names[i], &mut scratch)?.0
-            } else {
-                place
-            };
-            read(self, temp, check)?;
-            self.emit_global_check(temp, key)?;
-            store(self, place, next + i)?;
-        }
-        Ok(())
-    }
-
-    fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
-        let base = self.top;
-        self.bind_child_slot(name);
-        expression(self, expr, base)?;
-        self.begin_locals();
-        Ok(())
-    }
-
-    #[cold]
-    fn mark_label(&mut self, name: &str) -> Result<()> {
-        let label = self
-            .labels
-            .last_mut()
-            .and_then(|m| m.get_mut(name))
-            .ok_or("missing label")?;
-        label.mark(self.proto.code.len());
-        Ok(())
-    }
-
-    #[cold]
-    fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
-        let level = self.labels[scope][name].level;
-        let pc = self.reserve_goto(level)?;
-        self.labels[scope]
-            .get_mut(name)
-            .ok_or("missing label")?
-            .record(pc);
-        Ok(())
-    }
-
-    // Whether a word since `start` leaves something to close.
-    pub(crate) fn closer_since(&self, start: usize) -> bool {
-        has_closer(&self.proto.code[start..])
     }
 }
 
@@ -535,34 +366,6 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
     lower(&block, Some(&lines), Some(name.to_vec()))
 }
 
-fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
-    let (captured, upvalues) = main_environment();
-    Generator {
-        children: Vec::new(),
-        literals: Default::default(),
-        debug_slots: Vec::new(),
-        indexed_vararg: None,
-        lines,
-        line: u32::from(lines.is_some()),
-        previous_line: 0,
-        last_line: 0,
-        labels: Vec::new(),
-        proto: Proto {
-            source,
-            flags: PF_VAHID,
-            max_stack: 2,
-            upvalues,
-            ..Proto::default()
-        },
-        top: 0,
-        locals: Vec::new(),
-        exits: Vec::new(),
-        inside_closing_scope: false,
-        captured,
-        outer: Default::default(),
-    }
-}
-
 pub(crate) fn lower(
     block: &Block,
     info: Option<&FunctionLines>,
@@ -571,24 +374,26 @@ pub(crate) fn lower(
     Ok(lower_main(block, info, source)?.proto)
 }
 
+fn capture_debug_bytes(captures: Vec<String>) -> Vec<Option<Vec<u8>>> {
+    captures
+        .into_iter()
+        .map(|name| Some(name.into_bytes()))
+        .collect()
+}
+
 pub(crate) fn lower_main(
     block: &Block,
     info: Option<&FunctionLines>,
     source: Option<Vec<u8>>,
 ) -> Result<Lowered> {
-    let mut generator = main_generator(info.map(|info| info.statements.as_slice()), source);
-    generator.reserve_body();
-    generator.emit_vararg_prep()?;
-    // As for nested functions, the implicit return still sees locals.
-    statements(&mut generator, block, false)?;
-    if !generator.exits.is_empty() {
-        return Err("break outside loop".into());
-    }
-    generator.line = info.map_or(0, |info| info.return_line);
-    generator.emit_implicit_return(generator.return_adjustment())?;
-    generator.specialize_returns()?;
-    generator.thread_jumps()?;
-    Ok(generator.finish())
+    lower_main_prototype(
+        block,
+        info.map(|info| info.statements.as_slice()),
+        info.map_or(0, |info| info.return_line),
+        source,
+        String::into_bytes,
+        capture_debug_bytes,
+    )
 }
 
 #[cfg(kani)]
@@ -664,7 +469,7 @@ mod tests {
     #[test]
     fn closing_register_suffixes_moves_only_their_names() {
         for gap in [0, 2, 3] {
-            let mut generator = main_generator(Some(&[]), None);
+            let (mut generator, _) = main_generator(Some(&[]), None);
             generator.locals.push(("outer".to_owned(), 0));
             generator.begin_locals();
             let outer = generator.locals[0].0.as_ptr();
@@ -695,7 +500,7 @@ mod tests {
 
     #[test]
     fn finishing_a_prototype_moves_capture_bytes_in_order() {
-        let mut generator = main_generator(None, None);
+        let (mut generator, _) = main_generator(None, None);
         let mut second = String::with_capacity(128);
         second.push_str("other");
         generator.captured.push(second);
@@ -839,17 +644,22 @@ mod tests {
             let proto = compile_chunk(source.as_bytes(), b"=negated-comparison")?;
             for (child, single) in proto.protos.iter().zip([true, false]) {
                 let words: Vec<_> = child.code.iter().copied().map(Instruction).collect();
-                let [load, compare, jump, no, yes, next, ..] = words.as_slice() else {
+                let [compare, jump, no, yes, next, ..] = words.as_slice() else {
                     panic!("expected a materialized comparison");
                 };
-                assert_eq!((load.opcode()?, load.a(), load.b()), (Op::Move, 2, 1));
                 assert!(matches!(compare.opcode()?, Op::Eq | Op::Lt | Op::Le));
+                let operands = if matches!(op, ">" | ">=") {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                assert_eq!((compare.a(), compare.b()), operands);
                 assert_eq!((jump.opcode()?, jump.sj()), (Op::Jmp, 1));
                 assert_eq!((no.opcode()?, no.a()), (Op::Lfalseskip, 2));
                 assert_eq!((yes.opcode()?, yes.a()), (Op::Loadtrue, 2));
                 if single {
                     assert_eq!((next.opcode()?, next.a(), next.b()), (Op::Not, 2, 2));
-                    assert_eq!((words[6].opcode()?, words[6].a()), (Op::Return1, 2));
+                    assert_eq!((words[5].opcode()?, words[5].a()), (Op::Return1, 2));
                 } else {
                     assert_eq!((next.opcode()?, next.a()), (Op::Return1, 2));
                 }
@@ -1789,7 +1599,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn borrowed_names_and_string_literals_share_indices_across_promotion() {
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         for i in 0..12 {
             let name = format!("name{i}");
             let value = Constant::Bytes(name.as_bytes().to_vec().into());
@@ -1806,7 +1616,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn literal_pool_preserves_exact_keys_across_promotion() {
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         let items = [
             Constant::Nil,
             Constant::Bool(false),
@@ -1949,9 +1759,33 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     #[test]
     fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
         let block = compile(b"do local x=1 if x then print(x) end end")?;
-        let mut generator = main_generator(None, None);
-        statements(&mut generator, &block, false)?;
-        assert_eq!(generator.labels.capacity(), 0);
+        let (mut generator, _) = main_generator(None, None);
+        let mut labels = Vec::new();
+        statements(&mut generator, &mut labels, &block, false)?;
+        assert_eq!(labels.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nil_fusion_keeps_the_marked_entry() -> Result<()> {
+        use crate::kernels::statement::merge_nil;
+
+        let (mut g, _) = main_generator(None, None);
+        let mut labels = Vec::new();
+        g.declare_labels(&mut labels, &compile(b"::entry::")?, false)?;
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        g.mark_label(&mut labels, "entry")?;
+        g.emit(Op::Loadnil, 1, 0, 0)?;
+        let marked = g.proto.code.clone();
+        merge_nil(&mut g, 1)?;
+        assert_eq!(g.proto.code, marked);
+
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        merge_nil(&mut g, 2)?;
+        assert_eq!(g.proto.code.len(), 2);
+        assert_eq!(g.proto.code[0], marked[0]);
+        let fused = Instruction(g.proto.code[1]);
+        assert_eq!((fused.a(), fused.b()), (0, 1));
         Ok(())
     }
 
@@ -2162,6 +1996,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ),
             ("(-p)", vec![("UNM", 2)]),
             ("not p", vec![("NOT", 2)]),
+            (
+                "not (true and p)",
+                vec![("LOADFALSE", 1), ("TEST", 1), ("JMP", 0), ("NOT", 2)],
+            ),
             ("p.x", vec![("GETFIELD", 2)]),
             ("p[p]", vec![("GETTABLE", 2)]),
             ("nil or -p", vec![("UNM", 2)]),
@@ -2171,6 +2009,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ("(p())", vec![("MOVE", 1), ("CALL", 1)]),
             ("p..p", vec![("MOVE", 1), ("MOVE", 2), ("CONCAT", 1)]),
             ("p and -p", vec![("TESTSET", 1), ("JMP", 0), ("UNM", 1)]),
+            (
+                "not (p and p)",
+                vec![("NOT", 1), ("TEST", 1), ("JMP", 0), ("NOT", 1)],
+            ),
         ];
         for (keys, table) in [(&pending[..], 1), (&settled[..], 2)] {
             for (key, words) in keys {

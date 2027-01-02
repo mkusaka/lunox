@@ -19,11 +19,14 @@ use fetch_kernel::fetch_at;
 #[path = "../src/kernels/suffix.rs"]
 mod suffix_kernel;
 
+#[path = "aliasing.rs"]
+mod aliasing;
+
 verus! {
 type Result<T> = core::result::Result<T, ()>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Closure(usize,usize), Text(u64,usize), Table(usize), FloatImmediate(i64), FloatBits(u64) }
+enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Closure(usize,usize), Text(u64,usize), Table(usize), Userdata(usize), FloatImmediate(i64), FloatBits(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Jmp, Test, Testset, Tforloop, Errnnil,

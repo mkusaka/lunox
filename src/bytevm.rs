@@ -7,7 +7,6 @@ pub(crate) use super::meta::{AssignmentKey, Operation, integer_operand, numeric_
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
-use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::binary_fallback::arithmetic_helper_operation;
 use crate::kernels::closing::{close_register_in_order, pop_close_register, push_close_register};
 use crate::kernels::concat::concat_window;
@@ -34,6 +33,7 @@ use crate::kernels::register::primitive_integer;
 use crate::kernels::stack::{self, Spill, clear_from};
 use crate::kernels::stack_limit::{ERROR_STACK, MAX_STACK, stack_fits};
 use crate::kernels::upvalues::bind_slots;
+use crate::kernels::vararg_entry::bind_arguments;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
@@ -199,38 +199,6 @@ pub(crate) struct Frame {
     // CALL clears everything above its arguments. Retain the logical
     // extent for debug hooks without rewriting an already-cleared tail.
     spill_extent: usize,
-}
-
-// Binding fixed parameters consumes a prefix of the argument vector.
-// Where the varargs start with nils, keep them in the vacated slots and
-// shift only the suffix after the run. No register or debug view aliases
-// this owned buffer until after binding.
-pub(super) fn bind_arguments(
-    mut args: Values,
-    fixed: usize,
-    variadic: bool,
-    mut bind: impl FnMut(usize, Value),
-) -> Values {
-    if variadic && fixed != 0 && fixed < args.len() {
-        let holes = hole_prefix(&args[fixed..]);
-        if holes != 0 {
-            for (i, value) in args[..fixed].iter_mut().enumerate() {
-                bind(i, std::mem::replace(value, Value::Nil));
-            }
-            // The first fixed + holes elements are now all nil. Removing
-            // the last fixed of them leaves exactly holes before the suffix.
-            args.drain(argument_gap(fixed, holes));
-            return args;
-        }
-    }
-    let mut args = args.into_iter();
-    for i in 0..fixed {
-        bind(i, args.next().unwrap_or(Value::Nil));
-    }
-    if !variadic {
-        return Vec::new();
-    }
-    args.collect()
 }
 
 #[cfg(kani)]
@@ -454,7 +422,7 @@ impl Frame {
         }
         let mut regs = Vec::with_capacity(size);
         let variadic = function.proto.flags & 3 != 0;
-        let extra = bind_arguments(args, fixed, variadic, |_, v| regs.push(slot(v)));
+        let extra = bind_arguments(args, fixed, variadic, &mut regs, slot);
         regs.resize_with(size, || slot(Value::Nil));
         Ok(Self {
             function,
@@ -571,7 +539,7 @@ impl Frame {
             Value::Function(_)
             | Value::Native(
                 "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux"
-                | "math.min" | "math.max",
+                | "math.min" | "math.max" | "table.concat",
             ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
@@ -585,15 +553,25 @@ impl Frame {
         let mut moved = false;
         let first = *a + 1;
         for (i, cell) in self.regs.iter().enumerate().skip(first).take(args.len()) {
-            if !matches!(
-                *cell.borrow(),
-                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_)
-            ) || !vm.roots.temporary(mark, i, cell)
-            {
+            let retire = match &*cell.borrow() {
+                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_) => {
+                    true
+                }
+                // These callbacks move strings into editable native cells.
+                // An overwritten string must disappear from the frame census.
+                Value::Bytes(_) => {
+                    matches!(
+                        target,
+                        Value::Native("pairs" | "ipairsaux" | "math.min" | "math.max")
+                    ) && vm.standalone_library_callbacks()
+                }
+                _ => false,
+            };
+            if !retire || !vm.roots.temporary(mark, i, cell) {
                 continue;
             }
-            // Scalar-only calls never need a second function lookup or
-            // instruction decode. Validate once, before the first write.
+            // Calls without transferable arguments skip the function
+            // lookup and instruction decode. Validate before the first write.
             if !moved && !self.direct_lua_call(vm, *a, target) {
                 return false;
             }
@@ -610,7 +588,7 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max",
+                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max" | "table.concat",
             ) => true,
             _ => false,
         };
@@ -1520,7 +1498,7 @@ impl Lua {
 
     pub(crate) fn pack_varargs(&mut self, r: &Frame) -> Result<Value> {
         let args = with_extra(r.varargs.as_ref(), <[Value]>::to_vec);
-        Ok(at(&self.table_lib("table.pack", args)?, 0))
+        Ok(at(&self.table_lib("table.pack", args, None)?, 0))
     }
 
     pub(crate) fn upvalue(&self, r: &Frame, index: usize) -> Result<Value> {
@@ -1616,7 +1594,12 @@ impl Lua {
         Ok(Value::Table(id))
     }
 
-    pub(crate) fn new_closure(&mut self, r: &Frame, index: usize) -> Result<Value> {
+    pub(crate) fn new_closure(
+        &mut self,
+        r: &Frame,
+        destination: usize,
+        index: usize,
+    ) -> Result<()> {
         let f = &r.function;
         let proto = f
             .proto
@@ -1626,17 +1609,27 @@ impl Lua {
             .clone();
         let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;
         let id = self.guest_function()?;
+        let origin = f.origin.children()[index].clone();
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            self.host_new_closure(id, upvalues.len())?;
+            self.host_new_closure(id, upvalues.len(), r.owner.zip(origin.parser_child_index))?;
         }
         let child = ByteFn {
-            origin: f.origin.children()[index].clone(),
+            origin,
             proto,
             upvalues,
         };
-        self.byte_functions.insert(id, Rc::new(child));
-        Ok(Value::Function(id))
+        let child = Rc::new(child);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let host_child = self.peer.is_some().then(|| child.clone());
+        self.byte_functions.insert(id, child);
+        // Lua anchors the child before a capture allocation can collect.
+        r.write(destination, Value::Function(id))?;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(child) = host_child {
+            self.host_open_cells(&child)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn hidden_argument(&self, r: &Frame, c: usize) -> Result<Value> {
@@ -2138,10 +2131,8 @@ assert(ok==false and line==origin and calls==2)
                 for input in cases {
                     for variadic in [false, true] {
                         let mut bound = Vec::new();
-                        let tail = bind_arguments(input.clone(), fixed, variadic, |i, v| {
-                            assert_eq!(i, bound.len());
-                            bound.push(v);
-                        });
+                        let tail =
+                            bind_arguments(input.clone(), fixed, variadic, &mut bound, |v| v);
                         let expected: Vec<_> = (0..fixed).map(|i| at(&input, i)).collect();
                         assert_eq!(bound, expected);
                         if variadic {
@@ -2652,36 +2643,50 @@ print(coroutine.resume(co))
     #[test]
     fn pending_return_traces_only_live_temporaries_after_a_spill() -> Result<()> {
         let mut vm = Lua::new();
-        let resource = vm
-            .run(b"return setmetatable({},{__close=function() end})")?
-            .remove(0);
+        let resources = vm.run(
+            b"local mt={__close=function() end}; return setmetatable({},mt),setmetatable({},mt)",
+        )?;
         let proto = Proto {
-            max_stack: 2,
+            max_stack: 3,
             code: vec![
                 abc("TBC", 0, 0, 0)?,
-                Instruction::abc("RETURN", 1, 0, 0, true)?.0,
+                abc("TBC", 1, 0, 0)?,
+                Instruction::abc("RETURN", 2, 0, 0, true)?.0,
             ],
             ..Proto::default()
         };
         let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
-        frame.write(0, resource)?;
+        frame.write(0, resources[0].clone())?;
+        frame.write(1, resources[1].clone())?;
         let id = vm.alloc();
         vm.set(id, Key::Int(1), Value::Int(42));
         let original = vec![Value::Table(id), Value::Nil, Value::Int(7)];
-        frame.store_results(1, 0, &original)?;
+        frame.store_results(2, 0, &original)?;
         assert!(frame.spill_extent > 0);
-        assert!(matches!(vm.step_frame(&mut frame)?, Step::Call(..)));
+        assert!(
+            matches!(vm.step_frame(&mut frame)?, Step::Call(_, args, _) if args.first() == Some(&resources[1]))
+        );
         assert_eq!(frame.spill_extent, 0);
         vm.emergency_collection();
         assert_eq!(vm.get(id, Value::Int(1)), Value::Int(42));
-        // A debug callback can replace a temporary while the method runs.
+        // Callbacks can replace temporaries while the methods run.
         frame.write(1, Value::Nil)?;
+        frame.write(2, Value::Nil)?;
+        // R(4) was a spill slot before the first closer was called.
+        frame.write(4, Value::Int(11))?;
         assert_eq!(frame.closing, Some((0, Some(original.len()))));
         vm.emergency_collection();
         assert!(vm.free_tables.contains(&id));
         frame.accept(vec![Value::Bool(true)])?;
+        assert!(
+            matches!(vm.step_frame(&mut frame)?, Step::Call(_, args, _) if args.first() == Some(&resources[0]))
+        );
+        assert_eq!(frame.read(4)?, Value::Int(11));
+        frame.write(4, Value::Int(12))?;
+        frame.accept(vec![Value::Bool(false)])?;
         let mut expected = original;
         expected[0] = Value::Nil;
+        expected[2] = Value::Int(12);
         assert!(matches!(vm.step_frame(&mut frame)?,Step::End(ByteExit::Return(v)) if v==expected));
         Ok(())
     }

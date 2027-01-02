@@ -101,6 +101,10 @@ pub(crate) type Identifiers = Option<Rc<IdentifierSet>>;
 #[derive(Clone, Default)]
 pub(crate) struct IdentifierSet {
     pub(crate) names: HashSet<Rc<Vec<u8>>>,
+    // Each function owns a distinct statement vector. Use its identity
+    // to carry the source child index through lowering without changing the AST.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(crate) prototype_indices: HashMap<*const Vec<u32>, usize>,
 }
 
 impl IdentifierSet {
@@ -268,6 +272,8 @@ fn parse_tokens<'a, const STREAM: bool>(
     let mut parser = Parser::<STREAM> {
         #[cfg(feature = "c-host")]
         functions: 1,
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        child_index: 0,
         input: source,
         limit: if allow_deep { 104 } else { 48 },
         main_scope: FunctionScope::default(),
@@ -615,6 +621,8 @@ impl ReaderTokens<'_> {
 struct Parser<'a, const STREAM: bool> {
     #[cfg(feature = "c-host")]
     functions: usize,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    child_index: usize,
     limit: usize,
     main_scope: FunctionScope,
     scopes: FunctionScopes,
@@ -1590,22 +1598,29 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         Rc::new(captures)
     }
 
+    fn function_event(&mut self, event: crate::lexer::ParseEvent, error: &str) -> Parsed<()> {
+        if STREAM {
+            let reader = self.reader.as_mut().unwrap();
+            if reader.error.is_some()
+                || !reader.scanner.event(self.parser_depth.unwrap_or(0), event)
+            {
+                return Err(self.error(error));
+            }
+        }
+        Ok(())
+    }
+
     fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
         #[cfg(feature = "c-host")]
         {
             self.functions += 1;
         }
-        if STREAM {
-            let reader = self.reader.as_mut().unwrap();
-            if reader.error.is_some()
-                || !reader.scanner.event(
-                    self.parser_depth.unwrap_or(0),
-                    crate::lexer::ParseEvent::ChildPrototype,
-                )
-            {
-                return Err(self.error("cannot allocate function prototype"));
-            }
-        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let parser_child_index = std::mem::take(&mut self.child_index);
+        self.function_event(
+            crate::lexer::ParseEvent::ChildPrototype,
+            "cannot allocate function prototype",
+        )?;
         self.expect("(")?;
         let mut params = Vec::new();
         let mut vararg = None;
@@ -1629,6 +1644,14 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
                 if !self.eat(",") {
                     break;
                 }
+            }
+            if vararg.is_some() {
+                // VARARGPREP is emitted before consuming the closing
+                // parenthesis, which may fetch the first body token.
+                self.function_event(
+                    crate::lexer::ParseEvent::ChildVarargPrep,
+                    "cannot allocate function code",
+                )?;
             }
             self.expect(")")?;
         }
@@ -1667,17 +1690,32 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.check_scope(violation)?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
-        if STREAM {
-            let reader = self.reader.as_mut().unwrap();
-            if reader.error.is_some()
-                || !reader.scanner.event(
-                    self.parser_depth.unwrap_or(0),
-                    crate::lexer::ParseEvent::CloseChild,
-                )
-            {
-                return Err(self.error("cannot close function prototype"));
+        use crate::lexer::ParseEvent;
+        if STREAM && vararg.is_some() {
+            let event = match body.as_slice() {
+                [] => Some(ParseEvent::ChildVarargFinish),
+                [Stmt::Return(values)]
+                    if params.is_empty()
+                        && vararg.as_deref() == Some("")
+                        && first == self.token_lines()[self.position - 1]
+                        && matches!(values.as_slice(), [Expr::Int(a), Expr::Int(b)]
+                            if i16::try_from(*a).is_ok() && i16::try_from(*b).is_ok()) =>
+                {
+                    // VARARGPREP, two LOADI instructions, and the explicit
+                    // return fill the initial vectors. The implicit return
+                    // grows them after consuming 'end'.
+                    Some(ParseEvent::ChildVarargFinishWithGrowth)
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                self.function_event(event, "cannot finish function code")?;
             }
         }
+        self.function_event(
+            crate::lexer::ParseEvent::CloseChild,
+            "cannot close function prototype",
+        )?;
         let scope = self.scopes.pop().expect("function scope");
         let captures = self.capture_names(scope.captured);
         self.labels = labels;
@@ -1685,6 +1723,13 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.bindings.truncate(saved);
         (self.loops, self.vararg, self.expression_slots) = old;
         let last = self.token_lines()[self.position - 1];
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if STREAM {
+            self.child_index = parser_child_index + 1;
+            Rc::make_mut(self.identifiers.get_or_insert_with(Rc::default))
+                .prototype_indices
+                .insert(Rc::as_ptr(&statements), parser_child_index);
+        }
         Ok(Expr::Function(
             params,
             vararg,

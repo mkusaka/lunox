@@ -83,26 +83,16 @@ pub(crate) fn captures_stack(slots: &[Upvalue]) -> bool {
     false
 }
 
+#[path = "scan_closer.rs"]
+mod close_scan;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use close_scan::has_closer_since;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(found =>
     ensures found == (exists |j:int| 0<=j<code.len() && closer(#[trigger] code@[j])),
 ))]
 pub(crate) fn has_closer(code: &[u32]) -> bool {
-    use crate::opcode::Opcode;
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            i <= code.len(),
-            forall |j:int| 0<=j<i ==> !closer(#[trigger] code@[j]),
-        decreases code.len()-i,
-    ))]
-    while i < code.len() {
-        let op = code[i] & 127;
-        if op == Opcode::Tbc as u32 || op == Opcode::Tforprep as u32 {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    close_scan::has_closer_since(code, 0)
 }
 
 // An uncaptured frame with no pending close needs no K bit. A nonzero

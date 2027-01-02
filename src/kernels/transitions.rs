@@ -4,7 +4,7 @@ pub(crate) use super::return_route::pop_frame;
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::accounting::{enter_run, repay_boundary};
+use crate::kernels::accounting::{charge_substitution, enter_run, repay_boundary};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
@@ -70,7 +70,50 @@ pub(crate) enum Failure {
 mod step_follow;
 #[cfg(verus_keep_ghost)]
 pub(crate) use step_follow::charge_call;
-pub(crate) use step_follow::{Follow, follow};
+pub(crate) use step_follow::{Follow, follow, native_reply};
+
+// An exposed argument window takes one native level only while its
+// comparison is running. Refusal leaves both counters unchanged.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    requires !*old(charged),
+    ensures
+        error == native_call_error_at(*old(depth) as int + sync as int + 1),
+        error.is_some() ==> *final(depth) == *old(depth) && !*final(charged),
+        error.is_none() ==> *final(depth) == *old(depth) + 1 && *final(charged),
+))]
+pub(crate) fn admit_library_callback(
+    depth: &mut usize,
+    sync: usize,
+    charged: &mut bool,
+) -> Option<&'static str> {
+    if let Some(error) = native_call_full(*depth, sync) {
+        return Some(error);
+    }
+    *depth += 1;
+    *charged = true;
+    None
+}
+
+// A synchronous gsub call holds its charge separately from native_depth.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures
+        error == native_call_error_at(depth as int + *old(sync) as int + 1),
+        error.is_some() ==> *final(sync) == *old(sync) && *final(charged) == *old(charged),
+        error.is_none() ==> *final(sync) == *old(sync) + 1 && *final(charged),
+))]
+pub(crate) fn admit_substitution(
+    depth: usize,
+    sync: &mut usize,
+    charged: &mut bool,
+) -> Option<&'static str> {
+    if let Some(error) = native_call_full(depth, *sync) {
+        return Some(error);
+    }
+    charge_substitution(sync, charged);
+    None
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum State {
@@ -161,7 +204,7 @@ pub(crate) enum ChildStep<R, S> {
 // Drive nested resumes without recursing on the native stack.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires old(effects).ready(Seq::<C>::empty()),
+    requires old(effects).ready(Seq::<C>::empty()), old(effects).action_ready(action),
     ensures final(effects).ready(Seq::<C>::empty()), final(effects).done(),
         final(effects).context() == old(effects).context(),
 ))]
@@ -172,7 +215,8 @@ pub(crate) fn drive_children<C, A, R, S, E: ChildLoop<C, A, R, S>>(
 ) -> S {
     let mut children = Vec::new();
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant effects.ready(children@), effects.context() == old(effects).context(),
+        invariant effects.ready(children@), effects.action_ready(action),
+            effects.context() == old(effects).context(),
     ))]
     loop {
         action = match effects.step(&mut children, action) {
@@ -635,6 +679,61 @@ pub(crate) fn protected_count(stack: &[Activation]) -> usize {
     count
 }
 
+// The diagnostic cache owns storage but must never retain live activations.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct SpareStack {
+    frames: Stack,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_empty(),
+))]
+pub(crate) fn new_spare_stack(capacity: usize) -> SpareStack {
+    SpareStack {
+        frames: Stack::with_capacity(capacity),
+    }
+}
+
+impl SpareStack {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        #[verifier::type_invariant]
+        spec fn empty(&self) -> bool {
+            self.is_empty()
+        }
+
+        pub(crate) closed spec fn is_empty(&self) -> bool {
+            self.frames@.len() == 0
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out@.len() == 0,
+    ))]
+    pub(crate) fn buffer(&self) -> &Stack {
+        #[cfg(verus_keep_ghost)]
+        proof! { use_type_invariant(self); }
+        &self.frames
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out@.len() == 0,
+    ))]
+    pub(crate) fn take(&mut self) -> Stack {
+        #[cfg(verus_keep_ghost)]
+        proof! { use_type_invariant(&*self); }
+        exchange(self, new_spare_stack(0)).frames
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).is_empty(),
+    ))]
+    pub(crate) fn store(&mut self, mut frames: Stack) {
+        frames.clear();
+        self.frames = frames;
+    }
+}
+
 // A synchronous run inherits guard tracking. A parked host boundary
 // still catches, but only a fresh boundary contributes to native depth.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -740,6 +839,24 @@ pub(crate) fn return_success(values: &mut Values) {
 }
 
 #[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires result matches Ok(values) ==> values.len() < usize::MAX,
+    ensures out@ == match result {
+        Ok(values) => seq![Value::Bool(true)] + values@,
+        Err(error) => seq![Value::Bool(false), error],
+    },
+))]
+pub(crate) fn resume_reply(result: std::result::Result<Values, Value>) -> Values {
+    match result {
+        Ok(mut values) => {
+            return_success(&mut values);
+            values
+        }
+        Err(error) => vec![Value::Bool(false), error],
+    }
+}
+
+#[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(values)@.len() == 4,
         forall|i: int| 0 <= i < 4 ==> #[trigger] final(values)@[i]
@@ -803,7 +920,7 @@ pub(crate) fn catching_boundary(
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(stack)@.len() == old(stack)@.len(),
         forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
-            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            Activation::Pairs(row) => #[trigger] final(stack)@[i] == Activation::Pairs(PairsSlots(row.0, false, row.2)),
             a => final(stack)@[i] == a,
         },
 ))]
@@ -812,7 +929,7 @@ pub(crate) fn forget_pairs(stack: &mut Stack) {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= stack.len(), stack@.len() == old(stack)@.len(),
             forall |j: int| 0 <= j < i ==> match old(stack)@[j] {
-                Activation::Pairs(_) => #[trigger] stack@[j] is Pairs && !stack@[j]->Pairs_0.1,
+                Activation::Pairs(row) => #[trigger] stack@[j] == Activation::Pairs(PairsSlots(row.0, false, row.2)),
                 a => stack@[j] == a,
             },
             forall |j: int| i <= j < stack.len() ==> #[trigger] stack@[j] == old(stack)@[j],
@@ -832,7 +949,7 @@ pub(crate) fn forget_pairs(stack: &mut Stack) {
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures *final(depth) == floor, final(stack)@.len() == old(stack)@.len(),
         forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
-            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            Activation::Pairs(row) => #[trigger] final(stack)@[i] == Activation::Pairs(PairsSlots(row.0, false, row.2)),
             a => final(stack)@[i] == a,
         },
 ))]

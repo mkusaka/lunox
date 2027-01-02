@@ -112,6 +112,10 @@ impl NativeCallbackSlots {
     }
 
     pub(super) fn finish(self, vm: &mut Lua) {
+        self.finish_with_prefix(vm, None);
+    }
+
+    pub(super) fn finish_with_prefix(self, vm: &mut Lua, prefix: Option<usize>) {
         if let Some((owner, base, cells)) = self.live {
             drop(cells);
             // A failed callee still sits above a native that ended its
@@ -119,7 +123,7 @@ impl NativeCallbackSlots {
             if vm.debug_state.locals.len() == owner + 1
                 && let Some(frame) = vm.debug_state.locals.last_mut()
             {
-                std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
+                std::rc::Rc::make_mut(&mut frame.bindings).truncate(prefix.unwrap_or(base));
             }
         }
     }
@@ -820,12 +824,17 @@ impl Lua {
         format!("{err} (metamethod '{event}')")
     }
 
-    pub(crate) fn binary_fallback_miss(
-        &self,
-        op: &str,
-        mut a: Value,
-        mut b: Value,
-    ) -> Result<Value> {
+    pub(crate) fn ordered_comparison_error(&self, left: &Value, right: &Value) -> String {
+        let (left, right) = (self.type_bytes(left), self.type_bytes(right));
+        let raw = if left == right {
+            [b"attempt to compare two ".as_slice(), &left, b" values"].concat()
+        } else {
+            [b"attempt to compare ".as_slice(), &left, b" with ", &right].concat()
+        };
+        self.debug_state.argument_text(raw)
+    }
+
+    pub(crate) fn binary_fallback_miss(&self, op: &str, a: Value, b: Value) -> Result<Value> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if numeric_primitive(op, &a, &b) {
@@ -835,18 +844,6 @@ impl Lua {
                 "attempt to perform arithmetic on a number value"
             };
             return Err(self.operand_message(message.into(), &b));
-        }
-        if matches!(op, ">" | ">=") {
-            std::mem::swap(&mut a, &mut b);
-        }
-        if matches!(op, "<" | ">" | "<=" | ">=") {
-            let (left, right) = (self.type_bytes(&a), self.type_bytes(&b));
-            let raw = if left == right {
-                [b"attempt to compare two ".as_slice(), &left, b" values"].concat()
-            } else {
-                [b"attempt to compare ".as_slice(), &left, b" with ", &right].concat()
-            };
-            return Err(self.debug_state.argument_text(raw));
         }
         if op != ".." && matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_))) {
             let operand = if number(&a) { &b } else { &a };

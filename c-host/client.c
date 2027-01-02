@@ -43,10 +43,16 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 
 /* Negative local IDs distinguish variable-size closure records. */
 typedef struct PrototypeAddress {
-    void *initial_code;
-    struct PrototypeAddress *next_child;
+    Capacity code;
+    Capacity lineinfo;
+    // References from the parent prototype and each instantiated closure.
+    size_t owners;
     Capacity upvalues;
     Capacity lexer;
+    Capacity children;
+    size_t child_count;
+    struct PrototypeAddress *parent;
+    struct PrototypeAddress *active_child;
 } PrototypeAddress;
 
 typedef struct {
@@ -56,8 +62,10 @@ typedef struct {
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
-       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13,
+       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, INITIAL_LINEINFO_BYTES=4,
+       ANCHOR_ARRAY_BYTES=13, UPVALUE_TAG=LUA_NUMTYPES, UPVALUE_BYTES=40,
        INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16, LEXER_BUFFER_BYTES=32 };
+_Static_assert(sizeof(PrototypeAddress)<=PROTOTYPE_BYTES,"prototype allocation coverage");
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -122,7 +130,7 @@ typedef struct {
     Buffer **copies;
     size_t copy_count, copy_capacity;
     uint64_t table_layout[2];
-    Identity *upvalues, *spare_upvalues;
+    Identity *upvalues, *upvalue_cells;
     size_t remaining_upvalues;
     Buffer *dump;
     int64_t next_object;
@@ -317,20 +325,33 @@ static Identity *identity(lua_State *L, int64_t id, int tag) {
     return *slot;
 }
 
+static void release_prototype(lua_State *L,PrototypeAddress *prototype) {
+    if (!prototype || --prototype->owners) return;
+    PrototypeAddress **children=prototype->children.data;
+    for (size_t i=prototype->child_count; i>0; --i)
+        release_prototype(L,children[i-1]);
+    if (prototype->lexer.data)
+        client_resize(L,prototype->lexer.data,prototype->lexer.bytes,0);
+    if (prototype->code.data)
+        client_resize(L,prototype->code.data,prototype->code.bytes,0);
+    if (prototype->lineinfo.data)
+        client_resize(L,prototype->lineinfo.data,prototype->lineinfo.bytes,0);
+    if (prototype->upvalues.data)
+        client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
+    if (prototype->children.data)
+        client_resize(L,prototype->children.data,prototype->children.bytes,0);
+    client_resize(L,prototype,PROTOTYPE_BYTES,0);
+}
+
 static void release_function(lua_State *L,FunctionAddress *fn) {
-    PrototypeAddress *prototype=fn->prototype;
-    while (prototype) {
-        PrototypeAddress *next=prototype->next_child;
-        if (prototype->lexer.data)
-            client_resize(L,prototype->lexer.data,prototype->lexer.bytes,0);
-        if (prototype->initial_code)
-            client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
-        if (prototype->upvalues.data)
-            client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
-        client_resize(L,prototype,PROTOTYPE_BYTES,0);
-        prototype=next;
-    }
+    release_prototype(L,fn->prototype);
     client_resize(L,fn,fn->bytes,0);
+}
+
+static void release_upvalue_cell(lua_State *L,Identity **slot) {
+    Identity *cell=*slot;
+    *slot=cell->next;
+    client_resize(L,cell,UPVALUE_BYTES,0);
 }
 
 static void release_identity(lua_State *L, Identity **slot) {
@@ -379,18 +400,47 @@ static ObjectAddress *register_table_header(lua_State *L,int64_t id,int retry) {
     return address;
 }
 
-static int reserve_parser_child(lua_State *L,int64_t id) {
-    Identity *node=*identity_slot(L,id);
-    if (!node || node->id>=0) abort();
-    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
-    /* The reader may install a custom allocator after the main closure
-     * was created with the default allocator and no prototype chain. */
-    if (!main) return 1;
-    PrototypeAddress *next=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
-    if (!next) return 0;
-    *next=(PrototypeAddress){.next_child=main->next_child};
-    main->next_child=next;
+static int resize_parser_vector(lua_State *L,Capacity *block,size_t bytes) {
+    void *data=client_resize(L,block->data,block->bytes,bytes);
+    if (!data) return 0;
+    *block=(Capacity){data,bytes};
     return 1;
+}
+
+/* The operation occupies the upper bits of the ParserCode request byte. */
+enum { PARSER_CODE_INITIAL,PARSER_CODE_FINISH_EMPTY,PARSER_CODE_GROW,
+       PARSER_CODE_FINISH_TWO_INTEGERS };
+
+static int resize_parser_code(lua_State *L,PrototypeAddress *main,unsigned char request) {
+    if (!main) return 1;
+    int lineinfo=request&1, operation=request>>1;
+    if (operation!=PARSER_CODE_INITIAL && !main->active_child) abort();
+    PrototypeAddress *prototype=main->active_child ? main->active_child : main;
+    Capacity *block=lineinfo ? &prototype->lineinfo : &prototype->code;
+    size_t initial=lineinfo ? INITIAL_LINEINFO_BYTES : INITIAL_CODE_BYTES;
+    size_t old, bytes;
+    switch (operation) {
+    case PARSER_CODE_INITIAL:
+        if (lineinfo && !prototype->code.data) abort();
+        old=0;
+        bytes=initial;
+        break;
+    case PARSER_CODE_FINISH_EMPTY:
+        old=initial;
+        bytes=initial/2;
+        break;
+    case PARSER_CODE_GROW:
+        old=initial;
+        bytes=initial*2;
+        break;
+    case PARSER_CODE_FINISH_TWO_INTEGERS:
+        old=initial*2;
+        bytes=lineinfo ? 5 : 5*sizeof(uint32_t);
+        break;
+    default: abort();
+    }
+    if (block->bytes!=old || (block->data!=NULL)!=(old!=0)) abort();
+    return resize_parser_vector(L,block,bytes);
 }
 
 /* The source main prototype grows its _ENV descriptor vector before
@@ -404,13 +454,7 @@ static int resize_parser_upvalues(lua_State *L,int64_t id,unsigned char finish) 
     Capacity old=main->upvalues;
     if (finish>1 || old.bytes!=(finish ? INITIAL_UPVALUE_BYTES : 0)) abort();
     size_t bytes=finish ? MAIN_UPVALUE_BYTES : INITIAL_UPVALUE_BYTES;
-    void *data=client_resize(L,old.data,old.bytes,bytes);
-    /* The worker collects between attempts at the completed parser's
-     * shrink. The initial allocation still retries during this reply. */
-    if (!data && !finish) data=client_resize(L,old.data,old.bytes,bytes);
-    if (!data) return 0;
-    main->upvalues=(Capacity){data,bytes};
-    return 1;
+    return resize_parser_vector(L,&main->upvalues,bytes);
 }
 
 static int resize_parser_lexer(lua_State *L,volatile Capacity *lexer,size_t size) {
@@ -441,8 +485,10 @@ static int parser_lexer(lua_State *L,int64_t id,size_t size,volatile Capacity *c
     return resize_parser_lexer(L,&main->lexer,size);
 }
 
-static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
+static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2],
+                                const uint64_t child[2]) {
     if (function) {
+        if (child && (layout[1] || child[0]<3 || child[0]>INT64_MAX)) abort();
         /* A parser closure carries the anchor identity in place of the
          * closure kind flag. Reserve the anchor node before the prototype. */
         ObjectAddress *anchor=NULL;
@@ -472,7 +518,16 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
                 release_function(L,fn);
                 return 0;
             }
-            *fn->prototype=(PrototypeAddress){0};
+            *fn->prototype=(PrototypeAddress){.owners=1};
+        }
+        if (child) {
+            Identity *node=*identity_slot(L,(int64_t)child[0]);
+            PrototypeAddress *parent=node && node->id<0
+                ? ((FunctionAddress *)node)->prototype : NULL;
+            if (parent && child[1]<parent->child_count) {
+                fn->prototype=((PrototypeAddress **)parent->children.data)[child[1]];
+                ++fn->prototype->owners;
+            }
         }
         publish_function(L,id,fn);
         return 1;
@@ -508,6 +563,7 @@ static void release(lua_State *L) {
             shared(L)->strings[i] = next;
         }
     }
+    while (shared(L)->upvalue_cells) release_upvalue_cell(L,&shared(L)->upvalue_cells);
     while (shared(L)->upvalues) {
         Identity *node=shared(L)->upvalues;
         shared(L)->upvalues=node->next;
@@ -1033,10 +1089,54 @@ typedef struct {
     volatile Capacity *lexer;
 } TextReader;
 
+typedef void *(*ParserResize)(lua_State *,void *,size_t,size_t);
+
+/* Lua's CLOSURE operand has 17 bits for the child index. */
+enum { MAX_CHILD_PROTOTYPES=(1<<17)-1 };
+
+/* Keep the enlarged parent vector if allocating the child header fails.
+ * A guest retry then resumes at the header after emergency collection. */
+static int open_parser_child(lua_State *L,PrototypeAddress *main,ParserResize resize) {
+    PrototypeAddress *parent=main->active_child ? main->active_child : main;
+    Capacity *children=&parent->children;
+    if (parent->child_count==children->bytes/sizeof(PrototypeAddress *)) {
+        const size_t limit=MAX_CHILD_PROTOTYPES*sizeof(PrototypeAddress *);
+        size_t bytes=children->bytes;
+        if (bytes>=limit) return -1;
+        size_t next=bytes ? 2*bytes : 4*sizeof(PrototypeAddress *);
+        if (next>limit) next=limit;
+        void *data=resize(L,children->data,bytes,next);
+        if (!data) return 0;
+        memset((char *)data+bytes,0,next-bytes);
+        *children=(Capacity){data,next};
+    }
+    PrototypeAddress *child=resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+    if (!child) return 0;
+    *child=(PrototypeAddress){.owners=1,.parent=parent};
+    main->active_child=child;
+    ((PrototypeAddress **)children->data)[parent->child_count++]=child;
+    return 1;
+}
+
+static int close_parser_child(lua_State *L,PrototypeAddress *main,ParserResize resize) {
+    PrototypeAddress *child=main->active_child;
+    if (!child) abort();
+    Capacity *children=&child->children;
+    if (children->data) {
+        size_t bytes=child->child_count*sizeof(PrototypeAddress *);
+        void *data=resize(L,children->data,children->bytes,bytes);
+        if (!data) return 0;
+        *children=(Capacity){data,bytes};
+    }
+    main->active_child=child->parent==main ? NULL : child->parent;
+    child->parent=NULL;
+    return 1;
+}
+
 /* The parser needs its next text block or a child prototype. Complete
  * any nested reader calls or emergency collection before replying. A
  * reader's error stays on the stack for the worker to raise. */
-static void read_text(lua_State *L,const TextReader *reader,int child) {
+static void read_text(lua_State *L,const TextReader *reader,int event) {
     if (!reader) abort();
     jmp_buf scope,*previous=L->handler;
     const char *volatile chunk=NULL;
@@ -1045,17 +1145,16 @@ static void read_text(lua_State *L,const TextReader *reader,int child) {
     L->handler=&scope;
     switch (setjmp(scope)) {
     case 0: {
-        if (child) {
-            /* A reader can install a custom allocator after the main
-             * closure was reserved with the default allocator. */
+        if (event) {
             PrototypeAddress *main=reader->pending ? reader->pending->prototype : NULL;
-            if (!main) break;
-            PrototypeAddress *next=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
-            if (!next) {
-                status=LUA_ERRMEM;
-            } else {
-                *next=(PrototypeAddress){.next_child=main->next_child};
-                main->next_child=next;
+            if (main) {
+                int accepted=event==1 ? open_parser_child(L,main,retry_resize)
+                                      : close_parser_child(L,main,retry_resize);
+                if (accepted<0) {
+                    lua_pushfstring(L,"too many functions (limit is %d)",MAX_CHILD_PROTOTYPES);
+                    lua_error(L);
+                }
+                if (!accepted) status=LUA_ERRMEM;
             }
             break;
         }
@@ -1559,10 +1658,68 @@ retry_request:
         }
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
             status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER ||
-            status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE) {
+            status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE || status == LX_PARSER_CODE ||
+            status == LX_PARSER_FINISH || status == LX_UPVALUE_CELL) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
-                accepted=reserve_parser_child(L,value);
+                unsigned char close;
+                if (!transfer(L->fd,&close,1,0) || close>1) abort();
+                Identity *node=*identity_slot(L,value);
+                if (!node || node->id>=0) abort();
+                PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+                accepted=!main || (close ? close_parser_child(L,main,client_resize)
+                                         : open_parser_child(L,main,client_resize)>0);
+            } else if (status == LX_PARSER_CODE) {
+                unsigned char code_request;
+                if (n!=1 || !transfer(L->fd,&code_request,1,0) || (code_request>>1)>PARSER_CODE_FINISH_TWO_INTEGERS) abort();
+                PrototypeAddress *main;
+                if (value==1) {
+                    main=reader && reader->pending ? reader->pending->prototype : NULL;
+                    if (!main || !main->active_child) abort();
+                } else {
+                    Identity *node=*identity_slot(L,value);
+                    if (!node || node->id>=0) abort();
+                    main=((FunctionAddress *)node)->prototype;
+                }
+                accepted=resize_parser_code(L,main,code_request);
+            } else if (status == LX_UPVALUE_CELL) {
+                Identity *cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
+                if (cell) {
+                    *cell=(Identity){shared(L)->upvalue_cells,value};
+                    shared(L)->upvalue_cells=cell;
+                }
+                accepted=cell!=NULL;
+            } else if (status == LX_PARSER_FINISH) {
+                unsigned char request[2];
+                if (!transfer(L->fd,request,sizeof(request),0) ||
+                    request[0]<1 || request[0]>4 ||
+                    !request[1] || request[1]>INITIAL_LINEINFO_BYTES) abort();
+                PrototypeAddress *main;
+                if (value==1) {
+                    main=reader && reader->pending ? reader->pending->prototype : NULL;
+                } else {
+                    Identity *node=*identity_slot(L,value);
+                    if (!node || node->id>=0) abort();
+                    main=((FunctionAddress *)node)->prototype;
+                }
+                /* A guest reader may have installed a custom allocator after
+                 * its parser was created without materialized vectors. */
+                if (!main) {
+                    if (value==1) abort();
+                    accepted=1;
+                } else if (request[0]==4) {
+                    if (main->active_child) abort();
+                    accepted=!main->children.data || resize_parser_vector(
+                        L,&main->children,main->child_count*sizeof(PrototypeAddress *));
+                } else {
+                    if (!main->code.data || !main->lineinfo.data || !main->upvalues.data)
+                        abort();
+                    Capacity *block=request[0]==1 ? &main->code :
+                                    request[0]==2 ? &main->lineinfo : &main->upvalues;
+                    size_t bytes=request[0]==1 ? sizeof(uint32_t)*request[1] :
+                                 request[0]==2 ? request[1] : MAIN_UPVALUE_BYTES;
+                    accepted=resize_parser_vector(L,block,bytes);
+                }
             } else if (status == LX_PARSER_CACHE) {
                 if (n) abort();
                 accepted=register_table_header(L,value,0)!=NULL;
@@ -1575,15 +1732,17 @@ retry_request:
                 if (!transfer(L->fd,&size,sizeof(size),0)) abort();
                 accepted=parser_lexer(L,value,size,reader ? reader->lexer : NULL);
             } else {
-                uint64_t layout[2];
-                if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
+                uint64_t layout[4];
+                if ((n!=16 && (status!=LX_NEW_CLOSURE || n!=32)) ||
+                    !transfer(L->fd,layout,n,0)) abort();
                 if (status==LX_BEGIN_RESIZE || status==LX_PARSER_RESIZE) {
                     accepted=begin_resize(L,&pending,value,layout,
                                           status==LX_PARSER_RESIZE ? constructor_alloc_once
                                                                    : constructor_alloc,
                                           status==LX_PARSER_RESIZE);
                 } else {
-                    accepted=register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
+                    accepted=register_constructor(L,value,status==LX_NEW_CLOSURE,layout,
+                                                  n==32 ? layout+2 : NULL);
                 }
             }
             unsigned char reply[40]="objectready";
@@ -1615,6 +1774,13 @@ retry_request:
         }
         if (status == LX_POLL_HOOKS && !n) {
             send_hook_updates(L);
+            continue;
+        }
+        if (status == LX_RELEASE_UPVALUE_CELL) {
+            Identity **slot=&shared(L)->upvalue_cells;
+            while (*slot && (*slot)->id!=value) slot=&(*slot)->next;
+            if (!*slot) abort();
+            release_upvalue_cell(L,slot);
             continue;
         }
         if (status == LX_RELEASE_IDENTITY && !n) {
@@ -2259,7 +2425,8 @@ static void *try_upvalue_address(lua_State *L, int64_t id) {
         if (node->id==id || node->id==-id) return node;
     Identity *node;
     if (shared(main)->remaining_upvalues) {
-        node=&shared(main)->spare_upvalues[--shared(main)->remaining_upvalues];
+        StateBox *box=lua_getextraspace(main);
+        node=&box->initial_upvalues[--shared(main)->remaining_upvalues];
     } else {
         node=client_resize(L,NULL,0,sizeof(*node));
         if (!node) return NULL;
@@ -2490,7 +2657,7 @@ static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
         }
         fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
         if (!fn->prototype) client_oom(L);
-        *fn->prototype=(PrototypeAddress){0};
+        *fn->prototype=(PrototypeAddress){.owners=1};
     }
 }
 
@@ -2605,11 +2772,18 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             if (!buffer) client_oom(L);
             lexer=(Capacity){buffer,LEXER_BUFFER_BYTES};
             R("parsercache",anchor->capacity[0].bytes,0);
-            /* VARARGPREP grows code to four instructions before the
-             * lexer reads the first token. The prototype owns the block. */
+            /* VARARGPREP grows both instruction and line-info vectors
+             * before the lexer reads the first token. */
             if (pending->prototype) {
-                pending->prototype->initial_code=retry_resize(L,NULL,0,INITIAL_CODE_BYTES);
-                if (!pending->prototype->initial_code) client_oom(L);
+                void *code=retry_resize(L,NULL,0,INITIAL_CODE_BYTES);
+                if (!code) client_oom(L);
+                pending->prototype->code=(Capacity){code,INITIAL_CODE_BYTES};
+                void *lineinfo=retry_resize(L,NULL,0,INITIAL_LINEINFO_BYTES);
+                if (!lineinfo) client_oom(L);
+                pending->prototype->lineinfo=(Capacity){lineinfo,INITIAL_LINEINFO_BYTES};
+                void *upvalues=retry_resize(L,NULL,0,INITIAL_UPVALUE_BYTES);
+                if (!upvalues) client_oom(L);
+                pending->prototype->upvalues=(Capacity){upvalues,INITIAL_UPVALUE_BYTES};
             }
         }
         int64_t namesize=(int64_t)strlen(label);

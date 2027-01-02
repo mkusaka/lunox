@@ -71,9 +71,12 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_LINE_STACK: return value>=21 && value<=1000000 && n==8;
     case LX_SEARCH: case LX_SEARCH_PATH: case LX_RESET_STACK: case LX_RESET_FRAMES:
     case LX_RETAIN_FRAME: case LX_RELEASE_FRAME: return value>=0 && !n;
-    case LX_READ_TEXT: return (value==0 || value==1) && !n;
-    case LX_PARSER_CHILD: return value>0 && !n;
+    case LX_READ_TEXT: return value>=0 && value<=2 && !n;
+    case LX_PARSER_CHILD: return value>=3 && n==1;
     case LX_PARSER_CACHE: return value>=3 && !n;
+    case LX_UPVALUE_CELL: case LX_RELEASE_UPVALUE_CELL: return value>0 && !n;
+    case LX_PARSER_FINISH: return (value==1 || value>=3) && n==2;
+    case LX_PARSER_CODE: return (value==1 || value>=3) && n==1;
     case LX_PARSER_RESIZE: return value>=3 && n==16;
     case LX_PARSER_UPVALUES: return value>0 && n==1;
     case LX_PARSER_LEXER: return (value==1 || value>=3) && n==8;
@@ -90,7 +93,8 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_RESUME_YIELD: case LX_RESUME_ERROR:
     case LX_RESUME_HANDLER: case LX_RESUME_MEMORY:
         return n == 8;
-    case LX_NEW_TABLE: case LX_NEW_CLOSURE: case LX_BEGIN_RESIZE:
+    case LX_NEW_CLOSURE: return n==16 || n==32;
+    case LX_NEW_TABLE: case LX_BEGIN_RESIZE:
     case LX_FILE_OPERATION:
         return n == 16;
     case LX_NEW_RANDOM: case LX_WRITE_RANDOM:

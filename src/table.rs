@@ -3,6 +3,7 @@ use super::{Key, Lua, Result, Value, Values, at, render, truth};
 use crate::kernels::table_move::{gap_edges, move_count, sequence_position};
 use crate::kernels::table_sort::{sort_halves, sort_pivot};
 use crate::kernels::unpack::unpack_offset;
+use crate::kernels::vararg_entry::PackedFields;
 
 #[cfg(kani)]
 #[path = "unpack_proofs.rs"]
@@ -32,8 +33,8 @@ pub(super) fn as_string(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-#[derive(Default)]
 struct ConcatSlots {
+    caller: Option<super::gc::Mark>,
     args: Option<super::locals::Bindings>,
     buffer: bool,
 }
@@ -823,6 +824,9 @@ impl Lua {
             && let Some(frame) = self.debug_state.locals.last()
         {
             let retained = frame.bindings.len();
+            if let Some(caller) = slots.caller.take() {
+                self.roots.restore(caller);
+            }
             self.debug_state
                 .retain_native(args.iter().skip(retained).cloned());
             let frame = self.debug_state.locals.last().unwrap();
@@ -848,9 +852,18 @@ impl Lua {
         result
     }
 
-    fn concat_sequence(&mut self, target: Value, mut args: Values) -> Result<Values> {
+    fn concat_sequence(
+        &mut self,
+        target: Value,
+        mut args: Values,
+        caller: Option<super::gc::Mark>,
+    ) -> Result<Values> {
         const NAME: &str = "table.concat";
-        let mut slots = ConcatSlots::default();
+        let mut slots = ConcatSlots {
+            caller,
+            args: None,
+            buffer: false,
+        };
         let operation = self.prepare_unary("#", target)?;
         let value = self.concat_callback(&mut args, &mut slots, operation, false)?;
         let len = self.sequence_length_result(value, &args)?;
@@ -960,7 +973,12 @@ impl Lua {
         self.tables[id].reserve(array, hash)
     }
 
-    pub(super) fn table_lib(&mut self, name: &str, args: Values) -> Result<Values> {
+    pub(super) fn table_lib(
+        &mut self,
+        name: &str,
+        args: Values,
+        caller: Option<super::gc::Mark>,
+    ) -> Result<Values> {
         if name == "table.create" {
             // Convert both dimensions before checking either bound.
             // A bad hash argument takes precedence over a negative array.
@@ -992,8 +1010,9 @@ impl Lua {
             }
             self.reserve_sequence(id, args.len(), 1, &args)?;
             let count = Value::Int(args.len() as i64);
-            for (index, value) in args.into_iter().enumerate() {
-                self.set(id, Key::Int(index as i64 + 1), value);
+            let mut fields = PackedFields::new(args);
+            while let Some((index, value)) = fields.next_field() {
+                self.set(id, Key::Int(index), value);
             }
             // The input slots are consumed by the time lua_setfield
             // interns "n". A refusal exposes the populated array and
@@ -1108,7 +1127,7 @@ impl Lua {
             return self.base_argument(name, args, 1, Some("table"));
         }
         if name == "table.concat" {
-            return self.concat_sequence(target, args);
+            return self.concat_sequence(target, args, caller);
         }
         match name {
             "table.sort" => self.sort_sequence(args),

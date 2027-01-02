@@ -51,4 +51,38 @@ check(function(a, b) if a <= b then return "T" end return "F" end, "__le")
 check(function(a, b) if a >= b then return "T" end return "F" end, "__le", true)
 check(function(a) if a < 17 then return "T" end return "F" end, "__lt", false, 17)
 check(function(a) if a >= 17.0 then return "T" end return "F" end, "__le", true, 17.0)
+local function check_priority(compare, event, reversed, kind)
+    local operand = {}
+    local function method(winner)
+        return function(a, b)
+            assert(rawequal(reversed and b or a, operand))
+            local immediate = reversed and a or b
+            assert(immediate == 17 and math.type(immediate) == kind)
+            if winner == "number" then return 0, false end
+            return
+        end
+    end
+
+    local old = debug.getmetatable(17)
+    debug.setmetatable(17, {[event] = method("number")})
+    local mt = {[event] = method("table")}
+    setmetatable(operand, mt)
+    assert(compare(operand) == reversed)
+    mt[event] = nil
+    assert(compare(operand))
+    debug.setmetatable(17, old)
+
+    mt[event] = false
+    local ok, err = pcall(compare, operand)
+    assert(not ok and err:match("attempt to call a boolean value"))
+    mt[event] = nil
+    ok, err = pcall(compare, operand)
+    local types = reversed and "number with table" or "table with number"
+    assert(not ok and err:match("attempt to compare " .. types))
+end
+
+check_priority(function(x) if x < 17 then return true end return false end, "__lt", false, "integer")
+check_priority(function(x) if x <= 17.0 then return true end return false end, "__le", false, "float")
+check_priority(function(x) if x > 17 then return true end return false end, "__lt", true, "integer")
+check_priority(function(x) if x >= 17.0 then return true end return false end, "__le", true, "float")
 print("yielding comparisons OK")
