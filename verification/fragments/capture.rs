@@ -20,6 +20,10 @@ pub(super) closed spec fn captured(l:&Layout,desc:Seq<Descriptor>) -> Seq<usize>
     Seq::new(desc.len(),|i:int| address(l,desc[i]))
 }
 
+pub(super) proof fn captured_len(l:&Layout,desc:Seq<Descriptor>)
+    ensures captured(l,desc).len()==desc.len(),
+{ reveal(captured); }
+
 pub(super) proof fn captured_at(l:&Layout,desc:Seq<Descriptor>,i:int)
     requires 0<=i<desc.len(),
     ensures captured(l,desc)[i]==if desc[i].in_stack {l.regs@[desc[i].index as int]} else {l.up@[desc[i].index as int]},
@@ -188,11 +192,53 @@ pub(super) proof fn publish_refreshed(slots:Set<int>,regs:Seq<Value>,cells:Map<i
     assert(publish(slots,refresh(regs,cells)) =~= cells);
 }
 
-pub(super) closed spec fn opened(l:&Layout,log:Seq<Entry>,w:u32) -> Seq<Entry> {
-    let refs = captured(l,l.descriptors@[crate::bx_of(w)]@);
+pub(super) closed spec fn opened_child(l:&Layout,log:Seq<Entry>,p:int) -> Seq<Entry> {
+    let refs = captured(l,l.descriptors@[p]@);
     let newly = refs.to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int);
     if newly.subset_of(open_slots(log)) { log }
     else { log.push(Entry::OpenCells(Ghost(open_slots(log).union(newly)))) }
+}
+
+pub(super) open spec fn opened(l:&Layout,log:Seq<Entry>,w:u32) -> Seq<Entry> {
+    opened_child(l,log,crate::bx_of(w))
+}
+
+pub(super) proof fn opened_child_cells(l:&Layout,log:Seq<Entry>,p:int)
+    ensures opened_child(l,log,p).len()<=log.len()+1,
+        open_slots(log).subset_of(open_slots(opened_child(l,log,p))),
+        super::close_slots(opened_child(l,log,p))==super::close_slots(log),
+        open_slots(opened_child(l,log,p))==open_slots(log).union(
+            captured(l,l.descriptors@[p]@).to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int)),
+{
+    let refs=captured(l,l.descriptors@[p]@);
+    let added=refs.to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int);
+    if !added.subset_of(open_slots(log)) {
+        let mark=Entry::OpenCells(Ghost(open_slots(log).union(added)));
+        open_after(log,mark);
+        super::close_slots_after(log,mark);
+    } else {
+        assert(open_slots(log).union(added) =~= open_slots(log));
+    }
+}
+
+pub(super) proof fn opened_child_below(l:&Layout,log:Seq<Entry>,p:int,base:int)
+    requires open_below(log,base), 0<=p<l.descriptors.len(),
+        forall |i:int| 0<=i<l.descriptors@[p].len() && (#[trigger] captured(l,l.descriptors@[p]@)[i])<l.regs.len()
+            ==> captured(l,l.descriptors@[p]@)[i]<base,
+    ensures open_below(opened_child(l,log,p),base),
+{
+    let refs=captured(l,l.descriptors@[p]@);
+    let inside=refs.to_set().filter(|r:usize| r<l.regs.len());
+    let added=inside.map(|r:usize| r as int);
+    if !added.subset_of(open_slots(log)) {
+        open_after(log,Entry::OpenCells(Ghost(open_slots(log).union(added))));
+        assert forall |r:int| #[trigger] open_slots(opened_child(l,log,p)).contains(r) implies 0<=r<base by {
+            if !open_slots(log).contains(r) {
+                let a=choose |a:usize| #[trigger] inside.contains(a) && r==a as int;
+                let i=choose |i:int| 0<=i<refs.len() && #[trigger] refs[i]==a;
+            }
+        }
+    }
 }
 
 pub(super) open spec fn captured_marked(l:&Layout,desc:Seq<Descriptor>,owners:Seq<bool>) -> bool {
@@ -242,13 +288,7 @@ pub(super) proof fn owners_open(l:&Layout,log:Seq<Entry>,w:u32,owners:Seq<bool>)
 
 pub(super) proof fn opened_keeps_closers(l:&Layout,log:Seq<Entry>,w:u32)
     ensures super::close_slots(opened(l,log,w))==super::close_slots(log),
-{
-    if opened(l,log,w)!=log {
-        let refs=captured(l,l.descriptors@[crate::bx_of(w)]@);
-        let added=refs.to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int);
-        super::close_slots_after(log,Entry::OpenCells(Ghost(open_slots(log).union(added))));
-    }
-}
+{ opened_child_cells(l,log,crate::bx_of(w)); }
 
 // The layout is immutable along a trace. The pair (fresh id, prototype)
 // identifies a closure. Its captured addresses can be projected from
@@ -302,6 +342,11 @@ pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,log:Seq<super::Ent
     &&& forall |i:int| 0<=i<l.descriptors@[p].len()
         ==> valid(l,#[trigger] l.descriptors@[p]@[i],cells.len() as usize)
 }
+
+pub(super) proof fn admitted_child(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32)
+    requires admitted(l,cells,log,id,w),
+    ensures crate::bx_of(w)<l.descriptors.len(),
+{}
 
 pub(super) closed spec fn writes(cells:Seq<Value>,id:usize,w:u32) -> Seq<Value> {
     cells.update(crate::a_of(w),Value::Closure(id,crate::bx_of(w) as usize))

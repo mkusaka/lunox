@@ -446,6 +446,7 @@ proof fn published_return_allocations(a:Gen,b:Gen,body:Block,es:Vec<Expr>,x:Ctx,
         body@==seq![Stmt::Return(es)], es@.len()==2,
         es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
         c.2+1<usize::MAX, c.1.len()<usize::MAX, !close_pending(c.1,a.top),
+        child_prototype::make_source_closure(x,statement::table_before_return(store(a,x,c))).is_some(),
     ensures exists |d:Snapshot,h:Heap,vs:Seq<Value>| #[trigger] return_trace(x.l,b.code,c,d,vs,h)
         && vs==seq![Value::Table(c.2),Value::Closure((c.2+1) as usize,child_prototype::child_index(x,(c.2+1) as usize))],
 {

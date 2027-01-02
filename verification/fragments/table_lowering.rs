@@ -589,15 +589,21 @@ pub(super) proof fn singleton_table_value(fields:Seq<(Option<Expr>,Expr)>,g:Scop
 
 proof fn closure_list_value(e:Expr,g:Scope,x:Ctx,s:Store)
     requires e is Table, e->Table_0@.len()==1, e->Table_0@[0].0.is_none(), e->Table_0@[0].1 is Function,
-        s.id+1<usize::MAX, s.log.len()<usize::MAX,
-    ensures eval(e,g,x,s)==Some((Value::Table(s.id),Store {
-        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},
-            value:Value::Closure((s.id+1) as usize,child_prototype::child_index(x,(s.id+1) as usize))}),
-        id:(s.id+2) as usize,..s
-    })),
+        s.id+1<usize::MAX, s.log.len()+1<usize::MAX,
+        child_prototype::make_source_closure(x,Store {id:(s.id+1) as usize,..s}).is_some(),
+    ensures ({
+        let (v,t)=child_prototype::make_source_closure(x,Store {id:(s.id+1) as usize,..s}).unwrap();
+        eval(e,g,x,s)==Some((Value::Table(s.id),Store {
+            log:t.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:v}),..t
+        }))
+    }),
 {
     let t=Store {id:(s.id+1) as usize,..s};
     let (v,u)=child_prototype::make_source_closure(x,t).unwrap();
+    let child=child_prototype::child_index(x,t.id);
+    if child<x.l.descriptors.len() {
+        super::super::super::capture::opened_child_cells(&x.l,t.log,child as int);
+    }
     singleton_table_child(e->Table_0@,g,x,s,v,u);
 }
 

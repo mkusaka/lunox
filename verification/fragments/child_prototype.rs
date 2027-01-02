@@ -24,9 +24,24 @@ pub(super) open spec fn child_index(x:Ctx,id:usize) -> usize {
     if x.child_at.dom().contains(id) { x.child_at[id] } else { 0 }
 }
 
+pub(super) open spec fn source_closure_log(x:Ctx,id:usize,log:Seq<Entry>) -> Seq<Entry> {
+    let child=child_index(x,id);
+    if child<x.l.descriptors.len() { capture::opened_child(&x.l,log,child as int) } else { log }
+}
+
 pub(super) open spec fn make_source_closure(x:Ctx,s:Store) -> Option<(Value,Store)> {
-    if s.id<usize::MAX { Some((Value::Closure(s.id,child_index(x,s.id)),Store {id:(s.id+1) as usize,..s})) }
-    else { None }
+    let log=source_closure_log(x,s.id,s.log);
+    if s.id<usize::MAX && capture::open_below(log,s.locals.len() as int) {
+        Some((Value::Closure(s.id,child_index(x,s.id)),Store {log,id:(s.id+1) as usize,..s}))
+    } else { None }
+}
+
+pub(super) proof fn source_closure_effect(x:Ctx,s:Store)
+    ensures make_source_closure(x,s).is_some() ==> expression_effect(s,make_source_closure(x,s).unwrap().1),
+{
+    if make_source_closure(x,s).is_some() && child_index(x,s.id)<x.l.descriptors.len() {
+        capture::opened_child_cells(&x.l,s.log,child_index(x,s.id) as int);
+    }
 }
 
 pub(crate) closed spec fn closure_bindings(parent:Gen,p:Proto,order:Seq<String>) -> bool {
@@ -92,6 +107,8 @@ pub(super) proof fn compiled_child_closure(before:Gen,parent:Gen,after:Gen,entry
     params:Vec<String>,variadic:Option<String>,body:Block,info:FunctionLines,
     x:Ctx,c:Snapshot,at:usize,dest:int)
     requires prepared_child(before,parent,entry,p,body), installs_child(parent,after,dest,at as int),
+        serves(x,parent), before.top<=x.l.regs.len()<=c.0.len(), capture::open_below(c.1,before.top),
+        forall |i:int| 0<=i<x.l.up.len() ==> #[trigger] x.l.up@[i]>=x.l.regs.len(),
         vm::valid(&x.l,c.0,c.1,c.2,parent.code.len() as int,after.code),
         child_index(x,c.2)==at, c.2<usize::MAX, p.num_params==params.len(),
         at<x.l.bodies.len(), x.l.bodies@[at as int].code@==p.code@,
@@ -102,7 +119,8 @@ pub(super) proof fn compiled_child_closure(before:Gen,parent:Gen,after:Gen,entry
             d.in_stack==bound.in_stack && d.index==bound.index && upvalues::valid(d,x.l.regs@,x.l.up@)
         },
     ensures eval(Expr::Function(params,variadic,body,info),before.scope,x,store(before,x,c))
-            ==Some((Value::Closure(c.2,at),Store {id:(c.2+1) as usize,..store(before,x,c)})),
+            ==Some((Value::Closure(c.2,at),Store {log:capture::opened_child(&x.l,c.1,at as int),
+                id:(c.2+1) as usize,..store(before,x,c)})),
         vm::trace(&x.l,c.0,c.1,c.2,parent.code.len() as int,after.code,1)==
             Some((c.0.update(dest,Value::Closure(c.2,at)),c.1,(c.2+1) as usize,after.code.len() as int)),
         exists |order:Seq<String>| #[trigger] closure_bindings(parent,p,order)
@@ -125,6 +143,18 @@ pub(super) proof fn compiled_child_closure(before:Gen,parent:Gen,after:Gen,entry
         upvalues::selected(parent.scope.locals,parent.captured,order[i]@,x.l.regs@,x.l.up@,d);
     }
     assert(closure_bindings(parent,p,order));
+    reveal(sane);
+    capture::captured_len(&x.l,x.l.descriptors@[at as int]@);
+    assert forall |i:int| 0<=i<slots.len() && #[trigger] slots[i]<x.l.regs.len() implies slots[i]<before.top by {
+        let d=p.upvalues@[i];
+        let name=order[i]@;
+        capture::captured_at(&x.l,x.l.descriptors@[at as int]@,i);
+        assert(d.in_stack);
+        upvalues::selected_stack_index(parent.scope.locals,parent.captured,name,d);
+        let j=choose |j:int| 0<=j<parent.scope.locals.len() && (#[trigger] parent.scope.locals[j]).1==d.index;
+        assert(d.index==parent.scope.locals[j].1 && slots[i]==d.index);
+    }
+    capture::opened_child_below(&x.l,c.1,at as int,before.top);
 }
 
 proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:Ctx,c:Snapshot)

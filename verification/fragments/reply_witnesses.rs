@@ -70,6 +70,39 @@ proof fn close_reply_view()
     assert(reply_store(s,out).locals.take(1) =~= seq![Value::Int(13)]);
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_capture_opens(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Function, s.id<usize::MAX, s.locals.len()>0,
+        capture::open_below(s.log,s.locals.len() as int),
+        child_prototype::child_index(x,s.id)<x.l.descriptors.len(), x.l.regs.len()>0,
+        capture::captured(&x.l,x.l.descriptors@[child_prototype::child_index(x,s.id) as int]@)==seq![0usize],
+    ensures ({
+        let child=child_prototype::child_index(x,s.id);
+        let out=eval(e,g,x,s);
+        &&& out.is_some() && out.unwrap().0==Value::Closure(s.id,child)
+        &&& capture::open_slots(out.unwrap().1.log)==capture::open_slots(s.log).insert(0int)
+        &&& out.unwrap().1.locals==s.locals
+    }),
+{
+    let child=child_prototype::child_index(x,s.id) as int;
+    let desc=x.l.descriptors@[child]@;
+    capture::captured_len(&x.l,desc);
+    capture::opened_child_below(&x.l,s.log,child,s.locals.len() as int);
+    capture::opened_child_cells(&x.l,s.log,child);
+    let refs=capture::captured(&x.l,desc);
+    let inside=refs.to_set().filter(|r:usize| r<x.l.regs.len());
+    let marks=inside.map(|r:usize| r as int);
+    assert(refs[0]==0 && refs.to_set().contains(0usize));
+    assert(inside.contains(0usize));
+    assert(marks.contains(0int));
+    assert forall |j:int| #[trigger] marks.contains(j) implies j==0 by {
+        let r=choose |r:usize| #[trigger] inside.contains(r) && r as int==j;
+        let i=choose |i:int| 0<=i<refs.len() && #[trigger] refs[i]==r;
+        assert(i==0);
+    }
+    assert(marks =~= Set::empty().insert(0int));
+}
+
 proof fn valid_increment()
     requires world(Request::Call(1),seq![Value::Closure(0,0)],store_heap(caller()))
         ==Some((seq![Value::Int(1)],incremented())),

@@ -3192,6 +3192,7 @@ proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
 proof fn parenthesized_allocations(table:Expr,child:Expr,g:Scope,x:Ctx,s:Store)
     requires table is Paren, *table->Paren_0 is Table, (*table->Paren_0)->Table_0@==seq![(None,Expr::Int(1))],
         child is Paren, *child->Paren_0 is Function, s.id<usize::MAX, s.log.len()<usize::MAX,
+        super::super::capture::open_below(child_prototype::source_closure_log(x,s.id,s.log),s.locals.len() as int),
     ensures eval(table,g,x,s)==Some((Value::Table(s.id),Store {
             log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),
             id:(s.id+1) as usize,..s })),
@@ -5243,6 +5244,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
     let preserved=eval(e,g,x,s).is_some() ==> expression_effect(s,eval(e,g,x,s).unwrap().1);
     match e {
         Expr::Table(fields) => table_lowering::table_keeps_locals(fields@,constructor_width(x,s.id),g,x,s),
+        Expr::Function(..) => child_prototype::source_closure_effect(x,s),
         Expr::Paren(inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
         Expr::Unary(op,inner) => {
             eval_locals(*inner,g,x,s);
@@ -6274,15 +6276,30 @@ proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
             exists |d:Snapshot| #[trigger] lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,255,true) by {
         assert(code[c.3]==b.code.last());
         stay(x.l,code,c);
+        let w=code[c.3];
         assert(valid(&x.l,c.0,c.1,c.2,c.3,code)
-            && child_prototype::child_index(x,c.2)==bx_of(code[c.3])) by { reveal(starts); reveal(allocation_schedule); }
-        once(x.l,code,c);
-        let v=Value::Closure(c.2,bx_of(code[c.3]) as usize);
-        let d:Snapshot=(c.0.update(dest,v),c.1,(c.2+1) as usize,c.3+1);
-        super::capture::closure_write(c.0,c.2,code[c.3]);
-        assert(d==transition(&x.l,c.0,c.1,c.2,c.3,code));
-        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
-        assert(lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,255,true));
+            && child_prototype::child_index(x,c.2)==bx_of(w)) by { reveal(starts); reveal(allocation_schedule); }
+        let next=transition(&x.l,c.0,c.1,c.2,c.3,code);
+        let v=Value::Closure(c.2,bx_of(w) as usize);
+        let log=super::super::capture::opened(&x.l,c.1,w);
+        let d:Snapshot=(c.0.update(dest,v),log,(c.2+1) as usize,c.3+1);
+        super::capture::closure_write(c.0,c.2,w);
+        assert(next==(d.0,c.1,d.2,d.3));
+        assert(world_enabled(x.l,c,code) && world_step(x.l,c,code)==d);
+        assert(world_trace(x.l,d,code,0)==Some(d));
+        assert(world_trace(x.l,c,code,1)==Some(d));
+        super::super::capture::opened_child_cells(&x.l,c.1,bx_of(w));
+        let s=store(b,x,c);
+        let out=m(x,s).unwrap();
+        super::super::capture::admitted_child(&x.l,c.0,c.1,c.2,w);
+        assert(m(x,s)==eval(e,a.scope,x,s));
+        assert(child_prototype::make_source_closure(x,s)==Some(out));
+        assert(out==(v,Store {log,id:(c.2+1) as usize,..s}));
+        assert(super::super::capture::open_below(log,b.top as int));
+        assert(d.0.skip(x.l.regs.len() as int) =~= s.outside);
+        assert(d.0.take(b.top) =~= if dest<b.top {s.locals.update(dest,v)} else {s.locals});
+        assert(frame(x,c,d,255,dest,true));
+        assert(lands(b,x,code,c,out,d,dest,255,true));
     }
     settle(a,b,e,dest,255,true);
 }
