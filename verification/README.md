@@ -3269,6 +3269,23 @@ and also applies to a `repeat` condition. This is a lexical certificate,
 not a proof that every parser capture list or `world` satisfies its own
 contract.
 
+The remaining hidden-to-packed comparison is between two source
+interpretations of the **one emitted image**, not two compilations. Both
+interpretations use that image's constructor widths, prototype and
+capture descriptors, constant and string values, and register layout.
+Only `Layout.hidden` and the source vararg binding change; the fixed
+parameter count and supplied argument tail stay the same. If lowering
+selects a packed image, its theorem already uses the packed source
+interpretation. Whether an image's constructor widths agree with Lua is
+a separate lowering obligation.
+
+Sharing the context does not currently imply matching `None` results.
+For example, with a public history of length `usize::MAX - 2`, an empty
+pack adds two private log records (count and metatable), filling the
+packed history. The source model's log-length check for `return {1}`
+then rejects only the packed interpretation. This is a limit in the
+abstract log model, not an observed Lua allocation failure.
+
 [Child prototypes](fragments/child_prototype.rs) checks the production
 body-lowering/descriptor/publication sequence. Ordinary `eval` allocates
 function values without a destination. Its context relates each fresh
