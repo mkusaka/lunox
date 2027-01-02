@@ -3881,10 +3881,11 @@ proof fn constructor_written(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x
     let u=Store {id:(s.id+1) as usize,
         log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s};
     let r=Ref::Field(at);
-    constructor_single_value(es@,g,x,s);
+    table_lowering::singleton_table_value(es@[0]->Table_0@,g,x,s,1);
+    assert(eval(es@[0],g,x,s)==Some((v,u))) by { reveal_with_fuel(eval,1); }
     let q=assignment_places::TargetPlace::Index(assignment_places::Operand::Saved(Value::Table(at.table)),
         assignment_places::Operand::Saved(at.key));
-    assert(assignment_places::resolve(x,u,q)==Some(r));
+    assignment_places::saved_index_resolves(x,u,at);
     assignment_places::assign_one_index(g,x,s,q,es@);
     let stamp=Entry::Write {at,value:v};
     let t=Store {log:u.log.push(stamp),..u};
@@ -3893,25 +3894,31 @@ proof fn constructor_written(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x
     super::super::super::capture::published(slots,u.locals);
     super::super::super::capture::refresh_published(slots,u.locals);
     assert(reply_store(u,h)==t);
+    assert(put_ref(x,u,r,v)==Some(t));
     assignment_places::assignment_prepared(targets@,es@,g,x,s,seq![q],s);
+    assert(assignment(targets@,es@,g)(x,s)==Some(t));
     bind::close_slots_after(s.log,u.log.last());
     bind::close_slots_after(u.log,stamp);
-    assert(stmt_step(Stmt::Assign(targets,es),g,x,s)==Some((g,Outcome::Normal,t))) by {
+    assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
+    assert(stmt_step(Stmt::Assign(targets,es),g,x,s)==kept(g,normal(Some(t)))) by {
         reveal(stmt_step);
-        reveal(step_in);
-        reveal(no_live_exit);
+        reveal_with_fuel(step_in,1);
     }
+    super::super::super::capture::open_after(s.log,u.log.last());
+    super::super::super::capture::open_after(u.log,stamp);
     constructor_assignment_block(body,targets,es,g,x,s,t);
 }
 
+#[verifier::spinoff_prover]
 proof fn constructor_assignment_block(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,t:Store)
     requires body@==seq![Stmt::Assign(targets,es)],
         stmt_step(Stmt::Assign(targets,es),g,x,s)==Some((g,Outcome::Normal,t)),
         s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
 {
     let st=Stmt::Assign(targets,es);
-    assert(step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)));
+    linear_step_agrees(st,g,x,s);
     singleton_source(body,st,g,x,s);
     ordinary_exit(body,g,x,s,g,Outcome::Normal,t);
     assert(no_live_exit(s,t)) by { reveal(step_in); reveal(stmt_step); }

@@ -32,6 +32,10 @@ pub(super) closed spec fn resolve(x:Ctx,s:Store,p:TargetPlace) -> Option<Ref> {
     }
 }
 
+pub(super) proof fn saved_index_resolves(x:Ctx,s:Store,at:Address)
+    ensures resolve(x,s,TargetPlace::Index(Operand::Saved(Value::Table(at.table)),Operand::Saved(at.key)))==Some(Ref::Field(at)),
+{}
+
 closed spec fn protect_operand(o:Operand,n:BindingName,old:Value) -> Operand {
     if o==Operand::Named(n) { Operand::Saved(old) } else { o }
 }
