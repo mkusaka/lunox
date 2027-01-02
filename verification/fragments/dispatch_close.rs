@@ -80,11 +80,20 @@ spec fn close_history(initial: Seq<Frame>, rest: Seq<Frame>, targets: Seq<Value>
         let i = replies.len() - 1 - k;
         &&& v.before == if k == 0 { initial } else { h[k - 1].after }
         &&& close_visit(v, targets[i], replies[i])
+        &&& next_reduction(v.out) ==> stack(v.after.last()) == stack(initial.last())
         &&& k + 1 < h.len() ==> next_reduction(v.out)
     }
 }
 
+proof fn close_visit_preserves_stack(v: CloseVisit, target: Value, reply: CloseReply)
+    requires close_visit(v, target, reply), next_reduction(v.out),
+    ensures stack(v.after.last()) == stack(v.before.last()),
+{
+    reveal(close_visit);
+}
+
 #[verifier::spinoff_prover]
+#[verifier::rlimit(35)]
 proof fn append_close_visit(initial: Seq<Frame>, targets: Seq<Value>, replies: Seq<CloseReply>,
                             left: Seq<CloseReply>, h: Seq<CloseVisit>, v: CloseVisit)
     requires close_history(initial, v.before, targets, replies, left, h),
@@ -95,11 +104,20 @@ proof fn append_close_visit(initial: Seq<Frame>, targets: Seq<Value>, replies: S
     let next = h.push(v);
     assert(left.drop_last() =~= replies.take(left.len() - 1));
     assert(replies[left.len() - 1] == left.last());
+    if next_reduction(v.out) {
+        close_visit_preserves_stack(v, targets[left.len() - 1], left.last());
+        if h.len() > 0 {
+            assert(h.last() == h[h.len() - 1]);
+            assert(stack(h.last().after.last()) == stack(initial.last()));
+        }
+        assert(stack(v.after.last()) == stack(initial.last()));
+    }
     assert forall |k: int| 0 <= k < next.len() implies {
         let item = #[trigger] next[k];
         let i = replies.len() - 1 - k;
         &&& item.before == if k == 0 { initial } else { next[k - 1].after }
         &&& close_visit(item, targets[i], replies[i])
+        &&& next_reduction(item.out) ==> stack(item.after.last()) == stack(initial.last())
         &&& k + 1 < next.len() ==> next_reduction(item.out)
     } by {
         if k < h.len() {

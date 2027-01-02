@@ -1331,24 +1331,31 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   method. It uses `commit_return` with A from the saved
   RETURN after the last closer. `return_with_closers` starts at the fetched
   RETURN and relates each visited slot to its actual reply and admission
-  decision through D. It returns the full original window when all close
-  calls succeed, including yields with later success. A method error,
-  missing method, admission refusal, or yield without a completion
-  interrupts at that visit with its exact outcome and leaves the
-  remaining replies and slots unvisited by the normal-return sequence.
-  Recovery closers are separate. The result cells must not be edited by
-  a closer or hook: the runtime reads the live cells, including
-  `debug.setlocal` edits, at commit. Live slots, handler lookup, spare
-  physical extent and scheduling are adapters.
-  `example_open_return` checks `[7, 42]` across three closers (one yields),
-  with `42` initially in spill. It also checks an error, an outstanding
-  yield, overflow and a missing method at the second slot, while the
+  decision through D. For every supplied reply sequence, each successful
+  visit preserves the original logical window, including yields with
+  later success. If all visits succeed, the commit returns that entire window.
+  A method error, missing method, admission refusal, or yield without a
+  completion interrupts at that visit with its exact outcome and leaves
+  the other replies and slots unvisited by the normal-return sequence.
+  Recovery closers are separate. The theorem has no result-equality
+  premise: `CloseReply` supplies method, admission and callee outcome,
+  not guest writes. This is a register-transfer proof, not a claim that
+  the live runtime cells are immutable. For example, a closer can change
+  the second of 12 open results from `42` to `99` with `debug.setlocal`;
+  pinned Lua and Lunox both return `99` in that slot in source and chunk
+  runs. Live slots, handler lookup, physical extent and scheduling are
+  adapters.
+  `example_open_return` checks `[7, 42]` after each of three closers (one
+  yields) and at commit, with `42` initially in spill. It also checks an
+  error, an outstanding yield, overflow and a missing method at the second slot, while the
   third remains unvisited. On `74b01535` the audit probe verified that the
   omitted materialization led to a raw error (317/0). The same closer
   call arm without materialization verifies on that revision (315/0),
   but now fails `normal_close_step` (353 verified / 1 failing function,
   2 diagnostics). Giving the closer an empty success vector instead of
   its arbitrary reply fails `run_close_reply` (353 verified / 1 error).
+  Overwriting the last materialized slot with nil after a successful
+  closer also fails `run_close_reply` (targeted check, 0 verified / 1 error).
 
 - `vararg_post` passes the hidden list, or the successful named-table
   expansion, to the shared store. `example_vararg` checks the hidden
@@ -1428,7 +1435,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
 | 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, caller retention, blame |
-| 70 RETURN | `register_step`, `normal_close_step`, `return_with_closers` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers; preserved result cells for the composed success theorem |
+| 70 RETURN | `register_step`, `normal_close_step`, `return_with_closers` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers; concrete observer writes outside the transfer proof |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | conditional on the numeric advance: no proof the loop iterates |

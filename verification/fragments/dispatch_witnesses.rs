@@ -194,12 +194,15 @@ fn example_open_return(vm: &mut Lua, mode: u8) {
     proof {
         reveal(close_visit);
         assert(h.len() > 0 && next_reduction(h[0].out));
+        assert(stack(h[0].after.last()).subrange(3, 5) =~= seq![Value::Int(7), Value::Int(42)]);
         assert(h.len() >= 2);
         if 1 <= mode <= 4 {
             assert(!next_reduction(h[1].out));
             assert(h.len() == 2 && replies@ =~= seq![last] && slots.registers@ =~= seq![0usize]);
         } else {
             assert(h.len() == 3 && replies.len() == 0);
+            assert(stack(h[1].after.last()).subrange(3, 5) =~= seq![Value::Int(7), Value::Int(42)]);
+            assert(stack(h[2].after.last()).subrange(3, 5) =~= seq![Value::Int(7), Value::Int(42)]);
         }
         if mode == 1 {
             assert(out matches DeferredReturn::Interrupted(run)
