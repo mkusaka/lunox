@@ -1870,10 +1870,11 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
 pub(super) proof fn jump_at(l:Layout,code:Seq<u32>,d:Snapshot,at:int)
     requires 0<=d.3<code.len(), 0<=at<code.len(), l.regs.len()<=d.0.len(),
         tag(code[d.3])==56, d.3+1+delta(code[d.3])==at,
-    ensures reaches(l,code,d,(d.0,d.1,d.2,at)),
+    ensures reaches(l,code,d,(d.0,d.1,d.2,at)), world_trace(l,d,code,1)==Some((d.0,d.1,d.2,at)),
 {
     assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
     once(l,code,d);
+    assert(world_trace(l,d,code,1)==Some((d.0,d.1,d.2,at)));
 }
 
 // A close is an external boundary. Once Closing supplies its outgoing

@@ -1575,6 +1575,7 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
         indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
         tag(code[a.3]) == 54 ==> !close_pending(a.1, a_of(code[a.3])),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
+        world_trace(l,a,code,1)==Some(transition(&l,a.0,a.1,a.2,a.3,code)),
 {
     let b = transition(&l, a.0, a.1, a.2, a.3, code);
     if tag(code[a.3]) == 54 {
@@ -1611,7 +1612,7 @@ proof fn drained_step(l: Layout, code: Seq<u32>, a: Snapshot, level: int, reply:
     requires 0 <= a.3 < code.len(), tag(code[a.3]) == 54, a_of(code[a.3]) == level,
         0 <= level <= l.regs.len() <= a.0.len(),
         drain_scope(level as usize,a.0.take(l.regs.len() as int),heap(l,a),None) == Some(reply),
-    ensures reaches(l,code,a,b), b.0.len() == a.0.len(), heap(l,b) == reply.1,
+    ensures reaches(l,code,a,b), world_trace(l,a,code,1)==Some(b), b.0.len() == a.0.len(), heap(l,b) == reply.1,
         b.0.take(l.regs.len() as int) == a.0.take(l.regs.len() as int),
         b.3 == if reply.0.is_none() { a.3+1 } else { -1int },
 {

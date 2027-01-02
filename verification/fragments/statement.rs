@@ -5782,7 +5782,8 @@ proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:S
         d.0.take(t.locals.len() as int)==t.locals, heap(x.l,d)==store_heap(t),
         leave_store(a.top as usize,t).is_some(), b.code.len()==at ==> !close_pending(t.log,a.top),
     ensures ({let (o,u)=leave_store(a.top as usize,t).unwrap();
-        &&& reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len()
+        &&& reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len() && e.0.len()==d.0.len()
+        &&& world_trace(x.l,d,code,(b.code.len()-at) as nat)==Some(e)
         &&& store(a,x,e)==u && u.locals.len()==a.top
         &&& o is Normal || o is Raised
         &&& e.3==if o is Normal {b.code.len() as int} else {-1int}
@@ -7160,6 +7161,7 @@ proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: S
     ensures ({
         let (o,u) = leave_store(a.top as usize,t).unwrap();
         &&& reaches(x.l,code,c,f) && f.0.len() == c.0.len() && store(a,x,f) == u
+        &&& world_trace(x.l,d,code,1)==Some(f)
         &&& f.3 == if o is Normal { d.3+1 } else { -1int }
         &&& o is Raised ==> f.1.len() > 0 && f.1.last() == Entry::CloseError(o->Raised_0)
     }),
