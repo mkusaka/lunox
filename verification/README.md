@@ -1286,6 +1286,15 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   whole offered transcript unused; recovery distinguishes a retained
   caller from the exact completed pop. Guest execution, alias-consistent
   adapter replies and selection of the recovery boundary are inputs.
+- `departing_tail_receiver` runs fetched TAILCALL through `follow` and
+  the shared pop before admitting the live reply. It uses the actual
+  next activation: a Lua destination, the root, a protected frame, or a
+  named non-Lua `return_to` route. Protected success prepends true;
+  protected failure records false, the original error, and the supplied
+  handler result if there is a handler. The proof hands off exact vectors
+  at continuation boundaries and does not run their external callbacks,
+  hooks, or the protected handler. Its witness exercises all four
+  receiver classes, including an API frame and the `xpcall` error case.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil

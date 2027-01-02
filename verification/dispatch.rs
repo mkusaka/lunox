@@ -3441,6 +3441,7 @@ include!("fragments/dispatch_close.rs");
 include!("fragments/dispatch_concat.rs");
 include!("fragments/dispatch_witnesses.rs");
 include!("fragments/dispatch_live.rs");
+include!("fragments/dispatch_live_tail.rs");
 include!("fragments/dispatch_live_witnesses.rs");
 
 fn main() {}
