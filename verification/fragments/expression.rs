@@ -1435,7 +1435,7 @@ pub(crate) closed spec fn concat_result(x: Ctx, vs: Seq<Value>, s: Store) -> Opt
 proof fn concat_request_order(x: Ctx, s: Store, left: usize, mid: usize, right: usize, interim: usize,
                               h: Heap, k: Heap, v: Value)
     requires
-        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len() == k.outside.len(),
+        h.outside.len() == s.outside.len() == k.outside.len(),
         ask(Request::Concat, seq![Value::Table(mid), Value::Table(right)],
             store_heap(s)) == Some((seq![Value::Table(interim)],h)),
         ask(Request::Concat, seq![Value::Table(left), Value::Table(interim)], h) == Some((seq![v], k)),
@@ -4417,7 +4417,7 @@ proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id:
     requires
         e == Expr::Binary("-", Box::new(table), Box::new(Expr::Int(17)), None),
         table is Var, slot(table->Var_0@, g) == Some(0usize), s.locals.len() > 0, s.locals[0] == Value::Table(id),
-        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
+        h.outside.len() == s.outside.len(),
         ask(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
             store_heap(s)) == Some((seq![v],h)),
     ensures eval(e, g, x, s) == Some((v, reply_store(s,h))),
@@ -6625,6 +6625,7 @@ proof fn relocated_place(a:Gen,mid:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,e:Expr,
 {
     use statement::assignment_places as targets;
     grown(mid,read,ready);
+    assert(sane(edit)) by { reveal(later); }
     moved_result(mid,ready,edit,lo,lo+1);
     grown(mid,edit,b);
     grown(a,mid,b);
@@ -6827,7 +6828,7 @@ proof fn bare_twice(e: Expr)
 
 // Moving the pending result keeps everything before it.
 proof fn moved_result(a: Gen, b: Gen, c: Gen, from:int, to:int)
-    requires grows(a,b), retargeted(b,c,a.code.len() as int,from,to),
+    requires grows(a,b), sane(c), retargeted(b,c,a.code.len() as int,from,to),
     ensures grows(a,c),
 {
     emitter::retarget_keeps_children(b,c,a.code.len() as int,from,to);

@@ -38,12 +38,7 @@ closed spec fn get(x: Ctx, receiver: Value, key: Value, s: Store) -> Option<(Val
 closed spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) -> Option<Store> {
     match field(receiver, key) {
         Some(r) => put_ref(x, s, r, value),
-        None => if crate::bindings::capture::detached(&x.l, 0) {
-            match ask(Request::NewIndex, seq![receiver, key, value], store_heap(s)) {
-                Some((_, h)) => Some(reply_store(s,h)),
-                None => None,
-            }
-        } else { None },
+        None => None,
     }
 }
 
@@ -456,14 +451,8 @@ proof fn put_frame(x:Ctx,receiver:Value,key:Value,v:Value,s:Store,t:Store)
     ensures expression_effect(s,t),
 {
     reveal(put);
-    reveal(ask);
-    if let Some(r)=field(receiver,key) {
-        reveal(field);
-        field_put_keeps_frame(x,s,r,v,t);
-    } else {
-        let (_,h)=ask(Request::NewIndex,seq![receiver,key,v],store_heap(s)).unwrap();
-        reply_keeps_locals(s,h);
-    }
+    reveal(field);
+    field_put_keeps_frame(x,s,field(receiver,key).unwrap(),v,t);
 }
 
 proof fn new_heap(x:Ctx,b:Gen,d:Snapshot,s:Store,pc:int)
@@ -1071,7 +1060,7 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         let t=ts[j];
         let s=store(b,x,c);
         assert(t==ts.last() && vs[j]==vs.last());
-        assert(write_target(x,c,env,t,p.place,base)) by { reveal(targets_ready); }
+        assert(write_target(x,c,env,t,p.place,b.top,base)) by { reveal(targets_ready); }
         assert(!(p.place is Local)) by { reveal(write_target); }
         checked_store_grows(rhs,q.after,names[j]@,p.place,p.key as int,temp,value);
         assert(sane(q.after)) by { reveal(grows); reveal(later); }

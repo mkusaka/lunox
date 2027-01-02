@@ -133,7 +133,13 @@ pub(crate) closed spec fn block_goto(sites:Seq<LayoutSite>,o:goto_lowering::Site
 pub(super) proof fn goto_site_not_nil(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
     requires layout_site(st,p), site_goto(p,o),
     ensures !(st is Local || st is Assign),
-{}
+{
+    reveal(layout_site);
+    reveal(site_goto);
+    if st is Local || st is Assign {
+        assert(p.jump.is_none() && p.blocks.len()==0);
+    }
+}
 
 pub(super) proof fn goto_in_site(p:LayoutSite,o:goto_lowering::SiteOrigin,j:int)
     requires p.jump==Some(o) || 0<=j<p.blocks.len() && p.blocks[j].pending.contains(o),
@@ -1021,17 +1027,28 @@ pub(super) proof fn layout_route_history(b:Block,l:LayoutBlock,path:Seq<int>,o:g
     ensures child_origin(l,o),
     decreases path.len(),
 {
+    hide(layout_block);
     layout_lookup(b,l,path);
     let i=path[0];
+    layout_emitted(b,l);
+    root_layout_site(b,l,i);
     let s=l.sites[i];
     if path.len()>1 {
         let j=path[1];
         let c=source_child(b@[i],j).unwrap();
         let tail=path.skip(2);
+        assert(0<=j<s.blocks.len() && layout_at(s.blocks[j],tail)==layout_at(l,path)) by {
+            reveal_with_fuel(layout_at,2);
+        }
+        site_child(b@[i],s,j);
         layout_route_history(c,s.blocks[j],tail,o);
         child_this_origin(s.blocks,j,o);
+    } else {
+        assert(layout_at(l,path)==Some(s)) by { reveal_with_fuel(layout_at,1); }
     }
-    assert(site_origin(s,o) && block_origin(l.sites,o));
+    assert(site_origin(s,o));
+    assert(block_origin(l.sites,o));
+    assert(child_origin(l,o)) by { reveal(layout_block); }
 }
 
 #[verifier::spinoff_prover]

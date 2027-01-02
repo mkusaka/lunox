@@ -53,6 +53,32 @@ proof fn global_env_read(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Seq<u32>,c:
     word_global(a,b,name,dest,x,code,c);
 }
 
+// A handler may write an open current-frame slot before returning the lookup value.
+proof fn global_env_attached(a:Gen,b:Gen,name:String,dest:int,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,
+    slot:int,value:Value,edited:Value,h:Heap)
+    requires expression_emitted(a,b,Expr::Var(name),dest), a.top<=dest,
+        starts(a.code.len() as int,b,x,code,c), lookup(a.scope.locals,name@,a.scope.locals.len()).is_none(),
+        find(x.cap,name@).is_none(), binding("_ENV"@,a.scope.locals,x,store(b,x,c))==Some(env),
+        ({let s=store(b,x,c); let t=deref(env,s); let k=text(x.l,vstd::utf8::encode_utf8(name@));
+            &&& (t is Table ==> needs_field(Request::Index,Address {table:t->Table_0,key:k},store_heap(s)))
+            &&& ask(Request::Index,seq![t,k],store_heap(s))==Some((seq![value],h))
+            &&& 0<=slot<s.locals.len() && store_heap(s).open.dom().contains(slot)
+        }), h.open.dom().contains(slot), h.open[slot]==edited,
+    ensures exists |d:Snapshot| #[trigger] lands(b,x,code,c,
+        (value,reply_store(store(b,x,c),h)),d,dest,dest,false) && d.0[slot]==edited,
+{
+    let s=store(b,x,c);
+    let out=(value,reply_store(s,h));
+    let t=deref(env,s);
+    let k=text(x.l,vstd::utf8::encode_utf8(name@));
+    reveal(read_ref); reveal(request_value); reveal(value_reply); reveal(field); reveal(first_result);
+    global_env_read(a,b,name,dest,x,code,c,env,out);
+    let d=choose |d:Snapshot| #[trigger] lands(b,x,code,c,out,d,dest,dest,false);
+    reply_local(s,h,slot);
+    reveal(lands); reveal(reflects); reveal(store);
+    assert(d.0[slot]==out.1.locals[slot]);
+}
+
 proof fn userdata_environment(name:String,g:Scope,x:Ctx,s:Store,env:Ref,id:usize,out:(Value,Store))
     requires lookup(g.locals,name@,g.locals.len()).is_none(),find(x.cap,name@).is_none(),
         binding("_ENV"@,g.locals,x,s)==Some(env), deref(env,s)==Value::Userdata(id),

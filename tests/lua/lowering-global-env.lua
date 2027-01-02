@@ -21,6 +21,18 @@ setmetatable(proxy, {__index = lookup(proxy, 42)})
 assert(read_local(proxy) == 42)
 assert(read_captured(proxy)() == 42)
 
+local function read_live()
+    local n = 0
+    local _ENV = setmetatable({}, {__index = function(_, key)
+        if key == 'answer' then n = n + 1 end
+        return 42
+    end})
+    local value = answer
+    return value, n
+end
+local value, n = read_live()
+assert(value == 42 and n == 1)
+
 local userdata = io.stdout
 assert(type(userdata) == 'userdata')
 local saved = debug.getmetatable(userdata)

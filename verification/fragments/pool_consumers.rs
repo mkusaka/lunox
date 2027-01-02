@@ -351,7 +351,8 @@ pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:i
         function_body_words(a,b,body,adj,main), pool_image(p,b), begins(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
+        !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
+        body_supported(body,a.scope,x,store(a,x,c)),
         emitted_body_words(a,b,body,adj,main,site), selected_source_at(site,pc,use_,e), eval(e,a.scope,x,s).is_some(),
     ensures
         pool_value(p,x.l,pc,use_)==Some(eval(e,a.scope,x,s).unwrap().0),

@@ -621,12 +621,13 @@ proof fn generic_turn_frame(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block
     code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int)
     requires iterator_words(a,p,q,w,names,body), halts(a,w,x,code,origin,to),
         c.0.len()==origin.0.len(), names.len()>0,
-    ensures 0<=a.top, a.top+4<=c.0.len(), a.top+3<p.top<=c.0.len(),
+    ensures 0<=a.top, a.top+4<=x.l.regs.len()<=c.0.len(), a.top+3<p.top<=c.0.len(),
 {
     reveal(halts); reveal(aim); reveal(widened); reveal(entered);
     assert(0<=w.top) by { reveal(sane); }
     begins_frame(a.code.len() as int,aim(a,w,code),x,code,origin);
-    reveal(starts); reveal(wired); reveal(serves);
+    reveal(wired); reveal(serves);
+    assert(aim(a,w,code).stack==w.stack);
 }
 
 #[verifier::spinoff_prover]
@@ -669,30 +670,21 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     generic_turn_frame(a,p,q,w,names,body,x,code,origin,c,to);
     let round = iterable(body, p.scope, x);
     let s = store(a, x, c);
-    assert(0<=base && s.locals==c.0.take(base) && s.locals.len()==base
-        && base+3<p.top<=x.l.regs.len()<=c.0.len() && heap(x.l,c)==store_heap(s)) by {
-        reveal(iterator_words); reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves);
-        reveal(aim); reveal(widened); reveal(sane); reveal(store); reveal(store_heap); reveal(heap);
-    }
+    assert(s.locals.len()==base) by { reveal(store); }
     let run = advance(round, x, s, f, state, close, ctrl, count, n);
     let (o, t) = run.unwrap();
     let (reply, h) = iterator_round(round, x, s, f, state, close, ctrl, count, n);
     let slots = padded(reply, count);
-    assert(0<=base && base+4<=x.l.regs.len()<=c.0.len()) by {
-        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(serves);
-    }
     iterator_window_heap(a,x,c);
     assert(iterator_window(a,x,c)==iterator_frame(s,f,state,close));
-    assert(heap(x.l, c) == store_heap(s));
-    assert(iterator_request(x.l,heap(x.l,c),c.0[base],c.0[base+1],c.0[base+3],count)==Some((reply,h)));
+    assert(iterator_request(x.l,heap(x.l,c),f,state,ctrl,count)==Some((reply,h)));
+    let reply_state=reply_store(iterator_window(a,x,c),h);
     if slots[0] == Value::Nil {
         iterator_exhausted(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
-        assert(o==Outcome::LoopDone(c.0.take(base+3)));
-        assert(t==Store {locals:s.locals,outside:h.outside,log:h.log,id:h.id});
+        assert(o==Outcome::LoopDone(reply_state.locals) && t==clip(reply_state,base));
         let d=choose |d:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to);
         return (d,false);
     }
-    let reply_state=reply_store(iterator_window(a,x,c),h);
     let u=Store {locals:reply_state.locals+slots,..reply_state};
     let (bo, v) = round(u).unwrap();
     assert(bo is Normal ==> !close_pending(v.log,base+3));

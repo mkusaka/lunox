@@ -100,7 +100,8 @@ proof fn whole_function_frame(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x
     requires function_body_words(a,b,body,adj,main), published_frame(p,b),
         begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
+        !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
+        body_supported(body,a.scope,x,store(a,x,c)),
     ensures frame_covers(p.code@,p.max_stack as int), p.num_params<=p.max_stack, framed(p),
         body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {

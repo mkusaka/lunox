@@ -314,8 +314,8 @@ pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: 
 }
 
 pub(super) proof fn retarget_keeps_children(a:Gen,b:Gen,start:int,from:int,to:int)
-    requires retargeted(a,b,start,from,to),
-    ensures b==(Gen {code:b.code,..a}), sane(b), b.code.len()==a.code.len(),
+    requires retargeted(a,b,start,from,to), 0<=start,
+    ensures b==(Gen {code:b.code,..a}), b.code.len()==a.code.len(),
         forall |i:int| 0<=i<start && i<b.code.len() ==> #[trigger] b.code[i]==a.code[i],
         forall |i:int| 0<=i<b.code.len() && tag(#[trigger] b.code[i])==79 ==>
             tag(a.code[i])==79 && bx_of(b.code[i])==bx_of(a.code[i]),

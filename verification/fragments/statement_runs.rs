@@ -236,16 +236,28 @@ pub(super) proof fn first_group_source(ast:Block,l:LayoutBlock,x:Ctx,s:Store)
     reveal_with_fuel(stmt_run,1);
 }
 
-proof fn group_source_order(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,j:int,k:int)
-    requires grouped_runs(ss,sites,groups,a,b), 0<=j<k<groups.len(),
+proof fn group_interval_order(groups:Seq<RunGroup>,j:int,k:int)
+    requires 0<=j<k<groups.len(),
+        forall |i:int| 0<i<groups.len() ==> (#[trigger] groups[i]).from==groups[i-1].to
+            && groups[i].from<groups[i].to,
     ensures groups[j].to<=groups[k].from,
     decreases k-j,
 {
     assert(groups[k-1].to==groups[k].from);
     if j<k-1 {
-        group_source_order(ss,sites,groups,a,b,j,k-1);
+        group_interval_order(groups,j,k-1);
         assert(groups[k-1].from<groups[k-1].to);
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn group_source_order(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,j:int,k:int)
+    requires grouped_runs(ss,sites,groups,a,b), 0<=j<k<groups.len(),
+    ensures groups[j].to<=groups[k].from,
+{
+    assert forall |i:int| 0<i<groups.len() implies (#[trigger] groups[i]).from==groups[i-1].to
+        && groups[i].from<groups[i].to by { reveal(grouped_runs); }
+    group_interval_order(groups,j,k);
 }
 
 #[verifier::spinoff_prover]
@@ -268,6 +280,41 @@ pub(super) proof fn goto_group_entry(ast:Block,l:LayoutBlock,i:int,o:goto_loweri
 }
 
 #[verifier::spinoff_prover]
+proof fn label_group_positions(ast:Block,l:LayoutBlock,i:int)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Label,
+    ensures ({ let r=l.runs[group_index(l.runs,i)];
+        &&& r.from==i && r.pre==r.post && l.sites[i].left==r.pre.code.len()
+        &&& if i+1==ast.len() { l.right==r.pre.code.len() } else {
+            let next=l.runs[group_index(l.runs,i+1)];
+            next.from==i+1 && next.pre==r.pre && l.sites[i+1].left==r.pre.code.len()
+        }
+    }),
+{
+    hide(layout_block);
+    hide(span);
+    layout_groups(ast,l);
+    root_layout_site(ast,l,i);
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
+    let r=l.runs[k];
+    assert(r.pre==r.post && r.to==r.from+1 && r.from==i);
+    if i+1==ast.len() {
+        layout_end(ast,l);
+        assert(l.sites.last()==l.sites[i]);
+    } else {
+        assert(k+1<l.runs.len()) by {
+            if k+1==l.runs.len() { assert(l.runs.last()==r); }
+        }
+        let j=group_index_at(ast@,l.sites,l.runs,a,b,i+1);
+        assert(l.runs[k+1].from==i+1 && l.runs[k+1].pre==r.pre);
+        if j<k+1 { group_source_order(ast@,l.sites,l.runs,a,b,j,k+1); }
+        if j>k+1 { group_source_order(ast@,l.sites,l.runs,a,b,k+1,j); }
+        assert(j==k+1);
+    }
+}
+
+#[verifier::spinoff_prover]
 pub(super) proof fn label_group_successor(ast:Block,l:LayoutBlock,i:int,x:Ctx,s:Store)
     requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Label,
     ensures ({ let r=l.runs[group_index(l.runs,i)];
@@ -281,27 +328,9 @@ pub(super) proof fn label_group_successor(ast:Block,l:LayoutBlock,i:int,x:Ctx,s:
     }),
 {
     hide(layout_block);
-    layout_groups(ast,l);
-    root_layout_site(ast,l,i);
-    let a=l.image.unwrap().entry;
-    let b=layout_image(l,a);
-    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
-    let r=l.runs[k];
-    assert(r.pre==r.post && r.to==r.from+1 && r.from==i);
+    label_group_positions(ast,l,i);
     assert(ast@.subrange(i,i) =~= Seq::<Stmt>::empty());
-    if i+1==ast.len() {
-        layout_end(ast,l);
-        assert(l.sites.last()==l.sites[i]);
-    } else {
-        assert(k+1<l.runs.len()) by {
-            if k+1==l.runs.len() { assert(l.runs.last()==r); }
-        }
-        let j=group_index_at(ast@,l.sites,l.runs,a,b,i+1);
-        assert(l.runs[k+1].from==i+1 && l.runs[k+1].pre==r.pre);
-        if j<k+1 { group_source_order(ast@,l.sites,l.runs,a,b,j,k+1); }
-        if j>k+1 { group_source_order(ast@,l.sites,l.runs,a,b,k+1,j); }
-        assert(j==k+1 && ast@.subrange(i+1,i+1) =~= Seq::<Stmt>::empty());
-    }
+    if i+1<ast.len() { assert(ast@.subrange(i+1,i+1) =~= Seq::<Stmt>::empty()); }
     reveal_with_fuel(stmt_run,1);
 }
 
@@ -533,7 +562,7 @@ proof fn group_holds_wide_word(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Run
     if m<k { assert(groups[m].post.code.len()<=groups[k].pre.code.len()); }
     if k<m { assert(groups[k].post.code.len()<=groups[m].pre.code.len()); }
     assert(m==k);
-    assert(grouped_width(groups[k]));
+    assert(grouped_width(ss,groups[k]));
     assert(groups[k].to==groups[k].from+1);
 }
 

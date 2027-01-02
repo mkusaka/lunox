@@ -1651,6 +1651,21 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
     }
 }
 
+proof fn method_window_parts(obj:Expr,name:Seq<char>,args:Seq<Expr>,g:Scope,x:Ctx,s:Store)
+    requires method_values(obj,name,args,g,x,s).is_some(),
+    ensures ({
+        let head=method_values(obj,name,Seq::empty(),g,x,s);
+        &&& head.is_some() && head.unwrap().0.len()==2
+        &&& evals(args,g,x,head.unwrap().1).is_some()
+        &&& method_values(obj,name,args,g,x,s)==Some((head.unwrap().0+evals(args,g,x,head.unwrap().1).unwrap().0,
+            evals(args,g,x,head.unwrap().1).unwrap().1))
+    }),
+{
+    let (t,u)=eval(obj,g,x,s).unwrap();
+    let (_,h)=read_ref(x,field(t,text(x.l,vstd::utf8::encode_utf8(name))).unwrap(),u).unwrap();
+    assert(evals(Seq::<Expr>::empty(),g,x,h)==Some((Seq::<Value>::empty(),h)));
+}
+
 // The arguments follow the method and the receiver.
 #[verifier::spinoff_prover]
 proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
@@ -1660,17 +1675,16 @@ proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, a
         computed(ready, b, args, base + 2),
     ensures selected(a, b, obj, name, args, base),
 {
+    hide(method_values);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && method_values(obj, name, args, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
             method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
             && reflects(b,x,d, method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
-        let (t, before) = eval(obj, a.scope, x, s).unwrap();
-        let u = read_ref(x, field(t, text(x.l, vstd::utf8::encode_utf8(name))).unwrap(), before).unwrap().1;
-        assert(evals(Seq::<Expr>::empty(), a.scope, x, u) == Some((Seq::<Value>::empty(), u)));
+        method_window_parts(obj,name,args,a.scope,x,s);
+        let (head,u)=method_values(obj,name,Seq::empty(),a.scope,x,s).unwrap();
         earlier(a.code.len() as int, ready, b, x, code, c);
-        let head = method_values(obj, name, Seq::empty(), a.scope, x, s).unwrap().0;
         let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, head, base, ready.code.len() as int)
             && reflects(ready,x,d, u);
         carried_on(a.code.len() as int, ready, b, x, code, c, d, u, base);

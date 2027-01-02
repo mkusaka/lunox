@@ -497,7 +497,6 @@ proof fn fallthrough_returns_empty(a:Gen,body:Gen,raw:Gen,st:Block,x:Ctx,c:Snaps
     requires body.exits==a.exits, implicit_return(body,raw,adjustment), body.top<=x.l.regs.len(),
         statement::runs(a,Gen { top:a.top,..body },statement::block_meaning(st,a.scope)),
         statement::begins(a.code.len() as int,Gen { top:a.top,..body },x,raw.code,c),
-        capture::detached(&x.l,a.top),
         statement::linear_block_run(st,a.scope,x,store(a,x,c)).is_some(),
         statement::linear_block_run(st,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
         raw.code.len()==special.len(), forall |i:int| 0<=i<raw.code.len() ==>

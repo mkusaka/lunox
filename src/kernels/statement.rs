@@ -1178,7 +1178,7 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
 }
 
 // One statement. Those without a theorem are lowered by other_statement.
-#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover, verifier::rlimit(50))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
@@ -2509,6 +2509,7 @@ pub(crate) fn numeric_loop(
 
 // A generic for: iterator, state, control and closing value in the four
 // registers from base, the loop variables above them.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover, verifier::rlimit(50))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255, label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> control_grows(old(g)@,final(g)@) && child_history(final(layout)@,old(g)@,final(g)@)
