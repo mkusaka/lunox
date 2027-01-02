@@ -874,6 +874,12 @@ pub(super) proof fn named_owner_words(a:Gen,b:Gen,j:int)
     super::statement::no_break_in_span(a,b,goto_entry(o),o.pc as int);
 }
 
+pub(super) proof fn break_ownership_bounds(a:Gen,b:Gen)
+    requires jump_ownership(a,b),
+    ensures prefix(a.exits,b.exits),
+        forall |j:int| a.exits.len()<=j<b.exits.len() ==> a.code.len()<=#[trigger] b.exits[j]<b.code.len(),
+{}
+
 pub(super) proof fn separate_named_words(a:Gen,b:Gen,i:int,j:int)
     requires jump_ownership(a,b), a.goto_sites.len()<=i<b.goto_sites.len(),
         a.goto_sites.len()<=j<b.goto_sites.len(), i!=j,

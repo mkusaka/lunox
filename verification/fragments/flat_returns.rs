@@ -177,7 +177,7 @@ proof fn direct_while(test:Expr,b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
         kept(g,settle(test,g,rounds_in(b,g,x,resolve),x,s))),
 { reveal_with_fuel(step_direct,2); }
 
-proof fn direct_if(arms:Vec<(Expr,Block)>,otherwise:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+pub(super) proof fn direct_if(arms:Vec<(Expr,Block)>,otherwise:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
     ensures step_direct(Stmt::If(arms,otherwise),g,x,s,resolve)==checked_step(Stmt::If(arms,otherwise),s,
         match first_true(arms@,g,x,s) {
             Some((i,t)) => kept(g,run_block(if 0<=i<arms@.len() {arms@[i].1} else {otherwise},g,x,t,resolve)),

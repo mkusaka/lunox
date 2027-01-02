@@ -62,6 +62,413 @@ pub(crate) struct LayoutSite {
     pub mark: Option<(String,goto_lowering::kernels::Label)>,
     pub jump: Option<goto_lowering::SiteOrigin>,
     pub jump_words: Option<(Gen,Gen)>,
+    pub tests: Seq<IfTest>,
+}
+
+pub(crate) struct IfTest {
+    pub before: Gen,
+    pub tested: Gen,
+    pub next: int,
+}
+
+pub(crate) open spec fn if_test_words(t:IfTest,code:Seq<u32>) -> bool {
+    let skip=t.tested.code.len()-1;
+    &&& t.before.code.len()<=skip<t.next<=code.len()
+    &&& forall |pc:int| t.before.code.len()<=pc<skip ==> #[trigger] code[pc]==t.tested.code[pc]
+    &&& tag(code[skip])==56 && skip+1+delta(code[skip])==t.next
+}
+
+pub(crate) open spec fn if_arm_entry(a:Gen,l:LayoutBlock) -> bool {
+    let m=l.image.unwrap();
+    &&& l.image.is_some() && !m.repeat && sane(m.entry) && m.entry.top==a.top && m.entry.scope==a.scope
+    &&& goto_lowering::jump_ownership(a,m.entry)
+}
+
+pub(crate) open spec fn if_test_shape(a:Gen,e:Expr,l:LayoutBlock,t:IfTest) -> bool {
+    &&& if_arm_entry(a,l) && l.image.unwrap().entry==t.tested && l.closed.is_some()
+    &&& t.before.scope==a.scope && t.before.top==a.top && t.tested.scope==a.scope && t.tested.top==a.top
+    &&& grows(t.before,t.tested) && chooses(t.before,t.tested,meaning(e,a.scope))
+    &&& l.left==t.tested.code.len() && l.left<=l.right<=l.closed.unwrap().code.len()<=t.next<=l.closed.unwrap().code.len()+1
+}
+
+pub(crate) open spec fn if_test_exits(a:Gen,b:Gen,t:IfTest) -> bool {
+    forall |j:int| a.exits.len()<=j<b.exits.len()
+        ==> !(t.before.code.len()<=#[trigger] b.exits[j]<t.tested.code.len())
+}
+
+pub(crate) open spec fn if_arm_frame(b:Gen,l:LayoutBlock) -> bool {
+    let q=l.closed.unwrap();
+    &&& l.closed.is_some() && l.left<=l.right<=q.code.len()<=b.code.len()
+    &&& prefix(q.constants,b.constants) && prefix(q.captured,b.captured) && goto_lowering::jump_ownership(q,b)
+    &&& q.stack<=b.stack && q.outer==b.outer && q.scope==b.scope && q.top==b.top
+    &&& forall |pc:int| l.left<=pc<q.code.len() ==> #[trigger] b.code[pc]==q.code[pc]
+}
+
+#[verifier::spinoff_prover]
+proof fn carry_if_arm(a:Gen,b:Gen,l:LayoutBlock)
+    requires if_arm_frame(a,l), a.code.len()<=b.code.len(), prefix(a.constants,b.constants), prefix(a.captured,b.captured),
+        goto_lowering::jump_ownership(a,b), a.stack<=b.stack, a.outer==b.outer, a.scope==b.scope, a.top==b.top,
+        forall |pc:int| l.left<=pc<l.closed.unwrap().code.len() ==> #[trigger] b.code[pc]==a.code[pc],
+    ensures if_arm_frame(b,l),
+{
+    let q=l.closed.unwrap();
+    reveal(prefix);
+    assert forall |i:int| 0<=i<q.constants.len() implies #[trigger] b.constants[i]==q.constants[i] by { assert(b.constants[i]==a.constants[i]); }
+    assert forall |i:int| 0<=i<q.captured.len() implies #[trigger] b.captured[i]==q.captured[i] by { assert(b.captured[i]==a.captured[i]); }
+    goto_lowering::append_jump_ownership(q,a,b);
+}
+
+closed spec fn prefix_arm(a:Gen,b:Gen,e:Expr,l:LayoutBlock,t:IfTest,prev:int,ends:Seq<usize>) -> bool {
+    &&& t.before.code.len()==prev
+    &&& if_test_shape(a,e,l,t) && if_test_words(t,b.code) && if_arm_frame(b,l) && if_test_exits(a,b,t)
+    &&& t.next==l.closed.unwrap().code.len()+1 ==> l.closed.unwrap().code.len()<=usize::MAX
+        && ends.contains(l.closed.unwrap().code.len() as usize)
+}
+
+pub(crate) closed spec fn if_tests_prefix(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,ends:Seq<usize>) -> bool {
+    &&& tests.len()==blocks.len()<=bs.len()
+    &&& b.code.len()==if tests.len()==0 {a.code.len() as int} else {tests.last().next}
+    &&& forall |j:int| 0<=j<tests.len() ==> prefix_arm(a,b,bs[j].0,blocks[j],#[trigger] tests[j],
+        if j==0 {a.code.len() as int} else {tests[j-1].next},ends)
+    &&& forall |j:int,k:int| 0<=j<tests.len() && 0<=k<ends.len()
+        ==> !((#[trigger] tests[j]).before.code.len()<=(#[trigger] ends[k])<blocks[j].closed.unwrap().code.len())
+}
+
+pub(crate) open spec fn if_exit_prefix(bs:Seq<(Expr,Block)>,fallback:Block,tests:Seq<IfTest>,blocks:Seq<LayoutBlock>) -> bool {
+    forall |i:int| 0<=i<tests.len() && (#[trigger] tests[i]).next==blocks[i].closed.unwrap().code.len()
+        ==> i+1==bs.len() && empty_block(fallback)
+}
+
+pub(super) proof fn append_if_exit(bs:Seq<(Expr,Block)>,fallback:Block,tests:Seq<IfTest>,blocks:Seq<LayoutBlock>,t:IfTest,l:LayoutBlock)
+    requires if_exit_prefix(bs,fallback,tests,blocks), tests.len()==blocks.len(),
+        t.next==l.closed.unwrap().code.len() ==> tests.len()+1==bs.len() && empty_block(fallback),
+    ensures if_exit_prefix(bs,fallback,tests.push(t),blocks.push(l)),
+{
+    assert forall |i:int| 0<=i<tests.push(t).len() && (#[trigger] tests.push(t)[i]).next==blocks.push(l)[i].closed.unwrap().code.len()
+        implies i+1==bs.len() && empty_block(fallback) by {
+        if i<tests.len() { assert(tests.push(t)[i]==tests[i] && blocks.push(l)[i]==blocks[i]); }
+    }
+}
+
+pub(crate) closed spec fn if_tests(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>) -> bool {
+    &&& tests.len()==bs.len() && blocks.len()==bs.len()+1
+    &&& blocks[bs.len() as int].left==if tests.len()==0 {a.code.len() as int} else {tests.last().next}
+    &&& if_arm_entry(a,blocks[bs.len() as int]) && if_arm_frame(b,blocks[bs.len() as int])
+    &&& blocks[bs.len() as int].closed.unwrap().code.len()==b.code.len()
+    &&& forall |j:int| 0<=j<tests.len() ==> ({ let t=#[trigger] tests[j]; let l=blocks[j];
+        &&& t.before.code.len()==if j==0 {a.code.len() as int} else {tests[j-1].next}
+        &&& if_test_shape(a,bs[j].0,l,t) && if_test_words(t,b.code) && if_arm_frame(b,l) && if_test_exits(a,b,t)
+        &&& t.next==l.closed.unwrap().code.len()+1 ==> jumps_to(b.code,l.closed.unwrap().code.len() as int,b.code.len() as int)
+            && !stopped(a,b,l.closed.unwrap().code.len() as int)
+        &&& t.next==l.closed.unwrap().code.len() ==> t.next==b.code.len()
+    })
+}
+
+pub(super) proof fn no_if_tests(a:Gen,bs:Seq<(Expr,Block)>)
+    ensures if_tests_prefix(a,a,bs,Seq::empty(),Seq::empty(),Seq::empty()),
+{}
+
+#[verifier::spinoff_prover]
+proof fn emit_if_test(a:Gen,g0:Gen,g1:Gen,g2:Gen,g3:Gen,b:Gen,expr:Expr,child:LayoutBlock)
+    requires widened(a,g0), grows(g0,g1), g0.code.len()<g1.code.len(), chooses(g0,g1,meaning(expr,a.scope)),
+        widened(g1,g2), goto_lowering::jump_ownership(a,g0), goto_lowering::jump_ownership(g1,g2),
+        child.image.is_some(), !child.image.unwrap().repeat, child.image.unwrap().entry==g1,
+        child.closed==Some(g2), child.left==g1.code.len(), child.left<=child.right<=g2.code.len(),
+        g3==g2 || pushed(g2,g3,g3.code.last()), patched(g3,b,g1.code.len() as int-1),
+    ensures ({let t=IfTest{before:g0,tested:g1,next:b.code.len() as int};
+        if_test_shape(a,expr,child,t) && if_test_words(t,b.code) && if_arm_frame(b,child) && if_test_exits(a,b,t)
+    }),
+{
+    reveal(widened); reveal(entered); reveal(grows); reveal(later); reveal(pushed); reveal(patched); reveal(prefix);
+    assert forall |pc:int| 0<=pc<g1.code.len()-1 implies #[trigger] b.code[pc]==g1.code[pc] by {
+        assert(b.code[pc]==g3.code[pc] && g3.code[pc]==g2.code[pc]);
+    }
+    assert forall |pc:int| child.left<=pc<g2.code.len() implies #[trigger] b.code[pc]==g2.code[pc] by {
+        assert(b.code[pc]==g3.code[pc]);
+    }
+    goto_lowering::no_new_owner(g2,b);
+    goto_lowering::no_new_owner(g0,g1);
+    goto_lowering::append_jump_ownership(a,g0,g1);
+    goto_lowering::break_ownership_bounds(a,g0);
+    goto_lowering::break_ownership_bounds(g1,g2);
+    assert forall |j:int| a.exits.len()<=j<b.exits.len()
+        implies !(g0.code.len()<=#[trigger] b.exits[j]<g1.code.len()) by {
+        if j<g0.exits.len() { assert(b.exits[j]==g2.exits[j]==g1.exits[j]==g0.exits[j]); }
+    }
+}
+
+proof fn retain_if_test(t:IfTest,old:Seq<u32>,code:Seq<u32>)
+    requires if_test_words(t,old), t.next<=code.len(),
+        forall |pc:int| t.before.code.len()<=pc<t.tested.code.len() ==> #[trigger] code[pc]==old[pc],
+    ensures if_test_words(t,code),
+{
+    assert(code[t.tested.code.len()-1]==old[t.tested.code.len()-1]);
+}
+
+proof fn carry_if_test_exits(a:Gen,b:Gen,c:Gen,t:IfTest)
+    requires if_test_exits(a,b,t), goto_lowering::jump_ownership(b,c), t.tested.code.len()<=b.code.len(),
+    ensures if_test_exits(a,c,t),
+{
+    goto_lowering::break_ownership_bounds(b,c);
+    reveal(prefix);
+    assert forall |j:int| a.exits.len()<=j<c.exits.len()
+        implies !(t.before.code.len()<=#[trigger] c.exits[j]<t.tested.code.len()) by {
+        if j<b.exits.len() { assert(c.exits[j]==b.exits[j]); }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn retain_prefix_arm(a:Gen,old:Gen,b:Gen,e:Expr,l:LayoutBlock,t:IfTest,prev:int,before:Seq<usize>,ends:Seq<usize>)
+    requires prefix_arm(a,old,e,l,t,prev,before), widened(old,b), goto_lowering::jump_ownership(old,b), prefix(before,ends),
+    ensures prefix_arm(a,b,e,l,t,prev,ends),
+{
+    reveal(prefix_arm); reveal(widened); reveal(entered); reveal(prefix);
+    assert forall |pc:int| t.before.code.len()<=pc<t.tested.code.len()
+        implies #[trigger] b.code[pc]==old.code[pc] by {};
+    assert forall |pc:int| l.left<=pc<l.closed.unwrap().code.len()
+        implies #[trigger] b.code[pc]==old.code[pc] by {};
+    retain_if_test(t,old.code,b.code);
+    carry_if_arm(old,b,l);
+    carry_if_test_exits(a,old,b,t);
+    if t.next==l.closed.unwrap().code.len()+1 {
+        let pc=l.closed.unwrap().code.len() as usize;
+        assert(before.contains(pc));
+        let k=before.index_of(pc);
+        assert(ends[k]==before[k]==pc);
+        assert(ends.contains(pc));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn append_if_holes(a:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,
+    child:LayoutBlock,t:IfTest,before:Seq<usize>,ends:Seq<usize>)
+    requires if_tests_prefix(a,t.before,bs,blocks,tests,before), t.before.code.len()<=child.closed.unwrap().code.len(),
+        ends==before || ends==before.push(child.closed.unwrap().code.len() as usize),
+        ends!=before ==> child.closed.unwrap().code.len()<=usize::MAX,
+        forall |k:int| 0<=k<before.len() ==> #[trigger] before[k]<t.before.code.len(),
+    ensures forall |j:int,k:int| 0<=j<tests.push(t).len() && 0<=k<ends.len()
+        ==> !((#[trigger] tests.push(t)[j]).before.code.len()<=(#[trigger] ends[k])<blocks.push(child)[j].closed.unwrap().code.len()),
+{
+    hide(if_tests_prefix); hide(prefix_arm);
+    let all=tests.push(t);
+    let arms=blocks.push(child);
+    let stop=child.closed.unwrap().code.len();
+    assert forall |j:int,k:int| 0<=j<all.len() && 0<=k<ends.len()
+        implies !((#[trigger] all[j]).before.code.len()<=(#[trigger] ends[k])<arms[j].closed.unwrap().code.len()) by {
+        reveal(if_tests_prefix);
+        if k<before.len() {
+            assert(ends[k]==before[k]);
+            if j<tests.len() { assert(all[j]==tests[j] && arms[j]==blocks[j]); }
+            else { assert(ends[k]<t.before.code.len()); }
+        } else {
+            assert(ends[k]==stop);
+            if j<tests.len() {
+                reveal(prefix_arm);
+                assert(all[j]==tests[j] && arms[j]==blocks[j] && arms[j].closed.unwrap().code.len()<=t.before.code.len());
+            } else { assert(arms[j]==child); }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn append_if_test(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,
+    child:LayoutBlock,t:IfTest,before:Seq<usize>,ends:Seq<usize>)
+    requires if_tests_prefix(a,t.before,bs,blocks,tests,before), tests.len()<bs.len(),
+        widened(t.before,b), goto_lowering::jump_ownership(t.before,b), t.next==b.code.len(),
+        if_test_shape(a,bs[tests.len() as int].0,child,t), if_test_words(t,b.code), if_arm_frame(b,child), if_test_exits(a,b,t),
+        (ends==before && t.next==child.closed.unwrap().code.len())
+            || (ends==before.push(child.closed.unwrap().code.len() as usize) && child.closed.unwrap().code.len()<=usize::MAX),
+        forall |k:int| 0<=k<before.len() ==> #[trigger] before[k]<t.before.code.len(),
+    ensures if_tests_prefix(a,b,bs,blocks.push(child),tests.push(t),ends),
+{
+    hide(if_tests_prefix); hide(prefix_arm); hide(if_test_shape); hide(if_arm_frame); hide(if_test_words); hide(if_test_exits);
+    let all=tests.push(t);
+    let arms=blocks.push(child);
+    assert(prefix(before,ends)) by { reveal(prefix); }
+    assert forall |j:int| 0<=j<all.len() implies prefix_arm(a,b,bs[j].0,arms[j],#[trigger] all[j],
+        if j==0 {a.code.len() as int} else {all[j-1].next},ends) by {
+        reveal(if_tests_prefix);
+        let prev=if j==0 {a.code.len() as int} else {all[j-1].next};
+        if j<tests.len() {
+            assert(all[j]==tests[j] && arms[j]==blocks[j]);
+            if j>0 { assert(all[j-1]==tests[j-1]); }
+            retain_prefix_arm(a,t.before,b,bs[j].0,blocks[j],tests[j],prev,before,ends);
+        } else {
+            assert(j==tests.len() && all[j]==t && arms[j]==child);
+            if j>0 { assert(all[j-1]==tests.last()); }
+            if t.next==child.closed.unwrap().code.len()+1 {
+                let pc=child.closed.unwrap().code.len() as usize;
+                assert(ends==before.push(pc));
+                let k=before.len() as int;
+                assert(0<=k<ends.len() && ends[k]==pc);
+                assert(ends.contains(pc));
+            }
+            reveal(prefix_arm);
+        }
+    }
+    assert(t.before.code.len()<=child.closed.unwrap().code.len()) by { reveal(if_test_shape); }
+    append_if_holes(a,bs,blocks,tests,child,t,before,ends);
+    reveal(if_tests_prefix);
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn next_if_test(a:Gen,g0:Gen,g1:Gen,g2:Gen,g3:Gen,b:Gen,bs:Seq<(Expr,Block)>,
+    blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,child:LayoutBlock,before:Seq<usize>,ends:Seq<usize>)
+    requires if_tests_prefix(a,g0,bs,blocks,tests,before), tests.len()<bs.len(), widened(a,g0), widened(a,b), entered(g0,b),
+        goto_lowering::jump_ownership(a,g0), goto_lowering::jump_ownership(g1,g2), goto_lowering::jump_ownership(g0,b),
+        grows(g0,g1), g0.code.len()<g1.code.len(), chooses(g0,g1,meaning(bs[tests.len() as int].0,a.scope)),
+        widened(g1,g2), child.image.is_some(), !child.image.unwrap().repeat, child.image.unwrap().entry==g1,
+        child.closed==Some(g2), child.left==g1.code.len(), child.left<=child.right<=g2.code.len(),
+        (ends==before && g3==g2) || (ends==before.push(g2.code.len() as usize) && g2.code.len()<=usize::MAX
+            && pushed(g2,g3,g3.code.last())),
+        patched(g3,b,g1.code.len() as int-1), forall |k:int| 0<=k<before.len() ==> #[trigger] before[k]<g0.code.len(),
+    ensures if_tests_prefix(a,b,bs,blocks.push(child),tests.push(IfTest{before:g0,tested:g1,next:b.code.len() as int}),ends),
+{
+    hide(if_tests_prefix);
+    let t=IfTest{before:g0,tested:g1,next:b.code.len() as int};
+    emit_if_test(a,g0,g1,g2,g3,b,bs[tests.len() as int].0,child);
+    assert(b.code.len()==g3.code.len()) by { reveal(patched); }
+    assert(widened(g0,b)) by { reveal(widened); }
+    append_if_test(a,b,bs,blocks,tests,child,t,before,ends);
+}
+
+proof fn forall_ends_not_stopped(a:Gen,tested:Gen,b:Gen,ends:Seq<usize>)
+    requires goto_lowering::jump_ownership(tested,b),
+        forall |j:int| 0<=j<ends.len() ==> #[trigger] ends[j]<tested.code.len() && !stopped(a,tested,ends[j] as int),
+    ensures forall |j:int| 0<=j<ends.len() ==> !stopped(a,b,#[trigger] ends[j] as int),
+{
+    goto_lowering::break_ownership_bounds(tested,b);
+    assert forall |j:int| 0<=j<ends.len() implies !stopped(a,b,#[trigger] ends[j] as int) by {
+        let pc=ends[j] as int;
+        if stopped(a,b,pc) {
+            let k=choose |k:int| a.exits.len()<=k<b.exits.len() && #[trigger] b.exits[k]==pc;
+            assert(k<tested.exits.len());
+            assert(tested.exits[k]==pc) by { reveal(prefix); }
+            assert(stopped(a,tested,pc));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn finish_if_tests(a:Gen,tested:Gen,raw:Gen,b:Gen,bs:Seq<(Expr,Block)>,fallback:Block,blocks:Seq<LayoutBlock>,tail:LayoutBlock,
+    tests:Seq<IfTest>,ends:Seq<usize>)
+    requires if_tests_prefix(a,tested,bs,blocks,tests,ends), tests.len()==bs.len(), tail.left==tested.code.len(),
+        if_exit_prefix(bs,fallback,tests,blocks), empty_block(fallback) ==> raw==tested,
+        widened(tested,raw), goto_lowering::jump_ownership(tested,b), b==(Gen{code:b.code,..raw}), raw.code.len()==b.code.len(),
+        if_arm_entry(a,tail), tail.closed==Some(raw), tail.left<=tail.right<=raw.code.len(),
+        forall |j:int| 0<=j<ends.len() ==> #[trigger] ends[j]<tested.code.len() && !stopped(a,tested,ends[j] as int),
+        forall |k:int| 0<=k<raw.code.len() && !opened(ends,k) ==> #[trigger] b.code[k]==raw.code[k],
+        forall |j:int| 0<=j<ends.len() ==> jumps_to(b.code,#[trigger] ends[j] as int,b.code.len() as int),
+    ensures if_tests(a,b,bs,blocks.push(tail),tests),
+{
+    hide(if_tests_prefix);
+    let all=blocks.push(tail);
+    assert(prefix(tested.code,raw.code) && prefix(tested.constants,b.constants) && prefix(tested.captured,b.captured)
+        && prefix(tested.exits,b.exits) && tested.stack<=b.stack && tested.outer==b.outer
+        && tested.scope==b.scope) by { reveal(widened); reveal(entered); }
+    goto_lowering::break_ownership_bounds(tested,b);
+    forall_ends_not_stopped(a,tested,b,ends);
+    assert(if_arm_frame(b,tail)) by {
+        goto_lowering::no_new_owner(raw,b);
+        assert forall |pc:int| tail.left<=pc<raw.code.len() implies #[trigger] b.code[pc]==raw.code[pc] by { reveal(opened); }
+    }
+    assert forall |j:int| 0<=j<tests.len() implies ({let t=#[trigger] tests[j]; let l=all[j];
+        &&& t.before.code.len()==if j==0 {a.code.len() as int} else {tests[j-1].next}
+        &&& if_test_shape(a,bs[j].0,l,t) && if_test_words(t,b.code) && if_arm_frame(b,l) && if_test_exits(a,b,t)
+        &&& t.next==l.closed.unwrap().code.len()+1 ==> jumps_to(b.code,l.closed.unwrap().code.len() as int,b.code.len() as int)
+            && !stopped(a,b,l.closed.unwrap().code.len() as int)
+        &&& t.next==l.closed.unwrap().code.len() ==> t.next==b.code.len()
+    }) by {
+        reveal(if_tests_prefix); reveal(prefix_arm);
+        assert(all[j]==blocks[j]);
+        let t=tests[j];
+        assert forall |pc:int| t.before.code.len()<=pc<t.tested.code.len() implies #[trigger] b.code[pc]==tested.code[pc] by {
+            assert(!opened(ends,pc)) by { reveal(opened); }
+            reveal(prefix);
+        }
+        retain_if_test(t,tested.code,b.code);
+        assert forall |pc:int| all[j].left<=pc<all[j].closed.unwrap().code.len()
+            implies #[trigger] b.code[pc]==tested.code[pc] by {
+            assert(!opened(ends,pc)) by { reveal(opened); }
+            reveal(prefix);
+        }
+        carry_if_arm(tested,b,all[j]);
+        carry_if_test_exits(a,tested,b,t);
+        if t.next==all[j].closed.unwrap().code.len()+1 {
+            let pc=all[j].closed.unwrap().code.len() as usize;
+            let k=choose |k:int| 0<=k<ends.len() && #[trigger] ends[k]==pc;
+            assert(jumps_to(b.code,ends[k] as int,b.code.len() as int) && !stopped(a,b,ends[k] as int));
+        } else {
+            assert(j+1==bs.len() && empty_block(fallback));
+            assert(t==tests.last());
+        }
+    }
+    reveal(if_tests_prefix);
+}
+
+pub(super) proof fn if_arm_at(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,j:int)
+    requires if_tests(a,b,bs,blocks,tests), 0<=j<=bs.len(),
+    ensures if_arm_entry(a,blocks[j]), if_arm_frame(b,blocks[j]), blocks.len()==bs.len()+1 && tests.len()==bs.len(),
+        j<bs.len() ==> ({let t=tests[j]; let l=blocks[j];
+            &&& t.before.code.len()==if j==0 {a.code.len() as int} else {tests[j-1].next}
+            &&& if_test_shape(a,bs[j].0,l,t) && if_test_words(t,b.code) && if_test_exits(a,b,t)
+            &&& (t.next==l.closed.unwrap().code.len()+1 ==> jumps_to(b.code,l.closed.unwrap().code.len() as int,b.code.len() as int)
+                && !stopped(a,b,l.closed.unwrap().code.len() as int))
+            &&& (t.next==l.closed.unwrap().code.len() ==> t.next==b.code.len())
+        }),
+        j==bs.len() ==> blocks[j].closed.unwrap().code.len()==b.code.len()
+            && blocks[j].left==if j==0 {a.code.len() as int} else {tests[j-1].next},
+{}
+
+pub(super) proof fn ordered_if_children(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,i:int,j:int)
+    requires if_tests(a,b,bs,blocks,tests), 0<=i<j<=bs.len(),
+    ensures blocks[i].closed.unwrap().code.len()<=tests[i].next<=blocks[j].left,
+    decreases j-i,
+{
+    if j==i+1 {
+        assert(blocks[i].closed.unwrap().code.len()<=tests[i].next);
+    } else {
+        ordered_if_children(a,b,bs,blocks,tests,i,j-1);
+        assert(blocks[j-1].left<=blocks[j-1].closed.unwrap().code.len()) by { assert(if_test_shape(a,bs[j-1].0,blocks[j-1],tests[j-1])); }
+    }
+    if j<bs.len() {
+        assert(tests[j].before.code.len()==tests[j-1].next);
+        assert(tests[j].before.code.len()<=blocks[j].left);
+    }
+}
+
+pub(super) proof fn if_test_bounds(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,i:int)
+    requires if_tests(a,b,bs,blocks,tests), 0<=i<bs.len(),
+    ensures a.code.len()<=tests[i].before.code.len()<=tests[i].tested.code.len()<=tests[i].next<=b.code.len(),
+{
+    if_arm_at(a,b,bs,blocks,tests,i);
+    if i>0 {
+        if_arm_at(a,b,bs,blocks,tests,0);
+        if_arm_at(a,b,bs,blocks,tests,i-1);
+        if i>1 { ordered_if_children(a,b,bs,blocks,tests,0,i-1); }
+        assert(a.code.len()<=blocks[0].left<=blocks[i-1].right<=tests[i].before.code.len());
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn if_test_disjoint_arm(a:Gen,b:Gen,bs:Seq<(Expr,Block)>,blocks:Seq<LayoutBlock>,tests:Seq<IfTest>,i:int,j:int)
+    requires if_tests(a,b,bs,blocks,tests), 0<=i<bs.len(), 0<=j<=bs.len(),
+    ensures tests[i].tested.code.len()<=blocks[j].left || blocks[j].right<=tests[i].before.code.len(),
+{
+    hide(if_tests); hide(if_test_shape); hide(if_arm_frame);
+    if_arm_at(a,b,bs,blocks,tests,i);
+    if j==i { reveal(if_test_shape); }
+    else if i<j {
+        ordered_if_children(a,b,bs,blocks,tests,i,j);
+        reveal(if_test_shape);
+    } else {
+        if_arm_at(a,b,bs,blocks,tests,j);
+        if j+1<i {
+            ordered_if_children(a,b,bs,blocks,tests,j,i-1);
+            if_arm_at(a,b,bs,blocks,tests,i-1);
+        }
+        reveal(if_test_shape); reveal(if_arm_frame);
+    }
 }
 
 pub(crate) open spec fn empty_layout(pc:int) -> LayoutBlock {
@@ -124,6 +531,13 @@ pub(crate) open spec fn tiled_sites(s:Seq<LayoutSite>,left:int,right:int) -> boo
 
 pub(crate) closed spec fn site_goto(p:LayoutSite,o:goto_lowering::SiteOrigin) -> bool {
     p.jump==Some(o) || exists |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o)
+}
+
+pub(super) proof fn site_pending_child(p:LayoutSite,o:goto_lowering::SiteOrigin) -> (j:int)
+    requires p.jump.is_none(), site_goto(p,o),
+    ensures 0<=j<p.blocks.len(), p.blocks[j].pending.contains(o),
+{
+    choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o)
 }
 
 pub(super) proof fn only_child_pending(p:LayoutSite,o:goto_lowering::SiteOrigin)
@@ -796,6 +1210,11 @@ pub(crate) closed spec fn source_child(st:Stmt,i:int) -> Option<Block> {
     }
 }
 
+pub(super) proof fn if_source_child(st:Stmt,j:int)
+    requires st is If, 0<=j<=st->If_0.len(),
+    ensures source_child(st,j)==Some(if j<st->If_0.len() {st->If_0@[j].1} else {st->If_1}),
+{}
+
 pub(crate) closed spec fn source_at(b:Block,path:Seq<int>) -> Option<Stmt>
     decreases path.len(),
 {
@@ -908,7 +1327,7 @@ pub(crate) closed spec fn routes_match(b:Block,l:LayoutBlock) -> bool {
     forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) ==> l.routes.dom().contains(o) && routed(b,l,o)
 }
 
-proof fn site_child(st:Stmt,site:LayoutSite,j:int)
+pub(super) proof fn site_child(st:Stmt,site:LayoutSite,j:int)
     requires layout_site(st,site), 0<=j<site.blocks.len(),
     ensures source_child(st,j).is_some(), layout_block(source_child(st,j).unwrap(),site.blocks[j]),
 {}
@@ -931,6 +1350,18 @@ proof fn prepend_route_absence(head:ScopeId,tail:Seq<ScopeId>,name:Seq<char>)
     }
 }
 
+proof fn child_route_lookup(b:Block,l:LayoutBlock,i:int,j:int,tail:Seq<int>)
+    requires 0<=i<b.len() && i<l.sites.len(), 0<=j<l.sites[i].blocks.len(), source_child(b@[i],j).is_some(),
+    ensures layout_at(l,seq![i,j]+tail)==layout_at(l.sites[i].blocks[j],tail),
+        scope_path(b,l,seq![i,j]+tail)==seq![ScopeId{body:source_child(b@[i],j).unwrap(),pc:l.sites[i].blocks[j].left}]
+            +scope_path(source_child(b@[i],j).unwrap(),l.sites[i].blocks[j],tail),
+{
+    let path=seq![i,j]+tail;
+    assert(path[0]==i && path[1]==j && path.skip(2) =~= tail);
+    assert(layout_at(l,path)==layout_at(l.sites[i].blocks[j],tail)) by { reveal_with_fuel(layout_at,1); }
+    scope_path_step(b,l,path,|id:ScopeId,_:LayoutBlock| id);
+}
+
 #[verifier::spinoff_prover]
 proof fn record_child_route(b:Block,l:LayoutBlock,i:int,j:int,o:goto_lowering::SiteOrigin)
     requires 0<=i<b.len(), i<l.sites.len(), layout_site(b@[i],l.sites[i]),
@@ -947,13 +1378,10 @@ proof fn record_child_route(b:Block,l:LayoutBlock,i:int,j:int,o:goto_lowering::S
     let child=source_child(b@[i],j).unwrap();
     pending_route(child,inner,o);
     let tail=inner.routes[o];
-    let path=l.routes[o];
-    assert(path.len()==2+tail.len() && path[0]==i && path[1]==j && path.skip(2) =~= tail);
-    assert(layout_at(l,path)==layout_at(inner,tail)) by { reveal_with_fuel(layout_at,1); }
+    child_route_lookup(b,l,i,j,tail);
     let sub=scope_path(child,inner,tail);
     assert(layout_at(inner,tail).is_some() && layout_at(inner,tail).unwrap().jump==Some(o)
         && (forall |k:int| 0<=k<sub.len() ==> label_index((#[trigger] sub[k]).body@,o.name).is_none())) by { reveal(routed); }
-    scope_path_step(b,l,path,|id:ScopeId,image:LayoutBlock| id);
     prepend_route_absence(ScopeId {body:child,pc:inner.left},sub,o.name);
     assert(routed(b,l,o)) by { reveal(routed); }
 }
@@ -1040,6 +1468,19 @@ pub(super) proof fn route_from_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering:
 }
 
 #[verifier::spinoff_prover]
+proof fn emitted_child_route(sites:Seq<LayoutSite>,i:int,o:goto_lowering::SiteOrigin,path:Seq<int>) -> (j:int)
+    requires 0<=i<sites.len(), site_goto(sites[i],o), sites[i].jump.is_none(),
+        path==emitted_route(sites,o), path.len()>0 && path[0]==i,
+    ensures 0<=j<sites[i].blocks.len() && sites[i].blocks[j].pending.contains(o),
+        path==seq![i,j]+sites[i].blocks[j].routes[o],
+{
+    goto_in_block(sites,i,o);
+    let k=choose |k:int| 0<=k<sites.len() && #[trigger] site_goto(sites[k],o);
+    assert(path[0]==k && k==i);
+    choose |j:int| 0<=j<sites[k].blocks.len() && (#[trigger] sites[k].blocks[j]).pending.contains(o)
+}
+
+#[verifier::spinoff_prover]
 pub(super) proof fn do_pending_route(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do, l.sites[i].blocks[0].pending.contains(o),
     ensures site_goto(l.sites[i],o), l.routes[o]==seq![i,0int]+l.sites[i].blocks[0].routes[o],
@@ -1049,12 +1490,68 @@ pub(super) proof fn do_pending_route(b:Block,l:LayoutBlock,i:int,o:goto_lowering
     goto_in_site(l.sites[i],o,0);
     let path=route_from_site(b,l,i,o);
     assert(l.routes==emitted_routes(l.sites)) by { layout_emitted(b,l); reveal(route_history); }
-    let j=choose |j:int| 0<=j<l.sites.len() && #[trigger] site_goto(l.sites[j],o);
-    let site=l.sites[j];
     assert(path==emitted_route(l.sites,o));
-    assert(path[0]==j);
-    assert(j==i && site.jump.is_none() && site.blocks.len()==1);
-    assert(path==seq![i,0int]+site.blocks[0].routes[o]);
+    let child=emitted_child_route(l.sites,i,o,path);
+    assert(child==0);
+}
+
+pub(super) proof fn pending_entry_pc(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), l.pending.contains(o),
+    ensures l.left<=goto_lowering::goto_entry(o)<=o.pc<l.right,
+{
+    let i=goto_site_index(l.sites,o);
+    park_in_image(b,l,i,o);
+}
+
+#[verifier::spinoff_prover]
+proof fn unique_if_origin(a:Gen,b:Gen,st:Stmt,site:LayoutSite,j:int,m:int,o:goto_lowering::SiteOrigin)
+    requires st is If, layout_site(st,site), if_tests(a,b,st->If_0@,site.blocks,site.tests),
+        0<=j<site.blocks.len(), 0<=m<site.blocks.len(), site.blocks[j].pending.contains(o), site.blocks[m].pending.contains(o),
+    ensures j==m,
+{
+    hide(layout_site); hide(if_tests); hide(if_arm_frame); hide(if_test_shape);
+    let bs=st->If_0@;
+    site_child(st,site,j);
+    site_child(st,site,m);
+    pending_entry_pc(source_child(st,j).unwrap(),site.blocks[j],o);
+    pending_entry_pc(source_child(st,m).unwrap(),site.blocks[m],o);
+    if_arm_at(a,b,bs,site.blocks,site.tests,j);
+    if_arm_at(a,b,bs,site.blocks,site.tests,m);
+    if j<m { ordered_if_children(a,b,bs,site.blocks,site.tests,j,m); }
+    if m<j { ordered_if_children(a,b,bs,site.blocks,site.tests,m,j); }
+    reveal(if_arm_frame);
+}
+
+#[verifier::spinoff_prover]
+proof fn if_emitted_child(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin) -> (m:int)
+    requires layout_block(b,l), 0<=i<b.len(), b@[i] is If, site_goto(l.sites[i],o),
+    ensures 0<=m<l.sites[i].blocks.len(), l.sites[i].blocks[m].pending.contains(o),
+        l.routes[o]==seq![i,m]+l.sites[i].blocks[m].routes[o],
+{
+    hide(layout_block); hide(layout_site); hide(emitted_block);
+    root_layout_site(b,l,i);
+    let pos=route_from_site(b,l,i,o);
+    assert(l.routes==emitted_routes(l.sites)) by { layout_emitted(b,l); reveal(route_history); reveal(emitted_block); }
+    assert(l.sites[i].jump.is_none()) by { reveal(layout_site); }
+    assert(pos==emitted_route(l.sites,o));
+    emitted_child_route(l.sites,i,o,pos)
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn if_pending_route(b:Block,l:LayoutBlock,i:int,j:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), b@[i] is If,
+        0<=j<l.sites[i].blocks.len(), l.sites[i].blocks[j].pending.contains(o),
+    ensures site_goto(l.sites[i],o), l.routes[o]==seq![i,j]+l.sites[i].blocks[j].routes[o],
+{
+    hide(layout_block); hide(layout_site);
+    let st=b@[i];
+    let site=l.sites[i];
+    goto_in_site(site,o,j);
+    let m=if_emitted_child(b,l,i,o);
+    let k=group_at(b,l,i);
+    let run=l.runs[k];
+    root_layout_site(b,l,i);
+    unique_if_origin(run.pre,run.post,st,site,j,m,o);
 }
 
 pub(crate) proof fn one_child_route(b:Block,l:LayoutBlock,path:Seq<int>)

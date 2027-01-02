@@ -68,6 +68,7 @@ pub(crate) open spec fn group_child(st:Stmt,r:RunGroup,p:LayoutSite) -> bool {
     &&& (st is Do ==> p.blocks.len()==1 && p.blocks[0].image.is_some() && !p.blocks[0].image.unwrap().repeat
         && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post))
     &&& (st is Label ==> r.pre==r.post)
+    &&& (st is If ==> if_tests(r.pre,r.post,st->If_0@,p.blocks,p.tests))
 }
 
 closed spec fn grouped_width(ss:Seq<Stmt>,r:RunGroup) -> bool {
@@ -360,28 +361,11 @@ pub(super) proof fn label_group_successor(ast:Block,l:LayoutBlock,i:int,x:Ctx,s:
     }),
 {
     hide(layout_block);
-    layout_groups(ast,l);
-    root_layout_site(ast,l,i);
-    let a=l.image.unwrap().entry;
-    let b=layout_image(l,a);
-    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
+    let k=group_at(ast,l,i);
     let r=l.runs[k];
-    assert(r.pre==r.post && r.to==r.from+1 && r.from==i);
-    assert(ast@.subrange(i,i) =~= Seq::<Stmt>::empty());
-    if i+1==ast.len() {
-        layout_end(ast,l);
-        assert(l.sites.last()==l.sites[i]);
-    } else {
-        assert(k+1<l.runs.len()) by {
-            if k+1==l.runs.len() { assert(l.runs.last()==r); }
-        }
-        let j=group_index_at(ast@,l.sites,l.runs,a,b,i+1);
-        assert(l.runs[k+1].from==i+1 && l.runs[k+1].pre==r.pre);
-        if j<k+1 { group_source_order(ast@,l.sites,l.runs,a,b,j,k+1); }
-        if j>k+1 { group_source_order(ast@,l.sites,l.runs,a,b,k+1,j); }
-        assert(j==k+1 && ast@.subrange(i+1,i+1) =~= Seq::<Stmt>::empty());
-    }
-    reveal_with_fuel(stmt_run,1);
+    assert(r.pre==r.post && r.from==i && r.to==i+1);
+    span_empty(ast@,i,r.pre.scope,x,s);
+    if i+1<ast.len() { span_empty(ast@,i+1,r.post.scope,x,s); }
 }
 
 pub(in super::super) proof fn first_goto_group(ss:Seq<Stmt>,l:LayoutBlock,a:Gen)
@@ -411,14 +395,15 @@ proof fn span_resume(ss:Seq<Stmt>,lo:int,i:int,hi:int,g:Scope,x:Ctx,s:Store,h:Sc
     ensures span(ss,lo,hi,g)(x,s)==span(ss,i,hi,h)(x,t),
     decreases hi-i,
 {
-    if i==hi { assert(ss.subrange(i,hi)==Seq::<Stmt>::empty()); }
+    hide(span); hide(stmt_run);
+    if i==lo { span_empty(ss,i,g,x,s); }
+    else if i==hi { span_empty(ss,i,h,x,t); }
     else {
         span_resume(ss,lo,i,hi-1,g,x,s,h,t);
-        let whole=ss.subrange(lo,hi);
-        let rest=ss.subrange(i,hi);
-        assert(whole.drop_last() =~= ss.subrange(lo,hi-1));
-        assert(rest.drop_last() =~= ss.subrange(i,hi-1));
-        assert(whole.last()==rest.last() && whole.last()==ss[hi-1]);
+        span_more(ss,lo,hi-1,g);
+        if i==hi-1 { span_one(ss,i,h); }
+        else { span_more(ss,i,hi-1,h); }
+        reveal(chain);
     }
 }
 

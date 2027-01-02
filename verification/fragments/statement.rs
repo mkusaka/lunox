@@ -6532,7 +6532,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
             || (after == before && g3 == g2 && i + 1 == bs.len() && empty_block(fallback)),
         patched(g3, g4, g1.code.len() - 1),
     ensures
-        widened(a, g4), branched(a, g4, bs, fallback, i + 1, after),
+        widened(a, g4), entered(g0,g4), branched(a, g4, bs, fallback, i + 1, after),
         forall |j: int| 0 <= j < after.len() ==> a.code.len() <= #[trigger] after[j] < g4.code.len()
             && !stopped(a, g4, after[j] as int),
 {

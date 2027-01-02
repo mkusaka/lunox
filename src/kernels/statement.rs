@@ -1164,6 +1164,8 @@ pub(crate) fn statement(
     #[cfg(verus_keep_ghost)]
     let mut blocks = verus_exec_expr!(Ghost(Seq::<LayoutBlock>::empty()));
     #[cfg(verus_keep_ghost)]
+    let mut tests = verus_exec_expr!(Ghost(Seq::<IfTest>::empty()));
+    #[cfg(verus_keep_ghost)]
     let mut jump: Ghost<Option<goto_lowering::SiteOrigin>> = verus_exec_expr!(Ghost(None));
     let out = match stmt {
         Stmt::LocalFunction(name, rhs) => local_function(g, name, rhs),
@@ -1211,6 +1213,8 @@ pub(crate) fn statement(
                 fallback,
                 #[cfg(verus_keep_ghost)]
                 &mut blocks,
+                #[cfg(verus_keep_ghost)]
+                &mut tests,
             )?;
             #[cfg(verus_keep_ghost)]
             proof! { if_step(start, g@, *stmt, *branches, *fallback); }
@@ -1384,7 +1388,7 @@ pub(crate) fn statement(
         *layout = verus_exec_expr!(Ghost(LayoutSite {
             left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@,
             mark:if *stmt is Label {Some(active_mark(stack@))} else {None}, jump:jump@,
-            jump_words:if *stmt is Goto {Some((start,g@))} else {None},
+            jump_words:if *stmt is Goto {Some((start,g@))} else {None}, tests:tests@,
         }));
         proof! {
             if out.is_ok() {
@@ -1565,6 +1569,7 @@ pub(crate) fn statements(
             mark: None,
             jump: None,
             jump_words: None,
+            tests: Seq::empty(),
         }));
         statement(
             g,
@@ -2593,6 +2598,7 @@ pub(crate) fn generic_loop(
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && final(layout)@.len()==branches@.len()+1
+        && if_tests(old(g)@,final(g)@,branches@,final(layout)@,final(tests_out)@)
         && (forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(old(g)@,final(g)@,o) <==> child_origins(final(layout)@,o))
         && (forall |j:int| 0<=j<final(layout)@.len() ==> pending_recorded(#[trigger] final(layout)@[j],final(stack)@)
             && pending_parks(final(layout)@[j],final(g)@.code))
@@ -2610,14 +2616,19 @@ pub(crate) fn conditional(
     branches: &Vec<(Expr, Block)>,
     fallback: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<Seq<LayoutBlock>>,
+    #[cfg(verus_keep_ghost)] tests_out: &mut Ghost<Seq<IfTest>>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; let ghost initial=stack@; let ghost mut blocks=Seq::<LayoutBlock>::empty(); }
+    proof_decl! {
+        let ghost start = g@; let ghost initial=stack@;
+        let ghost mut blocks=Seq::<LayoutBlock>::empty(); let ghost mut tests=Seq::<IfTest>::empty();
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
         no_branches(start, branches@, *fallback); empty_child_history(start,blocks); label_stack_same(initial);
         goto_lowering::no_new_owner(start,start);
         goto_lowering::records_same(initial,outward_children(blocks));
+        no_if_tests(start,branches@);
     }
     let mut ends: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -2625,6 +2636,7 @@ pub(crate) fn conditional(
         invariant
             i <= branches.len(), start == old(g)@, sane(start), widened(start, g@),
             branched(start, g@, branches@, *fallback, i as int, ends@), goto_lowering::jump_ownership(start,g@),
+            tests.len()==i, if_tests_prefix(start,g@,branches@,blocks,tests,ends@), if_exit_prefix(branches@,*fallback,tests,blocks),
             label_stack(stack@,g@.code.len() as int), kept_label_stack(initial,stack@), blocks.len()==i,
             goto_lowering::records_from(initial,stack@,outward_children(blocks)),
             goto_lowering::same_outer_frontiers(initial,stack@),
@@ -2680,6 +2692,13 @@ pub(crate) fn conditional(
         proof! {
             next_branch(start, g0, g1, g2, g3, g@, branches@, *fallback, i as int, before, ends@);
             goto_lowering::lift_jump_ownership(g0,g1,g2,g@);
+            next_if_test(start,g0,g1,g2,g3,g@,branches@,blocks,tests,child@,before,ends@);
+            assert(g@.code.len()==g2.code.len() ==> i+1==branches.len() && empty_block(*fallback)) by {
+                reveal(patched); reveal(pushed); reveal(empty_block);
+            }
+            let t=IfTest {before:g0,tested:g1,next:g@.code.len() as int};
+            append_if_exit(branches@,*fallback,tests,blocks,t,child@);
+            tests=tests.push(t);
             new_child_records(initial,before_branch,stack@,blocks,child@);
             goto_lowering::append_jump_ownership(start,g0,g@);
             label_stack_extends(stack@,g2.code.len() as int,g@.code.len() as int);
@@ -2746,6 +2765,7 @@ pub(crate) fn conditional(
     proof! {
         new_child_records(initial,before_tail,stack@,blocks,tail@);
         goto_lowering::append_jump_ownership(start,tested,last);
+        assert(if_arm_entry(start,tail@)) by { reveal(widened); }
     }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -2753,6 +2773,8 @@ pub(crate) fn conditional(
             i <= ends.len(), sane(g@), g@ == (Gen { code: g@.code, ..last }), g@.code.len() == last.code.len(),
             forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(start,last,o) <==> child_origins(layout@,o),
             layout@==blocks.push(tail@), blocks.len()==branches@.len(),
+            tests.len()==branches@.len(), if_tests_prefix(start,tested,branches@,blocks,tests,ends@),
+            if_exit_prefix(branches@,*fallback,tests,blocks),
             layout_block(*fallback,tail@) && child_at(tail@,start.code.len() as int,last.code.len() as int),
             forall |j:int| 0<=j<blocks.len() ==> layout_block(branches@[j].1,#[trigger] blocks[j])
                 && child_at(blocks[j],start.code.len() as int,last.code.len() as int),
@@ -2769,6 +2791,8 @@ pub(crate) fn conditional(
     #[cfg(verus_keep_ghost)]
     proof! {
         last_branch(start,tested,last,g@,branches@,*fallback,ends@);
+        goto_lowering::retain_jump_ownership(tested,last,g@);
+        finish_if_tests(start,tested,last,g@,branches@,*fallback,blocks,tail@,tests,ends@);
         label_stack_kept(initial,before_tail,stack@);
         goto_lowering::keep_frontiers(initial,before_tail,stack@);
         same_origin_delta(start,last,g@);
@@ -2780,6 +2804,10 @@ pub(crate) fn conditional(
             }
             pending_parks_slice(child,last.code,g@.code);
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    {
+        *tests_out = verus_exec_expr!(Ghost(tests));
     }
     Ok(())
 }
