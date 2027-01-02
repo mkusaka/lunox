@@ -226,9 +226,9 @@ pub(super) proof fn framed_public_write(id:usize,at:Address,value:Value,l:Layout
         super::super::super::capture::detached(&l,0)==super::super::super::capture::detached(&other,0),
         ({let args=seq![Value::Table(at.table),at.key,value];
           framed_replies(id,args,h,response(Request::NewIndex,args,h),response(Request::NewIndex,args,public_heap(id,h))) }),
-    ensures match write_field(l,at,value,h) {
-        None => write_field(other,at,value,public_heap(id,h)).is_none(),
-        Some(next) => write_field(other,at,value,public_heap(id,h))==Some(public_heap(id,next))
+    ensures match write_index(l,Ref::Field(at),value,h) {
+        None => write_index(other,Ref::Field(at),value,public_heap(id,h)).is_none(),
+        Some(next) => write_index(other,Ref::Field(at),value,public_heap(id,h))==Some(public_heap(id,next))
             && private_log(id,next.log)==private_log(id,h.log) && inaccessible(id,Seq::empty(),next),
     },
 {
@@ -236,8 +236,8 @@ pub(super) proof fn framed_public_write(id:usize,at:Address,value:Value,l:Layout
     reveal(framed_replies);
     reveal(inaccessible);
     reveal(ask);
-    reveal(write_field);
-    if let Some(next)=write_field(l,at,value,h) {
+    reveal(write_index);
+    if let Some(next)=write_index(l,Ref::Field(at),value,h) {
         if !needs_field(Request::NewIndex,at,h) {
             let e=Entry::Write {at,value};
             private_and_public_write(id,h,next,e);

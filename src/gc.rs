@@ -1752,6 +1752,11 @@ impl Lua {
     }
 
     #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn host_gc_running_incrementally(&self) -> bool {
+        !self.gc_paused && self.collector.mode == Mode::Incremental && !self.finalizers.busy
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn host_gc_stopped_between_cycles(&self) -> bool {
         self.gc_paused
             && self.collector.mode == Mode::Incremental
