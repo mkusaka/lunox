@@ -424,6 +424,62 @@ pub(crate) fn begin_call(
     Ok((callee, end))
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
+        name is Forloop || name is Forprep || name is Tforprep || name is Tforcall || name is Tforloop,
+    ensures step_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)), out is Ok ==> kept(*old(r), *final(r)),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[inline(always)]
+fn loop_step(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
+    let (a, c) = (ins.a(), ins.c());
+    match name {
+        Opcode::Forloop => {
+            let mut control = Control::from_slots([r.read(a)?, r.read(a + 1)?, r.read(a + 2)?]);
+            if control.advance()? {
+                r.write(a, control.counter)?;
+                r.write(a + 2, control.index)?;
+                r.jump(-(ins.bx() as i64))?;
+            }
+        }
+        Opcode::Forprep => match Control::prepare(r.read(a)?, r.read(a + 1)?, r.read(a + 2)?) {
+            Ok(Some(control)) => {
+                r.write(a, control.counter)?;
+                r.write(a + 1, control.step)?;
+                r.write(a + 2, control.index)?;
+                accelerate(vm, r, a, ins.bx())?;
+            }
+            Ok(None) => r.jump(ins.bx() as i64 + 1)?,
+            Err(err) => return Err(vm.loop_error(r, err)),
+        },
+        Opcode::Tforprep => {
+            let close = r.read(a + 3)?;
+            vm.track_iterator(r, a + 2, &close)?;
+            r.write(a + 3, r.read(a + 2)?)?;
+            r.write(a + 2, close)?;
+            r.jump(ins.bx() as i64)?;
+        }
+        Opcode::Tforcall => {
+            let base = a + 3;
+            vm.expose(r, r.pc - 1, base);
+            let callee = r.read(a)?;
+            vm.check_iterator(&callee)?;
+            let args = vec![r.read(a + 1)?, r.read(base)?];
+            // The iterator call occupies the caller's control slot and
+            // everything above it. Its arguments now live in the callee.
+            r.clear_dead(base);
+            r.suspension.waiting = Some(Destination::Results(base, c + 1));
+            let label = Some(("for iterator", "for iterator"));
+            return Ok(Some(Step::Call(callee, args, label)));
+        }
+        Opcode::Tforloop if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
+        Opcode::Tforloop => {}
+        _ => return Err(vm.unsupported(name)),
+    }
+    Ok(None)
+}
+
 // Every tag except SETLIST, CALL, TAILCALL, RETURN, VARARGPREP and VARARG.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
@@ -431,6 +487,7 @@ pub(crate) fn begin_call(
         parked(out, *final(r)),
         out is Ok ==> kept(*old(r), *final(r)),
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(60))]
 #[inline(always)]
 pub(crate) fn execute(
@@ -523,46 +580,13 @@ pub(crate) fn execute(
             let value = r.read(a)?;
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }
-        Opcode::Forloop => {
-            let mut control = Control::from_slots([r.read(a)?, r.read(a + 1)?, r.read(a + 2)?]);
-            if control.advance()? {
-                r.write(a, control.counter)?;
-                r.write(a + 2, control.index)?;
-                r.jump(-(ins.bx() as i64))?;
-            }
+        Opcode::Forloop
+        | Opcode::Forprep
+        | Opcode::Tforprep
+        | Opcode::Tforcall
+        | Opcode::Tforloop => {
+            return loop_step(vm, r, name, ins);
         }
-        Opcode::Forprep => match Control::prepare(r.read(a)?, r.read(a + 1)?, r.read(a + 2)?) {
-            Ok(Some(control)) => {
-                r.write(a, control.counter)?;
-                r.write(a + 1, control.step)?;
-                r.write(a + 2, control.index)?;
-                accelerate(vm, r, a, ins.bx())?;
-            }
-            Ok(None) => r.jump(ins.bx() as i64 + 1)?,
-            Err(err) => return Err(vm.loop_error(r, err)),
-        },
-        Opcode::Tforprep => {
-            let close = r.read(a + 3)?;
-            vm.track_iterator(r, a + 2, &close)?;
-            r.write(a + 3, r.read(a + 2)?)?;
-            r.write(a + 2, close)?;
-            r.jump(ins.bx() as i64)?;
-        }
-        Opcode::Tforcall => {
-            let base = a + 3;
-            vm.expose(r, r.pc - 1, base);
-            let callee = r.read(a)?;
-            vm.check_iterator(&callee)?;
-            let args = vec![r.read(a + 1)?, r.read(base)?];
-            // The iterator call occupies the caller's control slot and
-            // everything above it. Its arguments now live in the callee.
-            r.clear_dead(base);
-            r.suspension.waiting = Some(Destination::Results(base, c + 1));
-            let label = Some(("for iterator", "for iterator"));
-            return Ok(Some(Step::Call(callee, args, label)));
-        }
-        Opcode::Tforloop if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
-        Opcode::Tforloop => {}
         Opcode::Closure => vm.new_closure(r, a, ins.bx())?,
         Opcode::Getvarg => r.write(a, vm.hidden_argument(r, c)?)?,
         Opcode::Errnnil if r.read(a)? != Value::Nil => {
