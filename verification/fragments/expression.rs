@@ -2631,8 +2631,11 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
         sane(a), extended(a, mid), 0 <= index < mid.constants.len(), same_constant(mid.constants[index], value),
         index_load(mid, b, dest, index), dest < a.stack,
     ensures grows(a, b), yields(a.code.len() as int, b, constant(value), dest, 255, true),
+        pool_consumers::selected_at(b,a.code.len() as int,pool_consumers::PoolUse::Load,value),
 {
     grown(a, mid, b);
+    assert(b.constants[index]==mid.constants[index]);
+    pool_consumers::certify_load(mid,b,dest,index,value);
     {
         let start = a.code.len() as int;
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) implies
@@ -2655,9 +2658,17 @@ proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), stands_constant(e, k) || folds_to(e, k), dest < 255,
         yields(begin.code.len() as int, b, constant(k), dest, 255, true),
+        pool_consumers::pool_index(b.code,a.code.len() as int,pool_consumers::PoolUse::Load).is_some()
+            ==> pool_consumers::selected_at(b,a.code.len() as int,pool_consumers::PoolUse::Load,k),
     ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+        pool_consumers::pool_index(b.code,a.code.len() as int,pool_consumers::PoolUse::Load).is_some()
+            ==> pool_consumers::selected_source_at(b,a.code.len() as int,pool_consumers::PoolUse::Load,e),
 {
     grown(a, begin, b);
+    if pool_consumers::pool_index(b.code,a.code.len() as int,pool_consumers::PoolUse::Load).is_some() {
+        if folds_to(e,k) { literal_constant(e,k); }
+        pool_consumers::certify_source(b,a.code.len() as int,pool_consumers::PoolUse::Load,e,k);
+    }
     let m = meaning(e, a.scope);
     assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies constant(k)(x, s) == m(x, s) by {
         assert(eval(e, a.scope, x, s).is_some());
@@ -4066,6 +4077,28 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
     }
 }
 
+pub(crate) open spec fn arithmetic_sources(b:Gen,e:Expr) -> bool {
+    pool_consumers::selected_source_at(b,b.code.len()-2,pool_consumers::PoolUse::Arithmetic,e)
+        && pool_consumers::selected_source_at(b,b.code.len()-1,pool_consumers::PoolUse::Helper,e)
+}
+
+proof fn certify_indexed_arithmetic(read:Gen,fast:Gen,b:Gen,e:Expr,k:Constant,i:int,event:int,flip:bool,w:u32,h:u32)
+    requires pushed(read,fast,w), pushed(fast,b,h), 6<=event<=15,
+        tag(w)==event+16, c_of(w)==i, w&32768u32==0,
+        tag(h)==48, b_of(h)==i, c_of(h)==event, (h&32768u32!=0)==flip,
+        0<=i<read.constants.len(), same_constant(read.constants[i],k), folds_to(e,k),
+    ensures arithmetic_sources(b,e),
+{
+    reveal(pushed); reveal(emitted); reveal(grows); reveal(later); reveal(prefix);
+    literal_constant(e,k);
+    assert(fast.constants[i]==read.constants[i] && b.constants[i]==fast.constants[i]);
+    assert(prefix(fast.code,b.code));
+    pool_consumers::certify_abc(read,fast,b,tag(w),a_of(w),b_of(w),i,false,pool_consumers::PoolUse::Arithmetic,i,k);
+    pool_consumers::certify_source(b,read.code.len() as int,pool_consumers::PoolUse::Arithmetic,e,k);
+    pool_consumers::certify_abc(fast,b,b,48,a_of(h),i,event,flip,pool_consumers::PoolUse::Helper,i,k);
+    pool_consumers::certify_source(b,fast.code.len() as int,pool_consumers::PoolUse::Helper,e,k);
+}
+
 proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, value: Constant,
                       index: int, reg: int, dest: int, next: int, w: u32, helper: u32)
     requires
@@ -4469,6 +4502,25 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
     decoded_vote(x,d,w,op,d.0[r],constant_value(k,x.l),jump,s,out);
 }
 
+pub(crate) open spec fn comparison_source(b:Gen,e:Expr) -> bool {
+    e is Binary && tag(b.code.last())==60 ==> {
+        let pc=b.code.len()-1;
+        pool_consumers::selected_source_at(b,pc,pool_consumers::PoolUse::Compare,*e->Binary_1)
+            || pool_consumers::selected_source_at(b,pc,pool_consumers::PoolUse::Compare,*e->Binary_2)
+    }
+}
+
+proof fn certify_comparison(read:Gen,b:Gen,e:Expr,op:Seq<char>,reg:int,k:Constant,jump:bool,w:u32)
+    requires pushed(read,b,w), against_encoded(w,read,op,reg,k,jump), tag(w)==60, stands_constant(e,k),
+    ensures pool_consumers::selected_source_at(b,b.code.len()-1,pool_consumers::PoolUse::Compare,e),
+{
+    reveal(pushed); reveal(emitted); reveal(grows); reveal(later); reveal(prefix);
+    let i=b_of(w);
+    assert(b.constants[i]==read.constants[i]);
+    pool_consumers::certify_abc(read,b,b,60,a_of(w),i,c_of(w),w&32768u32!=0,pool_consumers::PoolUse::Compare,i,k);
+    pool_consumers::certify_source(b,b.code.len()-1,pool_consumers::PoolUse::Compare,e,k);
+}
+
 proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant,
                       reg: int, scratch: int, jump: bool, w: u32)
     requires
@@ -4476,9 +4528,10 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
         grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
-    ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
+    ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump), comparison_source(b,e),
 {
     grown(a, read, b);
+    if tag(w)==60 { certify_comparison(read,b,literal,op,reg,k,jump,w); }
     let start = a.code.len() as int;
     let (m, mv) = (meaning(e, a.scope), meaning(var, a.scope));
     ordered_meaning(e, a.scope, op, var, literal, swap, k);
@@ -5337,23 +5390,59 @@ proof fn captured_value(g: Gen, table: Expr, id: int, x: Ctx, c: Snapshot, start
     assert(s.outside[at] == c.0[x.l.up@[id] as int]);
 }
 
+pub(crate) closed spec fn located_pool_key(b:Gen,e:Expr,p:Place) -> bool {
+    match pool_consumers::place_key(p) {
+        Some(i) => 0<=i<b.constants.len() && match e {
+            Expr::Var(name)=>constant_key(b.constants[i])==Key::Bytes(vstd::utf8::encode_utf8(name@)),
+            Expr::Index(_,key)=>stands_constant(*key,b.constants[i]),
+            _=>false,
+        },
+        None => true,
+    }
+}
+
+proof fn certify_read_key(a:Gen,b:Gen,e:Expr,p:Place)
+    requires located_pool_key(a,e,p), pool_consumers::place_key(p).is_some(),
+        pool_consumers::selected_at(b,a.code.len() as int,pool_consumers::PoolUse::Key,a.constants[pool_consumers::place_key(p).unwrap()]),
+    ensures match e {
+        Expr::Var(name)=>pool_consumers::selected_key_at(b,a.code.len() as int,vstd::utf8::encode_utf8(name@)),
+        Expr::Index(_,key)=>pool_consumers::selected_source_at(b,a.code.len() as int,pool_consumers::PoolUse::Key,*key),
+        _=>false,
+    },
+{
+    let k=a.constants[pool_consumers::place_key(p).unwrap()];
+    match e {
+        Expr::Var(name)=>pool_consumers::certify_key_source(b,a.code.len() as int,vstd::utf8::encode_utf8(name@),k),
+        Expr::Index(_,key)=>pool_consumers::certify_source(b,a.code.len() as int,pool_consumers::PoolUse::Key,*key,k),
+        _=>{},
+    }
+}
+
 proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr, key: Expr, from: TableSource, k: int, p: Place, lo: int, low: int)
     requires
         extended(a, begin), grows(begin, read), extended(read, pool), grows(pool, b), e is Index, stands_for(key, *e->Index_1),
         key is Bytes, 0 <= k < pool.constants.len(), same_constant(pool.constants[k], Constant::Bytes(key->Bytes_0)),
         field_place(pool, b, from, k, p, low), !(p is Local), a.top <= lo,
+        pool_consumers::place_key(p).is_some() ==> pool_consumers::place_key(p)==Some(k),
         match from {
             TableSource::Register(reg) => placed(begin, read, *e->Index_0, reg as int, lo, low),
             TableSource::Upvalue(id) => low == lo && read == begin && *e->Index_0 is Var
                 && slot((*e->Index_0)->Var_0@, a.scope).is_none() && captures(begin, (*e->Index_0)->Var_0@, id as int),
         },
-    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), p, lo),
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), p, lo), located_pool_key(b,e,p),
 {
     grown(a, begin, read);
     grown(a, read, pool);
     grown(a, pool, b);
     grown(read, pool, b);
     grown(begin, read, b);
+    assert(located_pool_key(b,e,p)) by {
+        reveal(same_constant); reveal(constant_key); reveal(stands_for); reveal(stands_constant);
+        if let Some(i)=pool_consumers::place_key(p) {
+            assert(i==k && b.constants[i]==pool.constants[k]);
+            literal_constant(key,b.constants[i]);
+        }
+    }
     let start = a.code.len() as int;
     let table = *e->Index_0;
     let n = target(e, a.scope);
@@ -5656,6 +5745,7 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
                 && w == branch::relation_word(op, reg as u8, scratch as u8, jump)
         },
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump), b.code.len() > a.code.len(),
+        comparison_source(b,e),
 {
     grown(a, ready, read);
     if carried {
@@ -5665,6 +5755,7 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
         }
         literal_test(a, read, b, e, op, var, literal, swap, k, reg, scratch, jump, w);
     } else {
+        branch::relation_word_fields(op,reg as u8,scratch as u8,jump);
         register_test(a, ready, read, b, e, op, var, literal, swap, k, reg, scratch, jump, w);
     }
 }

@@ -642,6 +642,9 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), dest<old(self)@.stack,
         ensures out.is_ok() ==> index_load(old(self)@, final(self)@, dest as int, index as int),
+            out.is_ok() && index<old(self)@.constants.len() ==>
+                pool_consumers::selected_at(final(self)@,old(self)@.code.len() as int,
+                    pool_consumers::PoolUse::Load,old(self)@.constants[index as int]),
     ))]
     pub(crate) fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
         let Some((load, extra)) = constant_words(dest, index) else {
@@ -654,6 +657,15 @@ impl Generator<'_> {
         self.push(load.0);
         if let Some(extra) = extra {
             self.push(extra.0);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let a=old(self)@;
+            if index<a.constants.len() {
+                reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant);
+                assert(self@.constants[index as int]==a.constants[index as int]);
+                pool_consumers::certify_load(a,self@,dest as int,index as int,a.constants[index as int]);
+            }
         }
         Ok(())
     }

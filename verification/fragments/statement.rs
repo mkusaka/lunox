@@ -444,9 +444,14 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
         !table_lowering::table_expr(e),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
     ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
+        field_of(op,t,i).is_some() ==> pool_consumers::selected_source_at(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e),
 {
     grown(a, mid, b);
     if let Some(p) = field_of(op, t, i) {
+        reveal(field_of); reveal(emitted); reveal(pushed);
+        assert(b.constants[at]==mid.constants[at]);
+        pool_consumers::certify_abc(mid,b,b,op.number(),t as int,i as int,at,true,pool_consumers::PoolUse::Stored,at,k);
+        pool_consumers::certify_source(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e,k);
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
             && #[trigger] denotes(x, c.0, p, r) && eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).is_some()
             && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, table_lowering::at_slot(e,a.scope,lo), x, store(b, x, c)).unwrap().1.outside))
@@ -1864,6 +1869,17 @@ proof fn split_words(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, s: 
 
 // SELF, or the key load, MOVE and GETTABLE that stand for it.
 #[verifier::spinoff_prover]
+proof fn method_key(a:Gen,b:Gen,name:Seq<char>,base:int,receiver:int,i:int)
+    requires emitted(a,b,20,base,receiver,i,false), 0<=i<a.constants.len(),
+        a.constants[i] is Bytes, a.constants[i]->Bytes_0@==vstd::utf8::encode_utf8(name),
+    ensures pool_consumers::selected_key_at(b,a.code.len() as int,vstd::utf8::encode_utf8(name)),
+{
+    reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant); reveal(constant_key);
+    assert(b.constants[i]==a.constants[i]);
+    pool_consumers::certify_abc(a,b,b,20,base,receiver,i,false,pool_consumers::PoolUse::Key,i,a.constants[i]);
+    pool_consumers::certify_key_source(b,a.code.len() as int,vstd::utf8::encode_utf8(name),a.constants[i]);
+}
+
 #[verifier::rlimit(60)]
 proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<char>, r: int, base: int,
                      next: int, k: int, direct: bool, sized: Gen, loaded: Gen, copied: Gen)

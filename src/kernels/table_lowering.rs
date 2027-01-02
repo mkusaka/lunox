@@ -173,6 +173,7 @@ impl Generator<'_> {
             store_field(self, op, table, index, value, next)?;
             #[cfg(verus_keep_ghost)]
             proof! {
+                if op is Setfield { constructor_pool_key(pooled,self@,*key,index); }
                 let p=field_of(op,table,index).unwrap();
                 assert(field_of(op,table,index)==Some(p));
                 emit_specialized_field(old(self)@,pooled,self@,table,*key,*value,op,index,next as int);

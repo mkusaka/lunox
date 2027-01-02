@@ -119,8 +119,15 @@ pub(crate) fn condition(g: &mut Generator<'_>, expr: &Expr) -> Result<usize> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), lowered_frame::place_frame(place,old(g)@.stack), value<old(g)@.stack,
     ensures out.is_ok() ==> stored(old(g)@, final(g)@, place, value as int),
+        out.is_ok() ==> match pool_consumers::place_key(place) {
+            Some(i) if 0<=i<old(g)@.constants.len() => pool_consumers::selected_at(final(g)@,
+                old(g)@.code.len() as int,pool_consumers::PoolUse::Key,old(g)@.constants[i]),
+            _ => true,
+        },
 ))]
 pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start=g@; }
     #[cfg(verus_keep_ghost)]
     proof! { same(g@); }
     match place {
@@ -129,8 +136,18 @@ pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result
         Place::Integer(t, k) => g.emit(Op::Seti, t, k, value),
         Place::Upvalue(id) => g.emit(Op::Setupval, value, id, 0),
         Place::Index(t, k) => g.emit(Op::Settable, t, k, value),
-        Place::Field(t, k) => g.emit(Op::Setfield, t, k, value),
-        Place::Upfield(t, k) => g.emit(Op::Settabup, t, k, value),
+        Place::Field(t, k) => {
+            g.emit(Op::Setfield, t, k, value)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { pool_consumers::certify_field_key(start,g@,place,18,t as int,k as int,value as int,false); }
+            Ok(())
+        }
+        Place::Upfield(t, k) => {
+            g.emit(Op::Settabup, t, k, value)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { pool_consumers::certify_field_key(start,g@,place,15,t as int,k as int,value as int,false); }
+            Ok(())
+        }
     }
 }
 
@@ -143,6 +160,10 @@ pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && forall |p: Place|
         #[trigger] field_of(op, table, key) == Some(p) && settled(p, next as int)
             ==> field_stored(old(g)@, final(g)@, p, *value, next as int),
+        out.is_ok() && final(g)@.code.last()&32768u32!=0 ==>
+            pool_consumers::selected_source_at(final(g)@,final(g)@.code.len()-1,pool_consumers::PoolUse::Stored,*value),
+        out.is_ok() && (op is Setfield || op is Settabup) && key<old(g)@.constants.len() ==>
+            pool_consumers::selected_at(final(g)@,final(g)@.code.len()-1,pool_consumers::PoolUse::Key,old(g)@.constants[key as int]),
     decreases value, 5int,
 ))]
 pub(crate) fn store_field(
@@ -186,6 +207,8 @@ pub(crate) fn store_field(
             g.emit_k(op, table, key, k, true)?;
             #[cfg(verus_keep_ghost)]
             proof! {
+                pool_consumers::certify_field_key(pooled,g@,field_of(op,table,key).unwrap(),op.number(),table as int,key as int,k as int,true);
+                assert(prefix(start.constants,pooled.constants));
                 constant_field(start, pooled, g@, op, table, key, *value, constant, k as int, next as int);
             }
             return Ok(());
@@ -202,6 +225,9 @@ pub(crate) fn store_field(
     g.emit(op, table, key, reg)?;
     #[cfg(verus_keep_ghost)]
     proof! {
+        reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(extended);
+        pool_consumers::certify_field_key(read,g@,field_of(op,table,key).unwrap(),op.number(),table as int,key as int,reg as int,false);
+        assert(prefix(start.constants,read.constants));
         register_field(start, begin, read, g@, op, table, key, *value, reg as int, low, next as int);
     }
     Ok(())
@@ -443,6 +469,7 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
                 g.emit(Op::SelfOp, base, receiver, k)?;
                 #[cfg(verus_keep_ghost)]
                 proof! {
+                    method_key(named,g@,key@,base as int,receiver as int,k as int);
                     self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
                         true, named, named, named);
                 }
