@@ -32,6 +32,12 @@ pub(crate) proof fn published_header(a:Proto,b:Proto)
         a.max_stack==b.max_stack, a.upvalues@==b.upvalues@,
 { reveal(same_executable); }
 
+pub(crate) proof fn published_constants(a:Proto,b:Proto)
+    requires same_executable(a,b),
+    ensures a.constants.len()==b.constants.len(),
+        forall |i:int| 0<=i<a.constants.len() ==> same_constant(#[trigger] a.constants@[i],b.constants@[i]),
+{ reveal(same_executable); reveal(same_constant); }
+
 pub(super) proof fn same_children(a:Proto,b:Proto)
     requires same_header(a,b), a.protos@==b.protos@,
     ensures same_executable(a,b),

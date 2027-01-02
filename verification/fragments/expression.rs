@@ -2589,7 +2589,8 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
             if b.code.len() == start + 2 { assert(code[c.3 + 1] == b.code[c.3 + 1]); }
             let v = constant_value(value, x.l);
             assert(b.constants[index] == mid.constants[index]);
-            assert(x.l.constants@[index] == v);
+            pool_consumers::load_index(mid,b,code,dest,index);
+            pool_consumers::read_pool(b,x,code,c.3,pool_consumers::PoolUse::Load,index,value);
             write_value(x, code, c, dest, v, b.code.len() as int);
             landed(b, x, code, c, start, dest, v);
             assert(lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(),
@@ -3972,7 +3973,8 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
             assert(b.constants[index] == read.constants[index]);
             let operand=constant_value(value,x.l);
-            assert(x.l.constants@[index] == operand);
+            pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Arithmetic,index,value);
+            pool_consumers::read_pool(b,x,code,d.3+1,pool_consumers::PoolUse::Helper,index,value);
             let s = store(b, x, d);
             let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
             if let Some(v) = folding::numeric_binary(event_id,left,right) {
@@ -4393,8 +4395,7 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
 {
     words();
     if tag(w)==60 {
-        assert(x.l.constants@[b_of(w)]==constant_value(g.constants[b_of(w)],x.l));
-        assert(constant_value(g.constants[b_of(w)],x.l)==constant_value(k,x.l));
+        pool_consumers::read_pool(g,x,seq![w],0,pool_consumers::PoolUse::Compare,b_of(w),k);
     } else { branch::small_tags(op); }
     decoded_vote(x,d,w,op,d.0[r],constant_value(k,x.l),jump,s,out);
 }
@@ -4921,7 +4922,8 @@ proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: in
 {
     assert(code[d.3] == b.code[d.3]);
     if b.code.len() == a.code.len() + 2 { assert(code[d.3 + 1] == b.code[d.3 + 1]); }
-    assert(x.l.constants@[k] == constant_value(b.constants[k], x.l));
+    pool_consumers::load_index(a,b,code,dest,k);
+    pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Load,k,a.constants[k]);
     write_value(x, code, d, dest, constant_value(a.constants[k], x.l), b.code.len() as int);
 }
 
@@ -5104,6 +5106,10 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
                 Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
                 Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
                 _ => {},
+            }
+            if p is Field || p is Upfield {
+                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(c_of(w)));
+                assert(ref_key(r)==x.l.constants@[c_of(w)]);
             }
             let f=read_binding(x,code,d,dest as usize,receiver(r),ref_key(r),false,s,out);
             let n = x.l.regs.len() as int;
@@ -5715,5 +5721,7 @@ mod primitive_witnesses;
 
 #[path = "source_arithmetic.rs"]
 mod source_arithmetic;
+#[path = "pool_consumers.rs"]
+mod pool_consumers;
 #[path = "comparison.rs"]
 mod comparison;
