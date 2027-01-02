@@ -1398,7 +1398,7 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
     assert(c.0.take(a.top).take(level) =~= c.0.take(level));
 }
 
-proof fn jump_at(l:Layout,code:Seq<u32>,d:Snapshot,at:int)
+pub(super) proof fn jump_at(l:Layout,code:Seq<u32>,d:Snapshot,at:int)
     requires 0<=d.3<code.len(), 0<=at<code.len(), l.regs.len()<=d.0.len(),
         tag(code[d.3])==56, d.3+1+delta(code[d.3])==at,
     ensures reaches(l,code,d,(d.0,d.1,d.2,at)),
@@ -1677,6 +1677,41 @@ proof fn layout_patch_target(ast:Block,l:LayoutBlock,o:SiteOrigin,to:int) -> (p:
         && q.1.pc==l.sites[to].left && q.1.marked@==Some(q.1.pc);
     assert(p==q);
     p
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn laid_goto_target(ast:Block,l:LayoutBlock,first:Gen,repeat:bool,at:int,to:int,
+    patched:Seq<u32>,code:Seq<u32>) -> (target:int)
+    requires layout_block(ast,l), 0<=at<ast.len(), ast@[at] is Goto,
+        label_index(ast@,ast@[at]->Goto_0@)==Some(to), 0<=to<ast.len(), l.right<code.len(),
+        patched_scope(super::statement::statement_runs::layout_image(l,first).code,patched,l.labels),
+        keeps_goto_closes(super::statement::statement_runs::layout_image(l,first).code,patched,l.labels),
+        scope_sites(l.labels,super::statement::statement_runs::layout_image(l,first).code,first.code.len() as usize),
+        layout_targets(ast@,l.sites,l.labels), layout_levels(ast@,l.labels,repeat,first.top), prefix(patched,code),
+    ensures ({
+        let o=l.sites[at].jump.unwrap(); let pc=o.pc as int;
+        &&& o.level==first.top+declared_slots(ast@,label_frontier(ast@,to,repeat))
+        &&& 0<=target<code.len() && 0<=pc<code.len()
+        &&& tag(code[pc])==56 && pc+1+delta(code[pc])==target
+        &&& (o.level<o.top ==> code[pc-1]==super::statement::statement_runs::layout_image(l,first).code[pc-1])
+        &&& target==if to+1==ast.len() {l.right} else {l.sites[to+1].left}
+    }),
+{
+    use super::statement::{label_index_view,source_layout::root_goto_bound};
+    let o=l.sites[at].jump.unwrap();
+    root_goto_bound(ast,l,at,o);
+    label_index_view(ast@,o.name);
+    let p=choose |p:(String,kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
+    let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
+    assert(p.1.jumps@[i]==o.pc && p.0@==o.name && p.1.level==o.level);
+    let q=choose |q:(String,kernels::Label)| #[trigger] l.labels.contains(q) && q.0@==o.name
+        && q.1.pc==l.sites[to].left && q.1.marked@==Some(q.1.pc);
+    assert(p==q);
+    label_resume_pc(ast,l,to);
+    assert(p.1.jumps@.contains(o.pc));
+    let target=p.1.pc as int;
+    assert(tag(code[o.pc as int])==56 && o.pc+1+delta(code[o.pc as int])==target);
+    target
 }
 
 // A direct goto needs no prefix trace: its mapped entry is the parked

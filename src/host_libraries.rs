@@ -512,6 +512,7 @@ impl Lua {
 
         let footprint = self.cached_open_footprint(mask);
         let fresh = self.fresh_library_open(mask);
+        let fresh_standard = frame == 0 && self.fresh_standard_open(mask);
         let thread = self.threads.current;
         if footprint.is_none() && fresh.is_none() {
             self.peer
@@ -521,10 +522,14 @@ impl Lua {
                 .discard_api(thread, frame);
         }
         let result = self.host_open(mask);
-        let fresh_footprint = result
-            .as_ref()
-            .ok()
-            .and_then(|_| self.fresh_library_open_footprint(fresh.as_ref()?));
+        let fresh_footprint = result.as_ref().ok().and_then(|_| {
+            if fresh_standard {
+                self.fresh_standard_open_footprint()
+                    .map(|values| (values, 8))
+            } else {
+                self.fresh_library_open_footprint(fresh.as_ref()?)
+            }
+        });
         let windows = &mut self.peer.as_mut().unwrap().windows;
         match (result.is_ok(), footprint, fresh_footprint) {
             (true, Some(values), _) => windows.save_api(thread, frame, top, &values),
@@ -532,10 +537,56 @@ impl Lua {
                 windows.save_api(thread, frame, top, &values[..count]);
             }
             (false, _, _) => windows.discard_api(thread, frame),
-            (true, None, None) if fresh.is_some() => windows.discard_api(thread, frame),
+            (true, None, None) if fresh.is_some() || fresh_standard => {
+                windows.discard_api(thread, frame);
+            }
             (true, None, None) => {}
         }
         result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fresh_standard_open(&self, mask: i64) -> bool {
+        mask == (1 << LIBRARIES.len()) - 1
+            && self.host_gc_stopped_between_cycles()
+            && self.debug_state.hook_mask == 0
+            && self.raw_metatable(&Table(self.registry)).is_none()
+            && self.get(self.registry, bytes("_PRELOAD")) == Nil
+            && self.get(self.registry, bytes("_LOADED")) == Nil
+            && matches!(self.host_globals(), Table(0))
+            && self.tables[0].storage_bytes() == 0
+            && self.raw_metatable(&Table(0)).is_none()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fresh_standard_open_footprint(&self) -> Option<[Value; 8]> {
+        let preload @ Table(_) = self.get(self.registry, bytes("_PRELOAD")) else {
+            return None;
+        };
+        let Table(loaded) = self.get(self.registry, bytes("_LOADED")) else {
+            return None;
+        };
+        let utf8 @ Table(utf8_id) = self.get(loaded, bytes("utf8")) else {
+            return None;
+        };
+        let string @ Table(_) = self.get(loaded, bytes("string")) else {
+            return None;
+        };
+        let string_metatable = Table(self.raw_metatable(&bytes(""))?);
+        // The final UTF-8 opener overwrites the lower scratch slots and
+        // leaves its last field above the copies made by requiref. The
+        // string opener's two deeper slots remain below the physical top
+        // reached by its metatable initializer.
+        Some([
+            preload,
+            utf8.clone(),
+            utf8.clone(),
+            utf8.clone(),
+            utf8,
+            self.get(utf8_id, bytes("charpattern")),
+            string,
+            string_metatable,
+        ])
     }
 
     #[cfg(target_os = "linux")]

@@ -10,8 +10,10 @@ use return_shape::vararg_adjustment;
 use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_return_grows, main_generator, vararg_prep_grows};
 use super::statement::linear_goto::linear_function_cannot_goto;
 use super::statement::source_layout::{LayoutBlock, empty_layout, layout_block, pending_recorded};
+use super::statement::statement_runs::{grouped_runs,layout_image};
 use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane,
-    function_block_view, function_statement_exit, housed, linear_block_run, runs, statements, steps, stmt_run, upto};
+    function_block_view, function_statement_exit, housed, linear_block_run, runs, statements, steps, stmt_run,
+    terminal_entry_goto, terminal_goto_block, upto};
 use super::exit_rewrite::{rewritten_reaches, rewritten_return};
 use super::world_threading::{threaded_reaches, threaded_rejection, threaded_return};
 use crate::branch::threading::{is_jump, same_jump_lengths, unchanged_non_jump};
@@ -21,9 +23,22 @@ pub(super) mod kernels;
 
 verus! {
 
+// Keep the indexed runs and actual label patch across RETURN finalization.
+// The linear body certificate alone cannot recover either after a goto.
+closed spec fn body_layout(a:Gen,b:Gen,body:Block,l:LayoutBlock) -> bool {
+    let unpatched=layout_image(l,a);
+    &&& layout_block(body,l) && l.left==a.code.len() && l.right==b.code.len()
+    &&& grouped_runs(body@,l.sites,l.runs,a,unpatched) && unpatched.code.len()==b.code.len()
+    &&& goto_lowering::patched_scope(unpatched.code,b.code,l.labels)
+    &&& goto_lowering::keeps_goto_closes(unpatched.code,b.code,l.labels)
+    &&& goto_lowering::scope_sites(l.labels,unpatched.code,a.code.len() as usize)
+    &&& goto_lowering::layout_targets(body@,l.sites,l.labels)
+    &&& goto_lowering::layout_levels(body@,l.labels,false,a.top)
+}
+
 closed spec fn body_pipeline(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock) -> bool {
     &&& entered(a,emitted) && housed(a,emitted)
-    &&& layout_block(body,layout) && layout.pending.is_empty()
+    &&& body_layout(a,emitted,body,layout) && layout.pending.is_empty()
     &&& runs(a,Gen {top:a.top,..emitted},body_meaning(body,a.scope))
     &&& !declares_label(body@) ==> steps(a,emitted,upto(body@,a.scope,body@.len() as int))
     &&& implicit_return(emitted,raw,adj)
@@ -39,7 +54,7 @@ pub(crate) closed spec fn function_body_words(a:Gen,b:Gen,body:Block,adj:int,mai
 }
 
 proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool,special:Seq<u32>,layout:LayoutBlock)
-    requires entered(a,emitted), housed(a,emitted), layout_block(body,layout),
+    requires entered(a,emitted), housed(a,emitted), body_layout(a,emitted,body,layout),
         pending_recorded(layout,Seq::empty()),
         runs(a,Gen {top:a.top,..emitted},body_meaning(body,a.scope)),
         !declares_label(body@) ==> steps(a,emitted,upto(body@,a.scope,body@.len() as int)),
@@ -202,13 +217,13 @@ proof fn publish_return(x:Ctx,raw:Seq<u32>,special:Seq<u32>,finished:Seq<u32>,c:
 }
 
 proof fn terminal_return(a:Gen,b:Gen,raw:Gen,adj:int,x:Ctx,c:Snapshot,d:Snapshot,t:Store)
-    requires implicit_return(b,raw,adj), ended(b,x,raw.code,c,d,t),
+    requires implicit_return(b,raw,adj), reaches(x.l,raw.code,c,d),
+        d.3==b.code.len(), d.0.len()==c.0.len(), store(b,x,d)==t,
         0<=a.top<=b.top<=x.l.regs.len()<=c.0.len(),
     ensures return_trace(x.l,raw.code,c,d,Seq::<Value>::empty(),store_heap(t)),
         d.0.take(x.l.regs.len() as int).take(t.locals.len() as int)==t.locals,
         t.locals.len()<=x.l.regs.len(),
 {
-    ended_at(b,x,raw.code,c,d,t);
     implicit_return_grows(b,raw,adj);
     assert(raw.code[d.3]==raw.code.last());
     reveal(return_at);
@@ -220,6 +235,58 @@ proof fn terminal_return(a:Gen,b:Gen,raw:Gen,adj:int,x:Ctx,c:Snapshot,d:Snapshot
     assert(d.0.take(x.l.regs.len() as int).take(t.locals.len() as int) =~= t.locals);
 }
 
+// An initial goto to the final mark skips the intervening statements.
+// It reaches the ordinary empty return after the production label patch.
+#[verifier::spinoff_prover]
+proof fn compiled_terminal_goto(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
+    requires function_body_words(a,b,body,adj,main), terminal_entry_goto(body),
+        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255,
+        !close_pending(store(a,x,c).log,a.top),
+    ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
+{
+    reveal(function_body_words);
+    let (mid,raw,special,l)=choose |mid:Gen,raw:Gen,special:Seq<u32>,l:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,mid,raw,special,l);
+    reveal(body_pipeline);
+    reveal(body_layout);
+    implicit_return_grows(mid,raw,adj);
+    reveal(grows);
+    reveal(later);
+    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
+    reveal(starts);
+    reveal(wired);
+    reveal(serves);
+    statement::housed_top(a,mid,x.l.regs.len() as int);
+    let s=store(a,x,c);
+    reveal(store);
+    terminal_goto_block(body,a.scope,x,s);
+    let last=(body.len()-1) as int;
+    let p=l.sites[0];
+    assert(p.jump_words.is_some());
+    statement::statement_runs::first_goto_group(body@,l,a);
+    let origin=p.jump.unwrap();
+    let target=goto_lowering::laid_goto_target(body,l,a,false,0,last,mid.code,raw.code);
+    assert(statement::label_frontier(body@,last,false)==0);
+    goto_lowering::no_declared_slots(body@);
+    assert(origin.level==a.top && p.left==c.3 && origin.pc==c.3);
+    goto_lowering::jump_at(x.l,raw.code,c,target);
+    let d=(c.0,c.1,c.2,target);
+    let t=store(mid,x,d);
+    assert(t.locals.len()==mid.top && t.locals.take(a.top) =~= s.locals);
+    assert(store_heap(t)==store_heap(s));
+    terminal_return(a,mid,raw,adj,x,c,d,t);
+    publish_return(x,raw.code,special,b.code,c,d,Seq::empty(),store_heap(s));
+    same_jump_lengths(special,b.code);
+    assert(d.3==b.code.len()-1);
+    assert(drain_scope(a.top as usize,d.0.take(x.l.regs.len() as int),store_heap(s),None)
+        ==Some((None,store_heap(s)))) by { reveal(drain_scope); }
+    reveal(body_returns);
+}
+
+pub(super) open spec fn body_supported(body:Block,g:Scope,x:Ctx,s:Store) -> bool {
+    terminal_entry_goto(body) || linear_block_run(body,g,x,s).is_some()
+}
+
 // The same certificate is used for a child or the main chunk. The
 // return terminal and a reached rejecting close are distinct exits.
 pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
@@ -228,9 +295,13 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top),
-        linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        body_supported(body,a.scope,x,store(a,x,c)),
     ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
+    if terminal_entry_goto(body) {
+        compiled_terminal_goto(a,b,body,adj,main,x,c);
+        return;
+    }
     reveal(function_body_words);
     let (mid,raw,special,layout)=choose |mid:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
         #[trigger] body_pipeline(a,b,body,adj,main,mid,raw,special,layout);
@@ -265,9 +336,9 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         reveal(body_rejects);
         assert(heap(x.l,d)==store_heap(clip(t,a.top))) by { reveal(store); reveal(heap); }
     } else {
+        ended_at(mid,x,raw.code,c,d,t);
         terminal_return(a,mid,raw,adj,x,c,d,t);
         assert(d.3==b.code.len()-1) by {
-            ended_at(mid,x,raw.code,c,d,t);
             implicit_return_grows(mid,raw,adj);
             same_jump_lengths(special,b.code);
         }
@@ -365,7 +436,7 @@ proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,
         x.l.hidden, x.l.fixed==0, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], c.0[x.l.regs.len() as int]==env,
         !close_pending(c.1,0),
-        linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        body_supported(body,a.scope,x,store(a,x,c)),
     ensures body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))),
 {
     let e=main_entry_words(a,b,body);
@@ -396,7 +467,7 @@ pub(crate) closed spec fn main_refines(p:Proto,body:Block) -> bool {
     &&& forall |a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>|
         #![trigger main_words(a,b,body), main_frame(b,x,c,env,args)] {
         main_seed(a) && main_words(a,b,body) && p.code@==b.code && main_frame(b,x,c,env,args)
-            && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
+            && body_supported(body,a.scope,x,store(a,x,c))
             ==> body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c)))
     }
 }
@@ -409,7 +480,7 @@ proof fn main_refinement(p:Proto,body:Block)
     assert forall |a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>|
         #![trigger main_words(a,b,body),main_frame(b,x,c,env,args)] {
             main_seed(a) && main_words(a,b,body) && p.code@==b.code && main_frame(b,x,c,env,args)
-            && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
+            && body_supported(body,a.scope,x,store(a,x,c))
         } implies body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))) by {
         reveal(main_frame);
         published_main_returns(p,a,b,body,x,c,env,args);
@@ -430,7 +501,7 @@ pub(crate) closed spec fn child_fallthrough(a:Gen,b:Gen,body:Block) -> bool {
     &&& function_body_words(a,b,body,body_adjustment(a),false)
     &&& forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
-        && !close_pending(store(a,x,c).log,a.top) && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
+        && !close_pending(store(a,x,c).log,a.top) && body_supported(body,a.scope,x,store(a,x,c))
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal ==>
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1)
 }
@@ -460,7 +531,7 @@ proof fn child_return_rule(a:Gen,b:Gen,body:Block,adj:int)
     reveal(child_fallthrough);
     assert forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
-        && !close_pending(store(a,x,c).log,a.top) && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
+        && !close_pending(store(a,x,c).log,a.top) && body_supported(body,a.scope,x,store(a,x,c))
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal implies
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1) by {
         compiled_block_returns(a,b,body,adj,false,x,c);
@@ -491,7 +562,7 @@ proof fn published_child_empty(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,x:Ctx,c:
     requires child_fallthrough(a,b,body), raw.code@==b.code, same_executable(raw,p),
         begins(a.code.len() as int,b,x,p.code@,c), a.exits==b.exits, 0<=a.top<=255,
         !x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
         block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
     ensures empty_fallthrough(a,Gen {code:p.code@,..b},x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1),
 {

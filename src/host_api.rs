@@ -23,6 +23,16 @@ use crate::kernels::host_threads::continuation_boundary;
 use crate::stdlib::{as_float, integer};
 use Value::*;
 pub(super) use host_reply::Reply;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum ParserCode {
+    Initial,
+    FinishEmpty,
+    Grow,
+    FinishTwoIntegers,
+}
 use std::{
     cell::RefCell,
     io::{Read, Write},
@@ -1350,17 +1360,27 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_code(&mut self, closure: usize, lineinfo: bool) -> Result<()> {
-        let wire = *self
-            .peer
-            .as_ref()
-            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
-            .ok_or("missing parser closure")?;
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+    pub(super) fn host_parser_code(
+        &mut self,
+        closure: Option<usize>,
+        lineinfo: bool,
+        operation: ParserCode,
+    ) -> Result<()> {
+        let wire = if let Some(id) = closure {
+            *self
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.identities.get(&super::gc::Object::Function(id)))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // An unpublished C load uses the active reader's prototype.
+        };
+        let payload = [u8::from(lineinfo) | ((operation as u8) << 1)];
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_parser_retry()?;
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_quota_error()
@@ -1922,7 +1942,21 @@ impl Lua {
             let api_frame = self.debug_state.stack.len();
             #[cfg(target_os = "linux")]
             if base_row || api_frame > 0 {
+                let suffix = (current && api_frame == 2 && op == "call")
+                    .then(|| self.nested_api_suffix(id, stack, count(a).ok()?))
+                    .flatten();
                 let windows = &mut self.peer.as_mut().unwrap().windows;
+                if let Some((absolute, local, count)) = suffix {
+                    windows.inherit_api_suffix(id, api_frame, absolute, local, count);
+                } else if api_frame > 0
+                    && !matches!(
+                        op.as_str(),
+                        "top" | "type" | "dbhook" | "callhandler" | "framebytes" | "stackbytes"
+                    )
+                {
+                    // A deeper API write may use the pending base call's retired slots.
+                    windows.discard_pending_api_suffix(id);
+                }
                 match op.as_str() {
                     "resize" if close.is_empty() => {
                         let size = if a < 0 { stack.top() + 1 + a } else { a };
@@ -1957,12 +1991,16 @@ impl Lua {
                     "push" if matches!(a, 0 | 1 | 2 | 3 | 5) => {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
                     }
+                    "rawgeti" => {
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
                     "open" => {}
                     // These edits write only slots below the current top.
                     "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"
-                    | "dbgethook" | "dbcount" | "dbmask" | "status" | "gc" | "gcparam"
-                    | "emergency" | "type" | "integer" | "truth" | "toint" | "tonum" | "rawlen"
-                    | "equal" | "isc" | "cfunc" | "checkstack" | "stackbytes" | "framebytes" => {}
+                    | "dbgethook" | "dbcount" | "dbmask" | "dbptr" | "status" | "gc"
+                    | "gcparam" | "emergency" | "type" | "integer" | "truth" | "toint"
+                    | "tonum" | "rawlen" | "equal" | "isc" | "cfunc" | "rawget" | "checkstack"
+                    | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }
@@ -2210,7 +2248,12 @@ impl Lua {
             crate::lexer::ParseEvent::Refill => 0,
             crate::lexer::ParseEvent::ChildPrototype => 1,
             crate::lexer::ParseEvent::CloseChild => 2,
-            crate::lexer::ParseEvent::GrowLexer(_) => unreachable!(),
+            crate::lexer::ParseEvent::ChildVarargPrep
+            | crate::lexer::ParseEvent::ChildVarargFinish
+            | crate::lexer::ParseEvent::ChildVarargFinishWithGrowth
+            | crate::lexer::ParseEvent::GrowLexer(_) => {
+                unreachable!()
+            }
         };
         let mut response = FileReply {
             #[cfg(target_os = "linux")]
@@ -2599,6 +2642,50 @@ impl Lua {
             self.collector.recent_slots.clear();
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nested_api_suffix(
+        &self,
+        thread: usize,
+        stack: &ApiStack,
+        nargs: usize,
+    ) -> Option<(usize, usize, usize)> {
+        let peer = self.peer.as_ref()?;
+        let [(root_thread, root), (inner_thread, _)] = peer.call_bases.as_slice() else {
+            return None;
+        };
+        let [Function(_), Function(caller)] = self.debug_state.stack.as_slice() else {
+            return None;
+        };
+        let [root_locals, _] = self.debug_state.locals.as_slice() else {
+            return None;
+        };
+        if *root_thread != thread || *inner_thread != thread || stack.status == "HOOK" {
+            return None;
+        }
+        let (register_base, callback_args, root_width) =
+            root_locals.fixed_register_call(*caller)?;
+        let local = stack.values.len().checked_sub(nargs + 1)?;
+        if local > callback_args {
+            return None;
+        }
+        let Function(target) = stack.values.get(local.checked_sub(1)?)? else {
+            return None;
+        };
+        let proto = &self.byte_functions.get(target)?.proto;
+        let first_inactive = usize::from(proto.num_params).max(nargs);
+        let inactive = usize::from(proto.max_stack).checked_sub(first_inactive)?;
+        // The outer C call records the Lua function's physical position.
+        // The register CALL contributes its callee position relative to
+        // that function. The nested API row adds the inner function and
+        // skips its live arguments before exposing retired stack cells.
+        let absolute = root + register_base + local + first_inactive;
+        (proto.flags & 3 == 0 && inactive != 0 && absolute >= root + root_width).then_some((
+            absolute,
+            local + first_inactive,
+            inactive,
+        ))
     }
 
     // A direct C callback can recursively enter the worker many times.

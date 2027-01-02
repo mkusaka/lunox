@@ -213,7 +213,13 @@ ownership after upvalue joins and modeling cells for guest and binary
 loads remain open. The guest source reader still lacks both final
 instruction and line-info reallocations. Larger C source chunks still
 lack matching vector growth during parsing and the associated final
-reallocations.
+reallocations. Empty variadic child functions match their final instruction
+and line-info reallocations in contiguous and streamed C and guest source
+loads. A single-line child with only a variadic parameter and a return
+of two small integers also matches both growths for the implicit return
+and both final reallocations. The quota tests check allocation timing,
+retry after emergency collection and ownership after success or permanent
+refusal.
 
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache
@@ -377,6 +383,14 @@ engine keeps a line for every token, so line hooks can miss a line inside
 a multiline expression, constructor or `elseif` condition. The differential corpus under
 `tests/lua` also checks weak references across suspension, error objects
 held until close, resurrection, and yielding close handlers.
+
+`opcode_cases.py` also checks left numerals and strings against pinned
+`luac`, including register fallback, an exhausted short constant pool,
+and expressions based at registers 250 and 254. Lua 5.5.1 rejects 250
+lexical locals at its limit of 200; the high-register cases reach those
+slots with call arguments. Both compilers reject the tested expressions
+that need more than 255 registers. Lunox may detect this during lowering and report
+`bytecode operand overflow` rather than Lua's parser diagnostic.
 
 On Unix, `python3 scripts/bench_compile.py` compares compiler process
 time, child CPU time and stripped bytecode size for five upstream files.

@@ -226,44 +226,42 @@ pub(crate) closed spec fn put(s: Store, r: Ref, v: Value) -> Store {
         Ref::Slot(i) => Store { locals: s.locals.update(i, v), ..s },
         Ref::Outside(i) => Store { outside: s.outside.update(i, v), ..s },
         Ref::Field(at) => Store { log: s.log.push(Entry::Write { at, value: v }), ..s },
+        Ref::Index(..) => s,
     }
 }
 
 pub(crate) closed spec fn put_ref(x: Ctx, s: Store, r: Ref, v: Value) -> Option<Store> {
-    match r {
-        Ref::Field(at) => match write_field(x.l, at, v, store_heap(s)) {
-            Some(h) => Some(Store { outside: h.outside, log: h.log, id: h.id, ..s }),
-            None => None,
-        },
-        _ => Some(put(s, r, v)),
-    }
+    if is_index(r) {
+        match write_index(x.l,r,v,store_heap(s)) {
+            Some(h)=>Some(Store { outside:h.outside,log:h.log,id:h.id,..s }), None=>None,
+        }
+    } else { Some(put(s,r,v)) }
 }
 
 pub(super) proof fn field_put_keeps_frame(x:Ctx,s:Store,r:Ref,v:Value,t:Store)
-    requires r is Field, put_ref(x,s,r,v)==Some(t),
+    requires is_index(r), put_ref(x,s,r,v)==Some(t),
     ensures t.locals==s.locals, t.outside.len()==s.outside.len(),
 {
     reveal(put_ref);
-    reveal(write_field);
+    reveal(write_index);
     reveal(ask);
 }
 
-pub(super) proof fn field_put_keeps_registrations(x: Ctx,s: Store,r: Ref,v: Value)
-    requires r is Field, put_ref(x,s,r,v).is_some(),
-    ensures registrations(put_ref(x,s,r,v).unwrap()) == registrations(s),
+pub(super) proof fn field_put_keeps_registrations(x:Ctx,s:Store,r:Ref,v:Value)
+    requires is_index(r), put_ref(x,s,r,v).is_some(),
+    ensures registrations(put_ref(x,s,r,v).unwrap())==registrations(s),
 {
-    let at = r->Field_0;
-    let h = store_heap(s);
-    write_keeps_registrations(x.l,at,v,h,write_field(x.l,at,v,h).unwrap());
+    let h=store_heap(s);
+    write_keeps_registrations(x.l,r,v,h,write_index(x.l,r,v,h).unwrap());
 }
 
 pub(crate) closed spec fn written(x: Ctx, d: Snapshot, r: Ref, v: Value, pc: int) -> Snapshot {
     match r {
         Ref::Slot(i) => (d.0.update(i, v), d.1, d.2, pc),
         Ref::Outside(i) => (d.0.update(x.l.regs.len() + i, v), d.1, d.2, pc),
-        Ref::Field(at) => match write_field(x.l, at, v, heap(x.l, d)) {
-            Some(h) => (d.0.take(x.l.regs.len() as int) + h.outside, h.log, h.id, pc),
-            None => (d.0, d.1.push(Entry::Write { at, value: v }), d.2, pc),
+        Ref::Field(_) | Ref::Index(..) => match write_index(x.l,r,v,heap(x.l,d)) {
+            Some(h)=>(d.0.take(x.l.regs.len() as int)+h.outside,h.log,h.id,pc),
+            None=>(d.0,d.1,d.2,pc),
         },
     }
 }
@@ -307,8 +305,7 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < d.0.len(),
         match p { Place::Local(reg) => reg < x.l.regs.len(), _ => true },
         if k { 0 <= value < x.l.constants.len() } else { 0 <= value < x.l.regs.len() },
-        r is Field ==> write_field(x.l, r->Field_0,
-            if k { x.l.constants@[value] } else { d.0[value] }, heap(x.l, d)).is_some(),
+        is_index(r) ==> write_index(x.l,r,if k { x.l.constants@[value] } else { d.0[value] },heap(x.l,d)).is_some(),
     ensures reaches(x.l, code, d, written(x, d, r, if k { x.l.constants@[value] } else { d.0[value] }, d.3 + 1)),
 {
     let w = code[d.3];
@@ -325,37 +322,43 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
             Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
             _ => {},
         }
-        let act = bind::decode_spec(w);
-        let f = written(x, d, r, v, d.3 + 1);
-        if indexed_answer(x.l, d, code).is_some() {
-            assert(indexed_answer(x.l, d, code) == Some(f));
-            assert(world_trace(x.l, f, code, 0) == Some(f));
-            assert(world_trace(x.l, d, code, 1) == Some(f));
-        } else {
-            assert(bind::valid(&x.l, d.0, act));
-            once(x.l, code, d);
-            if r is Field { assert(f.0 =~= d.0); }
-            assert(transition(&x.l, d.0, d.1, d.2, d.3, code) == f);
+        let act=bind::decode_spec(w);
+        let f=written(x,d,r,v,d.3+1);
+        if let bind::Action::Store(base,key,src)=act {
+            assert(bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key) && bind::readable(&x.l,d.0,src));
+            let (t,key,v0)=(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key),bind::read(&x.l,d.0,src));
+            assert(field(t,key)==Some(r) && v0==v);
+            if needs_index_reply(x.l,d,w) {
+                assert(indexed_answer(x.l,d,code)==Some(f));
+                assert(world_trace(x.l,f,code,0)==Some(f));
+                assert(world_trace(x.l,d,code,1)==Some(f));
+                return;
+            }
+            assert(r is Field && supported_key(key));
+            assert(f.0 =~= d.0);
         }
+        assert(bind::valid(&x.l,d.0,act));
+        once(x.l,code,d);
+        assert(transition(&x.l,d.0,d.1,d.2,d.3,code)==f);
     }
 }
 
 pub(crate) closed spec fn field_done(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, r: Ref, v: Value, t: Store, pc: int,
                                      lo: int) -> bool {
     &&& reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false)
-    &&& r is Field && write_field(x.l, r->Field_0, v, store_heap(t)) == Some(heap(x.l, d))
+    &&& is_index(r) && write_index(x.l,r,v,store_heap(t))==Some(heap(x.l,d))
 }
 
 proof fn field_committed(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, f: Snapshot, r: Ref, v: Value, t: Store,
                          pc: int, lo: int)
     requires
         reaches(x.l, code, c, f), frame(x, c.0, d.0, lo, 0, false), x.l.regs.len() <= d.0.len(),
-        r is Field, heap(x.l, d) == store_heap(t), write_field(x.l, r->Field_0, v, store_heap(t)).is_some(),
+        is_index(r), heap(x.l,d)==store_heap(t), write_index(x.l,r,v,store_heap(t)).is_some(),
         f == written(x, d, r, v, pc),
     ensures field_done(x, code, c, f, r, v, t, pc, lo),
 {
     let n = x.l.regs.len() as int;
-    let h = write_field(x.l, r->Field_0, v, store_heap(t)).unwrap();
+    let h=write_index(x.l,r,v,store_heap(t)).unwrap();
     assert(h.outside.len() == t.outside.len());
     assert(f.0.skip(n) =~= h.outside);
     assert forall |j: int| 0 <= j < lo && j < n implies #[trigger] f.0[j] == c.0[j] by {
@@ -366,8 +369,8 @@ proof fn field_committed(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, f: Sn
 // An Upfield reads its receiver at store time. Exclude changes to captured
 // cells that could be providing the receiver of an already located field.
 pub(crate) closed spec fn keeps_receiver(x: Ctx, r: Ref, before: Seq<Value>, after: Seq<Value>) -> bool {
-    forall |i: int| 0 <= i < x.l.up.len() && r is Field
-        && before[#[trigger] x.l.up@[i] - x.l.regs.len()] == Value::Table(r->Field_0.table)
+    forall |i: int| 0 <= i < x.l.up.len() && is_index(r)
+        && before[#[trigger] x.l.up@[i] - x.l.regs.len()] == receiver(r)
         ==> after[x.l.up@[i] - x.l.regs.len()] == before[x.l.up@[i] - x.l.regs.len()]
 }
 
@@ -491,7 +494,7 @@ proof fn kept_place(x: Ctx, a: Seq<Value>, b: Seq<Value>, p: Place, r: Ref, lo: 
             assert(x.l.regs.len() <= up < a.len());
             assert(a.skip(x.l.regs.len() as int)[at] == a[up]);
             assert(b.skip(x.l.regs.len() as int)[at] == b[up]);
-            assert(a[up] == Value::Table(r->Field_0.table));
+            assert(a[up]==receiver(r));
             assert(b.skip(x.l.regs.len() as int)[at] == a.skip(x.l.regs.len() as int)[at]);
         },
         _ => {},
@@ -1029,8 +1032,8 @@ proof fn filled(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
 // A reply must keep any captured table that can still be used by an
 // earlier target. Explicit upvalue stores are handled by `protect` instead.
 pub(crate) closed spec fn safe_field_write(x: Ctx, refs: Seq<Ref>, i: int, v: Value, h: Heap) -> bool {
-    if let Ref::Field(at) = refs[i] {
-        match write_field(x.l, at, v, h) {
+    if is_index(refs[i]) {
+        match write_index(x.l,refs[i],v,h) {
             Some(t) => forall |j: int| 0 <= j < i ==> keeps_receiver(x, #[trigger] refs[j], h.outside, t.outside),
             None => false,
         }
@@ -1051,7 +1054,7 @@ pub(crate) closed spec fn puts(x: Ctx, s: Store, refs: Seq<Ref>, vs: Seq<Value>,
 // A lone indexed store uses the expression path rather than the list adjuster.
 pub(crate) closed spec fn assignment_values(refs: Seq<Ref>, es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     -> Option<(Seq<Value>, Store)> {
-    if refs.len() == 1 && refs[0] is Field && es.len() == 1 { evals(es, g, x, s) }
+    if refs.len()==1 && is_index(refs[0]) && es.len()==1 { evals(es,g,x,s) }
     else { given(es, refs.len() as int, g, x, s) }
 }
 
@@ -1221,7 +1224,7 @@ proof fn quiet(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place>, 
         assert forall |j: int| 0 <= j < i implies denotes(x, f.0, #[trigger] places[j], refs[j]) by {
             assert(denotes(x, e.0, places[j], refs[j]));
             assert(!conflicts(places[j], places[i]));
-            if refs[i] is Field {
+            if is_index(refs[i]) {
                 let n = x.l.regs.len() as int;
                 assert(f.0.take(n) =~= e.0.take(n));
                 assert(keeps_receiver(x, refs[j], e.0.skip(n), f.0.skip(n)));
@@ -1333,7 +1336,7 @@ proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place
                 assert(f.0.take(g.top) =~= e.0.take(g.top));
                 assert(f.0.skip(n) =~= e.0.skip(n).update(r, vs[i]));
             },
-            Ref::Field(_) => {
+            Ref::Field(_) | Ref::Index(..) => {
                 assert(f.0.take(g.top) =~= e.0.take(g.top));
                 assert(f.0.skip(n) =~= put_ref(x, store(g, x, e), refs[i], vs[i]).unwrap().outside);
             },
@@ -1366,7 +1369,7 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
         && #[trigger] pointed(x, c.0, places, refs) && assign_values(x, refs, values, a.scope, store(b, x, c)).is_some()
         implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, assign_values(x, refs, values, a.scope, store(b, x, c)).unwrap()) by {
         let s = store(b, x, c);
-        if refs.len() == 1 && refs[0] is Field && values.len() == 1 {
+        if refs.len()==1 && is_index(refs[0]) && values.len()==1 {
             assert(denotes(x, c.0, places[0], refs[0]));
             assert(!tail_open(values));
             assert(values.last() == values[0]);
@@ -1407,7 +1410,7 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: in
         assert(evals(values.drop_last(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
         assert(denotes(x, c.0, places[0], refs[0]));
         assert(values.last() == values[0]);
-        assert(refs[0] is Field);
+        assert(is_index(refs[0]));
         let (v, u) = eval(values[0], a.scope, x, s).unwrap();
         let vs = padded(assignment_values(refs, values, a.scope, x, s).unwrap().0, 1);
         assert(vs[0] == v);
@@ -1793,8 +1796,8 @@ proof fn self_word(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, k: in
         0 <= d.3 < code.len(), word(code[d.3], 20, base, r, k, false), x.l.regs.len() <= d.0.len(),
         0 <= base, base + 1 < x.l.regs.len(), 0 <= r < x.l.regs.len(), 0 <= k < x.l.constants.len(),
         x.l.regs@[base] == base, x.l.regs@[base + 1] == base + 1, x.l.regs@[r] == r,
-        d.0[r] is Table, x.l.constants@[k] is Text, heap(x.l, d) == store_heap(s),
-        read_ref(x, Ref::Field(Address { table: d.0[r]->Table_0, key: x.l.constants@[k] }), s) == Some(out),
+        x.l.constants@[k] is Text, heap(x.l,d)==store_heap(s),
+        read_ref(x,field(d.0[r],x.l.constants@[k]).unwrap(),s)==Some(out),
     ensures reaches(x.l, code, d, f), f.3 == d.3 + 1, f.0.len() == d.0.len(),
         f.0.take(x.l.regs.len() as int) == d.0.take(x.l.regs.len() as int).update(base + 1, d.0[r]).update(base, out.0),
         heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
@@ -1802,7 +1805,7 @@ proof fn self_word(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, k: in
     let w = code[d.3];
     assert(((w >> 7) & 255u32) as usize == base && ((w >> 16) & 255u32) as usize == r
         && ((w >> 24) & 255u32) as usize == k);
-    read_binding(x, code, d, base as usize, Address { table: d.0[r]->Table_0, key: x.l.constants@[k] }, true, s, out)
+    read_binding(x,code,d,base as usize,d.0[r],x.l.constants@[k],true,s,out)
 }
 
 // MOVE the receiver up, then GETTABLE the method from it.
@@ -1813,8 +1816,8 @@ proof fn split_words(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, s: 
         word(code[d.3], 0, base + 1, r, 0, false), word(code[d.3 + 1], 12, base, r, base + 2, false),
         0 <= base, base + 2 < x.l.regs.len(), 0 <= r <= base,
         x.l.regs@[base] == base, x.l.regs@[r] == r, x.l.regs@[base + 2] == base + 2,
-        d.0[r] is Table, d.0[base + 2] is Text, heap(x.l, d) == store_heap(s),
-        read_ref(x, Ref::Field(Address { table: d.0[r]->Table_0, key: d.0[base + 2] }), s) == Some(out),
+        d.0[base+2] is Text, heap(x.l,d)==store_heap(s),
+        read_ref(x,field(d.0[r],d.0[base+2]).unwrap(),s)==Some(out),
     ensures reaches(x.l, code, d, f), f.3 == d.3 + 2, f.0.len() == d.0.len(),
         f.0.take(x.l.regs.len() as int) == d.0.take(x.l.regs.len() as int).update(base + 1, d.0[r]).update(base, out.0),
         heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
@@ -1825,7 +1828,7 @@ proof fn split_words(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, s: 
     assert(((w >> 7) & 255u32) as usize == base && ((w >> 16) & 255u32) as usize == r
         && ((w >> 24) & 255u32) as usize == base + 2);
     assert(heap(x.l, h) == heap(x.l, d)) by { assert(h.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int)); }
-    let f = read_binding(x, code, h, base as usize, Address { table: d.0[r]->Table_0, key: d.0[base + 2] }, false, s, out);
+    let f=read_binding(x,code,h,base as usize,d.0[r],d.0[base+2],false,s,out);
     assert(h.0.take(x.l.regs.len() as int) =~= d.0.take(x.l.regs.len() as int).update(base + 1, d.0[r]));
     join(x.l, code, d, h, f);
     f
@@ -1911,6 +1914,8 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
 }
 
 // The arguments follow the method and the receiver.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
 proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
     requires
         sane(a), a.top <= base, looked_up(a, ready, obj, name, base), later(0, ready, b),
@@ -2254,6 +2259,7 @@ pub(crate) closed spec fn closing_returned(a: Gen,b: Gen,es: Seq<Expr>) -> bool 
 }
 
 #[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
 proof fn closing_executes(a: Gen,b: Gen,es: Seq<Expr>)
     requires grows(a,b), returned_values(a,b,es,true),
     ensures closing_returned(a,b,es),
@@ -3522,6 +3528,29 @@ proof fn quiet_leave(s:Store,t:Store)
     reveal(clip);
 }
 
+pub(super) open spec fn terminal_entry_goto(b:Block) -> bool {
+    b.len()>1 && b@[0] is Goto && label_index(b@,b@[0]->Goto_0@)==Some((b.len()-1) as int)
+}
+
+pub(super) proof fn terminal_goto_block(b:Block,g:Scope,x:Ctx,s:Store)
+    requires terminal_entry_goto(b), s.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
+    ensures block_run(b,g,x,s)==Some((Outcome::Normal,s)),
+{
+    let base=s.locals.len() as usize;
+    let to=(b.len()-1) as int;
+    let name=b@[0]->Goto_0@;
+    source_goto(b,g,base as int,false,0,g,x,s,1,name,to);
+    assert(label_frontier(b@,to,false)==0);
+    goto_lowering::no_declared_slots(b@);
+    leave_jump_view(base,s);
+    walk_end(b,g,base as int,false,g,x,s,0);
+    assert(label_walk(b,g,base as int,false,0,g,x,s,1)==Some((g,Outcome::Normal,s)));
+    completed_walk(b,g,x,s,false,1);
+    ordinary_exit(b,g,x,s,g,Outcome::Normal,s);
+    assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+    quiet_leave(s,s);
+}
+
 #[verifier::spinoff_prover]
 proof fn singleton_source(body:Block,st:Stmt,g:Scope,x:Ctx,s:Store)
     requires body@==seq![st], step_in(st,g,x,s,true).is_some() ==> !(step_in(st,g,x,s,true).unwrap().1 is Goto),
@@ -4269,7 +4298,7 @@ proof fn constructor_written(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x
     assert(keeps_receivers(x,seq![r],s,u));
     puts_one(x,u,seq![r],seq![v]);
     reveal(put_ref);
-    reveal(write_field);
+    reveal(write_index);
     reveal(assign_values);
     reveal(assignment_values);
     reveal(assignment);
@@ -4369,6 +4398,7 @@ proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx,
 // The runtime's fixed result convention also consumes an open argument
 // window. In that branch the entire adjacent unclosed run is one edge.
 #[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
 proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, count: int, x: Ctx, code: Seq<u32>, c: Snapshot,
                       results: Seq<Value>, h: Heap) -> (e: Snapshot)
     requires
@@ -4744,6 +4774,58 @@ proof fn two_operands(op: &'static str, e: Expr, first: Expr, second: Expr, none
     assert(vs[0] == r);
     puts_one(x, u, refs, vs);
     assert(puts(x, u, refs, vs, 0) == Some(put(u, Ref::Slot(0), r)));
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
+fn non_table_nil_write(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>,Ghost(after):Ghost<Heap>)
+    requires super::super::super::capture::detached(&x.l,0), h.log==after.log,
+        ask(Request::NewIndex,seq![Value::Bool(false),Value::Nil,Value::Int(7)],h)
+            ==Some((Seq::<Value>::empty(),after)),
+{
+    let name="t".to_string();
+    let obj=Expr::Var("t".to_string());
+    let ghost a=obj;
+    let target=Expr::Index(Box::new(obj),Box::new(Expr::Nil));
+    let vals=vec![Expr::Int(7)];
+    let targets=vec![target];
+    let ghost refs0=targets@;
+    let ghost vs0=vals@;
+    let st=Stmt::Assign(targets,vals);
+    proof {
+        reveal_strlit("t");
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
+        let s=Store { locals:seq![Value::Bool(false)],outside:h.outside,log:h.log,id:h.id };
+        let out=Store { outside:after.outside,log:after.log,id:after.id,..s };
+        let r=Ref::Index(Value::Bool(false),Value::Nil);
+        let e=refs0[0];
+        assert(variable("t"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(eval(a,g,x,s)==Some((Value::Bool(false),s)));
+        assert(!hidden(a,g) && !pending(a,Expr::Nil,g,x));
+        assert(place_of(e,g,x,s)==Some((r,s))) by { reveal(place_of); };
+        assert(refs0.len()==1 && vs0.len()==1 && refs0.last()==e);
+        assert(refs0.drop_last() =~= Seq::<Expr>::empty() && vs0.drop_last() =~= Seq::<Expr>::empty());
+        assert(places_of(refs0.drop_last(),g,x,s)==Some((Seq::<Ref>::empty(),s)));
+        assert(keeps_receivers(x,Seq::<Ref>::empty(),s,s));
+        assert(Seq::<Ref>::empty().push(r) =~= seq![r]);
+        assert(places_of(refs0,g,x,s)==Some((seq![r],s)));
+        assert(evals(vs0.drop_last(),g,x,s)==Some((Seq::<Value>::empty(),s)));
+        assert(eval(vs0.last(),g,x,s)==Some((Value::Int(7),s)));
+        assert(evals(vs0,g,x,s)==Some((seq![Value::Int(7)],s)));
+        let rs=seq![r];
+        let vs=padded(seq![Value::Int(7)],1);
+        assert(vs[0]==Value::Int(7));
+        puts_one(x,s,rs,vs);
+        assert(keeps_receivers(x,rs,s,s));
+        assert(put_ref(x,s,r,Value::Int(7))==Some(out));
+        assert(assign_values(x,rs,vs0,g,s)==Some(out));
+        assert(registrations(s)==registrations(out)) by { reveal(registrations); };
+        assert(no_live_exit(s,out)) by { reveal(no_live_exit); };
+        assert(stmt_step(st,g,x,s)==Some((g,Outcome::Normal,out))) by {
+            assert(assignment(refs0,vs0,g)(x,s)==Some(out));
+        };
+    }
 }
 
 // `local y = t[f()]`: the table is found first and read in the heap f left.

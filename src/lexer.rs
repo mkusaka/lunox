@@ -279,6 +279,9 @@ impl Input for &[u8] {
 pub(crate) enum ParseEvent {
     Refill,
     ChildPrototype,
+    ChildVarargPrep,
+    ChildVarargFinish,
+    ChildVarargFinishWithGrowth,
     CloseChild,
     GrowLexer(usize),
 }

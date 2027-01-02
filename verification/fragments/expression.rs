@@ -142,13 +142,22 @@ pub(crate) closed spec fn drain_scope(level: usize, regs: Seq<Value>, h: Heap, i
     } else { None }
 }
 
-pub(crate) enum Ref { Slot(int), Outside(int), Field(Address) }
+pub(crate) enum Ref { Slot(int), Outside(int), Field(Address), Index(Value,Value) }
+
+pub(crate) closed spec fn is_index(r:Ref) -> bool { r is Field || r is Index }
+pub(crate) closed spec fn receiver(r:Ref) -> Value {
+    match r { Ref::Field(at)=>Value::Table(at.table), Ref::Index(v,_)=>v, _=>Value::Nil }
+}
+pub(crate) closed spec fn ref_key(r:Ref) -> Value {
+    match r { Ref::Field(at)=>at.key, Ref::Index(_,k)=>k, _=>Value::Nil }
+}
 
 pub(crate) closed spec fn deref(r: Ref, s: Store) -> Value {
     match r {
         Ref::Slot(i) => s.locals[i],
         Ref::Outside(i) => s.outside[i],
         Ref::Field(at) => raw(s.log, at),
+        Ref::Index(..) => Value::Nil,
     }
 }
 
@@ -170,7 +179,7 @@ pub(crate) closed spec fn text(l: Layout, bytes: Seq<u8>) -> Value {
 pub(crate) closed spec fn field(table: Value, key: Value) -> Option<Ref> {
     if table is Table {
         Some(Ref::Field(Address { table: table->Table_0, key }))
-    } else { None }
+    } else { Some(Ref::Index(table,key)) }
 }
 
 pub(crate) closed spec fn binding(name: Seq<char>, locals: Seq<(String, usize)>, x: Ctx, s: Store) -> Option<Ref> {
@@ -738,27 +747,29 @@ pub(crate) closed spec fn read_ref(x: Ctx, r: Ref, s: Store) -> Option<(Value, S
         Ref::Field(at) => if needs_field(Request::Index, at, store_heap(s)) {
             request_value(x, Request::Index, seq![Value::Table(at.table), at.key], s)
         } else { Some((deref(r, s), s)) },
+        Ref::Index(v,k) => request_value(x,Request::Index,seq![v,k],s),
         _ => Some((deref(r, s), s)),
     }
 }
 
-pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: Heap) -> Option<Heap> {
-    if needs_field(Request::NewIndex, at, h) {
-        if super::super::capture::detached(&l, 0) {
-            match ask(Request::NewIndex, seq![Value::Table(at.table), at.key, value], h) {
-                Some((_, t)) => Some(t), None => None,
-            }
-        } else { None }
-    } else if supported_key(at.key) { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
-    else { None }
+pub(crate) closed spec fn write_index(l:Layout,r:Ref,value:Value,h:Heap) -> Option<Heap> {
+    if r is Field && !needs_field(Request::NewIndex,r->Field_0,h) {
+        let at=r->Field_0;
+        if supported_key(at.key) { Some(Heap { log:h.log.push(Entry::Write { at,value }),..h }) }
+        else { None }
+    } else if is_index(r) && super::super::capture::detached(&l,0) {
+        match ask(Request::NewIndex,seq![receiver(r),ref_key(r),value],h) {
+            Some((_,t))=>Some(t), None=>None,
+        }
+    } else { None }
 }
 
-proof fn write_keeps_registrations(l: Layout, at: Address, v: Value, h: Heap, out: Heap)
-    requires write_field(l,at,v,h) == Some(out),
-    ensures bind::close_slots(out.log) == bind::close_slots(h.log),
+proof fn write_keeps_registrations(l:Layout,r:Ref,v:Value,h:Heap,out:Heap)
+    requires write_index(l,r,v,h)==Some(out),
+    ensures bind::close_slots(out.log)==bind::close_slots(h.log),
 {
-    if !needs_field(Request::NewIndex,at,h) {
-        bind::close_slots_after(h.log,Entry::Write{at,value:v});
+    if r is Field && !needs_field(Request::NewIndex,r->Field_0,h) {
+        bind::close_slots_after(h.log,Entry::Write { at:r->Field_0,value:v });
     }
 }
 
@@ -1259,8 +1270,10 @@ pub(crate) closed spec fn needs_index_reply(l:Layout, a:Snapshot, w:u32) -> bool
             bind::Action::Store(base, key, _) => (Request::NewIndex, base, key),
             _ => (Request::Index, bind::Source::Reg(0), bind::Source::Reg(0)),
         };
-        let v = bind::read(&l,a.0,base);
-        v is Table && needs_field(req, Address { table:v->Table_0, key:bind::read(&l,a.0,key) }, heap(l,a))
+        bind::readable(&l,a.0,base) && bind::readable(&l,a.0,key) && ({
+            let v=bind::read(&l,a.0,base);
+            !(v is Table) || needs_field(req,Address { table:v->Table_0,key:bind::read(&l,a.0,key) },heap(l,a))
+        })
     }
 }
 
@@ -1270,13 +1283,13 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
     else {
         let act = bind::decode_spec(w);
         match act {
-            bind::Action::Load(dest, base, key, copy) if bind::valid(&l, a.0, act) => {
+            bind::Action::Load(dest,base,key,copy) if bind::readable(&l,a.0,base) && bind::readable(&l,a.0,key)
+                && lindex_within(l,dest as int) && (!copy || lindex_within(l,dest as int+1)) => {
                 let v = bind::read(&l, a.0, base);
                 let k = bind::read(&l, a.0, key);
                 let at = Address { table: v->Table_0, key: k };
                 let h = heap(l, a);
-                if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
-                    || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
+                if v is Table && !needs_field(Request::Index,at,h) { None } else {
                     match ask(Request::Index, seq![v, k], h) {
                         Some((vs, t)) => {
                             let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
@@ -1287,14 +1300,13 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
                 }
             },
             bind::Action::Store(base, key, value) if bind::readable(&l, a.0, base)
-                && bind::readable(&l, a.0, key) && bind::readable(&l, a.0, value)
-                && bind::read(&l, a.0, base) is Table => {
+                && bind::readable(&l, a.0, key) && bind::readable(&l, a.0, value) => {
                 let v = bind::read(&l, a.0, base);
                 let k = bind::read(&l, a.0, key);
                 let at = Address { table: v->Table_0, key: k };
                 let h = heap(l, a);
-                if !needs_field(Request::NewIndex, at, h) { None } else {
-                    match write_field(l, at, bind::read(&l, a.0, value), h) {
+                if v is Table && !needs_field(Request::NewIndex,at,h) { None } else {
+                    match write_index(l,field(v,k).unwrap(),bind::read(&l,a.0,value),h) {
                         Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
                         None => None,
                     }
@@ -3713,6 +3725,52 @@ proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn late_numeral(a:Gen,begin:Gen,first:Gen,second:Gen,b:Gen,e:Expr,k:Constant,l:int,r:int,dest:int)
+    requires grows(a,begin), a.code==begin.code, grows(begin,first), grows(first,second),
+        e is Binary, !logical(e->Binary_0@), event(e->Binary_0@).is_some(),
+        stands_constant(*e->Binary_1,k), placed(begin,first,*e->Binary_2,r,dest,l),
+        yields(first.code.len() as int,second,constant(k),l,255,true),
+        operated(second,b,e->Binary_0@,dest,l,r), a.top<=dest<b.stack,
+        0<=l<second.stack, plain_binary(e->Binary_0@,*e->Binary_2),
+    ensures grows(a,b), emits(a,b,e,dest,dest,false), tail_reached(a,b,e,dest,b.code.len()-2),
+{
+    let start=a.code.len() as int;
+    let left=constant(k);
+    let right=meaning(*e->Binary_2,a.scope);
+    grown(a,begin,first);
+    grown(a,first,second);
+    grown(a,second,b);
+    relax(first.code.len() as int,second,left,l,255,true,l);
+    pair(start,first,second,right,left,r,l,if l==dest {255} else {dest},l,dest);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,second,x,code,c)
+        && left(x,store(second,x,c)).is_some() && right(x,left(x,store(second,x,c)).unwrap().1).is_some()
+        implies ({
+            let one=left(x,store(second,x,c)).unwrap();
+            let last=right(x,one.1).unwrap();
+            exists |d:Snapshot| #[trigger] lands(second,x,code,c,last,d,r,dest,false)
+                && 0<=l<x.l.regs.len() && d.0[l]==one.0
+        }) by {
+        let s=store(second,x,c);
+        let one=left(x,s).unwrap();
+        let last=right(x,s).unwrap();
+        let d=choose |d:Snapshot| #[trigger] lands(second,x,code,c,(one.0,last.1),d,l,dest,false)
+            && 0<=r<x.l.regs.len() && d.0[r]==last.0;
+        assert(lands(second,x,code,c,last,d,r,dest,false));
+    }
+    assert(paired(start,second,left,right,l,r,dest));
+    operate_pair(start,second,b,e->Binary_0@,left,right,l,r,dest,dest);
+    applied_meaning(e,a.scope);
+    let m=applied(e->Binary_0@,left,right);
+    assert forall |x:Ctx,s:Store| (#[trigger] meaning(e,a.scope)(x,s)).is_some() implies
+        m(x,s)==meaning(e,a.scope)(x,s) by {
+        assert(eval(*e->Binary_1,a.scope,x,s).is_some());
+    }
+    weaken(start,b,m,meaning(e,a.scope),dest,dest,true);
+    settle(a,b,e,dest,dest,true);
+    narrow_tail(start,b,m,meaning(e,a.scope),dest,b.code.len()-2);
+}
+
 proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, r: int, dest: int, n1: int, n2: int)
     requires
         grows(a, begin), a.code == begin.code, e is Binary, !logical(e->Binary_0@), grows(begin, first), grows(first, second),
@@ -4169,28 +4227,28 @@ pub(crate) closed spec fn lindex_within(l: Layout, i: int) -> bool {
     0 <= i < l.regs.len() && l.regs@[i] < l.regs.len()
 }
 
-proof fn read_binding(x: Ctx, code: Seq<u32>, d: Snapshot, dest: usize, at: Address, copy: bool, s: Store, out: (Value, Store))
-    -> (f: Snapshot)
+proof fn read_binding(x:Ctx,code:Seq<u32>,d:Snapshot,dest:usize,v:Value,k:Value,copy:bool,s:Store,out:(Value,Store))
+    -> (f:Snapshot)
     requires
-        0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), read_ref(x, Ref::Field(at), s) == Some(out),
+        0<=d.3<code.len(), x.l.regs.len()<=d.0.len(), read_ref(x,field(v,k).unwrap(),s)==Some(out),
         heap(x.l, d) == store_heap(s), 11 <= tag(code[d.3]) <= 14 || tag(code[d.3]) == 20,
         lindex_within(x.l, dest as int), copy ==> lindex_within(x.l, dest as int + 1),
         match bind::decode_spec(code[d.3]) {
-            bind::Action::Load(a, base, key, c) => a == dest && c == copy && bind::valid(&x.l, d.0, bind::decode_spec(code[d.3]))
-                && bind::read(&x.l, d.0, base) == Value::Table(at.table) && bind::read(&x.l, d.0, key) == at.key,
+            bind::Action::Load(a,base,key,c) => a==dest && c==copy
+                && bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key)
+                && bind::read(&x.l,d.0,base)==v && bind::read(&x.l,d.0,key)==k,
             _ => false,
         },
     ensures
         reaches(x.l, code, d, f), f.3 == d.3 + 1, f.0.len() == d.0.len(),
-        f.0.take(x.l.regs.len() as int) == index_registers(x.l, d.0.take(x.l.regs.len() as int), dest, copy,
-            Value::Table(at.table), out.0),
+        f.0.take(x.l.regs.len() as int) == index_registers(x.l,d.0.take(x.l.regs.len() as int),dest,copy,v,out.0),
         heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
 {
     let w = code[d.3];
     let n = x.l.regs.len() as int;
-    let regs = index_registers(x.l, d.0.take(n), dest, copy, Value::Table(at.table), out.0);
-    let f: Snapshot = (regs + out.1.outside, out.1.log, out.1.id, d.3 + 1);
-    if needs_field(Request::Index, at, store_heap(s)) {
+    let regs=index_registers(x.l,d.0.take(n),dest,copy,v,out.0);
+    let f:Snapshot=(regs+out.1.outside,out.1.log,out.1.id,d.3+1);
+    if needs_index_reply(x.l,d,w) {
         assert(indexed_answer(x.l, d, code) == Some(f));
         assert(world_trace(x.l, f, code, 0) == Some(f));
         assert(world_trace(x.l, d, code, 1) == Some(f));
@@ -4301,7 +4359,7 @@ proof fn reorder_literal_comparison(source: Seq<char>, op: Seq<char>, swap: bool
 }
 
 proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant)
-    requires swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+    requires swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k),
     ensures forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() ==>
         acted(meaning(var, g), compared_with(op, constant_value(k, x.l)))(x, s) == meaning(e, g)(x, s),
 {
@@ -4350,7 +4408,7 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
 proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant,
                       reg: int, scratch: int, jump: bool, w: u32)
     requires
-        swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+        swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k),
         grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
@@ -4374,6 +4432,66 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
         let result=m(x,store(b,x,c)).unwrap();
         literal_vote(x,d,w,read,op,reg,k,jump,out.1,result);
         assert(decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump));
+    }
+}
+
+proof fn rebase_read(a:Gen,ready:Gen,first:Gen,read:Gen,e:Expr,r:int,lo:int,next:int)
+    requires extended(a,ready), grows(ready,first), extended(first,read), placed(ready,first,e,r,lo,next),
+    ensures grows(a,read), placed(a,read,e,r,lo,next),
+{
+    grown(a,ready,first);
+    grown(a,first,read);
+    let start=a.code.len() as int;
+    let m=meaning(e,a.scope);
+    let low=if next==lo {255} else {lo};
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,read,x,code,c)
+        && m(x,store(read,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] lands(read,x,code,c,m(x,store(read,x,c)).unwrap(),d,r,low,false) by {
+        earlier(start,first,read,x,code,c);
+        let d=run(start,first,m,r,low,false,x,code,c);
+        assert(lands(read,x,code,c,m(x,store(read,x,c)).unwrap(),d,r,low,false));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,r:int,l:int,scratch:int,jump:bool,w:u32)
+    requires e is Binary, e->Binary_0@=="=="@ || e->Binary_0@=="~="@,
+        stands_constant(*e->Binary_1,k), grows(a,first), grows(first,read), pushed(read,b,w),
+        placed(a,first,*e->Binary_2,r,scratch,l), a.top<=scratch, 0<=l<read.stack,
+        yields(first.code.len() as int,read,constant(k),l,255,true),
+        0<=r<=255, 0<=l<=255, w==branch::relation_word(e->Binary_0@,r as u8,l as u8,jump),
+    ensures grows(a,b), tests(a.code.len() as int,b,meaning(e,a.scope),scratch,jump),
+{
+    let start=a.code.len() as int;
+    let op=e->Binary_0@;
+    let m=meaning(e,a.scope);
+    let rhs=meaning(*e->Binary_2,a.scope);
+    let lhs=constant(k);
+    grown(a,first,read);
+    grown(a,read,b);
+    relax(first.code.len() as int,read,lhs,l,255,true,l);
+    pair(start,first,read,rhs,lhs,r,l,if l==scratch {255} else {scratch},l,scratch);
+    words();
+    assert(reorders(op,op,true)) by {
+        assert forall |x:i64,y:i64| #[trigger] branch::holds(op,x,y)==branch::holds(op,y,x) by {
+            reveal(branch::holds);
+        }
+    }
+    ordered_meaning(e,a.scope,op,*e->Binary_2,*e->Binary_1,true,k);
+    branch::relation_word_fields(op,r as u8,l as u8,jump);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && m(x,store(b,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump) by {
+        earlier(start,read,b,x,code,c);
+        let s=store(b,x,c);
+        let fixed=constant_value(k,x.l);
+        assert(m(x,s)==acted(rhs,compared_with(op,fixed))(x,s));
+        let (v,t)=rhs(x,s).unwrap();
+        let d=choose |d:Snapshot| #[trigger] lands(read,x,code,c,lhs(x,t).unwrap(),d,l,scratch,false)
+            && 0<=r<x.l.regs.len() && d.0[r]==v;
+        assert(d.0[l]==fixed);
+        register_vote(x,d,w,op,r,l,jump,t,m(x,s).unwrap());
+        assert(decides(b,x,code,c,m(x,s).unwrap(),d,scratch,jump));
     }
 }
 
@@ -4993,7 +5111,7 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
                 Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
                 _ => {},
             }
-            let f = read_binding(x, code, d, dest as usize, r->Field_0, false, s, out);
+            let f=read_binding(x,code,d,dest as usize,receiver(r),ref_key(r),false,s,out);
             let n = x.l.regs.len() as int;
             assert(f.0 =~= f.0.take(n) + f.0.skip(n));
             assert(f == after_value(x, d, out, dest, d.3 + 1));

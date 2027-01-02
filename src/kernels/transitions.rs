@@ -1,5 +1,7 @@
 //! Kernels proved by verification/transitions.rs.
 #[cfg(verus_keep_ghost)]
+pub(crate) use super::return_route::pop_frame;
+#[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::accounting::{charge_substitution, enter_run, repay_boundary};
@@ -9,6 +11,8 @@ use crate::kernels::handler_frames::native_call_full;
 use crate::kernels::protected::{charged_depth, protected_boundary, repay_native, suspend_closer};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::return_route::FrameKind;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use crate::kernels::return_route::pop_frame;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
@@ -420,18 +424,6 @@ pub(crate) fn push_frame(stack: &mut Stack, frame: Activation) {
     stack.push(frame);
 }
 
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures if old(stack).len() == 0 {
-        out.is_none() && final(stack)@ == old(stack)@
-    } else {
-        out == Some(old(stack)@.last()) && final(stack)@ == old(stack)@.drop_last()
-    },
-))]
-pub(crate) fn pop_frame(stack: &mut Stack) -> Option<Activation> {
-    stack.pop()
-}
-
 // The continuation stays below the frames of a callee that already ran.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures final(stack)@ == old(stack)@.push(continuation) + callee@,
@@ -509,7 +501,7 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     }
     #[cfg(verus_keep_ghost)]
     proof! { kept(old(stack)@,stack@); }
-    Some(Unwound::Frame(stack.pop()?))
+    Some(Unwound::Frame(pop_frame(stack)?))
 }
 
 // Leave frames above the catching call. A picked close method suspends

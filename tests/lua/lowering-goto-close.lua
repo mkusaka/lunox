@@ -104,3 +104,12 @@ repeat
 until tested()
 ::after_repeat::
 assert(repeats == 2 and tests == 1 and repeat_closed == 2)
+
+local function skip_to_return()
+    goto last
+    local skipped = error("ran skipped initializer")
+    ::last::
+end
+assert(select('#', skip_to_return()) == 0)
+local main = assert(load('goto last; local skipped = error("ran skipped initializer"); ::last::'))
+assert(select('#', main()) == 0)
