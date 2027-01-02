@@ -196,6 +196,7 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires sane(old(self)@), lowered_frame::fixed_end(word)<=old(self)@.stack,
         ensures tag(word)!=79 ==> pushed(old(self)@,final(self)@,word),
+            pool_consumers::leaves_pool(final(self)@,pool_consumers::PoolEmission::Word(old(self)@,word)),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
             final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
@@ -207,13 +208,16 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             if tag(word)!=79 { closure_lowering::appended_plain_closures(old(self)@,self@,word); }
+            reveal(prefix);
+            pool_consumers::seal_emission(self@,pool_consumers::PoolEmission::Word(old(self)@,word));
         }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), op.number()!=79, lowered_frame::frame_need(op.number(),a as int,b as int,c as int,false)<=old(self)@.stack,
         ensures
-            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
+            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false)
+                && pool_consumers::leaves_pool(final(self)@,pool_consumers::PoolEmission::Abc(old(self)@,op.number(),a as int,b as int,c as int,false)),
             final(self)@.constants == old(self)@.constants,
             out.is_ok() ==> final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
@@ -225,13 +229,19 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), op.number()!=79, lowered_frame::frame_need(op.number(),a as int,b as int,c as int,k)<=old(self)@.stack,
         ensures
-            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
+            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k)
+                && pool_consumers::leaves_pool(final(self)@,pool_consumers::PoolEmission::Abc(old(self)@,op.number(),a as int,b as int,c as int,k)),
             final(self)@.constants == old(self)@.constants,
             out.is_ok() ==> final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
         self.push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal(prefix);
+            pool_consumers::seal_emission(self@,pool_consumers::PoolEmission::Abc(old(self)@,op.number(),a as int,b as int,c as int,k));
+        }
         Ok(())
     }
 
@@ -244,6 +254,7 @@ impl Generator<'_> {
                 &&& final(self)@==(Gen {code:old(self)@.code.push(w),..old(self)@})
                 &&& op.number()!=79 ==> pushed(old(self)@,final(self)@,w)
                 &&& tag(w)==op.number() && a_of(w)==dest && bx_of(w)==index
+                &&& pool_consumers::leaves_pool(final(self)@,pool_consumers::PoolEmission::Word(old(self)@,w))
             }),
     ))]
     pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
@@ -662,7 +673,8 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), dest<old(self)@.stack,
-        ensures out.is_ok() ==> index_load(old(self)@, final(self)@, dest as int, index as int),
+        ensures out.is_ok() ==> index_load(old(self)@, final(self)@, dest as int, index as int)
+            && pool_consumers::leaves_pool(final(self)@,pool_consumers::PoolEmission::Load(old(self)@,dest as int,index as int)),
             out.is_ok() && index<old(self)@.constants.len() ==>
                 pool_consumers::selected_at(final(self)@,old(self)@.code.len() as int,
                     pool_consumers::PoolUse::Load,old(self)@.constants[index as int]),
@@ -686,10 +698,11 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             let a=old(self)@;
+            let input=pool_consumers::PoolEmission::Load(a,dest as int,index as int);
+            reveal(pushed); reveal(grows); reveal(later); reveal(prefix);
+            pool_consumers::seal_emission(self@,input);
             if index<a.constants.len() {
-                reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant);
-                assert(self@.constants[index as int]==a.constants[index as int]);
-                pool_consumers::certify_load(a,self@,dest as int,index as int,a.constants[index as int]);
+                pool_consumers::emitted_selection(self@,input,pool_consumers::PoolUse::Load,index as int);
             }
         }
         Ok(())

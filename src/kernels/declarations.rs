@@ -93,7 +93,8 @@ pub(crate) fn rejects_assignment(kind: &LocalKind, assignment: bool, direct: boo
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@), dest<old(self)@.stack,
-        ensures out.is_ok() ==> emits_global_check(old(self)@,final(self)@,dest as int,key as int),
+        ensures out.is_ok() ==> emits_global_check(old(self)@,final(self)@,dest as int,key as int)
+            && pool_consumers::leaves_pool(final(self)@,pool_consumers::PoolEmission::Diagnostic(old(self)@,dest as int,key as int)),
             out.is_ok() && key<131071 && key<old(self)@.constants.len() ==>
                 pool_consumers::selected_at(final(self)@,old(self)@.code.len() as int,
                     pool_consumers::PoolUse::DiagnosticName,old(self)@.constants[key as int]),
@@ -104,8 +105,11 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             let a=old(self)@;
+            let input=pool_consumers::PoolEmission::Diagnostic(a,dest as int,key as int);
+            reveal(prefix);
+            pool_consumers::seal_emission(self@,input);
             if key<131071 && key<a.constants.len() {
-                pool_consumers::certify_diagnostic(a,self@,dest as int,key as int);
+                pool_consumers::emitted_selection(self@,input,pool_consumers::PoolUse::DiagnosticName,key as int);
             }
         }
         Ok(())

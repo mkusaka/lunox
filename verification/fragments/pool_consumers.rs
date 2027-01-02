@@ -8,22 +8,37 @@ use super::statement::{begins, block_run};
 verus! {
 pub(crate) enum PoolUse { Load, Key, Stored, Compare, Arithmetic, Helper, DiagnosticName }
 
+pub(crate) enum Field { B, C, Bx, ExtraAx, NameBx }
+
 // Key and stored value are distinct: SETTABUP and SETFIELD can read two slots.
+pub(crate) open spec fn pool_field(t:u32,k:bool,use_:PoolUse) -> Option<Field> {
+    match use_ {
+        PoolUse::Load => if t==3 { Some(Field::Bx) } else if t==4 { Some(Field::ExtraAx) } else { None },
+        PoolUse::Key => if t==11 || t==14 || t==20 { Some(Field::C) }
+            else if t==15 || t==18 { Some(Field::B) } else { None },
+        PoolUse::Stored => if 15<=t<=18 && k { Some(Field::C) } else { None },
+        PoolUse::Compare => if t==60 { Some(Field::B) } else { None },
+        PoolUse::Arithmetic => if 22<=t<=31 { Some(Field::C) } else { None },
+        PoolUse::Helper => if t==48 { Some(Field::B) } else { None },
+        PoolUse::DiagnosticName => if t==82 { Some(Field::NameBx) } else { None },
+    }
+}
+
+pub(crate) open spec fn word_slot(w:u32,extra:Option<u32>,use_:PoolUse) -> Option<int> {
+    match pool_field(tag(w),w & 32768u32 != 0,use_) {
+        Some(Field::B) => Some(b_of(w)),
+        Some(Field::C) => Some(c_of(w)),
+        Some(Field::Bx) => Some(bx_of(w)),
+        Some(Field::ExtraAx) if extra.is_some() && tag(extra.unwrap())==84 => Some(delta(extra.unwrap())+16777215),
+        Some(Field::NameBx) if bx_of(w)>0 => Some(bx_of(w)-1),
+        _ => None,
+    }
+}
+
 pub(crate) open spec fn pool_index(code:Seq<u32>,pc:int,use_:PoolUse) -> Option<int> {
-    let w=code[pc];
-    let t=tag(w);
-    if !(0<=pc<code.len()) { None } else { match use_ {
-        PoolUse::Load => if t==3 { Some(bx_of(w)) }
-            else if t==4 && pc+1<code.len() && tag(code[pc+1])==84 { Some(delta(code[pc+1])+16777215) }
-            else { None },
-        PoolUse::Key => if t==11 || t==14 || t==20 { Some(c_of(w)) }
-            else if t==15 || t==18 { Some(b_of(w)) } else { None },
-        PoolUse::Stored => if 15<=t<=18 && (w & 32768u32)!=0 { Some(c_of(w)) } else { None },
-        PoolUse::Compare => if t==60 { Some(b_of(w)) } else { None },
-        PoolUse::Arithmetic => if 22<=t<=31 { Some(c_of(w)) } else { None },
-        PoolUse::Helper => if t==48 { Some(b_of(w)) } else { None },
-        PoolUse::DiagnosticName => if t==82 && bx_of(w)>0 { Some(bx_of(w)-1) } else { None },
-    } }
+    if 0<=pc<code.len() {
+        word_slot(code[pc],if pc+1<code.len() {Some(code[pc+1])} else {None},use_)
+    } else { None }
 }
 
 // These witnesses are the inputs to the shared emitters, not operands
@@ -32,34 +47,50 @@ pub(crate) enum PoolEmission {
     Load(Gen, int, int),
     Abc(Gen, u32, int, int, int, bool),
     Diagnostic(Gen, int, int),
+    Word(Gen, u32),
 }
 
-pub(crate) open spec fn emission_pc(w:PoolEmission) -> int {
+pub(crate) open spec fn emitter_start(w:PoolEmission) -> Gen {
     match w {
-        PoolEmission::Load(a, ..) | PoolEmission::Abc(a, ..) | PoolEmission::Diagnostic(a, ..) => a.code.len() as int,
+        PoolEmission::Load(a, ..) | PoolEmission::Abc(a, ..) | PoolEmission::Diagnostic(a, ..) | PoolEmission::Word(a, ..) => a,
+    }
+}
+
+pub(crate) open spec fn emission_pc(w:PoolEmission) -> int { emitter_start(w).code.len() as int }
+
+pub(crate) open spec fn abc_slot(tag:u32,left:int,right:int,k:bool,use_:PoolUse) -> Option<int> {
+    match pool_field(tag,k,use_) {
+        Some(Field::B) => Some(left),
+        Some(Field::C) => Some(right),
+        _ => None,
     }
 }
 
 pub(crate) open spec fn abc_operand(tag:u32,left:int,right:int,k:bool,use_:PoolUse,index:int) -> bool {
-    match use_ {
-        PoolUse::Key => ((tag==11 || tag==14 || tag==20) && index==right)
-            || ((tag==15 || tag==18) && index==left),
-        PoolUse::Stored => 15<=tag<=18 && k && index==right,
-        PoolUse::Compare => tag==60 && index==left,
-        PoolUse::Arithmetic => 22<=tag<=31 && index==right,
-        PoolUse::Helper => tag==48 && index==left,
-        _ => false,
+    abc_slot(tag,left,right,k,use_)==Some(index)
+}
+
+pub(crate) open spec fn input_slot(w:PoolEmission,use_:PoolUse) -> Option<int> {
+    match w {
+        PoolEmission::Load(_,_,slot) if use_ is Load => Some(slot),
+        PoolEmission::Diagnostic(_,_,slot) if use_ is DiagnosticName && 0<=slot<131071 => Some(slot),
+        PoolEmission::Abc(_,tag,_,left,right,k) => abc_slot(tag,left,right,k,use_),
+        PoolEmission::Word(_,word) => word_slot(word,None,use_),
+        _ => None,
+    }
+}
+
+pub(crate) open spec fn emission_words(b:Gen,w:PoolEmission) -> bool {
+    match w {
+        PoolEmission::Load(a,dest,slot) => index_load(a,b,dest,slot),
+        PoolEmission::Diagnostic(a,dest,slot) => declarations::emits_global_check(a,b,dest,slot),
+        PoolEmission::Abc(a,tag,dest,left,right,k) => emitted(a,b,tag,dest,left,right,k),
+        PoolEmission::Word(a,word) => b.code==a.code.push(word),
     }
 }
 
 pub(crate) closed spec fn operand_emitted(b:Gen,w:PoolEmission,use_:PoolUse,index:int) -> bool {
-    match w {
-        PoolEmission::Load(a,dest,slot) => use_ is Load && index==slot && index_load(a,b,dest,slot),
-        PoolEmission::Diagnostic(a,dest,slot) => use_ is DiagnosticName && index==slot && 0<=slot<131071
-            && declarations::emits_global_check(a,b,dest,slot),
-        PoolEmission::Abc(a,tag,dest,left,right,k) => emitted(a,b,tag,dest,left,right,k)
-            && abc_operand(tag,left,right,k,use_,index),
-    }
+    emission_words(b,w) && input_slot(w,use_)==Some(index)
 }
 
 pub(super) proof fn decoded_emission(b:Gen,w:PoolEmission,use_:PoolUse,index:int)
@@ -70,6 +101,7 @@ pub(super) proof fn decoded_emission(b:Gen,w:PoolEmission,use_:PoolUse,index:int
         PoolEmission::Load(a,dest,slot) => load_index(a,b,b.code,dest,slot),
         PoolEmission::Diagnostic(a,dest,slot) => diagnostic_index(a,b,dest,slot),
         PoolEmission::Abc(a,tag,dest,left,right,k) => { reveal(emitted); reveal(pushed); },
+        PoolEmission::Word(..) => {},
     }
 }
 
@@ -86,6 +118,38 @@ pub(super) proof fn certify_selection(after:Gen,site:Gen,w:PoolEmission,use_:Poo
 {
     preserve_decoded_operand(after,site,w,use_,index);
 }
+
+// A single production postcondition for all fields selected by the input.
+// A dual-operand store certifies both fields; ERRNNIL's zero and a bare
+// LOADKX prefix supply no operand.
+pub(crate) closed spec fn leaves_pool(after:Gen,input:PoolEmission) -> bool {
+    forall |usage:PoolUse| (#[trigger] input_slot(input,usage)).is_some() ==> {
+        let i=input_slot(input,usage).unwrap();
+        0<=i<emitter_start(input).constants.len() ==> selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i])
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn seal_emission(after:Gen,input:PoolEmission)
+    requires emission_words(after,input), prefix(emitter_start(input).constants,after.constants),
+    ensures leaves_pool(after,input),
+{
+    assert forall |usage:PoolUse| (#[trigger] input_slot(input,usage)).is_some() implies {
+        let i=input_slot(input,usage).unwrap();
+        0<=i<emitter_start(input).constants.len() ==> selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i])
+    } by {
+        let i=input_slot(input,usage).unwrap();
+        if 0<=i<emitter_start(input).constants.len() {
+            reveal(prefix); reveal(same_constant);
+            certify_selection(after,after,input,usage,i,emitter_start(input).constants[i]);
+        }
+    }
+}
+
+pub(super) proof fn emitted_selection(after:Gen,input:PoolEmission,usage:PoolUse,i:int)
+    requires leaves_pool(after,input), input_slot(input,usage)==Some(i), 0<=i<emitter_start(input).constants.len(),
+    ensures selected_at(after,emission_pc(input),usage,emitter_start(input).constants[i]),
+{}
 
 pub(super) proof fn certify_load(a:Gen,b:Gen,dest:int,index:int,value:Constant)
     requires index_load(a,b,dest,index), 0<=index<b.constants.len(), same_constant(b.constants[index],value),
