@@ -1184,16 +1184,14 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         }
         // Make the receiver explicit for both vararg analysis and
         // globals that shadow an active local of the same name.
-        if vararg_env
-            || (global
-                && self
-                    .bindings
-                    .iter()
-                    .any(|b| matches!(b, Binding::Local(n, _) if n == &name)))
-        {
-            return Ok(Expr::Index(
-                Box::new(Expr::Var("_ENV".into())),
-                Box::new(self.literal(name.into_bytes())),
+        if crate::kernels::declarations::explicit_environment(
+            &self.bindings,
+            &name,
+            global,
+            vararg_env,
+        ) {
+            return Ok(crate::kernels::declarations::environment_index(
+                self.literal(name.into_bytes()),
             ));
         }
         Ok(Expr::Var(name))
@@ -2675,6 +2673,34 @@ assert(x == 1 and y == 2 and z == 3)"#;
         ] {
             assert!(compile(source.as_bytes()).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn named_vararg_environment_references_are_explicit() -> Parsed<()> {
+        let block = compile(
+            b"return function(..._ENV) return n end,
+            function(..._ENV) local _ENV = {}; return n end",
+        )?;
+        let [Stmt::Return(functions)] = block.as_slice() else {
+            panic!("expected returned functions");
+        };
+        let [
+            Expr::Function(_, _, first, _),
+            Expr::Function(_, _, shadowed, _),
+        ] = functions.as_slice()
+        else {
+            panic!("expected function bodies");
+        };
+        let ([Stmt::Return(read)], [_, Stmt::Return(shadowed_read)]) =
+            (first.as_slice(), shadowed.as_slice())
+        else {
+            panic!("expected environment reads");
+        };
+        assert!(matches!(read.as_slice(), [Expr::Index(env, key)]
+            if matches!(env.as_ref(), Expr::Var(name) if name == "_ENV")
+                && matches!(key.as_ref(), Expr::Bytes(bytes) if bytes.as_slice() == b"n")));
+        assert!(matches!(shadowed_read.as_slice(), [Expr::Var(name)] if name == "n"));
+        Ok(())
     }
 
     #[test]

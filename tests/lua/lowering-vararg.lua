@@ -91,5 +91,13 @@ local function inspect_pack(...args)
   setmetatable(args, {__index = function() return 'new handler' end})
   return a, b, args.n, args[0]
 end
-local a, b, n, miss = inspect_pack(7, nil)
-assert(a == nil and b == nil and n == 2 and miss == 'new handler')
+local a, b, pack_n, miss = inspect_pack(7, nil)
+assert(a == nil and b == nil and pack_n == 2 and miss == 'new handler')
+
+local function named_environment(..._ENV)
+  local count = n
+  local _ENV = { n = 41 }
+  return count, n
+end
+local incoming, shadowed = named_environment(2, 7)
+assert(incoming == 2 and shadowed == 41)

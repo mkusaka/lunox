@@ -131,7 +131,7 @@ proof fn read_public_field(v:Views,at:Address,s:Store,t:Store)
     }
 }
 
-proof fn find_in_cap(cap:Seq<String>,name:Seq<char>)
+pub(super) proof fn find_in_cap(cap:Seq<String>,name:Seq<char>)
     ensures find(cap,name).is_some() ==> 0<=find(cap,name).unwrap()<cap.len(),
     decreases cap.len(),
 {
@@ -155,7 +155,7 @@ proof fn paired_receiver(v:Views,recv:Expr,key:Expr,g:Scope,q:Scope)
     if recv is Var { find_in_cap(v.hidden.cap,recv->Var_0@); }
 }
 
-proof fn public_outside(v:Views,s:Store,t:Store)
+pub(super) proof fn public_outside(v:Views,s:Store,t:Store)
     requires related_stores(v,s,t),
     ensures s.outside==t.outside, !t.outside.contains(Value::Table(v.private)),
 {

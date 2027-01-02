@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codegen::{Generator, Result},
-    compiler::{Attribute, Binding, LocalKind, Stmt},
+    compiler::{Attribute, Binding, Expr, LocalKind, Stmt},
     opcode::Opcode as Op,
 };
 
@@ -53,6 +53,53 @@ fn global_kind(read_only: bool) -> LocalKind {
     } else {
         LocalKind::Mutable
     }
+}
+
+// Preserve the selected environment explicitly through AST scanning.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (vararg_env || global && lexical_shadow(bindings@,name@)),
+))]
+pub(crate) fn explicit_environment(
+    bindings: &[Binding],
+    name: &str,
+    global: bool,
+    vararg_env: bool,
+) -> bool {
+    if vararg_env {
+        return true;
+    }
+    if !global {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant global, !vararg_env, i<=bindings.len(),
+            forall |j:int| 0<=j<i ==> !shadows_binding(#[trigger] bindings@[j],name@),
+        decreases bindings.len()-i,
+    ))]
+    while i < bindings.len() {
+        if matches!(&bindings[i], Binding::Local(local, _) if local.as_str() == name) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let at=i as int;
+                assert(0<=at<bindings@.len());
+                assert(shadows_binding(bindings@[at],name@));
+                assert(lexical_shadow(bindings@,name@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out is Index, (*out->Index_0) is Var, (*out->Index_0)->Var_0@=="_ENV"@, *out->Index_1==key,
+))]
+pub(crate) fn environment_index(key: Expr) -> Expr {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("_ENV"); }
+    Expr::Index(Box::new(Expr::Var("_ENV".to_string())), Box::new(key))
 }
 
 // The parser has consumed the scopes and attributes, but a plain

@@ -18,6 +18,14 @@ pub(crate) open spec fn attribute_kind(attr:Attribute,equals:bool) -> LocalKind 
 }
 pub(crate) enum Binding { Local(String, LocalKind), Global(String, bool), Wildcard(bool) }
 
+pub(crate) open spec fn shadows_binding(b:Binding,name:Seq<char>) -> bool {
+    b is Local && b->Local_0@==name
+}
+
+pub(crate) open spec fn lexical_shadow(bindings:Seq<Binding>,name:Seq<char>) -> bool {
+    exists |i:int| 0<=i<bindings.len() && shadows_binding(#[trigger] bindings[i],name)
+}
+
 pub(crate) open spec fn kind_for_global(ro:bool) -> LocalKind {
     if ro { LocalKind::ReadOnly } else { LocalKind::Mutable }
 }
