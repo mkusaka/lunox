@@ -72,7 +72,6 @@ proof fn guest_scope_indices(initial: LiveView, after: LiveView, id: CallId, scr
     }
 }
 
-
 // Resuming a closer preserves the caller's discard destination.
 #[verifier::spinoff_prover]
 proof fn close_discarded_return(initial: LiveView, after: LiveView, id: CallId,

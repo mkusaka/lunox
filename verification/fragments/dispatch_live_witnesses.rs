@@ -347,11 +347,6 @@ fn witness_live_return(mut vm: Lua) {
         assert(h.len() == 1);
         let v = h[0];
         assert(v.before == trace.installed);
-        assert(close_visit_live(v, offer, 2));
-        assert(live_close_method(v.before) == Some(f));
-        assert(v.run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), label))
-            && callee == f && args@ =~= seq![t] && label == Some(("close", "metamethod")));
-        assert(v.before == trace.installed);
         assert(close_visit_live(v, offer, 12));
         assert(live_close_method(v.before) == Some(f));
         assert(v.run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), label))
@@ -418,7 +413,14 @@ fn witness_live_return_in_bank(mut vm: Lua, open: bool) {
         reveal(closed_scope); reveal(close_visits); reveal(close_visit_live);
         assert(active(trace.installed).closing == Some((0, Some(2))));
         let h = trace.visits;
-        assert(h.len() == 1 && h[0].run.end is Accepted);
+        assert(h.len() == 1);
+        let v = h[0];
+        assert(v.before == trace.installed);
+        assert(close_visit_live(v, offer, 2));
+        assert(live_close_method(v.before) == Some(f));
+        assert(v.run.action matches Some(Follow::Enter(ByteExit::TailCall(callee, args), label))
+            && callee == f && args@ =~= seq![t] && label == Some(("close", "metamethod")));
+        assert(v.run.end is Accepted);
         assert(h[0].run.trace@.guest->0.yields.len() == 2);
         assert(active(h[0].after).regs@[2] == Value::Int(99));
         assert(end matches LiveCloseEnd::Committed(step) && returns(step, seq![Value::Int(7), Value::Int(99)]));

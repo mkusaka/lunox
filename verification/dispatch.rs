@@ -2234,8 +2234,7 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
     let rt = consumed(r0, b);
     let end = if b == 0 { r0.top->0 } else { (a + b) as usize };
     let exposed = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, a));
-    &&& v1 == (Lua { log: v1.log, ..v0 })
-    &&& if b == 0 && r0.top is None {
+    if b == 0 && r0.top is None {
         out is Err && r1 == r0 && v1.log@ == exposed
     } else if !(a < r0.regs@.len()) {
         out is Err && r1 == rt && v1.log@ == exposed
@@ -2287,7 +2286,8 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
     let rt = consumed(r0, b);
     let end = if b == 0 { r0.top->0 } else { (a + b - 1) as usize };
     let silent = v1.log@ == v0.log@;
-    if b == 0 && r0.top is None {
+    &&& v1 == (Lua { log: v1.log, ..v0 })
+    &&& if b == 0 && r0.top is None {
         out is Err && r1 == r0 && silent
     } else if !in_stack(r0, a as int, end as int) {
         out is Err && silent && r1.regs == r0.regs
