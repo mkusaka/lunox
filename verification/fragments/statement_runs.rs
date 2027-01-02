@@ -45,6 +45,8 @@ pub(crate) open spec fn group_child(st:Stmt,r:RunGroup,p:LayoutSite) -> bool {
     &&& (st is Do ==> p.blocks.len()==1 && p.blocks[0].image.is_some() && !p.blocks[0].image.unwrap().repeat
         && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post))
     &&& (st is Label ==> r.pre==r.post)
+    &&& (pool_consumers::literal_return(st) ==> r.to==r.from+1
+        && pool_consumers::literal_site(r.pre.code.len() as int,r.post,st->Return_0@[0]))
 }
 
 closed spec fn grouped_width(ss:Seq<Stmt>,r:RunGroup) -> bool {
@@ -244,6 +246,17 @@ proof fn group_index_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,
     if k>0 { assert(groups[k-1].to<=i); }
     assert(groups[k].from<=i<groups[k].to);
     group_index(groups,i)
+}
+
+pub(in super::super) proof fn literal_group(ss:Seq<Stmt>,l:LayoutBlock,a:Gen,i:int) -> (r:RunGroup)
+    requires grouped_runs(ss,l.sites,l.runs,a,layout_image(l,a)), 0<=i<l.sites.len(), pool_consumers::literal_return(ss[i]),
+    ensures r==l.runs[group_index(l.runs,i)], 0<=group_index(l.runs,i)<l.runs.len(),
+        r.from==i && r.to==i+1 && r.pre.code.len()==l.sites[i].left,
+        prefix(r.post.code,layout_image(l,a).code),
+        pool_consumers::literal_site(l.sites[i].left,r.post,ss[i]->Return_0@[0]),
+{
+    let j=group_index_at(ss,l.sites,l.runs,a,layout_image(l,a),i);
+    l.runs[j]
 }
 
 #[verifier::spinoff_prover]

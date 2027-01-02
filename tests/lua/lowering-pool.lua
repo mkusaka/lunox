@@ -38,3 +38,13 @@ local marker_after, sum = across_goto(3)
 assert(marker_after == 'before the branch' and sum == 132.5)
 assert(assert(load('return 65537'))() == 65537)
 assert(assert(load('return "pool literal"'))() == 'pool literal')
+
+local function literal_group(taken)
+    local other = 'an earlier pool slot'
+    if taken then goto selected end
+    do return other end
+    ::selected::
+    return 'the selected literal'
+end
+assert(literal_group(false) == 'an earlier pool slot')
+assert(literal_group(true) == 'the selected literal')

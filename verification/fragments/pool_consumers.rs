@@ -148,6 +148,13 @@ pub(crate) closed spec fn selected_source_at(site:Gen,pc:int,use_:PoolUse,e:Expr
     exists |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k)
 }
 
+pub(super) proof fn selected_source_constant(site:Gen,pc:int,use_:PoolUse,e:Expr) -> (k:Constant)
+    requires selected_source_at(site,pc,use_,e),
+    ensures selected_at(site,pc,use_,k), stands_constant(e,k),
+{
+    choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k)
+}
+
 pub(super) proof fn certify_source(site:Gen,pc:int,use_:PoolUse,e:Expr,k:Constant)
     requires selected_at(site,pc,use_,k), stands_constant(e,k),
     ensures selected_source_at(site,pc,use_,e),
@@ -308,7 +315,7 @@ pub(super) proof fn selected_slot(site:Gen,pc:int,use_:PoolUse,k:Constant)
     assert(site.constants[index]==after.constants[index]);
 }
 
-proof fn carry_selected(site:Gen,end:Gen,pc:int,use_:PoolUse,k:Constant)
+pub(super) proof fn carry_selected(site:Gen,end:Gen,pc:int,use_:PoolUse,k:Constant)
     requires selected_at(site,pc,use_,k), prefix(site.constants,end.constants),
         pool_index(site.code,pc,use_)==pool_index(end.code,pc,use_),
     ensures selected_at(end,pc,use_,k),
@@ -526,6 +533,15 @@ pub(super) proof fn publish_literal(raw:Proto,p:Proto,b:Gen,e:Expr)
     publish_pool(raw,p,b);
 }
 
+pub(super) proof fn published_selected_source(p:Proto,b:Gen,x:Ctx,pc:int,use_:PoolUse,e:Expr,g:Scope,s:Store)
+    requires pool_image(p,b), selected_source_at(b,pc,use_,e), eval(e,g,x,s).is_some(),
+    ensures pool_value(p,x.l,pc,use_)==Some(eval(e,g,x,s).unwrap().0),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(b,pc,use_,k) && stands_constant(e,k);
+    selected_slot(b,pc,use_,k);
+    reveal(pool_image); reveal(same_constant); reveal(stands_constant); reveal(constant_value);
+}
+
 // A reached LOADK(X) in a compiled singleton literal return has the
 // certificate from its real source emitter, not a premise on its slot.
 pub(super) proof fn singleton_return_pool(p:Proto,e:Expr,g:Scope,x:Ctx,s:Store)
@@ -536,9 +552,7 @@ pub(super) proof fn singleton_return_pool(p:Proto,e:Expr,g:Scope,x:Ctx,s:Store)
     let b=choose |b:Gen| #[trigger] pool_image(p,b) && literal_site(1,b,e);
     reveal(pool_image);
     if pool_index(p.code@,1,PoolUse::Load).is_some() {
-        let k=choose |k:Constant| #[trigger] selected_at(b,1,PoolUse::Load,k) && stands_constant(e,k);
-        selected_slot(b,1,PoolUse::Load,k);
-        reveal(eval); reveal(same_constant); reveal(stands_constant); reveal(constant_value);
+        published_selected_source(p,b,x,1,PoolUse::Load,e,g,s);
     }
 }
 

@@ -102,6 +102,82 @@ pub(super) proof fn finalized_body_word(a:Gen,b:Gen,body:Block,adj:int,main:bool
     unchanged_non_jump(special,b.code,pc);
 }
 
+// Neither final pass creates or changes a constant load or its EXTRAARG.
+proof fn body_load_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,pc:int)
+    requires emitted_body_words(a,b,body,adj,main,emitted), 0<=pc<emitted.code.len(),
+        tag(b.code[pc])==3 || tag(b.code[pc])==4 || tag(b.code[pc])==84,
+    ensures prefix(emitted.constants,b.constants), b.code[pc]==emitted.code[pc],
+{
+    let (raw,special,layout)=choose |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout);
+    reveal(body_pipeline);
+    implicit_return_grows(emitted,raw,adj);
+    reveal(grows); reveal(later);
+    unchanged_non_jump(special,b.code,pc);
+    assert(!is_jump(special,pc));
+    assert(raw.code[pc]==special[pc]);
+}
+
+// Match the parser's statement position to its physical entry without
+// asking the caller to identify the emitting group or a constant slot.
+closed spec fn body_site(a:Gen,b:Gen,body:Block,adj:int,main:bool,i:int,pc:int) -> bool {
+    exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+        && 0<=i<layout.sites.len() && layout.sites[i].left==pc
+}
+
+#[verifier::spinoff_prover]
+proof fn literal_group_at(a:Gen,b:Gen,body:Block,adj:int,main:bool,i:int,pc:int) -> (out:(Gen,Gen))
+    requires body_site(a,b,body,adj,main,i,pc), 0<=i<body.len(), pool_consumers::literal_return(body@[i]),
+    ensures emitted_group(a,b,body,adj,main,out.0,out.1,pc), emitted_body_words(a,b,body,adj,main,out.0),
+        out.1.code.len()<=out.0.code.len(), pool_consumers::literal_site(pc,out.1,body@[i]->Return_0@[0]),
+{
+    let (emitted,raw,special,l)=choose |emitted:Gen,raw:Gen,special:Seq<u32>,l:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,l)
+        && 0<=i<l.sites.len() && l.sites[i].left==pc;
+    reveal(body_pipeline); reveal(body_layout); reveal(prefix);
+    let r=statement::statement_runs::literal_group(body@,l,a,i);
+    (emitted,r.post)
+}
+
+#[verifier::spinoff_prover]
+proof fn reached_literal_group_pool(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,i:int,x:Ctx,c:Snapshot,d:Snapshot)
+    requires pool_consumers::pool_image(p,b), reaches(x.l,p.code@,c,d), body_site(a,b,body,adj,main,i,d.3),
+        0<=i<body.len(), pool_consumers::literal_return(body@[i]),
+        eval(body@[i]->Return_0@[0],a.scope,x,store(a,x,d)).is_some(),
+    ensures pool_consumers::pool_index(p.code@,d.3,pool_consumers::PoolUse::Load).is_some() ==>
+        pool_consumers::pool_value(p,x.l,d.3,pool_consumers::PoolUse::Load)
+            ==Some(eval(body@[i]->Return_0@[0],a.scope,x,store(a,x,d)).unwrap().0),
+{
+    hide(body_site); hide(body_pipeline); hide(body_layout); hide(emitted_group); hide(emitted_body_words);
+    let pc=d.3;
+    let usage=pool_consumers::PoolUse::Load;
+    pool_consumers::pool_code(p,b);
+    if pool_consumers::pool_index(p.code@,pc,usage).is_some() {
+        let (emitted,site)=literal_group_at(a,b,body,adj,main,i,pc);
+        let e=body@[i]->Return_0@[0];
+        body_load_word(a,b,body,adj,main,emitted,pc);
+        emitted_group_word(a,b,body,adj,main,emitted,site,pc,pc);
+        let k=pool_consumers::selected_source_constant(site,pc,usage,e);
+        pool_consumers::selected_slot(site,pc,usage,k);
+        if tag(b.code[pc])==4 {
+            assert(pc+1<site.code.len()<=emitted.code.len());
+            body_load_word(a,b,body,adj,main,emitted,pc+1);
+            emitted_group_word(a,b,body,adj,main,emitted,site,pc,pc+1);
+        }
+        assert(prefix(site.constants,b.constants)) by {
+            reveal(prefix);
+            assert forall |j:int| 0<=j<site.constants.len() implies #[trigger] b.constants[j]==site.constants[j] by {
+                assert(emitted.constants[j]==site.constants[j]);
+            }
+        }
+        assert(pool_consumers::pool_index(site.code,pc,usage)==pool_consumers::pool_index(b.code,pc,usage));
+        pool_consumers::carry_selected(site,b,pc,usage,k);
+        pool_consumers::certify_source(b,pc,usage,e,k);
+        pool_consumers::published_selected_source(p,b,x,pc,usage,e,a.scope,store(a,x,d));
+    }
+}
+
 pub(super) proof fn body_frame(a:Gen,b:Gen,body:Block,adj:int,main:bool)
     requires function_body_words(a,b,body,adj,main),
     ensures sane(b),
