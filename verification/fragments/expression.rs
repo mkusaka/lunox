@@ -342,7 +342,11 @@ pub(crate) closed spec fn operand_slot(e:Expr,g:Scope) -> Option<usize> {
 proof fn call_operand_is_value(e:Expr,g:Scope)
     requires e is Call || e is Method,
     ensures operand_slot(e,g).is_none(),
-{ reveal(operand_slot); reveal(operand_syntax); }
+{
+    reveal(operand_slot);
+    reveal_with_fuel(operand_syntax,2);
+    reveal_with_fuel(operand_leaf_syntax,2);
+}
 
 closed spec fn operand_index(e:Expr,g:Scope) -> int {
     match operand_slot(e,g) {Some(i)=>i as int,None=>-1}
@@ -3506,7 +3510,13 @@ proof fn negated_operand(a: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int
     requires grows(a, read), placed(a, read, e, src, dest, next), emitted(read, b, 51, dest, src, 0, false), 0 <= dest < b.stack,
     ensures grows(a, b), finished(a, b, negation(meaning(e, a.scope)), dest, next == dest),
         tail_for(a.code.len() as int,b,negation(meaning(e,a.scope)),dest,b.code.len()-1),
+        reads_local(e,a.scope) ==> next==dest,
 {
+    if reads_local(e,a.scope) {
+        assert(bare(e) is Var) by { reveal(reads_local); }
+        local_operand(e,a.scope);
+        assert(next==dest) by { reveal(placed); reveal(operand_index); reveal(reads_local); }
+    }
     unary_step(read, b, "not"@, dest, src);
     operand_step(a, read, b, e, unary_action("not"@), src, dest, next);
     tail_after_value(a,read,b,negation(meaning(e,a.scope)),dest,meaning(e,a.scope),src,if next==dest {255} else {dest});
@@ -4355,10 +4365,16 @@ proof fn local_operand(e:Expr,g:Scope)
     ensures operand_slot(e,g)==slot(bare(e)->Var_0@,g),
     decreases e,
 {
-    operand_bare(e);
     reveal(operand_slot);
-    assert(operand_syntax(bare(e)).name==Some(bare(e)->Var_0@)) by {
-        reveal(operand_syntax); reveal(operand_leaf_syntax);
+    reveal_with_fuel(operand_syntax,2);
+    reveal_with_fuel(operand_leaf_syntax,2);
+    match e {
+        Expr::Paren(inner) => {
+            local_operand(*inner,g);
+            assert(operand_syntax(e)==operand_syntax(*inner));
+        },
+        Expr::Var(name) => { assert(operand_syntax(e).name==Some(name@)); },
+        _ => { assert(false); },
     }
 }
 
@@ -4521,6 +4537,11 @@ proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool
     against_meaning(e, a.scope, flip, k);
     let m = acted(meaning(input, a.scope), f);
     if a.top <= dest { weaken(start, b, m, meaning(e, a.scope), dest, dest, false); }
+    if reads_local(*e->Binary_1,a.scope) || reads_local(*e->Binary_2,a.scope) {
+        assert(reads_local(input,a.scope)) by { reveal(reads_local); }
+        local_operand(input,a.scope);
+        assert(next==dest) by { reveal(placed); reveal(operand_index); reveal(reads_local); reveal(grows); reveal(later); }
+    }
     if next == dest { weaken(start, b, m, meaning(e, a.scope), dest, 255, true); }
     assert forall |x:Ctx,s:Store| (#[trigger] eval(e,a.scope,x,s)).is_some()
         implies meaning(input,a.scope)(x,s).is_some() by {
@@ -5014,8 +5035,10 @@ proof fn reorder_literal_comparison(source: Seq<char>, op: Seq<char>, swap: bool
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant)
     requires swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+        operand_slot(literal,g).is_none(),
     ensures forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() ==>
         acted(meaning(var, g), compared_with(op, constant_value(k, x.l)))(x, s) == meaning(e, g)(x, s),
 {
@@ -5025,12 +5048,22 @@ proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: E
     assert(event(op).is_none());
     assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies
         acted(meaning(var, g), compared_with(op, constant_value(k, x.l)))(x, s) == meaning(e, g)(x, s) by {
-        let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
-        assert(eval(e, g, x, s) == combine(source, v, *e->Binary_2, g, x, u));
-        assert(eval(*e->Binary_2, g, x, u).is_some());
-        let (y, t) = eval(var, g, x, s).unwrap();
-        if swap { assert(eval(literal, g, x, s) == Some((constant_value(k, x.l), s))); }
-        else { assert(eval(literal, g, x, t) == Some((constant_value(k, x.l), t))); }
+        let (l,r)=(*e->Binary_1,*e->Binary_2);
+        assert(eval(l,g,x,s).is_some());
+        let (v,u)=eval(l,g,x,s).unwrap();
+        assert(eval(e,g,x,s)==combine_operand(source,l,v,r,g,x,u));
+        assert(eval(r,g,x,u).is_some()) by { reveal(combine_operand); }
+        let (w,z)=eval(r,g,x,u).unwrap();
+        if swap { assert(u==s && v==constant_value(k,x.l)); }
+        else {
+            assert(z==u && w==constant_value(k,x.l));
+            operand_syntax_agrees(l,g,x,s,v,u);
+        }
+        assert(operand_read(l,g,z,v)==v);
+        assert(eval(e,g,x,s)==binary_effect(x,source,v,w,z)) by {
+            reveal(combine_operand); reveal(source_binary_effect); reveal(source_arithmetic::subtraction_literal);
+        }
+        let (y,t)=eval(var,g,x,s).unwrap();
         reorder_literal_comparison(source, op, swap, y, constant_value(k, x.l), x, t);
     }
 }
@@ -5072,7 +5105,9 @@ proof fn comparison_projection(g:Gen,x:Ctx,d:Snapshot,op:Seq<char>,a:Value,b:Val
     let (left,right)=if op==">"@ || op==">="@ {(b,a)} else {(a,b)};
     let req=Request::Compare(event);
     let args=seq![left,right];
-    assert(comparison_effect(x,op,a,b,s)==Some(out)) by { words(); reveal(binary_effect); }
+    words();
+    if a is Int && b is Int { comparison::scalar(x.l,event,left,right); }
+    assert(comparison_effect(x,op,a,b,s)==Some(out));
     let scalar=comparison::compare(x.l,event,left,right).is_some();
     let h=if scalar {store_heap(s)} else {value_reply(x.l,req,args,store_heap(s)).unwrap().1};
     if scalar {
@@ -5088,7 +5123,7 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
                       reg: int, scratch: int, jump: bool, w: u32)
     requires
         swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
-        grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
+        operand_slot(literal,a.scope).is_none(), grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
@@ -5121,7 +5156,7 @@ proof fn register_test(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, op: Seq<cha
                        k: Constant, reg: int, scratch: int, jump: bool, w: u32)
     requires
         swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
-        sane(a), extended(a, mid), grows(mid, read), pushed(read, b, w), 0 <= reg <= 255, 0 <= scratch <= 255,
+        operand_slot(literal,a.scope).is_none(), sane(a), extended(a, mid), grows(mid, read), pushed(read, b, w), 0 <= reg <= 255, 0 <= scratch <= 255,
         slot(var->Var_0@, a.scope) == Some(reg as usize), emits(mid, read, literal, scratch, scratch, false),
         w == branch::relation_word(op, reg as u8, scratch as u8, jump), a.top <= scratch,
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
@@ -5167,8 +5202,11 @@ proof fn literal_some(e: Expr, g: Scope, var: Expr, literal: Expr, swap: bool, k
 {
     words();
     pure(var, g, x, s);
-    let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
-    assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
+    let (l,r)=(*e->Binary_1,*e->Binary_2);
+    assert(eval(l,g,x,s).is_some());
+    let (v,u)=eval(l,g,x,s).unwrap();
+    assert(eval(e,g,x,s)==combine_operand(e->Binary_0@,l,v,r,g,x,u));
+    assert(eval(r,g,x,u).is_some()) by { reveal(combine_operand); }
 }
 
 proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
@@ -5436,7 +5474,22 @@ proof fn evals_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     }
 }
 
+proof fn quiet_combine(op:Seq<char>,left:Expr,v:Value,right:Expr,g:Scope,x:Ctx,s:Store)
+    requires op!=".."@, event(op).is_none(), !known(op),
+        eval(right,g,x,s).is_some() ==> eval(right,g,x,s).unwrap().1==s,
+    ensures combine(op,v,right,g,x,s).is_some() ==> combine(op,v,right,g,x,s).unwrap().1==s,
+        combine_operand(op,left,v,right,g,x,s).is_some() ==> combine_operand(op,left,v,right,g,x,s).unwrap().1==s,
+{
+    reveal(combine);
+    reveal(combine_operand);
+    reveal(source_binary_effect);
+    reveal(binary_effect);
+    reveal(comparison_effect);
+    reveal(operate);
+}
+
 // An expression with neither a reply nor an allocation leaves the store unchanged.
+#[verifier::spinoff_prover]
 proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
     requires calls_free(e, g, x),
     ensures
@@ -5452,10 +5505,9 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
         Expr::Binary(op, left, right, _) => {
             pure(*left, g, x, s);
             pure(*right, g, x, s);
-            if logical(op@) {
-                if let Some((v,_))=eval(*left,g,x,s) {
-                    assert(eval(e,g,x,s)==combine(op@,v,*right,g,x,s));
-                }
+            if let Some((v,_))=eval(*left,g,x,s) {
+                quiet_combine(op@,*left,v,*right,g,x,s);
+                assert(eval(e,g,x,s)==combine_operand(op@,*left,v,*right,g,x,s));
             }
         },
         Expr::Chain(first, steps) => {
@@ -5484,6 +5536,7 @@ proof fn pure_steps(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx
         assert(quiet_step(steps.last(), g, x));
         pure(steps.last().1, g, x, s);
         if let Some((w, _)) = apply(steps.drop_last(), v, g, x, s) {
+            quiet_combine(steps.last().0@,steps.last().1,w,steps.last().1,g,x,s);
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, s));
         }
     }
@@ -5864,6 +5917,7 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, located),
@@ -5906,13 +5960,14 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r)
             && reflects(located,x,d, u);
         assert(code[d.3] == b.code[d.3]);
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
-        assert(store(b, x, d) == u);
+        assert(reflects(b,x,d,u));
         let out = m(x, s).unwrap();
         load_place(b, x, code, d, p, r, dest, u, out);
         let f = after_value(x, d, out, dest, d.3 + 1);
+        action_projection(b,x,d,u,out,dest,d.3+1);
         join(x.l, code, c, d, f);
-        assert(f.0.skip(x.l.regs.len() as int) =~= out.1.outside);
+        assert(frame(x,d,f,dest,0,false));
+        compose_frame(x,c,d,f,dest,dest,dest);
         assert(lands(b, x, code, c, out, f, dest, dest, false));
     }
 }
@@ -6196,6 +6251,7 @@ proof fn captured_first(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, key: Expr,
         lo, if next == lo + 1 { 255 } else { lo + 1 }, lo);
     local_operand(*e->Index_0,a.scope);
     register_place(a,b,e,key,lo,k,lo);
+    grown(mid,read,b);
     captures_later(mid,b,(*e->Index_0)->Var_0@,id);
     statement::assignment_places::pure_capture_paired(a,b,e,key,id,lo,k);
 }
@@ -6373,7 +6429,8 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
                     k: Constant, local: Option<usize>, reg: int, scratch: int, jump: bool, w: u32, carried: bool)
     requires
         sane(a), a.top <= scratch, carried || scratch <= 255, swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap),
-        stands_constant(literal, k), var is Var, extended(a, ready), grows(ready, read), pushed(read, b, w),
+        stands_constant(literal, k), operand_slot(literal,a.scope).is_none(), var is Var,
+        extended(a, ready), grows(ready, read), pushed(read, b, w),
         0 <= reg <= 255, slot(var->Var_0@, a.scope) == local,
         match local {
             Some(r) => r == reg && (carried ==> read == ready),
@@ -6389,6 +6446,7 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
     if carried {
         if local is Some {
             stands_bare(var);
+            local_operand(var,read.scope);
             bare_local(read, var, var->Var_0@, reg, 0);
         }
         literal_test(a, read, b, e, op, var, literal, swap, k, reg, scratch, jump, w);

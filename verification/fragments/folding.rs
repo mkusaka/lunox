@@ -218,7 +218,17 @@ pub(super) proof fn folded_is_number(e:Expr)
 {
     match e {
         Expr::Paren(inner)=>folded_is_number(*inner),
-        Expr::Chain(first,steps) if steps@.len()==0=>folded_is_number(*first),
+        Expr::Chain(first,steps) => {
+            let first_value=unfolded_number(*first).unwrap();
+            if unfolded_number(e).is_some() {
+                assert(unfolded_number(*first).is_some());
+                if steps@.len()==0 { folded_is_number(*first); }
+                else {
+                    reveal_with_fuel(unfolded_chain,1);
+                    assert(unfolded_chain(first_value,steps@)==unfolded_number(e));
+                }
+            }
+        },
         _=>{},
     }
 }
@@ -351,12 +361,17 @@ pub(in crate::bindings::interleave::expression) proof fn numeral_operand(e:Expr,
     ensures operand_slot(e,g).is_none(),
     decreases e,
 {
+    words();
+    reveal(operand_slot);
+    reveal_with_fuel(operand_syntax,2);
+    reveal_with_fuel(operand_leaf_syntax,2);
     match e {
         Expr::Paren(inner) => { numeral_operand(*inner,g); assert(operand_slot(e,g)==operand_slot(*inner,g)); },
         Expr::Chain(first,steps) if steps@.len()>0 => {
             let (op,_)=steps@.last();
             let a=unfolded_number(*first).unwrap();
             assert(unfolded_chain(a,steps@).is_some());
+            reveal_with_fuel(unfolded_chain,1);
             assert(op==steps@[steps@.len()-1].0);
             assert(event(op@).is_some() && !logical(op@));
             assert(!operand_prefix(e,steps@.len()));
@@ -537,8 +552,13 @@ pub(super) proof fn folded_binary(e:Expr,a:Constant,b:Constant,r:Constant)
         assert forall |g:Scope,x:Ctx,s:Store| #[trigger] eval(e,g,x,s)==Some((Value::Int(r->Int_0),s)) by {
             assert(eval(*e->Binary_1,g,x,s)==Some((Value::Int(a->Int_0),s)));
             assert(eval(*e->Binary_2,g,x,s)==Some((Value::Int(b->Int_0),s)));
-            integer_combine(op,a->Int_0,b->Int_0,Value::Int(r->Int_0),*e->Binary_2,g,x,s);
-            assert(eval(e,g,x,s)==combine(op,Value::Int(a->Int_0),*e->Binary_2,g,x,s));
+            let (l,rhs)=(*e->Binary_1,*e->Binary_2);
+            let v=Value::Int(a->Int_0);
+            operand_syntax_agrees(l,g,x,s,v,s);
+            assert(operand_read(l,g,s,v)==v);
+            integer_combine(op,a->Int_0,b->Int_0,Value::Int(r->Int_0),rhs,g,x,s);
+            assert(eval(e,g,x,s)==combine_operand(op,l,v,rhs,g,x,s));
+            assert(combine_operand(op,l,v,rhs,g,x,s)==combine(op,v,rhs,g,x,s)) by { reveal(combine_operand); reveal(combine); }
         }
     }
 }

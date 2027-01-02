@@ -442,7 +442,11 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     proof_decl! { let ghost read = g@; }
     let (word, helper) = indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
     g.push(word);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost primary=g@; }
     g.push(helper);
+    #[cfg(verus_keep_ghost)]
+    proof! { grown(read,primary,g@); }
     if let Some((_, end_line)) = *span {
         g.move_to_line(end_line);
     }
@@ -548,7 +552,15 @@ pub(crate) fn compare(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost value = constant; }
     #[cfg(verus_keep_ghost)]
-    proof! { literal_constant(*literal, value); same(start); }
+    proof! {
+        literal_constant(*literal, value);
+        if *literal is Nil || *literal is Bool || *literal is Bytes {
+            assert(operand_slot(*literal,start.scope).is_none()) by {
+                reveal(operand_slot); reveal_with_fuel(operand_syntax,2); reveal_with_fuel(operand_leaf_syntax,2);
+            }
+        } else { folding::numeral_operand(*literal,start.scope); }
+        same(start);
+    }
     let small = small_number(&constant);
     let captured = if local.is_none() {
         let index = g.upvalue(name);
@@ -638,7 +650,11 @@ pub(crate) fn compare(
         }
         if small.is_some() || pooled.is_some() {
             assert(against_encoded(word,read,op@,a as int,value,jump_on_true));
+            branch::small_tags(op@);
+        } else {
+            branch::relation_word_fields(op@,a as u8,scratch as u8,jump_on_true);
         }
+        assert(tag(word)!=79);
         comparison(start, ready, read, g@, *expr, op@, var, *literal, swap, value, local, a as int, scratch as int,
             jump_on_true, word, small.is_some() || pooled.is_some());
     }
@@ -674,6 +690,8 @@ pub(crate) fn binary(
     let Some(word) = relation(op, byte(lhs)?, byte(rhs)?, true) else {
         return failure("unknown binary operator");
     };
+    #[cfg(verus_keep_ghost)]
+    proof! { branch::relation_word_fields(op@,lhs as u8,rhs as u8,true); }
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost test = g@; }
@@ -731,9 +749,12 @@ fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) ->
     let register = byte(dest)?;
     let (word, helper) = indexed_pair(event, false, register, register, byte(index)?);
     g.push(word);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost primary=g@; }
     g.push(helper);
     #[cfg(verus_keep_ghost)]
     proof! {
+        grown(pooled,primary,g@);
         same(start);
         indexed_action(pooled,g@,op@,event as usize,false,k,index as int,dest as int,dest as int,word,helper);
         rebase_stepped(start,pooled,g@,against_constant(op@,false,k),dest as int);
@@ -1477,6 +1498,7 @@ fn expression_with_folding(
             g.constructor(fields, dest)?;
             #[cfg(verus_keep_ghost)]
             proof! {
+                grown(start,begin,g@);
                 table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
                 table_lowering::table_expression_at(start, begin, g@, *expr, dest as int);
             }
@@ -1509,7 +1531,10 @@ fn expression_with_folding(
             if *op == "not" {
                 logical_not(g, value, dest)?;
                 #[cfg(verus_keep_ghost)]
-                proof! { not_operand(start, begin, g@, *expr, dest as int); }
+                proof! {
+                    not_operand(start, begin, g@, *expr, dest as int);
+                    assert(relocation_shape(*expr) ==> tail_reached(start,g@,*expr,dest as int,g@.code.len()-1));
+                }
                 return Ok(());
             }
             let op = if *op == "-" {
@@ -1547,6 +1572,7 @@ fn expression_with_folding(
             proof! {
                 grown(start, begin, g@);
                 if event(expr->Binary_0@).is_some() { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+                if *expr matches Expr::Binary(_,_,_,Some(_)) { binary_span_erasure(start,g@,*expr,dest as int); }
             }
             Ok(())
         }
