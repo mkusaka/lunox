@@ -53,6 +53,7 @@ VM_CASES = {
     "dispatch-yield-close": (ROOT / "tests/lua/dispatch-yield-close.lua").read_bytes(),
     **COMPILER_CASES,
     "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
+    "ipairs-callback-slot-gc": (ROOT / "tests/lua/ipairs-callback-slot-gc.lua").read_bytes(),
     "ipairs-late-return-hook": (ROOT / "tests/lua/ipairs-late-return-hook.lua").read_bytes(),
     "math-callback-depth": (ROOT / "tests/lua/math-callback-depth.lua").read_bytes(),
     "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
