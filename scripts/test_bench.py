@@ -216,8 +216,16 @@ class Benchmark(unittest.TestCase):
                          [args, [*args, "--registers"]] * 3)
 
     def test_path_modes_share_bodies_and_unwrapped_oracle(self):
-        names = ["identity", "literal", "duplicate", "increment", "nested",
-                 "side_effect", "unpack_sparse", "unpack_index"]
+        self.check_case_group("--paths", bench.PATH_CASES,
+                              ["identity", "literal", "duplicate", "increment", "nested",
+                               "side_effect", "unpack_sparse", "unpack_index"])
+
+    def test_general_modes_share_bodies_and_unwrapped_oracle(self):
+        self.check_case_group("--general", bench.GENERAL_CASES,
+                              ["fib", "while_sum", "sum_if", "sieve", "sort", "concat",
+                               "fields", "float", "gsub"])
+
+    def check_case_group(self, group_flag, cases, names):
         for flags in ([], ["--registers"]):
             calls = []
 
@@ -225,11 +233,11 @@ class Benchmark(unittest.TestCase):
                 calls.append((exe.name, source))
                 return 1.0, b"ok"
 
-            lines = run_bench(sample, "--paths", "--samples", "3", *flags)
+            lines = run_bench(sample, group_flag, "--samples", "3", *flags)
             self.assertEqual([row.split(",")[0] for row in lines[1:-1]], names)
             self.assertEqual(len(calls), len(names) * 9)
             for i, name in enumerate(names):
-                body = bench.PATH_CASES[name]
+                body = cases[name]
                 group = calls[9 * i:9 * i + 9]
                 self.assertEqual(group[0], ("lua", body))
                 timed = f"assert(load(string.dump(function() {body} end)))()" if flags else body
