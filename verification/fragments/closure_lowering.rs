@@ -30,7 +30,7 @@ pub(super) proof fn local_for_child(a:Gen,b:Gen,name:Seq<char>)
     }
 }
 
-pub(crate) closed spec fn installs_child(a:Gen,b:Gen,dest:int,i:int) -> bool {
+pub(crate) open spec fn installs_child(a:Gen,b:Gen,dest:int,i:int) -> bool {
     let w=b.code.last();
     pushed(a,b,w) && tag(w)==79 && a_of(w)==dest && bx_of(w)==i
 }

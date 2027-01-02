@@ -696,6 +696,11 @@ pub(crate) enum Request {
 // unshared locals or scratch registers.
 pub(crate) struct Heap { outside: Seq<Value>, open: Map<int,Value>, log: Seq<Entry>, id: usize }
 
+pub(crate) closed spec fn heap_owners(h:Heap,owners:Seq<bool>) -> bool {
+    h.open.dom()==super::super::capture::open_slots(h.log)
+        && super::super::capture::cells_owned(h.log,owners)
+}
+
 // A lexical close detaches upvalues before the first handler sees the heap.
 // The closed cells remain in the world history, not in the reused slots.
 closed spec fn detached_cells(level:usize,h:Heap) -> Map<int,Value> {
@@ -1607,10 +1612,12 @@ pub(crate) closed spec fn reaches(l: Layout, code: Seq<u32>, a: Snapshot, b: Sna
 proof fn drain_calls_keeps_registrations(l: Layout,d: Snapshot,code: Seq<u32>,top: Option<OpenTop>,fuel: nat,b: Snapshot)
     requires drain_calls(l,d,code,top,fuel) == Some(b),
     ensures bind::close_slots(b.1) == bind::close_slots(d.1),
+        super::super::capture::open_slots(b.1)==super::super::capture::open_slots(d.1),
     decreases fuel,
 {
     if let Some((next,hi)) = open_step(l,d,code,top) {
         assert(bind::close_slots(next.1) == bind::close_slots(d.1));
+        assert(super::super::capture::open_slots(next.1)==super::super::capture::open_slots(d.1));
         drain_calls_keeps_registrations(l,next,code,Some(hi),(fuel-1) as nat,b);
     } else if tag(code[d.3])==78 {
         table_lowering::settle_keeps_registrations(l,d,code,top.unwrap(),b);
@@ -1706,6 +1713,83 @@ proof fn trace_without_tbc(l: Layout, code: Seq<u32>, a: Snapshot, d: Snapshot, 
         }
         assert(!close_pending(b.1,level));
         trace_without_tbc(l,code,b,d,(n-1) as nat,level);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn world_owners_step(l:Layout,a:Snapshot,code:Seq<u32>,owners:Seq<bool>)
+    requires world_enabled(l,a,code), super::super::capture::cells_owned(a.1,owners),
+        tag(code[a.3])==79 ==> bx_of(code[a.3])<l.descriptors.len()
+            && super::super::capture::captured_marked(&l,l.descriptors@[bx_of(code[a.3])]@,owners),
+    ensures heap_owners(heap(l,world_step(l,a,code)),owners),
+{
+    use super::super::capture;
+    let w=code[a.3];
+    let b=world_step(l,a,code);
+    let h=heap(l,a);
+    let regs=a.0.take(l.regs.len() as int);
+    if tag(w)==54 {
+        assert(regs.take(regs.len() as int) =~= regs);
+        drain_prefix(a_of(w) as usize,regs,regs,h,None,drain_scope(a_of(w) as usize,regs,h,None).unwrap());
+    } else if indexed_answer(l,a,code).is_some() || numeric_answer(l,a,code).is_some() || asks(l,a,code) {
+        assert(capture::open_slots(b.1)==capture::open_slots(a.1));
+    } else if valid(&l,a.0,a.1,a.2,a.3,code) {
+        transition_keeps_registrations(&l,a.0,a.1,a.2,a.3,code);
+        if tag(w)==79 {
+            let t=transition(&l,a.0,a.1,a.2,a.3,code);
+            capture::owners_keep(a.1,t.1,owners);
+            capture::owners_open(&l,t.1,w,owners);
+        }
+    } else if tag(w)==75 && iterator_prep_answer(l,a,code).is_some() {
+        reveal(iterator_prep_answer);
+        let slot=(a_of(w)+2) as usize;
+        let swapped=iterator_swap(regs,a_of(w));
+        let reply=admit_closer(slot,swapped,h).unwrap();
+        capture::published(capture::open_slots(a.1),a.0);
+        assert(swapped.take(swapped.len() as int) =~= swapped);
+        admission_prefix(slot,swapped,swapped,h,reply);
+    } else if tag(w)==55 {
+        reveal(tbc_answer);
+        let slot=a_of(w) as usize;
+        let reply=admit_closer(slot,regs,h).unwrap();
+        capture::published(capture::open_slots(a.1),a.0);
+        assert(regs.take(regs.len() as int) =~= regs);
+        admission_prefix(slot,regs,regs,h,reply);
+    } else if tag(w)==76 {
+        assert(iterator_answer(l,a,code).is_some());
+    } else if tag(w)==68 || tag(w)==80 {
+        drain_calls_keeps_registrations(l,a,code,None,(code.len()-a.3) as nat,b);
+    } else {
+        assert(drained(l,a,code).is_none()) by { assert(open_step(l,a,code,None).is_none()); }
+        if tag(w)==53 {
+            let k=a_of(w);
+            concat_keeps_registrations(l,a.0.subrange(k,k+b_of(w)),h,concat_answer(l,a,code).unwrap());
+        }
+    }
+    if tag(w)!=79 {
+        capture::owners_keep(a.1,b.1,owners);
+    }
+    capture::published(capture::open_slots(b.1),b.0);
+}
+
+#[verifier::opaque]
+closed spec fn marked_code(l:Layout,code:Seq<u32>,owners:Seq<bool>) -> bool {
+    forall |pc:int| 0<=pc<code.len() && tag(#[trigger] code[pc])==79 ==> {
+        let child=bx_of(code[pc]);
+        child<l.descriptors.len() && super::super::capture::captured_marked(&l,l.descriptors@[child]@,owners)
+    }
+}
+
+proof fn trace_cell_owners(l:Layout,code:Seq<u32>,a:Snapshot,d:Snapshot,n:nat,owners:Seq<bool>)
+    requires world_trace(l,a,code,n)==Some(d), marked_code(l,code,owners), heap_owners(heap(l,a),owners),
+    ensures heap_owners(heap(l,d),owners),
+    decreases n,
+{
+    if n>0 {
+        reveal(marked_code);
+        assert(0<=a.3<code.len());
+        world_owners_step(l,a,code,owners);
+        trace_cell_owners(l,code,world_step(l,a,code),d,(n-1) as nat,owners);
     }
 }
 

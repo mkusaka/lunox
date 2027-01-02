@@ -2563,13 +2563,13 @@ pub(super) closed spec fn leave_store(level: usize, t: Store) -> Run {
     }
 }
 
-proof fn leave_store_idle(t:Store)
-    requires t.locals.len()<=usize::MAX, !close_pending(t.log,t.locals.len() as int),
-        super::super::super::capture::open_below(t.log,t.locals.len() as int),
-    ensures leave_store(t.locals.len() as usize,t)==Some((Outcome::Normal,t)),
+#[verifier::spinoff_prover]
+proof fn leave_store_quiet_cut(t:Store,n:int)
+    requires 0<=n<=t.locals.len()<=usize::MAX, !close_pending(t.log,n),
+        super::super::super::capture::open_below(t.log,n),
+    ensures leave_store(n as usize,t)==Some((Outcome::Normal,clip(t,n))),
 {
     use super::super::super::capture;
-    let n=t.locals.len() as int;
     let h=store_heap(t);
     let slots=capture::open_slots(t.log);
     assert(slots.filter(|i:int| 0<=i<n) =~= slots);
@@ -2578,8 +2578,19 @@ proof fn leave_store_idle(t:Store)
     capture::published(slots,t.locals);
     capture::refresh_length(t.locals,h.open);
     assert(reply_store(t,h).locals =~= t.locals) by {
-        assert forall |i:int| 0<=i<n implies #[trigger] reply_store(t,h).locals[i]==t.locals[i] by { reply_local(t,h,i); }
+        assert forall |i:int| 0<=i<t.locals.len() implies #[trigger] reply_store(t,h).locals[i]==t.locals[i] by {
+            reply_local(t,h,i);
+        }
     };
+}
+
+proof fn leave_store_idle(t:Store)
+    requires t.locals.len()<=usize::MAX, !close_pending(t.log,t.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
+    ensures leave_store(t.locals.len() as usize,t)==Some((Outcome::Normal,t)),
+{
+    let n=t.locals.len() as int;
+    leave_store_quiet_cut(t,n);
     assert(clip(t,n).locals =~= t.locals);
 }
 
@@ -2656,6 +2667,25 @@ pub(super) proof fn leave_jump_view(level:usize,s:Store)
             None => None,
         } },
 {
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn jump_keeps_owners(level:usize,s:Store,owners:Seq<bool>,out:(Outcome,Store))
+    requires owners.len()==s.locals.len(), super::super::super::capture::cells_owned(s.log,owners),
+        leave_jump(level as int,s)==Some(out),
+    ensures super::super::super::capture::cells_owned(out.1.log,owners.take(level as int)),
+{
+    use super::super::super::capture;
+    leave_jump_view(level,s);
+    if level<s.locals.len() {
+        let h=store_heap(s);
+        let reply=drain_scope(level,s.locals,h,None).unwrap();
+        assert(s.locals.take(s.locals.len() as int) =~= s.locals);
+        drain_prefix(level,s.locals,s.locals,h,None,reply);
+        capture::owners_project(s.log,out.1.log,owners,level as int);
+    } else {
+        assert(owners.take(level as int) =~= owners);
+    }
 }
 
 #[verifier::opaque]
@@ -2983,14 +3013,11 @@ proof fn global_step_view(names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
 
 proof fn quiet_leave(s:Store,t:Store)
     requires s.locals.len()==t.locals.len()<=usize::MAX, no_live_exit(s,t), !close_pending(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures leave_store(s.locals.len() as usize,t)==Some((Outcome::Normal,t)),
 {
     reveal(no_live_exit);
-    reveal(leave_store);
-    reveal(drain_scope);
-    assert(!close_pending(t.log,s.locals.len() as int));
-    assert(t.locals.take(s.locals.len() as int) =~= t.locals);
-    reveal(clip);
+    leave_store_idle(t);
 }
 
 #[verifier::spinoff_prover]
@@ -3014,6 +3041,7 @@ proof fn singleton_source(body:Block,st:Stmt,g:Scope,x:Ctx,s:Store)
 
 pub(super) proof fn global_block_view(body:Block,names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     requires body@==seq![Stmt::Global(names,es)], s.locals.len()<=usize::MAX, block_run(body,g,x,s).is_some(),
+        super::super::super::capture::open_below(s.log,s.locals.len() as int),
     ensures ({ let out=block_run(body,g,x,s).unwrap();
         super::global_declaration::globals(names@,es@,g,x,s)==Some((g,out.0,out.1)) }),
 {
@@ -3083,7 +3111,7 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Broke(regs) => a.exits.len() < b.exits.len() && d.3 == to
             && reached_with_locals(a,x,code,c,d,t,regs),
         Outcome::LoopDone(_) => false,
-        Outcome::Returned(vs,regs) => return_trace(x.l,code,c,d,vs,store_heap(t))
+        Outcome::Returned(vs,regs) => return_trace(x.l,code,c,d,vs,store_heap(Store {locals:regs,..t}))
             && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
             && d.0.take(a.top) == clip(t,a.top).locals
             && a.top <= regs.len() <= x.l.regs.len() && d.0.take(regs.len() as int) == regs,
@@ -3105,8 +3133,8 @@ proof fn prepend_arrival(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p:
     requires reaches(x.l, code, c, p), c.0.len() == p.0.len(), arrived(a, b, x, code, p, d, o, t, to),
     ensures arrived(a, b, x, code, c, d, o, t, to),
 {
-    if let Outcome::Returned(vs,_) = o {
-        return_prepend(x.l, code, c, p, d, vs, store_heap(t));
+    if let Outcome::Returned(vs,regs) = o {
+        return_prepend(x.l,code,c,p,d,vs,store_heap(Store {locals:regs,..t}));
     } else { join(x.l, code, c, p, d); }
 }
 
@@ -4354,6 +4382,68 @@ pub(crate) closed spec fn children_capture(children: Seq<Proto>, first: int, end
     exists |i: int| first <= i < end && #[trigger] has_capture(children[i],reg,children[i].upvalues.len() as int)
 }
 
+pub(super) closed spec fn scope_owners(outer:Seq<bool>,top:int,close:bool) -> Seq<bool> {
+    outer+Seq::new((top-outer.len()) as nat,|_:int| close)
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_capture_marks(l:&Layout,children:Seq<Proto>,first:int,p:int,outer:Seq<bool>,top:int,forced:bool)
+    requires
+        0<=first<=p<children.len(), p<l.descriptors.len(), outer.len()<=top<=l.regs.len(),
+        super::super::super::capture::descriptor_cells(l.descriptors@[p]@,children[p].upvalues@),
+        forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
+        forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
+        forall |i:int| 0<=i<children[p].upvalues.len() ==> {
+            let d=#[trigger] children[p].upvalues@[i];
+            if d.in_stack { d.index<top && (d.index<outer.len() ==> outer[d.index as int]) }
+            else { d.index<l.up.len() }
+        },
+    ensures super::super::super::capture::captured_marked(l,l.descriptors@[p]@,
+        scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
+{
+    use super::super::super::capture;
+    let ds=children[p].upvalues@;
+    let refs=capture::captured(l,l.descriptors@[p]@);
+    capture::captured_count(l,l.descriptors@[p]@,ds);
+    let mark=forced || children_capture(children,first,children.len() as int,None);
+    let owners=scope_owners(outer,top,mark);
+    assert forall |i:int| 0<=i<refs.len() && #[trigger] refs[i]<l.regs.len()
+        implies refs[i]<owners.len() && owners[refs[i] as int] by {
+        capture::captured_slot(l,l.descriptors@[p]@,ds,i);
+        let slot=ds[i];
+        assert(slot.in_stack);
+        if slot.index>=outer.len() {
+            assert(has_capture(children[p],None,ds.len() as int));
+            assert(children_capture(children,first,children.len() as int,None));
+        }
+    }
+}
+
+// At a child installation, capture uses the same descriptors as the scope's close scan.
+pub(super) proof fn marked_child_step(a:Gen,b:Gen,dest:int,p:int,first:int,children:Seq<Proto>,l:Layout,
+    code:Seq<u32>,d:Snapshot,outer:Seq<bool>,top:int,forced:bool)
+    requires
+        super::closure_lowering::installs_child(a,b,dest,p),
+        d.3==a.code.len(), 0<=d.3<code.len(), code[d.3]==b.code.last(),
+        world_enabled(l,d,code), 0<=first<=p<children.len(), p<l.descriptors.len(), outer.len()<=top<=l.regs.len(),
+        super::super::super::capture::descriptor_cells(l.descriptors@[p]@,children[p].upvalues@),
+        forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
+        forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
+        forall |i:int| 0<=i<children[p].upvalues.len() ==> {
+            let slot=#[trigger] children[p].upvalues@[i];
+            if slot.in_stack { slot.index<top && (slot.index<outer.len() ==> outer[slot.index as int]) }
+            else { slot.index<l.up.len() }
+        },
+        super::super::super::capture::cells_owned(d.1,
+            scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
+    ensures super::super::super::capture::cells_owned(world_step(l,d,code).1,
+        scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None))),
+{
+    let owners=scope_owners(outer,top,forced || children_capture(children,first,children.len() as int,None));
+    scope_capture_marks(&l,children,first,p,outer,top,forced);
+    world_owners_step(l,d,code,owners);
+}
+
 impl Generator<'_> {
     // Line records do not change the trace.
     // Debug records take the names of the ending bindings, so only the
@@ -4535,6 +4625,99 @@ proof fn scope_continuation(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, 
     assert(store(a,x,c) == store(a,x,d));
 }
 
+#[verifier::opaque]
+closed spec fn scope_register_prefix(inner:Gen,outer:Gen,x:Ctx,d:Snapshot,t:Store) -> bool {
+    0<=outer.top<=inner.top && reflects(inner,x,d,t) && clip(t,outer.top)==store(outer,x,d)
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_registers(inner:Gen,outer:Gen,x:Ctx,d:Snapshot,t:Store)
+    requires 0<=outer.top<=inner.top, reflects(inner,x,d,t),
+    ensures scope_register_prefix(inner,outer,x,d,t),
+{
+    reveal(scope_register_prefix);
+    assert(d.0.take(inner.top).take(outer.top) =~= d.0.take(outer.top));
+}
+
+#[verifier::opaque]
+closed spec fn scope_cells(log:Seq<Entry>,outer:Seq<bool>,top:int,marked:bool) -> bool {
+    outer.len()<=top && super::super::super::capture::cells_owned(log,scope_owners(outer,top,marked))
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_unmarked_cells(log:Seq<Entry>,outer:Seq<bool>,top:int)
+    requires scope_cells(log,outer,top,false),
+    ensures super::super::super::capture::open_below(log,outer.len() as int),
+        super::super::super::capture::cells_owned(log,outer),
+{
+    reveal(scope_cells);
+    let owners=scope_owners(outer,top,false);
+    super::super::super::capture::owners_leave_unmarked(log,owners,outer.len() as int);
+    assert(owners.take(outer.len() as int) =~= outer);
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_without_close(a:Gen,inner:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int)
+    requires ended(inner,x,code,c,d,t), b.code==inner.code, b.top==a.top<=inner.top,
+        scope_register_prefix(inner,b,x,d,t), serves(x,b),
+        !close_pending(t.log,a.top), super::super::super::capture::open_below(t.log,a.top),
+    ensures leave_store(a.top as usize,t)==Some((Outcome::Normal,store(b,x,d))),
+        arrived(a,b,x,code,c,d,Outcome::Normal,store(b,x,d),to),
+{
+    reveal(scope_register_prefix);
+    leave_store_quiet_cut(t,a.top);
+    assert(reflects(b,x,d,store(b,x,d)));
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_body_entry(a:Gen,inner:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires entered(a,inner), housed(a,inner), grown_scope_end(a,inner,b), halts(a,b,x,code,c,to),
+    ensures halts(a,inner,x,code,c,to),
+{
+    let (am,ab)=(aim(a,inner,code),aim(a,b,code));
+    served(x,am,ab);
+    assert(inner.top<=x.l.regs.len());
+    assert forall |i:int| a.code.len()<=i<am.code.len() implies #[trigger] code[i]==am.code[i] by {
+        assert(stopped(a,b,i)==stopped(a,inner,i));
+        assert(code[i]==ab.code[i]);
+    }
+}
+
+closed spec fn grown_scope_end(a:Gen,inner:Gen,b:Gen) -> bool {
+    prefix(inner.code,b.code) && prefix(inner.captured,b.captured) && prefix(inner.constants,b.constants)
+        && b.exits==inner.exits && inner.outer==b.outer && inner.stack<=b.stack
+        && inner.scope.flags==b.scope.flags && b.top==a.top
+}
+
+#[verifier::spinoff_prover]
+proof fn scope_after_body(a:Gen,inner:Gen,closed:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,
+    o:Outcome,t:Store,exit:Outcome,post:Store,to:int)
+    requires
+        sane(a), entered(a,inner), grown_scope_end(a,inner,b),
+        halts(a,b,x,code,c,to), arrived(a,inner,x,code,c,d,o,t,to),
+        closed==inner || emitted(inner,closed,54,a.top,0,0,false), closed.code==b.code,
+        if o is Normal { leave_store(a.top as usize,t)==Some((exit,post)) } else { exit==o && post==clip(t,a.top) },
+        o is Normal && closed==inner ==> !close_pending(t.log,a.top)
+            && super::super::super::capture::open_below(t.log,a.top),
+    ensures ran(a,b,x,code,c,to,exit,post),
+{
+    if !(o is Normal) {
+        assert(clip(clip(t,a.top),a.top).locals =~= clip(t,a.top).locals);
+        witness(a,b,x,code,c,d,exit,post,to);
+    } else if closed==inner {
+        scope_registers(inner,b,x,d,t);
+        scope_without_close(a,inner,b,x,code,c,d,t,to);
+        witness(a,b,x,code,c,d,exit,post,to);
+    } else {
+        let at=inner.code.len() as int;
+        assert(!stopped(a,b,at));
+        assert(code[at]==closed.code[at]);
+        reflected_heap(inner,x,d,t);
+        let e=scope_word(a,inner,b,x,code,c,d,t,to);
+        witness(a,b,x,code,c,e,exit,post,to);
+    }
+}
+
 #[verifier::spinoff_prover]
 proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
     requires
@@ -4570,49 +4753,24 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
             stay(x.l,code,c);
             assert(arrived(a,b,x,code,c,c,exit,post,to));
         } else {
-            let (am, ab) = (aim(a, inner, code), aim(a, b, code));
-            served(x, am, ab);
-            assert(inner.top <= x.l.regs.len()) by { assert(inner.stack <= b.stack); }
-            assert forall |i: int| start <= i < am.code.len() implies #[trigger] code[i] == am.code[i] by {
-                assert(closed.code[i] == inner.code[i]);
-                assert(stopped(a,b,i) == stopped(a,inner,i));
-                assert(code[i] == ab.code[i]);
-            }
-            assert(halts(a, inner, x, code, c, to));
+            scope_body_entry(a,inner,b,x,code,c,to);
             assert(body@.take(body@.len() as int) =~= body@);
             let out = stmt_run(body@, a.scope, x, s).unwrap();
             let (g,o,t) = out;
             assert(stepped(a, inner, x, code, c, to, out));
             let d = choose |d: Snapshot| #[trigger] arrived(a, inner, x, code, c, d, o, t, to);
-            if !(o is Normal) {
-                assert(clip(clip(t,a.top),a.top).locals =~= clip(t,a.top).locals);
-                assert(arrived(a,b,x,code,c,d,exit,post,to));
-            } else {
-                assert(d.0.take(inner.top) == t.locals);
-                let base = a.top;
-                assert(leave_store(base as usize,t) == Some((exit,post)));
-                if closed == inner {
-                    let reply = drain_scope(base as usize,t.locals,store_heap(t),None).unwrap();
-                    if base < inner.top {
-                        body_keeps_registrations(body@,a.scope,x,s,g,t);
-                        assert(!close_pending(t.log,base)) by { reveal(no_live_exit); }
-                    } else {
-                        assert(!close_pending(t.log,base)) by { reveal(drain_scope); }
-                    }
-                    assert(reply == (None,store_heap(t))) by { reveal(drain_scope); }
-                    assert(post.locals =~= d.0.take(base));
-                    assert(arrived(a,b,x,code,c,d,exit,post,to));
+            if o is Normal && closed==inner {
+                assert(super::super::super::capture::open_below(t.log,a.top)) by {
+                    assert(reflects(inner,x,d,t));
+                };
+                if a.top<inner.top {
+                    body_keeps_registrations(body@,a.scope,x,s,g,t);
+                    assert(!close_pending(t.log,a.top)) by { reveal(no_live_exit); }
                 } else {
-                    let at = inner.code.len() as int;
-                    assert(!stopped(a, b, at)) by {
-                        assert forall |j: int| a.exits.len() <= j < b.exits.len() implies #[trigger] b.exits[j] != at by {
-                            assert(inner.exits[j] < inner.code.len());
-                        }
-                    }
-                    assert(code[d.3] == ab.code[d.3] && code[d.3] == closed.code[d.3]);
-                    scope_word(a,inner,b,x,code,c,d,t,to);
+                    assert(!close_pending(t.log,a.top)) by { reveal(drain_scope); }
                 }
             }
+            scope_after_body(a,inner,closed,b,x,code,c,d,o,t,exit,post,to);
         }
     }
 }

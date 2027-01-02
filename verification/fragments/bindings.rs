@@ -298,10 +298,13 @@ spec fn stores(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, action:Action) -> Se
 
 proof fn stores_keep_registrations(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,action:Action)
     ensures close_slots(stores(l,cells,log,action)) == close_slots(log),
+        capture::open_slots(stores(l,cells,log,action))==capture::open_slots(log),
 {
     if let Action::Store(base,key,value) = action {
         let at = Address{table:read(l,cells,base)->Table_0,key:read(l,cells,key)};
-        close_slots_after(log,Entry::Write {at,value:read(l,cells,value)});
+        let entry=Entry::Write {at,value:read(l,cells,value)};
+        close_slots_after(log,entry);
+        capture::open_after(log,entry);
     }
 }
 

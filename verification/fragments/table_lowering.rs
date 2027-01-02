@@ -875,6 +875,7 @@ pub(super) closed spec fn settle_list(l:Layout,c:Snapshot,code:Seq<u32>,top:Open
 pub(super) proof fn settle_keeps_registrations(l:Layout,s:Snapshot,code:Seq<u32>,top:OpenTop,out:Snapshot)
     requires settle_list(l,s,code,top)==Some(out),
     ensures bind::close_slots(out.1)==bind::close_slots(s.1),
+        super::super::super::capture::open_slots(out.1)==super::super::super::capture::open_slots(s.1),
 {
     let w=code[s.3];
     let values=s.0.subrange(a_of(w)+1,fixed_end(top,l.regs.len() as int))+top.spill;

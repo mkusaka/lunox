@@ -2991,9 +2991,10 @@ ends the loop normally. Where no break is pending, `unbroken_runs` and
 `unbroken_steps` give the plain statement: the run reaches the end of the
 words. Fixed-argument call statements are covered by the world model
 with zero results. The remaining statements perform `other_step`, about
-which nothing is known. The pre-patch emitter certificate still uses
-`linear_block_run` and excludes directly labelled blocks. Ordinary
-`block_run` instead walks source statement indices with an existential fuel;
+which nothing is known. The pre-patch statement-list certificate uses
+`body_meaning`, retaining the complete local prefix before lexical exit and
+excluding directly labelled blocks. Ordinary `block_run` instead walks
+source statement indices with an existential fuel;
 `walk_agrees` makes the result independent of which sufficient fuel is
 chosen. A goto carries the live frame past intermediate blocks until the
 nearest declaring block resolves it. The source walk closes to that label's
@@ -3011,6 +3012,16 @@ only surviving locals, the reply heap, and the cells retained by closures
 under the `Detach` contract. `scope_continuation` does not constrain the
 contents of the reused suffix. While and repeat theorems cover runs that end
 within any number of tests.
+
+`heap_owners` relates the open-cell map to its log. Its `cells_owned`
+clause relates each open register to its declaring scope's close flag.
+`marked_child_step` uses the same stack descriptors as the child
+scan; `world_owners_step` preserves ownership for a marked layout, and
+`jump_keeps_owners` retains only the owners below the jump destination.
+`scope_registers` projects the register prefix independently of ownership;
+`scope_unmarked_cells` rules out live cells in an unmarked suffix. The
+compiler-to-trace bridge is still needed at `left_block`: the descriptor
+scan must account for every reached CLOSURE in the scope that omits CLOSE.
 
 `chosen_first`, `conditional`, and `if_step` connect the first true source
 branch (or `else`) to its ordinary `block_run`. The selected branch alone

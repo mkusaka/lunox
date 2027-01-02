@@ -67,6 +67,56 @@ pub(super) open spec fn open_below(log:Seq<Entry>,n:int) -> bool {
     forall |i:int| #[trigger] open_slots(log).contains(i) ==> 0<=i<n
 }
 
+// Each entry repeats the closing flag of the lexical scope owning that slot.
+#[verifier::opaque]
+pub(super) closed spec fn cells_owned(log:Seq<Entry>,owners:Seq<bool>) -> bool {
+    forall |r:int| #[trigger] open_slots(log).contains(r) ==> 0<=r<owners.len() && owners[r]
+}
+
+pub(super) proof fn owners_initial(owners:Seq<bool>)
+    ensures cells_owned(Seq::empty(),owners),
+{
+    reveal(cells_owned);
+    reveal_with_fuel(open_slots,1);
+}
+
+pub(super) proof fn owned_below(log:Seq<Entry>,owners:Seq<bool>)
+    requires cells_owned(log,owners),
+    ensures open_below(log,owners.len() as int),
+{
+    reveal(cells_owned);
+}
+
+pub(super) proof fn owners_enter(log:Seq<Entry>,outer:Seq<bool>,inner:Seq<bool>)
+    requires cells_owned(log,outer), outer.len()<=inner.len(), inner.take(outer.len() as int)==outer,
+    ensures cells_owned(log,inner),
+{
+    reveal(cells_owned);
+}
+
+pub(super) proof fn owners_keep(before:Seq<Entry>,after:Seq<Entry>,owners:Seq<bool>)
+    requires cells_owned(before,owners), open_slots(after).subset_of(open_slots(before)),
+    ensures cells_owned(after,owners),
+{
+    reveal(cells_owned);
+}
+
+pub(super) proof fn owners_project(before:Seq<Entry>,after:Seq<Entry>,owners:Seq<bool>,base:int)
+    requires cells_owned(before,owners), 0<=base<=owners.len(),
+        open_slots(after).subset_of(open_slots(before)), open_below(after,base),
+    ensures cells_owned(after,owners.take(base)),
+{
+    reveal(cells_owned);
+}
+
+pub(super) proof fn owners_leave_unmarked(log:Seq<Entry>,owners:Seq<bool>,base:int)
+    requires cells_owned(log,owners), 0<=base<=owners.len(),
+        forall |r:int| base<=r<owners.len() ==> !(#[trigger] owners[r]),
+    ensures cells_owned(log,owners.take(base)), open_below(log,base),
+{
+    reveal(cells_owned);
+}
+
 pub(super) proof fn open_after(log:Seq<Entry>,entry:Entry)
     ensures open_slots(log.push(entry))==match entry { Entry::OpenCells(slots)=>slots@, _=>open_slots(log) },
 {
@@ -138,6 +188,51 @@ pub(super) closed spec fn opened(l:&Layout,log:Seq<Entry>,w:u32) -> Seq<Entry> {
     let newly = refs.to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int);
     if newly.subset_of(open_slots(log)) { log }
     else { log.push(Entry::OpenCells(Ghost(open_slots(log).union(newly)))) }
+}
+
+pub(super) open spec fn captured_marked(l:&Layout,desc:Seq<Descriptor>,owners:Seq<bool>) -> bool {
+    let refs=captured(l,desc);
+    forall |i:int| 0<=i<refs.len() && #[trigger] refs[i]<l.regs.len()
+        ==> refs[i]<owners.len() && owners[refs[i] as int]
+}
+
+pub(super) closed spec fn descriptor_cells(desc:Seq<Descriptor>, slots:Seq<crate::lowering::fixed::sequence::Upvalue>) -> bool {
+    desc.len()==slots.len() && forall |i:int| 0<=i<desc.len() ==>
+        (#[trigger] desc[i]).in_stack==slots[i].in_stack && desc[i].index==slots[i].index
+}
+
+pub(super) proof fn captured_count(l:&Layout,desc:Seq<Descriptor>,slots:Seq<crate::lowering::fixed::sequence::Upvalue>)
+    requires descriptor_cells(desc,slots),
+    ensures captured(l,desc).len()==slots.len(),
+{}
+
+pub(super) proof fn captured_slot(l:&Layout,desc:Seq<Descriptor>,slots:Seq<crate::lowering::fixed::sequence::Upvalue>,i:int)
+    requires descriptor_cells(desc,slots), 0<=i<slots.len(),
+    ensures captured(l,desc).len()==slots.len(), captured(l,desc)[i]==
+        if slots[i].in_stack { l.regs@[slots[i].index as int] } else { l.up@[slots[i].index as int] },
+{}
+
+pub(super) proof fn owners_open(l:&Layout,log:Seq<Entry>,w:u32,owners:Seq<bool>)
+    requires cells_owned(log,owners), crate::bx_of(w)<l.descriptors.len(),
+        captured_marked(l,l.descriptors@[crate::bx_of(w)]@,owners),
+    ensures cells_owned(opened(l,log,w),owners),
+{
+    reveal(cells_owned);
+    let refs=captured(l,l.descriptors@[crate::bx_of(w)]@);
+    let inside=refs.to_set().filter(|r:usize| r<l.regs.len());
+    let added=inside.map(|r:usize| r as int);
+    if !added.subset_of(open_slots(log)) {
+        let mark=Entry::OpenCells(Ghost(open_slots(log).union(added)));
+        open_after(log,mark);
+        assert forall |r:int| #[trigger] open_slots(opened(l,log,w)).contains(r)
+            implies 0<=r<owners.len() && owners[r] by {
+            if !open_slots(log).contains(r) {
+                let a=choose |a:usize| #[trigger] inside.contains(a) && r==a as int;
+                let i=choose |i:int| 0<=i<refs.len() && #[trigger] refs[i]==a;
+                assert(refs[i]==address(l,l.descriptors@[crate::bx_of(w)]@[i]));
+            }
+        }
+    }
 }
 
 pub(super) proof fn opened_keeps_closers(l:&Layout,log:Seq<Entry>,w:u32)

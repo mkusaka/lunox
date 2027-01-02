@@ -19,6 +19,8 @@ fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
         completed_walk(body,g,x,s,false,1);
         ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
         assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        super::super::super::super::capture::owners_initial(Seq::empty());
+        super::super::super::super::capture::owned_below(s.log,Seq::empty());
         quiet_leave(s,s);
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
     }
@@ -78,6 +80,7 @@ proof fn finish_backward(body:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>
         step_in(body@[1],g,x,s,true)==Some((g,Outcome::Goto(name,t),t)),
         step_in(body@[1],g,x,t,true)==Some((g,Outcome::Normal,t)),
         s.locals.len()==1, t.locals.len()==1, no_live_exit(s,t), !close_pending(s.log,1),
+        super::super::super::super::capture::open_below(t.log,1),
     ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
 {
     assert(label_index(body@,name)==Some(0)) by {
@@ -151,6 +154,8 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
         assert(lookup(g.locals,"flag"@,1)==Some(0usize));
         assert(variable("flag"@,g.locals,x,s)==Some(Ref::Slot(0)));
         let t=assign_false(st,g,x,s);
+        super::super::super::super::capture::owners_initial(seq![false]);
+        super::super::super::super::capture::owned_below(t.log,seq![false]);
         assert(no_live_exit(s,s) && no_live_exit(t,t) && no_live_exit(s,t)) by { reveal(no_live_exit); }
         read_flag(test,g,x,s,true);
         read_flag(test,g,x,t,false);

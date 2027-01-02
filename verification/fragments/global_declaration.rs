@@ -976,26 +976,35 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
 
 proof fn checked_locals(x:Ctx,env:Ref,ts:Seq<GlobalTarget>,vs:Seq<Value>,s:Store)
     requires checked_stores(x,env,ts,vs,s).is_some(),
-    ensures checked_stores(x,env,ts,vs,s).unwrap().1.locals==s.locals,
+    ensures expression_effect(s,checked_stores(x,env,ts,vs,s).unwrap().1),
         checked_stores(x,env,ts,vs,s).unwrap().0 is Normal || checked_stores(x,env,ts,vs,s).unwrap().0 is Raised,
     decreases ts.len(),
 {
     reveal(checked_stores);
     if ts.len()>0 {
         let target=ts.last();
-        let (v,t)=get(x,deref(env,s),target.key,s).unwrap();
-        get_frame(x,deref(env,s),target.key,s,v,t);
+        let current=deref(env,s);
+        let (v,t)=get(x,current,target.key,s).unwrap();
+        if let Some(r)=field(current,target.key) { read_effect(x,r,s); }
+        else { request_effect(x,Request::Index,seq![current,target.key],s); }
         if v is Nil {
-            let u=put(x,receiver(env,target,t),target.key,vs.last(),t).unwrap();
-            put_frame(x,receiver(env,target,t),target.key,vs.last(),t,u);
+            let tv=receiver(env,target,t);
+            let u=put(x,tv,target.key,vs.last(),t).unwrap();
+            if let Some(r)=field(tv,target.key) { field_put_keeps_frame(x,t,r,vs.last(),u); }
+            else {
+                let (_,h)=ask(Request::NewIndex,seq![tv,target.key,vs.last()],store_heap(t)).unwrap();
+                reply_keeps_locals(t,h);
+            }
             checked_locals(x,env,ts.drop_last(),vs.drop_last(),u);
+            effect_trans(t,u,checked_stores(x,env,ts,vs,s).unwrap().1);
+            effect_trans(s,t,checked_stores(x,env,ts,vs,s).unwrap().1);
         }
     }
 }
 
 pub(super) proof fn globals_keep_locals(names:Seq<String>,es:Seq<Expr>,g:Scope,x:Ctx,s:Store)
     ensures globals(names,es,g,x,s).is_some() ==> ({ let o=globals(names,es,g,x,s).unwrap();
-        o.0==g && o.2.locals==s.locals && (o.1 is Normal || o.1 is Raised) }),
+        o.0==g && expression_effect(s,o.2) && (o.1 is Normal || o.1 is Raised) }),
 {
     reveal(globals);
     if globals(names,es,g,x,s).is_some() {
@@ -1003,6 +1012,7 @@ pub(super) proof fn globals_keep_locals(names:Seq<String>,es:Seq<Expr>,g:Scope,x
         let (vs,t)=given(es,names.len() as int,g,x,s).unwrap();
         given_locals(es,names.len() as int,g,x,s);
         checked_locals(x,env,Seq::new(names.len(),|i:int|prepare(x,env,s,names[i]@)),padded(vs,names.len() as int),t);
+        effect_trans(s,t,globals(names,es,g,x,s).unwrap().2);
     }
 }
 
@@ -1173,6 +1183,7 @@ proof fn global_observation(b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,ready:Snapshot,
 proof fn global_inputs(body:Block,names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     -> (input:(Ref,Seq<Value>,Store))
     requires body@==seq![Stmt::Global(names,es)], s.locals.len()<=usize::MAX, block_run(body,g,x,s).is_some(),
+        capture::open_below(s.log,s.locals.len() as int),
     ensures ({ let (env,vs,t)=input;
         &&& binding("_ENV"@,g.locals,x,s)==Some(env)
         &&& given(es@,names@.len() as int,g,x,s)==Some((vs,t))
