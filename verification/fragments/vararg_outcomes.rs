@@ -133,7 +133,7 @@ proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,coun
             VarargRead::InvalidCount => {
                 let err=raised::vararg_count_message(x.l);
                 &&& raised::raised_count(Expr::Vararg,a.scope,x,s,count)==Some((err,s))
-                &&& raised::fault_word(x,code,d,None,Request::VarargCount,Seq::empty(),(err,heap(x.l,d)))
+                &&& raised::fault_word(x,code,d,None,d.3+1,Request::VarargCount,Seq::empty(),(err,heap(x.l,d)))
             },
             VarargRead::SpillLimit => count==0 && live+super::super::variadic::bulk(&x.l,d.0,d.1,code[d.3]).unwrap().len()>limit,
             VarargRead::NotTable => false,

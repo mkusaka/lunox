@@ -3629,12 +3629,16 @@ proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int,
     requires
         grows(a, begin), a.code == begin.code, e is Unary, e->Unary_0@ == "-"@ || e->Unary_0@ == "~"@ || e->Unary_0@ == "#"@,
         grows(begin, read), placed(begin, read, *e->Unary_1, src, dest, next), 0 <= dest < b.stack,
+        statement::raised::faults(begin,read,*e->Unary_1,src,dest,false),
         emitted(read, b, unary_code(e->Unary_0@), dest, src, 0, false),
     ensures
         grows(a, b), a.top <= dest ==> emits(a, b, e, dest, dest, false),
         direct(e, a.scope) ==> emits(a, b, e, dest, 255, true),
         tail_reached(a,b,e,dest,b.code.len()-1),
+        statement::raised::faulting(a,b,|x:Ctx,s:Store| statement::raised::unary_failure(e,a.scope,x,s),dest,dest,false),
+        next==dest ==> statement::raised::faulting(a,b,|x:Ctx,s:Store| statement::raised::unary_failure(e,a.scope,x,s),dest,255,true),
 {
+    statement::raised::unary_faults_emitted(a,begin,read,b,e,src,dest,next);
     let op = e->Unary_0@;
     if direct(e,a.scope) {
         reveal(direct);
@@ -4151,8 +4155,9 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
         event(op) == Some(e), grows(a, b), 0 <= dest <= 255, 0 <= l <= 255, 0 <= r <= 255, dest < b.stack,
         b.code == a.code.push(lowering::packed((e + 28) as u32, dest as u8, l as u8, r as u8))
             .push(lowering::packed(46, l as u8, r as u8, e as u8)),
-    ensures operated(a, b, op, dest, l, r),
+    ensures operated(a, b, op, dest, l, r), statement::raised::register_faults(a,b,op,l,r),
 {
+    statement::raised::register_faults_emitted(a,b,op,e,dest,l,r);
     words();
     lowering::fields((e+28) as u32,dest as u8,l as u8,r as u8);
     lowering::fields(46,l as u8,r as u8,e as u8);
@@ -4395,8 +4400,9 @@ proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: 
     requires
         known(op), 0 <= l <= 255, 0 <= r <= 255, w == branch::relation_word(op, l as u8, r as u8, true),
         pushed(a, t, w), boolean_tail(t, b, dest), 0 <= dest < b.stack,
-    ensures operated(a, b, op, dest, l, r),
+    ensures operated(a, b, op, dest, l, r), statement::raised::relation_faults(a,b,op,l,r),
 {
+    statement::raised::relation_faults_emitted(a,t,b,op,dest,l,r,w);
     grown(a, t, b);
     words();
     branch::relation_word_fields(op, l as u8, r as u8, true);
@@ -4521,6 +4527,7 @@ proof fn late_numeral(a:Gen,begin:Gen,first:Gen,second:Gen,b:Gen,e:Expr,k:Consta
         operated(second,b,e->Binary_0@,dest,l,r), a.top<=dest<b.stack,
         0<=l<second.stack, plain_binary(e->Binary_0@,*e->Binary_2),
     ensures grows(a,b), emits(a,b,e,dest,dest,false), tail_reached(a,b,e,dest,b.code.len()-2),
+        paired(a.code.len() as int,second,constant(k),meaning(*e->Binary_2,a.scope),l,r,dest),
 {
     let start=a.code.len() as int;
     let left=constant(k);
@@ -4715,7 +4722,9 @@ proof fn immediate_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, fli
         0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
     ensures stepped(read,b,against(op,flip,i),dest,reg),
         b.code.len()==read.code.len()+2, result_suffix(b,dest,read.code.len() as int),
+        statement::raised::action_faults(read,b,statement::raised::against_fault(op,flip,Constant::Int(i)),reg),
 {
+    statement::raised::immediate_faults_emitted(read,b,op,event_id,flip,i,w,reg,dest);
     let f = against(op, flip, i);
     words();
     lowering::emitted_words(read.code, w, dest as u8, reg as u8);
@@ -4760,13 +4769,15 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(a, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        statement::raised::faults(a,read,if flip {*e->Binary_2} else {*e->Binary_1},reg,dest,false),
         lowering::encodable(event_id, flip, i), lowering::correct(w, event_id, flip, i), grows(read, b),
         0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
-    ensures math_done(a, b, e, dest),
+    ensures math_done(a, b, e, dest), statement::raised::arithmetic_faults(a,b,e,dest),
 {
     immediate_action(read,b,e->Binary_0@,event_id,flip,i,w,reg,dest);
     same(a);
     literal_math(a, a, read, b, e, flip, Constant::Int(i), reg, dest, next);
+    statement::raised::literal_arithmetic_fault(a,a,read,b,e,flip,Constant::Int(i),reg,dest,next);
 }
 
 #[verifier::spinoff_prover]
@@ -4783,7 +4794,9 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
         (helper & (1u32 << 15) != 0) == flip,
     ensures stepped(read,b,against_constant(op,flip,value),dest,reg),
         b.code.len()==read.code.len()+2, result_suffix(b,dest,read.code.len() as int),
+        statement::raised::action_faults(read,b,statement::raised::against_fault(op,flip,value),reg),
 {
+    statement::raised::indexed_faults_emitted(read,b,op,event_id,flip,value,index,reg,dest,w,helper);
     words();
     assert(b.code[read.code.len() as int]==w && b.code[read.code.len() as int+1]==helper);
     {
@@ -4854,16 +4867,18 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, value),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(pooled, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        statement::raised::faults(pooled,read,if flip {*e->Binary_2} else {*e->Binary_1},reg,dest,false),
         lowering::allowed(event_id, flip, value is Int), grows(read, b), 0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
         0 <= index <= 255, index < pooled.constants.len(), same_constant(pooled.constants[index], value),
         b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
         tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
         (helper & (1u32 << 15) != 0) == flip,
-    ensures math_done(a, b, e, dest),
+    ensures math_done(a, b, e, dest), statement::raised::arithmetic_faults(a,b,e,dest),
 {
     assert(read.constants[index]==pooled.constants[index]);
     indexed_action(read,b,e->Binary_0@,event_id,flip,value,index,reg,dest,w,helper);
     literal_math(a, pooled, read, b, e, flip, value, reg, dest, next);
+    statement::raised::literal_arithmetic_fault(a,pooled,read,b,e,flip,value,reg,dest,next);
 }
 
 // Chains
