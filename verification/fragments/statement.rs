@@ -3740,6 +3740,11 @@ pub(crate) closed spec fn stopped(a: Gen, b: Gen, i: int) -> bool {
     exists|j: int| a.exits.len() <= j < b.exits.len() && #[trigger] b.exits[j] == i
 }
 
+pub(super) proof fn no_break_in_span(a:Gen,b:Gen,lo:int,hi:int)
+    requires lo<=hi, forall |i:int| a.exits.len()<=i<b.exits.len() ==> !(lo<=#[trigger] b.exits[i]<=hi),
+    ensures !stopped(a,b,lo), !stopped(a,b,hi),
+{}
+
 // b with the pending jumps as `code` has them.
 pub(crate) closed spec fn aim(a: Gen, b: Gen, code: Seq<u32>) -> Gen {
     if b.exits.len() <= a.exits.len() { b } else {

@@ -819,6 +819,123 @@ pub(crate) open spec fn goto_entry(o:SiteOrigin) -> int {
     if o.level<o.top {o.pc as int-1} else {o.pc as int}
 }
 
+// Each emitted pending word has one owner. A named jump also reserves its
+// preceding CLOSE, so neither kind of patch may take that word as a hole.
+pub(crate) closed spec fn jump_ownership(a:Gen,b:Gen) -> bool {
+    &&& prefix(a.exits,b.exits) && prefix(a.goto_sites,b.goto_sites)
+    &&& forall |i:int| a.exits.len()<=i<b.exits.len() ==> a.code.len()<=#[trigger] b.exits[i]<b.code.len()
+    &&& forall |i:int| a.goto_sites.len()<=i<b.goto_sites.len() ==> ({
+        let o=#[trigger] b.goto_sites[i];
+        a.code.len()<=goto_entry(o)<=o.pc<b.code.len()
+    })
+    &&& forall |i:int,j:int| a.exits.len()<=i<j<b.exits.len() ==> (#[trigger] b.exits[i])<(#[trigger] b.exits[j])
+    &&& forall |i:int,j:int| a.goto_sites.len()<=i<j<b.goto_sites.len() ==>
+        (#[trigger] b.goto_sites[i]).pc<goto_entry(#[trigger] b.goto_sites[j])
+    &&& forall |i:int,j:int| a.exits.len()<=i<b.exits.len() && a.goto_sites.len()<=j<b.goto_sites.len() ==> ({
+        let o=#[trigger] b.goto_sites[j]; let pc=#[trigger] b.exits[i];
+        !(goto_entry(o)<=pc<=o.pc)
+    })
+}
+
+pub(super) proof fn named_owner_words(a:Gen,b:Gen,j:int)
+    requires jump_ownership(a,b), a.goto_sites.len()<=j<b.goto_sites.len(),
+    ensures ({let o=b.goto_sites[j];
+        &&& a.code.len()<=goto_entry(o)<=o.pc<b.code.len()
+        &&& !super::statement::stopped(a,b,o.pc as int)
+        &&& !super::statement::stopped(a,b,goto_entry(o))
+    }),
+{
+    let o=b.goto_sites[j];
+    assert forall |i:int| a.exits.len()<=i<b.exits.len() implies
+        !(goto_entry(o)<=#[trigger] b.exits[i]<=o.pc) by {};
+    super::statement::no_break_in_span(a,b,goto_entry(o),o.pc as int);
+}
+
+pub(super) proof fn one_break_owner(a:Gen,b:Gen,pc:usize)
+    requires b.exits==a.exits.push(pc), b.goto_sites==a.goto_sites, a.code.len()<=pc<b.code.len(),
+    ensures jump_ownership(a,b),
+{
+    assert(prefix(a.exits,b.exits));
+}
+
+pub(super) proof fn one_name_owner(a:Gen,b:Gen,o:SiteOrigin)
+    requires b.exits==a.exits, b.goto_sites==a.goto_sites.push(o), goto_words(a,b,o.level as int,o.pc as int), o.top==a.top,
+    ensures jump_ownership(a,b),
+{
+    goto_word_view(a,b,o.level as int,o.pc as int);
+    assert(goto_entry(o)==a.code.len());
+    assert(prefix(a.goto_sites,b.goto_sites));
+}
+
+pub(super) proof fn no_new_owner(a:Gen,b:Gen)
+    requires a.exits==b.exits, a.goto_sites==b.goto_sites,
+    ensures jump_ownership(a,b),
+{}
+
+pub(super) proof fn append_jump_ownership(a:Gen,m:Gen,b:Gen)
+    requires jump_ownership(a,m), jump_ownership(m,b), a.code.len()<=m.code.len()<=b.code.len(),
+    ensures jump_ownership(a,b),
+{
+    assert forall |i:int| 0<=i<a.exits.len() implies #[trigger] b.exits[i]==a.exits[i] by {
+        assert(b.exits[i]==m.exits[i]);
+    }
+    assert forall |i:int| 0<=i<a.goto_sites.len() implies #[trigger] b.goto_sites[i]==a.goto_sites[i] by {
+        assert(b.goto_sites[i]==m.goto_sites[i]);
+    }
+    assert forall |i:int| a.exits.len()<=i<b.exits.len() implies a.code.len()<=#[trigger] b.exits[i]<b.code.len() by {
+        if i<m.exits.len() { assert(b.exits[i]==m.exits[i]); }
+    }
+    assert forall |j:int| a.goto_sites.len()<=j<b.goto_sites.len() implies ({
+        let o=#[trigger] b.goto_sites[j]; a.code.len()<=goto_entry(o)<=o.pc<b.code.len()
+    }) by { if j<m.goto_sites.len() { assert(b.goto_sites[j]==m.goto_sites[j]); } }
+    assert forall |i:int,j:int| a.exits.len()<=i<j<b.exits.len() implies (#[trigger] b.exits[i])<(#[trigger] b.exits[j]) by {
+        if i<m.exits.len() { assert(b.exits[i]==m.exits[i]); }
+        if j<m.exits.len() { assert(b.exits[j]==m.exits[j]); }
+    }
+    assert forall |i:int,j:int| a.goto_sites.len()<=i<j<b.goto_sites.len() implies
+        (#[trigger] b.goto_sites[i]).pc<goto_entry(#[trigger] b.goto_sites[j]) by {
+        if i<m.goto_sites.len() { assert(b.goto_sites[i]==m.goto_sites[i]); }
+        if j<m.goto_sites.len() { assert(b.goto_sites[j]==m.goto_sites[j]); }
+    }
+    assert forall |i:int,j:int| a.exits.len()<=i<b.exits.len() && a.goto_sites.len()<=j<b.goto_sites.len() implies ({
+        let o=#[trigger] b.goto_sites[j]; let pc=#[trigger] b.exits[i]; !(goto_entry(o)<=pc<=o.pc)
+    }) by {
+        if i<m.exits.len() { assert(b.exits[i]==m.exits[i]); }
+        if j<m.goto_sites.len() { assert(b.goto_sites[j]==m.goto_sites[j]); }
+    }
+}
+
+// Resolving breaks removes a suffix; label patching changes neither owner list.
+pub(super) proof fn retain_jump_ownership(a:Gen,b:Gen,c:Gen)
+    requires jump_ownership(a,b), b.goto_sites==c.goto_sites, b.code.len()<=c.code.len(),
+        a.exits.len()<=c.exits.len(), prefix(c.exits,b.exits),
+    ensures jump_ownership(a,c),
+{
+    assert forall |i:int| 0<=i<a.exits.len() implies #[trigger] c.exits[i]==a.exits[i] by {
+        assert(c.exits[i]==b.exits[i]);
+    }
+    assert forall |i:int| a.exits.len()<=i<c.exits.len() implies a.code.len()<=#[trigger] c.exits[i]<c.code.len() by {
+        assert(c.exits[i]==b.exits[i]);
+    }
+    assert forall |i:int,j:int| a.exits.len()<=i<j<c.exits.len() implies (#[trigger] c.exits[i])<(#[trigger] c.exits[j]) by {
+        assert(c.exits[i]==b.exits[i] && c.exits[j]==b.exits[j]);
+    }
+    assert forall |i:int,j:int| a.exits.len()<=i<c.exits.len() && a.goto_sites.len()<=j<c.goto_sites.len() implies ({
+        let o=#[trigger] c.goto_sites[j]; let pc=#[trigger] c.exits[i]; !(goto_entry(o)<=pc<=o.pc)
+    }) by { assert(c.exits[i]==b.exits[i]); }
+}
+
+pub(super) proof fn lift_jump_ownership(a:Gen,p:Gen,q:Gen,b:Gen)
+    requires jump_ownership(p,q), a.code.len()<=p.code.len()<=q.code.len()<=b.code.len(),
+        a.exits==p.exits, a.goto_sites==p.goto_sites,
+        a.exits.len()<=b.exits.len(), prefix(b.exits,q.exits), b.goto_sites==q.goto_sites,
+    ensures jump_ownership(a,b),
+{
+    no_new_owner(a,p);
+    append_jump_ownership(a,p,q);
+    retain_jump_ownership(a,q,b);
+}
+
 pub(crate) open spec fn clear_closers(a:LabelEntries) -> bool {
     &&& forall |k:int,i:int| 0<=k<a.len() && 0<=i<a[k].1.origins@.len()
         ==> 0<=goto_entry(#[trigger] a[k].1.origins@[i])

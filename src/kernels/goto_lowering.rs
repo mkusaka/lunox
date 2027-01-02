@@ -559,6 +559,7 @@ impl Generator<'_> {
             && final(site)@.name==name@ && final(site)@.top==old(self).top
             && final(site)@.scope<final(site)@.depth && stack_holds(final(stack)@,final(site)@)
             && final(self)@.goto_sites==old(self)@.goto_sites.push(final(site)@)
+            && jump_ownership(old(self)@,final(self)@)
             && goto_words(old(self)@,final(self)@,final(site)@.level as int,final(site)@.pc as int),
             out.is_ok() && label_stack(old(stack)@,old(self).proto.code.len() as int) ==>
                 label_stack(final(stack)@,final(self).proto.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@),
@@ -603,6 +604,7 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             attach_origin(old(self)@,reserved,self@,site@);
+            one_name_owner(old(self)@,self@,site@);
             selected_site(old(self)@,self@,old(stack)@,stack@,name@,scope,index,level,pc);
             holds_recorded(old(stack)@,stack@,index,site@);
             if label_stack(old(stack)@,old(self).proto.code.len() as int) {
