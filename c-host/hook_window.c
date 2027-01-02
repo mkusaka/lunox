@@ -800,7 +800,7 @@ static int enter_nested_open(lua_State *L) {
     return 0;
 }
 
-static void run_nested_open(int binary, enum nested_open_slots mode, int refusals) {
+static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals) {
     FirstOpen probe = {.allocation = {.refusals = refusals}, .collect = mode};
     lua_State *L = lua_newstate(window_alloc, &probe.allocation, 42);
     assert(L);
@@ -817,7 +817,9 @@ static void run_nested_open(int binary, enum nested_open_slots mode, int refusal
     lua_pushcfunction(L, enter_nested_open);
     lua_call(L, 1, 1);
     int closure = luaL_ref(L, LUA_REGISTRYINDEX);
+    if (automatic) lua_gc(L, LUA_GCRESTART);
     luaL_openlibs(L);
+    if (automatic) lua_gc(L, LUA_GCSTOP);
     assert(lua_gettop(L) == 0);
     lua_pushinteger(L, 27);
     lua_pushinteger(L, 38);
@@ -834,17 +836,18 @@ static void run_nested_open(int binary, enum nested_open_slots mode, int refusal
     } else {
         assert(lua_gettop(L) == 2);
     }
-    printf("nested open binary=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
-           binary, mode, refusals, status, probe.allocation.requests,
+    printf("nested open binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
+           binary, automatic, mode, refusals, status, probe.allocation.requests,
            probe.allocation.old, probe.allocation.size);
     lua_close(L);
 }
 
 static void nested_open_matrix(void) {
     for (int binary = 0; binary <= 1; ++binary)
-        for (enum nested_open_slots mode = NESTED_RETAIN; mode <= NESTED_OVERWRITE; ++mode)
-            for (int refusals = 0; refusals <= 2; ++refusals)
-                run_nested_open(binary, mode, refusals);
+        for (int automatic = 0; automatic <= 1; ++automatic)
+            for (enum nested_open_slots mode = NESTED_RETAIN; mode <= NESTED_OVERWRITE; ++mode)
+                for (int refusals = 0; refusals <= 2; ++refusals)
+                    run_nested_open(binary, automatic, mode, refusals);
 }
 
 int main(int argc, char **argv) {

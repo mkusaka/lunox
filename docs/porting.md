@@ -392,6 +392,12 @@ slots with call arguments. Both compilers reject the tested expressions
 that need more than 255 registers. Lunox may detect this during lowering and report
 `bytecode operand overflow` rather than Lua's parser diagnostic.
 
+For comparisons with an indexed left operand, a small right numeral stays
+in the comparison instruction. The opcode matrix checks integer and float
+numerals, folded parentheses and line records with only register 254
+available. The runtime fixture round-trips both debug and stripped
+chunks and checks the numeric type passed to the order metamethod.
+
 On Unix, `python3 scripts/bench_compile.py` compares compiler process
 time, child CPU time and stripped bytecode size for five upstream files.
 It includes startup and input/output. Each warmup result must load in

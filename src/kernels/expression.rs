@@ -616,6 +616,69 @@ fn compare_left_literal(
     Ok(true)
 }
 
+// A lookup supplies the register, while a small right numeral stays
+// in the comparison word. Reserving a second slot can exceed 255 registers.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= scratch, *expr is Binary, known(expr->Binary_0@),
+    ensures out.is_ok() ==> grows(old(g)@,final(g)@) && if out.unwrap() {
+        final(g)@.code.len()>old(g)@.code.len()
+            && tests(old(g)@.code.len() as int,final(g)@,meaning(*expr,old(g)@.scope),scratch as int,jump)
+    } else { final(g)@ == old(g)@ },
+    decreases expr, 0int,
+))]
+fn compare_index_immediate(
+    g: &mut Generator<'_>,
+    expr: &Expr,
+    jump: bool,
+    scratch: usize,
+) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start=g@; }
+    let Expr::Binary(op, left, right, span) = expr else {
+        return Ok(false);
+    };
+    if !matches!(unparen(left), Expr::Index(..)) {
+        return Ok(false);
+    }
+    let Some(literal) = folded_number(right) else {
+        return Ok(false);
+    };
+    let Some((number, float)) = small_number(&literal) else {
+        return Ok(false);
+    };
+    if let Some((line, _)) = *span {
+        g.move_to_line(line);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready=g@; }
+    let mut next = scratch;
+    let reg = operand(g, left, &mut next)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost first=g@; }
+    if let Some((_, line)) = *span {
+        g.move_to_line(line);
+    }
+    let Some(word) = compare_small(op, byte(reg)?, number, float, jump) else {
+        return failure("invalid comparison");
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost read=g@; }
+    g.push(word);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        words(); branch::small_tags(op@);
+        assert(1u32<<15==32768u32) by(bit_vector);
+        if literal is Float {
+            assert(float_result(literal->Float_0.to_bits_spec())==Value::FloatImmediate(number));
+        }
+        assert(against_encoded(word,read,op@,reg as int,literal,jump));
+        literal_constant(**right,literal);
+        rebase_read(start,ready,first,read,**left,reg as int,scratch as int,next as int);
+        literal_test(start,read,g@,*expr,op@,**left,**right,false,literal,reg as int,scratch as int,jump,word);
+    }
+    Ok(true)
+}
+
 // Compare a variable with a literal without loading either twice. On
 // success the final word is the comparison. The caller appends its jump.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -647,7 +710,12 @@ pub(crate) fn compare(
         (lit, Expr::Var(y)) if g.local(y).is_some() => (y, lit, true),
         (Expr::Var(x), lit) => (x, lit, false),
         (lit, Expr::Var(y)) => (y, lit, true),
-        _ => return compare_left_literal(g, expr, jump_on_true, scratch),
+        _ => {
+            if compare_index_immediate(g, expr, jump_on_true, scratch)? {
+                return Ok(true);
+            }
+            return compare_left_literal(g, expr, jump_on_true, scratch);
+        }
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost var = if swap { *right } else { *left }; }
