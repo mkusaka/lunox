@@ -2382,9 +2382,9 @@ proof fn weaken(start: int, g: Gen, m: M, source: M, r: int, lo: int, direct: bo
     }
 }
 
-// Lower the bound, or stop calling out a result that is above it.
+// Drop the direct-write exception only for a scratch destination.
 proof fn relax(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, low: int)
-    requires yields(start, g, m, r, lo, direct), low <= lo || lo == 255, direct ==> low <= r,
+    requires yields(start, g, m, r, lo, direct), g.top <= r, low <= lo || lo == 255, direct ==> low <= r,
     ensures yields(start, g, m, r, low, false),
 {
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c)
@@ -3072,7 +3072,7 @@ pub(crate) closed spec fn finished(a: Gen, b: Gen, m: M, dest: int, local: bool)
 }
 
 proof fn settle(a: Gen, b: Gen, e: Expr, dest: int, lo: int, direct: bool)
-    requires emits(a, b, e, dest, lo, direct), dest <= lo,
+    requires emits(a, b, e, dest, lo, direct), b.top <= dest <= lo,
     ensures emits(a, b, e, dest, dest, false),
 {
     relax(a.code.len() as int, b, meaning(e, a.scope), dest, lo, direct, dest);
@@ -3146,7 +3146,7 @@ proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), stands_constant(e, k) || folds_to(e, k), dest < 255,
         yields(begin.code.len() as int, b, constant(k), dest, 255, true),
-    ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+    ensures grows(a, b), emits(a, b, e, dest, 255, true), a.top <= dest ==> emits(a, b, e, dest, dest, false),
 {
     grown(a, begin, b);
     let m = meaning(e, a.scope);
@@ -3154,7 +3154,7 @@ proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int
         assert(eval(e, a.scope, x, s).is_some());
     }
     weaken(a.code.len() as int, b, constant(k), m, dest, 255, true);
-    settle(a, b, e, dest, 255, true);
+    if a.top<=dest { settle(a, b, e, dest, 255, true); }
 }
 
 proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
@@ -3162,7 +3162,7 @@ proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
         grows(a, begin), a.code == begin.code, dest < begin.stack,
         emitted(begin, b, if e is Nil { 8 } else if e == Expr::Bool(true) { 7 } else { 5 }, dest, 0, 0, false),
         e is Nil || e is Bool,
-    ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+    ensures grows(a, b), emits(a, b, e, dest, 255, true), a.top <= dest ==> emits(a, b, e, dest, dest, false),
 {
     grown(a, begin, b);
     let start = a.code.len() as int;
@@ -3180,7 +3180,7 @@ proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
         assert(lands(b, x, code, c, m(x, store(b, x, c)).unwrap(),
             (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
     }
-    settle(a, b, e, dest, 255, true);
+    if a.top<=dest { settle(a, b, e, dest, 255, true); }
 }
 
 proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
@@ -3420,7 +3420,7 @@ proof fn operand_step(a: Gen, read: Gen, b: Gen, e: Expr, f: ValueAction, src: i
     let lo = if next == dest { 255 } else { dest };
     let m = acted(meaning(e, a.scope), f);
     step_one(start, read, b, meaning(e, a.scope), f, src, lo, dest);
-    relax(start, b, m, dest, lo, true, dest);
+    if a.top<=dest { relax(start, b, m, dest, lo, true, dest); }
 }
 
 proof fn canonical_numeric_unary(x:Ctx,code:Seq<u32>,d:Snapshot,s:Store,op:Seq<char>,dest:int,src:int,v:Value)
@@ -3574,7 +3574,7 @@ proof fn negated_literal(a: Gen, b: Gen, e: Expr, truth_value: bool, dest: int)
         assert(lands(b, x, code, c, m(x, store(b, x, c)).unwrap(),
             (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
     }
-    relax(start, b, m, dest, 255, true, dest);
+    if a.top<=dest { relax(start, b, m, dest, 255, true, dest); }
 }
 
 proof fn truth_value_known(e: Expr)
@@ -4879,7 +4879,7 @@ proof fn upvalue_read(a: Gen, mid: Gen, b: Gen, e: Expr, id: int, dest: int)
     requires
         grows(a, mid), a.code == mid.code, e is Var, slot(e->Var_0@, a.scope).is_none(), captures(mid, e->Var_0@, id),
         emitted(mid, b, 9, dest, id, 0, false), 0 <= dest < b.stack,
-    ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+    ensures grows(a, b), emits(a, b, e, dest, 255, true), a.top<=dest ==> emits(a, b, e, dest, dest, false),
 {
     grown(a, mid, b);
     captures_later(mid, b, e->Var_0@, id);
@@ -4900,7 +4900,7 @@ proof fn upvalue_read(a: Gen, mid: Gen, b: Gen, e: Expr, id: int, dest: int)
         landed(b, x, code, c, start, dest, v);
         assert(lands(b, x, code, c, m(x, s).unwrap(), (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
     }
-    settle(a, b, e, dest, 255, true);
+    if a.top<=dest { settle(a, b, e, dest, 255, true); }
 }
 
 // Comparisons
@@ -5042,7 +5042,7 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
     let (m, mv) = (meaning(e, a.scope), meaning(var, a.scope));
     ordered_meaning(e, a.scope, op, var, literal, swap, k);
     words();
-    if yields(start, read, mv, reg, 255, false) { relax(start, read, mv, reg, 255, false, scratch); }
+    let bound=if yields(start,read,mv,reg,scratch,false) { scratch } else { 255 };
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && m(x,store(b,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump) by {
@@ -5050,7 +5050,8 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
         let out=mv(x,store(b,x,c)).unwrap();
         let fixed=constant_value(k,x.l);
         assert(m(x,store(b,x,c))==acted(mv,compared_with(op,fixed))(x,store(b,x,c)));
-        let d=run(start,read,mv,reg,scratch,false,x,code,c);
+        let d=run(start,read,mv,reg,bound,false,x,code,c);
+        assert(frame(x,c,d,scratch,0,false));
         assert(b.code.last()==w);
         let result=m(x,store(b,x,c)).unwrap();
         reflected_heap(read,x,d,out.1);
@@ -6269,7 +6270,7 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
     requires grows(a,begin), a.code==begin.code, child_prototype::appended_closure(begin,b,dest),
         e is Function, 0<=dest<begin.stack,
-    ensures grows(a,b), emits(a,b,e,dest,dest,false), emits(a,b,e,dest,255,true),
+    ensures grows(a,b), a.top<=dest ==> emits(a,b,e,dest,dest,false), emits(a,b,e,dest,255,true),
 {
     grown(a,begin,b);
     let start=a.code.len() as int;
@@ -6304,7 +6305,7 @@ proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
         assert(frame(x,c,d,255,dest,true));
         assert(lands(b,x,code,c,out,d,dest,255,true));
     }
-    settle(a,b,e,dest,255,true);
+    if a.top<=dest { settle(a,b,e,dest,255,true); }
 }
 
 proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool,
