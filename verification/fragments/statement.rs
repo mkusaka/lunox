@@ -5582,6 +5582,60 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
     }
 }
 
+pub(super) struct RegisterCells {
+    pub ids: Seq<int>,
+    pub values: Map<int,Value>,
+}
+
+pub(super) open spec fn register_cell_view(x:Ctx,d:Snapshot,v:RegisterCells) -> bool {
+    &&& v.ids==x.l.regs@.map_values(|r:usize| r as int)
+    &&& v.ids.len()==x.l.regs.len()<=d.0.len()
+    &&& forall |i:int| 0<=i<v.ids.len() ==> v.values.dom().contains(#[trigger] v.ids[i]) && v.values[v.ids[i]]==d.0[i]
+    &&& forall |i:int,j:int| 0<=i<j<v.ids.len() ==> (#[trigger] v.ids[i])!=(#[trigger] v.ids[j])
+}
+
+spec fn read_register_cells(x:Ctx,d:Snapshot) -> RegisterCells {
+    RegisterCells { ids:x.l.regs@.map_values(|r:usize| r as int),
+        values:Map::new(Seq::new(x.l.regs.len() as nat,|i:int| i).to_set(),|i:int| d.0[i]) }
+}
+
+proof fn observe_register_cells(x:Ctx,b:Gen,d:Snapshot) -> (v:RegisterCells)
+    requires serves(x,b), x.l.regs.len()<=d.0.len(),
+    ensures v==read_register_cells(x,d), register_cell_view(x,d,v),
+{
+    let v=read_register_cells(x,d);
+    reveal(serves);
+    assert forall |i:int| 0<=i<v.ids.len() implies #[trigger] v.ids[i]==i by { assert(x.l.regs@[i]==i); }
+    let keys=Seq::new(x.l.regs.len() as nat,|i:int| i);
+    assert forall |i:int| 0<=i<v.ids.len() implies
+        v.values.dom().contains(#[trigger] v.ids[i]) && v.values[v.ids[i]]==d.0[i] by {
+        assert(keys[i]==i && keys.contains(i));
+        assert(keys.to_set().contains(i));
+    }
+    v
+}
+
+// Observe each entry's own values. The shared layout fixes the cell identities
+// only until CLOSE; this does not assert that the values have stayed constant.
+#[verifier::spinoff_prover]
+proof fn scope_cell_prefixes(x:Ctx,b:Gen,d:Snapshot,frames:Seq<Snapshot>,limits:Seq<int>)
+    -> (out:(RegisterCells,Seq<RegisterCells>))
+    requires serves(x,b), x.l.regs.len()<=d.0.len(), limits.len()==frames.len(),
+        forall |i:int| 0<=i<frames.len() ==> x.l.regs.len()<=(#[trigger] frames[i]).0.len(),
+    ensures register_cell_view(x,d,out.0), out.1.len()==frames.len(),
+        forall |i:int| 0<=i<frames.len() ==> ({let entry=#[trigger] out.1[i];
+            &&& register_cell_view(x,frames[i],entry)
+            &&& entry.ids.take(limits[i])==out.0.ids.take(limits[i])
+        }),
+{
+    let parked=observe_register_cells(x,b,d);
+    let entries=frames.map_values(|e:Snapshot| read_register_cells(x,e));
+    assert forall |i:int| 0<=i<frames.len() implies ({let entry=#[trigger] entries[i];
+        register_cell_view(x,frames[i],entry) && entry.ids.take(limits[i])==parked.ids.take(limits[i])
+    }) by { observe_register_cells(x,b,frames[i]); }
+    (parked,entries)
+}
+
 pub(crate) closed spec fn scope_raw_entry(a:Gen,raw:Gen,b:Gen) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to)
         ==> halts(a,raw,x,code,c,to)
