@@ -272,7 +272,12 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   are deeper in the stack. A separate case creates and pops a single
   named metatable after opening libraries. The plain registry lookup,
   table push, and field writes preserve the two deep slots across the
-  nested call. A successful readerless load of a contiguous text or
+  nested call. The userdata route allocates two finalizable userdata
+  and attaches their metatable above the two caller slots. Those API
+  operations preserve the deeper pair. The nested hook compares their
+  identities and allocator retries in source and binary form. Explicit
+  collection before entry clears the pair and runs both finalizers.
+  A successful readerless load of a contiguous text or
   binary buffer uses an anchor and one temporary slot. The fixture loads
   and pops a second closure above the two-slot caller prefix. The anchor
   and temporary use physical slots three and four, and the nested call

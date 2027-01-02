@@ -2035,8 +2035,19 @@ impl Lua {
                     "closure" if base_row && b == 0 => {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
                     }
-                    "cstring" | "createtable" | "tablelayout" if base_row => {
+                    "cstring" | "createtable" | "tablelayout" | "ud" if base_row => {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
+                    "setmt" if base_row => {
+                        // Attaching a metatable retires the top slot without clearing it.
+                        if let Some((metatable, prefix)) = stack.values.split_last() {
+                            windows.save_api(
+                                id,
+                                api_frame,
+                                prefix.len(),
+                                std::slice::from_ref(metatable),
+                            );
+                        }
                     }
                     "get" if plain_field => {
                         // A plain lookup replaces the field name with its result.

@@ -804,7 +804,8 @@ static int enter_nested_open(lua_State *L) {
 
 enum nested_open_route {
     NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER, NESTED_METATABLE,
-    NESTED_LOAD_TEXT, NESTED_LOAD_BINARY, NESTED_DUMP, NESTED_SETUP_CALL
+    NESTED_LOAD_TEXT, NESTED_LOAD_BINARY, NESTED_DUMP, NESTED_SETUP_CALL,
+    NESTED_USERDATA
 };
 
 static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
@@ -851,14 +852,27 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     if (automatic) lua_gc(L, LUA_GCSTOP);
     assert(lua_gettop(L) == 0);
     if (route == NESTED_REGISTER) lua_register(L, "nested_open_probe", enter_nested_open);
-    if (route == NESTED_METATABLE) {
+    if (route == NESTED_METATABLE || route == NESTED_USERDATA) {
         assert(luaL_newmetatable(L, "nested-open-probe"));
         assert(lua_istable(L, -1));
+        if (route == NESTED_USERDATA) {
+            lua_pushcfunction(L, finalize);
+            lua_setfield(L, -2, "__gc");
+        }
         lua_pop(L, 1);
     }
     assert(lua_gettop(L) == 0);
     lua_pushinteger(L, 27);
     lua_pushinteger(L, 38);
+    if (route == NESTED_USERDATA) {
+        finalized = 0;
+        for (unsigned id = 1; id <= 2; ++id) {
+            unsigned *value = lua_newuserdatauv(L, sizeof(*value), 0);
+            *value = id;
+            luaL_setmetatable(L, "nested-open-probe");
+        }
+        lua_pop(L, 2);
+    }
     if (route == NESTED_LOAD_TEXT || route == NESTED_LOAD_BINARY ||
         route == NESTED_DUMP || route == NESTED_SETUP_CALL) {
         int status = load_binary
@@ -895,11 +909,17 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
         [NESTED_REGISTER] = "register", [NESTED_METATABLE] = "metatable",
         [NESTED_LOAD_TEXT] = "load-text", [NESTED_LOAD_BINARY] = "load-binary",
         [NESTED_DUMP] = "dump", [NESTED_SETUP_CALL] = "setup-call",
+        [NESTED_USERDATA] = "userdata",
     };
     printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
            routes[route], binary, automatic, mode, refusals, status,
            probe.allocation.requests,
            probe.allocation.old, probe.allocation.size);
+    if (route == NESTED_USERDATA) {
+        assert(finalized == (mode == NESTED_COLLECT ? 3u : 0u));
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(finalized == 3);
+    }
     lua_close(L);
 }
 
@@ -918,6 +938,8 @@ static void nested_open_matrix(void) {
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_LOAD_BINARY);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_DUMP);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_SETUP_CALL);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_USERDATA);
+            run_nested_open(binary, 1, NESTED_COLLECT, refusals, NESTED_USERDATA);
         }
 }
 
