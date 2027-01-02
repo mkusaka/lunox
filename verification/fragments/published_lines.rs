@@ -95,6 +95,23 @@ proof fn publication(b:Gen,raw:Proto,p:Proto,pending:u32,selected:Seq<u32>)
         by { let line=selected[pc]; }
 }
 
+// Observers are out of scope: the published body uses the same words,
+// not necessarily the same line table, names or hooks as the raw one.
+proof fn published_body_values(a:Gen,b:Gen,raw:Proto,p:Proto,path:Seq<int>,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
+    requires function_body_words(a,b,body,adj,main), same_executable(raw,p),
+        prototype_at(raw,path).is_some() && prototype_at(raw,path).unwrap().code@==b.code,
+        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
+    ensures prototype_at(p,path).is_some(),
+        body_returns(Gen {code:prototype_at(p,path).unwrap().code@,..b},x,c,a.top,
+            block_run(body,a.scope,x,store(a,x,c))),
+{
+    executable_at(raw,p,path);
+    published_header(prototype_at(raw,path).unwrap(),prototype_at(p,path).unwrap());
+    compiled_block_returns(a,b,body,adj,main,x,c);
+}
+
 proof fn published_body_lines(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
                               pending:u32,selected:Seq<u32>)
     requires function_body_words(a,b,body,adj,main), raw.code@==b.code,
@@ -107,7 +124,9 @@ proof fn published_body_lines(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,adj:int,m
         body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
     publication(b,raw,p,pending,selected);
+    prototype_root(raw);
+    prototype_root(p);
     published_header(raw,p);
-    compiled_block_returns(a,b,body,adj,main,x,c);
+    published_body_values(a,b,raw,p,Seq::empty(),body,adj,main,x,c);
 }
 }

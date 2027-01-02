@@ -1664,6 +1664,21 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn nested_binary_values_survive_stripping() -> Result<()> {
+        let source = b"local function f(a,z) return function()\n\
+                       return a +\n 129, a ==\n 7, 1 / (z -\n 0) end end\n\
+                       return f(7, -0.0)()";
+        let proto = compile_chunk(source, b"=observer-erasure")?;
+        assert!(!proto.protos[0].protos[0].debug.line_deltas.is_empty());
+        let expected = crate::Lua::new().run(source)?;
+        for strip in [false, true] {
+            let chunk = crate::chunk::dump(&proto, strip)?;
+            assert_eq!(crate::Lua::new().run_bytecode(&chunk)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_line_jumps_reset_the_absolute_record_interval() -> Result<()> {
         let source = format!(
             "return function(x) x=x+1; {}{}end",

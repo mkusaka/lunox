@@ -24,7 +24,7 @@ pub(crate) use line_records::{line_buffer_ready, records_flushed};
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;
-pub(crate) use prototype_lines::{published_children, published_constants, published_header, same_executable};
+pub(crate) use prototype_lines::{executable_at, prototype_at, prototype_root, published_children, published_constants, published_header, same_executable};
 
 verus! {
 pub(crate) enum Op {
