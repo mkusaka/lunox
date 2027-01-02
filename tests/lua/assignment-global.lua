@@ -135,3 +135,33 @@ do
     declare()
     check(seen and redirect.edited == 81 and raw(original, name) == nil)
 end
+
+-- The current receiver decides whether the saved receiver is written.
+do
+    local protected = pcall
+    local function probe(occupied)
+        local saved, live = {}, {}
+        local _ENV = saved
+        local seen
+        meta(saved, {__index = function() check(false) end})
+        meta(live, {__index = function(receiver, key)
+            check(key == long)
+            seen = receiver
+            if occupied then return 99 end
+        end})
+        local function init() _ENV = live; return 22 end
+        local function declare()
+            global lllllllllllllllllllllllllllllllllllllllll = init()
+        end
+        local ok, err = protected(declare)
+        check(seen == live and raw(live, long) == nil)
+        if occupied then
+            local message = "global '" .. long .. "' already defined"
+            check(not ok and raw(saved, long) == nil and err:sub(-#message) == message)
+        else
+            check(ok and raw(saved, long) == 22)
+        end
+    end
+    probe(false)
+    probe(true)
+end

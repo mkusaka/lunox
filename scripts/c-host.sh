@@ -56,6 +56,7 @@ for name in compare extra threads streams loader_matrix boundaries; do
             timeout 15 "$out/$exe" parser-cells >"$out/parser-cells.$exe"
             timeout 15 "$out/$exe" runtime-cells >"$out/runtime-cells.$exe"
             timeout 15 "$out/$exe" guest-finish-vectors >"$out/guest-finish-vectors.$exe"
+            timeout 15 "$out/$exe" child-code
         done
         diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
         diff -u "$out/parser-cells.reference" "$out/parser-cells.candidate"
@@ -153,6 +154,11 @@ pcall precollect=0 lua_rawlen enter=101,1/0 collect=101,1/2 return=2 exit=3
 pcall precollect=0 lua_rawequal enter=101,1/0 collect=101,1/2 return=2 exit=3
 pcall precollect=0 lua_iscfunction enter=101,1/0 collect=101,1/2 return=2 exit=3
 pcall precollect=0 lua_tocfunction enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_topointer enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawget hit=1 enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawget hit=0 enter=0,1/0 collect=0,1/2 return=2 exit=3
+pcall precollect=0 lua_rawgeti hit=1 enter=101,1/0 collect=101,1/2 return=2 exit=3
+pcall precollect=0 lua_rawgeti hit=0 enter=0,1/0 collect=0,1/2 return=2 exit=3
 resume precollect=0 enter=102,2/0 collect=102,2/1 return=1 exit=3
 resume precollect=1 enter=0,0/3 collect=0,0/3 return=3 exit=3
 resume precollect=0 edit enter=102,2/0 collect=102,0/3 return=3 exit=3
@@ -160,4 +166,9 @@ resume precollect=0 lua_rawlen enter=102,2/0 collect=102,2/1 return=1 exit=3
 resume precollect=0 lua_rawequal enter=102,2/0 collect=102,2/1 return=1 exit=3
 resume precollect=0 lua_iscfunction enter=102,2/0 collect=102,2/1 return=1 exit=3
 resume precollect=0 lua_tocfunction enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_topointer enter=102,2/0 collect=102,2/1 return=1 exit=3
+resume precollect=0 lua_rawget hit=1 enter=101,2/0 collect=101,2/1 return=1 exit=3
+resume precollect=0 lua_rawget hit=0 enter=0,2/0 collect=0,2/1 return=1 exit=3
+resume precollect=0 lua_rawgeti hit=1 enter=101,2/0 collect=101,2/1 return=1 exit=3
+resume precollect=0 lua_rawgeti hit=0 enter=0,2/0 collect=0,2/1 return=1 exit=3
 EOF

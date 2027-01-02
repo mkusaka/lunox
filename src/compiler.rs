@@ -1598,6 +1598,18 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         Rc::new(captures)
     }
 
+    fn function_event(&mut self, event: crate::lexer::ParseEvent, error: &str) -> Parsed<()> {
+        if STREAM {
+            let reader = self.reader.as_mut().unwrap();
+            if reader.error.is_some()
+                || !reader.scanner.event(self.parser_depth.unwrap_or(0), event)
+            {
+                return Err(self.error(error));
+            }
+        }
+        Ok(())
+    }
+
     fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
         #[cfg(feature = "c-host")]
         {
@@ -1605,17 +1617,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let parser_child_index = std::mem::take(&mut self.child_index);
-        if STREAM {
-            let reader = self.reader.as_mut().unwrap();
-            if reader.error.is_some()
-                || !reader.scanner.event(
-                    self.parser_depth.unwrap_or(0),
-                    crate::lexer::ParseEvent::ChildPrototype,
-                )
-            {
-                return Err(self.error("cannot allocate function prototype"));
-            }
-        }
+        self.function_event(
+            crate::lexer::ParseEvent::ChildPrototype,
+            "cannot allocate function prototype",
+        )?;
         self.expect("(")?;
         let mut params = Vec::new();
         let mut vararg = None;
@@ -1639,6 +1644,14 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
                 if !self.eat(",") {
                     break;
                 }
+            }
+            if vararg.is_some() {
+                // VARARGPREP is emitted before consuming the closing
+                // parenthesis, which may fetch the first body token.
+                self.function_event(
+                    crate::lexer::ParseEvent::ChildVarargPrep,
+                    "cannot allocate function code",
+                )?;
             }
             self.expect(")")?;
         }
@@ -1677,17 +1690,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.check_scope(violation)?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
-        if STREAM {
-            let reader = self.reader.as_mut().unwrap();
-            if reader.error.is_some()
-                || !reader.scanner.event(
-                    self.parser_depth.unwrap_or(0),
-                    crate::lexer::ParseEvent::CloseChild,
-                )
-            {
-                return Err(self.error("cannot close function prototype"));
-            }
-        }
+        self.function_event(
+            crate::lexer::ParseEvent::CloseChild,
+            "cannot close function prototype",
+        )?;
         let scope = self.scopes.pop().expect("function scope");
         let captures = self.capture_names(scope.captured);
         self.labels = labels;

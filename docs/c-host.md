@@ -101,7 +101,11 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The parser attaches
   these reservations to their parent prototypes. Guest retries use the
-  constructor acknowledgment path. C and guest text loads resize the lexer
+  constructor acknowledgment path. A variadic child reserves its initial
+  16-byte instruction vector and 4-byte line-info vector for `VARARGPREP`.
+  The quota matrix covers C and guest loads with contiguous and split
+  input. A second refusal prevents a reader refill for the function body.
+  C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes
   and normalize newlines. Long comments count scanned delimiters and reset the buffer
@@ -187,10 +191,16 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   Pre-collection clears both windows before hook entry. The fixture
   checks source and binary closures, consecutive pops, and a caller
   slot below the protected function. Before entering the hook, it also
-  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, or `lua_tocfunction`
-  on the closure and checks that the two slots remain available.
-  Lunox records explicit shrinks of
-  base API frames. The fixture also compares the first two slots after
+  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, `lua_tocfunction`,
+  or `lua_topointer` on the closure and checks that the two slots remain
+  available.
+  An allocation refusal matrix compares the raw hook traces for direct
+  calls, initial resumes, and calls from a C callback. It checks the
+  identity of the exposed userdata, preservation of the untouched slots
+  when `lua_settop` writes nil, and the shifted window when pushing a
+  second copy of the function. It checks success, emergency retry,
+  permanent refusal, and finalization on both threads for source and
+  binary closures. The fixture also compares the first two slots after
   an empty library selection with a plain registry. It covers a missing
   preload table, a non-table entry and reuse of an existing table. Reusing
   the table leaves the second slot intact and keeps its userdata alive

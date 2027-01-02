@@ -2,12 +2,15 @@
 use super::*;
 use crate::bindings::variadic;
 use crate::lowering::fixed::sequence::Upvalue;
+use super::super::function_body::{main_seed, seeded_main};
 use super::super::statement::{begins, block_meaning, ended, ended_at, runs, unbroken_runs};
 
 #[path = "../../src/kernels/main_lowering.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 verus! {
+
+pub(crate) const PF_VAHID:u8=1;
 
 // The hidden-extra-argument layout is already installed by the caller
 // before VARARGPREP. The instruction leaves fixed cells and the _ENV

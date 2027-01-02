@@ -2811,7 +2811,7 @@ verus! {
     //                 && native_call_full(self.native_depth, self.sync_dispatches).is_none()
     //             {
     //                 slots.expose(self, &args);
-    //                 let result = self.run_iterator_callback(method, arguments);
+    //                 let result = self.run_unnamed_library_callback(method, arguments);
     //                 slots.read(&mut args);
     //                 result
     //             } else {
@@ -2826,7 +2826,11 @@ verus! {
     //                 self.library_dispatches -= 1;
     //                 result
     //             };
-    //             slots.finish(self);
+    //             let prefix = iterator_prefix(
+    //                 args.len(),
+    //                 results.is_ok() && self.debug_state.return_slots(),
+    //             );
+    //             slots.finish_with_prefix(self, prefix);
     //             (args.pop().unwrap(), at(&results?, 0))
     //         }
     //         Err(message) => {

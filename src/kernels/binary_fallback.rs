@@ -123,6 +123,9 @@ pub(crate) fn binary_fallback(vm: &Lua, op: &str, mut a: Value, mut b: Value) ->
         None => vm.metamethod(&b, field),
     };
     let Some(f) = method else {
+        if event == "lt" || event == "le" {
+            return Err(vm.ordered_comparison_error(&a, &b));
+        }
         return Ok(Operation::Ready(vm.binary_fallback_miss(op, a, b)?));
     };
     if let Err(err) = vm.check_callable(&f) {
