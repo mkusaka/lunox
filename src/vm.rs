@@ -251,6 +251,44 @@ use storage::Table;
 
 type TableSlot = std::cell::LazyCell<Table>;
 
+// Function IDs are arena offsets. Native functions and released entries
+// leave holes; sweep still owns ID reuse.
+#[derive(Default)]
+struct ByteFunctions(Vec<Option<Rc<bytevm::ByteFn>>>);
+
+impl ByteFunctions {
+    #[inline]
+    fn get(&self, id: &usize) -> Option<&Rc<bytevm::ByteFn>> {
+        self.0.get(*id)?.as_ref()
+    }
+
+    fn get_mut(&mut self, id: &usize) -> Option<&mut Rc<bytevm::ByteFn>> {
+        self.0.get_mut(*id)?.as_mut()
+    }
+
+    #[inline]
+    fn contains_key(&self, id: &usize) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn insert(&mut self, id: usize, function: Rc<bytevm::ByteFn>) {
+        if id >= self.0.len() {
+            self.0.resize_with(id + 1, || None);
+        }
+        self.0[id] = Some(function);
+    }
+
+    fn remove(&mut self, id: &usize) {
+        if let Some(slot) = self.0.get_mut(*id) {
+            *slot = None;
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Rc<bytevm::ByteFn>> {
+        self.0.iter().filter_map(Option::as_ref)
+    }
+}
+
 // The two arenas: the table slots, and the count of function slots.
 impl Arena for Vec<TableSlot> {
     #[inline]
@@ -749,7 +787,7 @@ pub struct Lua {
     // The C host owns distinct exposed streams. The ordinary VM only
     // needs its simulation stream when a random function first runs.
     random: Option<crate::random::Random>,
-    byte_functions: DeferredMap<usize, Rc<bytevm::ByteFn>>,
+    byte_functions: ByteFunctions,
     exported: std::collections::BTreeSet<gc::Object>,
     free_tables: Vec<usize>,
     free_functions: Vec<usize>,
@@ -860,7 +898,7 @@ impl Lua {
             test_dispatch: None,
             callback_slots: DeferredMap::default(),
             random: None,
-            byte_functions: DeferredMap::default(),
+            byte_functions: ByteFunctions::default(),
             exported: Default::default(),
             free_tables: Vec::new(),
             free_functions: Vec::new(),

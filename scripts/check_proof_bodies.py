@@ -1191,7 +1191,19 @@ def check(module, model, name):
         Ok(self.reg(n)?.borrow().clone())
     }
 
+    #[inline]
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
+        self.write_register(n, v)
+    }
+
+    #[inline(always)]
+    pub(crate) fn move_register(&self, to: usize, from: usize) -> Result<()> {
+        let value = self.reg(from)?.borrow().clone();
+        self.write_register(to, value)
+    }
+
+    #[inline(always)]
+    fn write_register(&self, n: usize, v: Value) -> Result<()> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(window) = &self.inactive {
             window.overwrite(n, 1);
@@ -3883,7 +3895,7 @@ impl Sweeping for Lua {
             raise ValueError("review declaration start cutoff and inactive local rank")
         register_name = """    pub(super) fn register_name<'a>(
         &'a self,
-        functions: &'a super::DeferredMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        functions: &'a super::ByteFunctions,
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {
@@ -4101,7 +4113,7 @@ impl Sweeping for Lua {
             raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
-                     "CloseAction::Call(cell) => {\n                    let value = cell.borrow().clone();",
+                     "CloseAction::Call(cell) => {\n                        let value = cell.borrow().clone();",
                      "for cell in &self.closers.values {\n            vm.roots.slot(cell);"):
             if rust.count(call) != 1:
                 raise ValueError("close cell selection or roots changed")
@@ -6188,7 +6200,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: DeferredMap<usize, Callback>,",
                   "callback_slots: DeferredMap<usize, Vec<Slot>>,", "api_closures: DeferredMap<usize, bool>,",
-                  "byte_functions: DeferredMap<usize, Rc<bytevm::ByteFn>>,")
+                  "byte_functions: ByteFunctions,")
         if ("wrappers: DeferredMap<usize, usize>," not in rust
                 or any(vm.count(field) != 1 for field in fields)):
             raise ValueError("review sweep metadata projection")
@@ -7228,7 +7240,11 @@ def check_register_fragment():
                 raise ValueError(f"expected one {name} dispatch arm")
             return dedent(matches[0])
 
-        if arm(dispatch, 8) != arm(model, 8):
+        live = arm(dispatch, 8)
+        if live == "Opcode::Move => r.move_register(a, b)?,":
+            # The register access excerpt checks the fused read and write.
+            live = "Opcode::Move => r.write(a, r.read(b)?)?,"
+        if live != arm(model, 8):
             raise ValueError(f"register proof: {name} dispatch mismatch")
     unary_arm = """fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
     let op = match name {
@@ -7336,7 +7352,6 @@ def check_register_fragment():
     let Some(op) = arithmetic(name) else {
         return Err(vm.unsupported(name));
     };
-    let lhs = r.read(ins.b())?;
     let rhs = match name {
         Opcode::Addk
         | Opcode::Subk
@@ -7347,21 +7362,28 @@ def check_register_fragment():
         | Opcode::Idivk
         | Opcode::Bandk
         | Opcode::Bork
-        | Opcode::Bxork => r.constant(ins.c())?,
-        Opcode::Addi | Opcode::Shli | Opcode::Shri => Value::Int(ins.sc()),
-        _ => r.read(ins.c())?,
+        | Opcode::Bxork => ArithmeticRhs::Constant(ins.c()),
+        Opcode::Addi | Opcode::Shli | Opcode::Shri => ArithmeticRhs::Immediate(ins.sc()),
+        _ => ArithmeticRhs::Register(ins.c()),
     };
-    let helper = r.helper()?;
-    #[cfg(verus_keep_ghost)]
-    let primitive_math = {
-        let reply = vm.primary_math();
-        verus_exec_expr!(move |_: Opcode, _: &Value, _: &Value| -> (out: Option<Value>)
-            ensures out == reply, { reply })
-    };
-    if let Some(value) = primitive_math(name, &lhs, &rhs) {
+    if let Some(value) = r.arithmetic_value(
+        name,
+        ins.b(),
+        rhs,
+        #[cfg(verus_keep_ghost)]
+        vm.primary_math(),
+    ) {
+        r.helper()?;
         r.write(ins.a(), value)?;
         return Ok(None);
     }
+    let lhs = r.read(ins.b())?;
+    let rhs = match rhs {
+        ArithmeticRhs::Constant(n) => r.constant(n)?,
+        ArithmeticRhs::Register(n) => r.read(n)?,
+        ArithmeticRhs::Immediate(n) => Value::Int(n),
+    };
+    let helper = r.helper()?;
     // Lua skips MMBIN only if the primitive opcode succeeded.
     // A count hook can change the operands before the helper,
     // so read them from its register fields again afterwards.
@@ -7405,6 +7427,15 @@ def check_register_fragment():
     })
 }"""
     arithmetic_fast_path = """fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    if matches!(op, Opcode::Div | Opcode::Divk) {
+        return crate::ops::binary64(
+            "/",
+            crate::stdlib::promote_number(lhs)?,
+            crate::stdlib::promote_number(rhs)?,
+            <f64 as std::ops::Mul>::mul,
+        )
+        .map(Value::Float);
+    }
     primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
 }
 
@@ -7875,7 +7906,7 @@ pub(crate) fn binary64(
         raise ValueError("review numeric folding and instruction emission")
     comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
     if (dispatch.count(comparison_upvalue) != 1
-            or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
+            or dispatch.count("Opcode::Move => r.move_register(a, b)?,") != 1):
         raise ValueError("review source comparison selection")
     closure_lowering = (ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8")
     logical_return_emit = """    pub(crate) fn emit_implicit_return(&mut self, adjustment: usize) -> Result<()> {

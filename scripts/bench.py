@@ -54,6 +54,66 @@ PATH_CASES = {
 }
 
 
+GENERAL_CASES = {
+    "fib": """
+        local function fib(n)
+            if n < 2 then return n end
+            return fib(n-1) + fib(n-2)
+        end
+        print(fib(25))
+    """,
+    "while_sum": """
+        local i, n = 0, 0
+        while i < 1000000 do i = i + 1 n = n + i end
+        print(n)
+    """,
+    "sum_if": """
+        local n = 0
+        for i = 1, 1000000 do if i % 3 == 0 then n = n + i end end
+        print(n)
+    """,
+    "sieve": """
+        local t, c = {}, 0
+        for i = 2, 100000 do t[i] = true end
+        for i = 2, 100000 do
+            if t[i] then
+                c = c + 1
+                for j = i*i, 100000, i do t[j] = false end
+            end
+        end
+        print(c)
+    """,
+    "sort": """
+        local t, x = {}, 1
+        for i = 1, 20000 do
+            x = (x * 1103515245 + 12345) % 2147483648
+            t[i] = x
+        end
+        table.sort(t)
+        print(t[1])
+    """,
+    "concat": """
+        local t = {}
+        for i = 1, 50000 do t[#t+1] = 'k' .. i end
+        print(#table.concat(t))
+    """,
+    "fields": """
+        local p = {x=0, y=0}
+        for i = 1, 300000 do p.x = p.x + 1 p.y = p.y + p.x end
+        print(p.y)
+    """,
+    "float": """
+        local x = 0.5
+        for i = 1, 1000000 do x = x * 0.999 + 0.1 / i end
+        print(x)
+    """,
+    "gsub": """
+        local s = string.rep('hello world ', 2000)
+        print(select(2, s:gsub('%w+', string.upper)))
+    """,
+}
+
+
 def child_cpu_ms():
     import resource
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -74,9 +134,14 @@ def main(argv=None, *, wall_ns=None):
         "--registers", action="store_true",
         help="dump and reload each workload to exercise binary chunk execution",
     )
-    parser.add_argument(
-        "--paths", action="store_true",
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--paths", dest="cases", action="store_const", const=PATH_CASES,
         help="measure integer loop and unpack fast paths and fallback cases separately",
+    )
+    group.add_argument(
+        "--general", dest="cases", action="store_const", const=GENERAL_CASES,
+        help="measure general Lua workloads separately from the original five cases",
     )
     parser.add_argument("--cpu", action="store_true",
                         help="also report child process CPU time on POSIX systems")
@@ -94,7 +159,7 @@ def main(argv=None, *, wall_ns=None):
     ratios = []
     suffix = ",reference_cpu_ms,lunox_cpu_ms" if args.cpu else ""
     print("case,reference_ms,lunox_ms,speedup" + suffix)
-    cases = PATH_CASES if args.paths else CASES
+    cases = args.cases if args.cases is not None else CASES
     for name, body in cases.items():
         timings = [[], []]
         cpu_times = [[], []]

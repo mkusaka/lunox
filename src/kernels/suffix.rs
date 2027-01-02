@@ -57,6 +57,9 @@ pub(crate) fn next_suffix<W: Copy>(
     #[cfg(verus_keep_ghost)]
     proof! { assert(bits == raws@[*old(pc) as int]); }
     let tag = bits & 127;
+    if expected == SuffixKind::Arithmetic && matches!(tag, 46..=48) {
+        return Ok(word);
+    }
     let actual = match tag {
         84 => SuffixKind::Extra,
         46..=48 => SuffixKind::Arithmetic,

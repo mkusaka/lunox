@@ -15,8 +15,8 @@ use crate::kernels::continuation::error_argument;
 use crate::kernels::debug_indices::name_index_operand;
 use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
-    call, close_call, concat_step, dispatch_word, execute, retry_arithmetic, return_values,
-    set_list, vararg, vararg_prep,
+    ArithmeticRhs, call, close_call, concat_step, dispatch_word, execute, retry_arithmetic,
+    return_values, set_list, vararg, vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -699,6 +699,7 @@ impl Frame {
         jump_pc(&mut self.pc, self.function.proto.code.len(), offset)
     }
 
+    #[inline(always)]
     pub(crate) fn helper(&mut self) -> Result<Instruction> {
         fetch_arithmetic(&self.function.proto.code, &mut self.pc)
     }
@@ -742,13 +743,47 @@ impl Frame {
         Ok(self.reg(n)?.borrow().clone())
     }
 
+    #[inline]
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
+        self.write_register(n, v)
+    }
+
+    #[inline(always)]
+    pub(crate) fn move_register(&self, to: usize, from: usize) -> Result<()> {
+        let value = self.reg(from)?.borrow().clone();
+        self.write_register(to, value)
+    }
+
+    #[inline(always)]
+    fn write_register(&self, n: usize, v: Value) -> Result<()> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(window) = &self.inactive {
             window.overwrite(n, 1);
         }
         self.reg(n)?.replace(v);
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn arithmetic_value(
+        &self,
+        name: Opcode,
+        left: usize,
+        right: ArithmeticRhs,
+    ) -> Option<Value> {
+        let lhs = self.regs.get(left)?.borrow();
+        let rhs = match right {
+            ArithmeticRhs::Register(n) => {
+                return primitive_math(name, &lhs, &self.regs.get(n)?.borrow());
+            }
+            ArithmeticRhs::Constant(n) => match self.function.proto.constants.get(n)? {
+                Constant::Int(n) => Value::Int(*n),
+                Constant::Float(n) => Value::Float(*n),
+                _ => return None,
+            },
+            ArithmeticRhs::Immediate(n) => Value::Int(n),
+        };
+        primitive_math(name, &lhs, &rhs)
     }
 
     pub(crate) fn constant(&self, n: usize) -> Result<Value> {
@@ -910,9 +945,19 @@ pub(crate) fn whole_float(n: i64) -> Value {
     Value::Float(n as f64)
 }
 
-// Primitive +, - and * never consult metatables for two numbers. Preserve
-// modulo-2^64 integer arithmetic and promote mixed pairs to Lua floats.
+// Primitive +, -, * and / never consult metatables for two numbers.
+// Preserve wrapping integer arithmetic; division always produces a float.
+#[inline(always)]
 pub(crate) fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    if matches!(op, Opcode::Div | Opcode::Divk) {
+        return crate::ops::binary64(
+            "/",
+            crate::stdlib::promote_number(lhs)?,
+            crate::stdlib::promote_number(rhs)?,
+            <f64 as std::ops::Mul>::mul,
+        )
+        .map(Value::Float);
+    }
     primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
 }
 
@@ -941,6 +986,7 @@ fn primitive_math_with_mul(
     crate::ops::binary64(operator, x, y, multiply).map(Float)
 }
 
+#[inline]
 pub(crate) fn arithmetic(op: Opcode) -> Option<&'static str> {
     Some(match op {
         Opcode::Add | Opcode::Addi | Opcode::Addk => "+",
@@ -1558,6 +1604,25 @@ impl Lua {
         Ok(std::mem::take(&mut self.debug_state.hook_yield))
     }
 
+    #[inline(always)]
+    pub(crate) fn compare_numbers(&self, op: Opcode, lhs: &Value, rhs: &Value) -> Option<bool> {
+        #[inline(always)]
+        fn compare<T: PartialOrd>(op: Opcode, a: &T, b: &T) -> bool {
+            match op {
+                Opcode::Lt | Opcode::Lti => a < b,
+                Opcode::Le | Opcode::Lei => a <= b,
+                Opcode::Gti => a > b,
+                Opcode::Gei => a >= b,
+                _ => a == b,
+            }
+        }
+        match (lhs, rhs) {
+            (Value::Int(a), Value::Int(b)) => Some(compare(op, a, b)),
+            (Value::Float(a), Value::Float(b)) => Some(compare(op, a, b)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn lookup_constant(&self, r: &Frame, base: Value, n: usize) -> Result<Operation> {
         match r.function.proto.constants.get(n) {
             Some(Constant::Bytes(key)) => self.lookup_text(base, key),
@@ -1771,73 +1836,94 @@ impl Lua {
             None => false,
         };
         loop {
-            if !skip_hook {
-                self.tick()?;
-                self.gc_checkpoint();
-            }
-            match advance_close(&mut r.closers, &mut r.closing) {
-                CloseAction::Call(cell) => {
-                    let value = cell.borrow().clone();
+            // Read the asynchronous latch without consuming it: tick still
+            // owns error precedence, including a pending exit or C hook poll.
+            let tick = self.exit_request.is_some()
+                | self.budget.is_some()
+                | (self.command_diagnostics & crate::interrupt_requested());
+            #[cfg(feature = "c-host")]
+            let tick = tick | self.peer.is_some();
+            let gc = self.gc_checkpoint_due();
+            let slow = tick
+                | gc
+                | skip_hook
+                | self.debug_state.hook_enabled
+                | r.closing.is_some()
+                | r.concat.is_some();
+            if slow {
+                if !skip_hook {
+                    if tick {
+                        self.tick()?;
+                    }
+                    if gc || tick {
+                        self.gc_checkpoint();
+                    }
+                }
+                match advance_close(&mut r.closers, &mut r.closing) {
+                    CloseAction::Call(cell) => {
+                        let value = cell.borrow().clone();
+                        if r.spill_extent != 0 {
+                            r.materialize_spill();
+                            r.refresh(self);
+                            self.roots.value(&value);
+                        }
+                        // A close method can inspect the locals live at CLOSE
+                        // or RETURN, which need not match the preceding CALL.
+                        let pc = r.pc - 1;
+                        if let Some(locals) = self.debug_state.locals.last_mut() {
+                            locals.registers(&f, pc, &r.regs, extra, r.regs.len());
+                        }
+                        self.debug_state.byte_line(f.clone(), pc);
+                        return close_call(r, self.close_metamethod(&value), value);
+                    }
+                    CloseAction::Return(count) => {
+                        let mut values = vec![Value::Nil; count];
+                        // A closer can update both locals and temporary results
+                        // through debug.setlocal, including across a suspension.
+                        let start = Instruction(p.code[r.pc - 1]).a();
+                        commit_return(start, &r.regs, &mut values)
+                            .ok_or("invalid return registers")?;
+                        // The return hook reports these values, not the locals
+                        // published for the last close method.
+                        if self.debug_state.hook_enabled
+                            && let Some(locals) = self.debug_state.locals.last_mut()
+                        {
+                            locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                        }
+                        return Ok(Step::End(ByteExit::Return(values)));
+                    }
+                    CloseAction::Continue => {}
+                }
+                if let Some((start, end)) = r.concat.take() {
+                    let (start, end) = (usize::from(start), usize::from(end));
+                    if let Some(step) = concat_step(self, r, start, end)? {
+                        return Ok(step);
+                    }
+                    continue;
+                }
+                let skip = std::mem::take(&mut skip_hook);
+                if self.debug_state.hook_enabled {
                     if r.spill_extent != 0 {
                         r.materialize_spill();
                         r.refresh(self);
-                        self.roots.value(&value);
                     }
-                    // A close method can inspect the locals live at CLOSE
-                    // or RETURN, which need not match the preceding CALL.
-                    let pc = r.pc - 1;
-                    if let Some(locals) = self.debug_state.locals.last_mut() {
-                        locals.registers(&f, pc, &r.regs, extra, r.regs.len());
+                    if let Some(l) = self.debug_state.locals.last_mut() {
+                        l.registers(&f, r.pc, &r.regs, extra, r.regs.len());
                     }
-                    self.debug_state.byte_line(f.clone(), pc);
-                    return close_call(r, self.close_metamethod(&value), value);
-                }
-                CloseAction::Return(count) => {
-                    let mut values = vec![Value::Nil; count];
-                    // A closer can update both locals and temporary results
-                    // through debug.setlocal, including across a suspension.
-                    let start = Instruction(p.code[r.pc - 1]).a();
-                    commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
-                    // The return hook reports these values, not the locals
-                    // published for the last close method.
-                    if self.debug_state.hook_enabled
-                        && let Some(locals) = self.debug_state.locals.last_mut()
-                    {
-                        locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                    // Already counted and inspected before a hook suspension.
+                    if !skip {
+                        self.frame_line_hook(r, r.pc)?;
+                        if std::mem::take(&mut self.debug_state.hook_yield) {
+                            return Ok(r.suspension.pause_hook(Pause::Instruction));
+                        }
                     }
-                    return Ok(Step::End(ByteExit::Return(values)));
-                }
-                CloseAction::Continue => {}
-            }
-            if let Some((start, end)) = r.concat.take() {
-                let (start, end) = (usize::from(start), usize::from(end));
-                if let Some(step) = concat_step(self, r, start, end)? {
-                    return Ok(step);
-                }
-                continue;
-            }
-            if self.debug_state.hook_enabled && r.spill_extent != 0 {
-                r.materialize_spill();
-                r.refresh(self);
-            }
-            if self.debug_state.hook_enabled
-                && let Some(l) = self.debug_state.locals.last_mut()
-            {
-                l.registers(&f, r.pc, &r.regs, extra, r.regs.len());
-            }
-            if std::mem::take(&mut skip_hook) {
-                // Already counted and inspected before the hook suspended.
-            } else if self.debug_state.hook_enabled {
-                self.frame_line_hook(r, r.pc)?;
-                if std::mem::take(&mut self.debug_state.hook_yield) {
-                    return Ok(r.suspension.pause_hook(Pause::Instruction));
                 }
             }
             let ins = r.fetch()?;
             let name = ins.opcode()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
-            if self.debug_state.hook_enabled
-                && matches!(name, Opcode::Return | Opcode::Return0 | Opcode::Return1)
+            if matches!(name, Opcode::Return | Opcode::Return0 | Opcode::Return1)
+                && self.debug_state.hook_enabled
                 && let Some(locals) = self.debug_state.locals.last_mut()
             {
                 // The returned values begin at A, not at maxstacksize.
@@ -2324,6 +2410,8 @@ assert(ok==false and line==origin and calls==2)
             Opcode::Subk,
             Opcode::Mul,
             Opcode::Mulk,
+            Opcode::Div,
+            Opcode::Divk,
         ] {
             let symbol = arithmetic(op).unwrap();
             for lhs in &numbers {
@@ -2343,6 +2431,86 @@ assert(ok==false and line==origin and calls==2)
 
     fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(op, a, b, c, false)?.0)
+    }
+
+    #[test]
+    fn move_preserves_string_owner_even_when_registers_alias() -> Result<()> {
+        let proto = Proto {
+            max_stack: 2,
+            ..Proto::default()
+        };
+        let frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let text = Rc::new(b"move".to_vec());
+        frame.write(0, Value::Bytes(text.clone()))?;
+        frame.move_register(0, 0)?;
+        frame.move_register(1, 0)?;
+        assert!(frame.move_register(1, 2).is_err());
+        assert!(matches!(frame.read(1)?, Value::Bytes(value) if Rc::ptr_eq(&value, &text)));
+        Ok(())
+    }
+
+    #[test]
+    fn same_tag_comparisons_match_generic_ordering() -> Result<()> {
+        let vm = Lua::new();
+        let pairs = [
+            (Value::Int(i64::MIN), Value::Int(i64::MAX)),
+            (Value::Int(i64::MAX), Value::Int(i64::MAX)),
+            (Value::Float(f64::NAN), Value::Float(f64::NAN)),
+            (Value::Float(-0.0), Value::Float(0.0)),
+            (Value::Float(f64::INFINITY), Value::Float(f64::NEG_INFINITY)),
+        ];
+        for (name, op) in [
+            (Opcode::Eq, "=="),
+            (Opcode::Lt, "<"),
+            (Opcode::Le, "<="),
+            (Opcode::Gti, ">"),
+            (Opcode::Gei, ">="),
+        ] {
+            for (a, b) in &pairs {
+                let actual = vm.compare_numbers(name, a, b).map(Value::Bool);
+                assert_eq!(actual, Some(crate::ops::binary(op, a.clone(), b.clone())?));
+                let actual = vm.compare_numbers(name, b, a).map(Value::Bool);
+                assert_eq!(actual, Some(crate::ops::binary(op, b.clone(), a.clone())?));
+            }
+        }
+        assert!(
+            vm.compare_numbers(
+                Opcode::Eq,
+                &Value::Int(i64::MAX),
+                &Value::Float(i64::MAX as f64)
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_arithmetic_releases_both_operands_before_writing() -> Result<()> {
+        for helper in ["MMBIN", "MOVE"] {
+            let proto = Proto {
+                max_stack: 2,
+                code: vec![
+                    abc("ADD", 0, 0, 0)?,
+                    abc(helper, 0, 0, 0)?,
+                    abc("RETURN1", 0, 0, 0)?,
+                ],
+                ..Proto::default()
+            };
+            let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+            frame.write(0, Value::Int(12))?;
+            let result = Lua::new().step_frame_inner(&mut frame);
+            if helper == "MMBIN" {
+                assert!(matches!(result?, Step::End(ByteExit::Return(v)) if v == [Value::Int(24)]));
+            } else {
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some("arithmetic opcode missing metamethod instruction")
+                );
+                assert_eq!(frame.pc, 2);
+                assert_eq!(frame.read(0)?, Value::Int(12));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2975,6 +3143,22 @@ print(coroutine.resume(co))
             ));
             assert_eq!(frame.pc, 3);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn instruction_boundary_services_gc_without_hooks_or_budget() -> Result<()> {
+        let mut vm = Lua::new();
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![abc("RETURN0", 0, 0, 0)?],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        vm.collector.charge(usize::MAX);
+        assert!(vm.gc_checkpoint_due());
+        assert!(matches!(vm.step_frame_inner(&mut frame)?, Step::End(_)));
+        assert!(!vm.gc_checkpoint_due());
         Ok(())
     }
 

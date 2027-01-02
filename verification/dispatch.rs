@@ -555,8 +555,30 @@ impl Frame {
     fn read(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.regs@, n as int) {
         if n < self.regs.len() { Ok(self.regs[n]) } else { fail() }
     }
+    fn move_register(&mut self, to: usize, from: usize) -> (out: Result<()>)
+        ensures match got(old(self).regs@, from as int) {
+            Ok(v) => written(*old(self), *final(self), to as int, v, out is Ok),
+            Err(_) => out is Err,
+        }, out is Err ==> *final(self) == *old(self) && out->Err_0 == raw(),
+    {
+        let value = self.read(from)?;
+        self.write(to, value)
+    }
     fn constant(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.consts@, n as int) {
         if n < self.consts.len() { Ok(self.consts[n]) } else { fail() }
+    }
+    fn arithmetic_value(&self, _name: Opcode, left: usize, right: ArithmeticRhs, primary: Option<Value>)
+        -> (out: Option<Value>)
+        ensures out == if got(self.regs@, left as int) is Ok && arithmetic_rhs_value(*self, right) is Ok {
+            primary
+        } else { None },
+    {
+        let valid = left < self.regs.len() && match right {
+            ArithmeticRhs::Register(n) => n < self.regs.len(),
+            ArithmeticRhs::Constant(n) => n < self.consts.len(),
+            ArithmeticRhs::Immediate(_) => true,
+        };
+        if valid { primary } else { None }
     }
     fn write(&mut self, n: usize, v: Value) -> (out: Result<()>)
         ensures written(*old(self), *final(self), n as int, v, out is Ok),
@@ -954,6 +976,20 @@ impl Lua {
         self.record(Ghost(Ev::Assign(base, key, value)));
         assign_chain(self, base, key, value)
     }
+    fn assignment_replace_live(&mut self, id: usize, key: &AssignmentKey, value: &mut Value) -> (out: bool)
+        ensures if out {
+            index_raw(index_answers(*old(self)), id, *key) is Some
+                && *final(value) == Value::Nil
+                && logged(*old(self), *final(self), Ev::IndexWrite(id, *key, *old(value), WriteEffect::Overwrite))
+        } else { *final(self) == *old(self) && *final(value) == *old(value) },
+    {
+        if *value == Value::Nil || !self.assignment_existing(id, key) {
+            return false;
+        }
+        let _ = self.assignment_overwrite(id, *key, *value);
+        *value = Value::Nil;
+        true
+    }
     fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> (out: bool)
         ensures out == (index_raw(index_answers(*self), id, *key) is Some),
     { self.index_probe(id, *key).is_some() }
@@ -1148,6 +1184,28 @@ impl Lua {
     fn binary_primitive(&self, op: &str, a: Value, b: Value) -> (out: Result<Value>)
         ensures out == self.made,
     { self.made }
+    fn compare_numbers(&self, name: Opcode, lhs: &Value, rhs: &Value, op: &str) -> (out: Option<bool>)
+        requires op == compare_name(name),
+        ensures out is Some ==> prepared_binary(binary_answers(*self), op, *lhs, *rhs,
+            Ok(Operation::Ready(Value::Bool(out->0)))),
+    {
+        if !matches!((*lhs, *rhs), (Value::Int(_), Value::Int(_)) | (Value::Float(_), Value::Float(_))) {
+            return None;
+        }
+        if let Ok(Value::Bool(value)) = self.made {
+            proof {
+                reveal(prepared_binary);
+                reveal_strlit("..");
+                reveal_strlit("<"); reveal_strlit("<="); reveal_strlit(">");
+                reveal_strlit(">="); reveal_strlit("==");
+                reveal_strlit("&"); reveal_strlit("|"); reveal_strlit("~");
+                reveal_strlit("<<"); reveal_strlit(">>");
+            }
+            Some(value)
+        } else {
+            None
+        }
+    }
     fn ordered_comparison_error(&self, left: &Value, right: &Value) -> (out: Error)
         ensures out == ordered_types(*left, *right),
     { Error { blame: Blame::OrderedTypes(*left, *right), cause: 0, pc: 0 } }
@@ -2006,6 +2064,14 @@ spec fn constant_form(n: Opcode) -> bool {
         | Opcode::Divk | Opcode::Idivk | Opcode::Bandk | Opcode::Bork | Opcode::Bxork)
 }
 spec fn immediate_form(n: Opcode) -> bool { matches!(n, Opcode::Addi | Opcode::Shli | Opcode::Shri) }
+spec fn arithmetic_rhs_value(r: Frame, right: ArithmeticRhs) -> Result<Value> {
+    match right {
+        ArithmeticRhs::Register(n) => got(r.regs@, n as int),
+        ArithmeticRhs::Constant(n) => got(r.consts@, n as int),
+        ArithmeticRhs::Immediate(n) => Ok(Value::Int(n)),
+    }
+}
+
 spec fn math_rhs(r: Frame, name: Opcode, ins: Instruction) -> Result<Value> {
     if constant_form(name) { got(r.consts@, ins.rc as int) }
     else if immediate_form(name) { Ok(Value::Int(ins.ssc)) }
