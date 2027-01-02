@@ -6540,6 +6540,11 @@ def check_kernels():
         code = re.sub(r"//.*", "", text)
         if re.search(r"\b(?:external(?:_body|_\w+specification)?|assume\w*|admit)\b", code):
             raise ValueError(f"{path.name} contains an unchecked assumption")
+    # A fragment that no unit reaches is skipped without an error.
+    linked = units + "".join(p.read_text(encoding="utf8") for p in (ROOT / "src/kernels").glob("*.rs"))
+    for path in sorted((ROOT / "verification/fragments").glob("*.rs")):
+        if not re.search(rf'(?:include!\(|path = )"(?:[^"\n]*/)?{re.escape(path.name)}"', linked):
+            raise ValueError(f"no Verus unit includes fragments/{path.name}")
     print("shared kernels carry contracts")
 
 

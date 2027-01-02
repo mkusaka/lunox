@@ -13,7 +13,8 @@ use crate::{
 };
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= temp, !(place is Local), value < temp,
+    requires sane(old(g)@), old(g)@.top<=temp, !(place is Local), value<temp,
+        lowered_frame::place_frame(place,old(g)@.stack),
     ensures out.is_ok() ==> checked_store_words(old(g)@, final(g)@, name@, place, key as int,
         temp as int, value as int),
 ))]
@@ -76,7 +77,8 @@ pub(crate) fn global_declaration(
         invariant i <= names.len(), start == old(g)@, start.top <= next <= 255,
             grows(start,g@), prepared(start,g@,names@,prior,next as int),
             prior.len()==i, places.len()==i,
-            forall |j:int| 0<=j<i ==> #[trigger] places@[j]==(prior[j].place,prior[j].key),
+            forall |j:int| 0<=j<i ==> #[trigger] places@[j]==(prior[j].place,prior[j].key)
+                && lowered_frame::place_frame(places@[j].0,g@.stack),
         decreases names.len()-i,
     ))]
     while i < names.len() {
@@ -110,7 +112,8 @@ pub(crate) fn global_declaration(
             names.len()==prior.len()==places.len(),
             names.len()>0 ==> next+names.len()<=rhs.stack<=g@.stack<=255,
             checks.len()==names.len()-i, checked(rhs,g@,names@,prior,checks,next as int),
-            forall |j:int| 0<=j<names.len() ==> #[trigger] places@[j]==(prior[j].place,prior[j].key),
+            forall |j:int| 0<=j<names.len() ==> #[trigger] places@[j]==(prior[j].place,prior[j].key)
+                && lowered_frame::place_frame(places@[j].0,g@.stack),
         decreases i,
     ))]
     while i != 0 {

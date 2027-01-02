@@ -259,7 +259,6 @@ proof fn private_and_public_write(id:usize,h:Heap,next:Heap,e:Entry)
 #[verifier::spinoff_prover]
 pub(super) proof fn framed_public_write(id:usize,at:Address,value:Value,l:Layout,other:Layout,h:Heap)
     requires at.table!=id,
-        super::super::super::capture::detached(&l,0)==super::super::super::capture::detached(&other,0),
         ({let args=seq![Value::Table(at.table),at.key,value];
           framed_replies(id,args,h,response(Request::NewIndex,args,h),response(Request::NewIndex,args,public_heap(id,h))) }),
     ensures match write_index(l,Ref::Field(at),value,h) {

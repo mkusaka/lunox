@@ -36,6 +36,11 @@ pub(crate) fn lower_function_body(
     #[cfg(verus_keep_ghost)]
     let mut layout = verus_exec_expr!(Ghost(empty_layout(g@.code.len() as int)));
     let mut labels = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        super::goto_lowering::empty_label_stack(g@.code.len() as int);
+        assert(labels@ =~= Seq::empty());
+    }
     statements(
         g,
         &mut labels,
@@ -51,7 +56,11 @@ pub(crate) fn lower_function_body(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost emitted=g@; }
     #[cfg(verus_keep_ghost)]
-    proof! { entered_sane(entry,emitted); }
+    proof! {
+        assert(emitted.code.len()==g.proto.code.len());
+        assert(layout_image(layout@,entry).constants==emitted.constants);
+        entered_sane(entry,emitted);
+    }
     // Keep the function scope live until RETURN itself handles the exit.
     g.emit_implicit_return(adjustment)?;
     #[cfg(verus_keep_ghost)]
@@ -74,7 +83,7 @@ pub(crate) fn lower_function_body(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
-    ensures out.is_ok() ==> child_fallthrough(old(g)@,final(g)@,*body),
+    ensures out.is_ok() ==> sane(final(g)@) && child_fallthrough(old(g)@,final(g)@,*body),
     decreases body,3int,
 ))]
 pub(crate) fn lower_child_words(
@@ -87,13 +96,13 @@ pub(crate) fn lower_child_words(
     let adjustment = g.return_adjustment();
     lower_function_body(g, body, return_line, adjustment, false)?;
     #[cfg(verus_keep_ghost)]
-    proof! { child_return_rule(entry,g@,*body,adjustment as int); }
+    proof! { body_frame(entry,g@,*body,adjustment as int,false); child_return_rule(entry,g@,*body,adjustment as int); }
     Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires main_seed(old(g)@),
-    ensures out.is_ok() ==> main_words(old(g)@,final(g)@,*body),
+    ensures out.is_ok() ==> sane(final(g)@) && main_words(old(g)@,final(g)@,*body),
 ))]
 pub(crate) fn lower_main_words(
     g: &mut Generator<'_>,
@@ -111,7 +120,7 @@ pub(crate) fn lower_main_words(
     proof! { vararg_prep_grows(initial,entry); }
     lower_function_body(g, body, return_line, 1, true)?;
     #[cfg(verus_keep_ghost)]
-    proof! { main_body_words(initial,entry,g@,*body); }
+    proof! { body_frame(entry,g@,*body,1,true); main_body_words(initial,entry,g@,*body); }
     Ok(())
 }
 

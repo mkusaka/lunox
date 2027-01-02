@@ -10,7 +10,7 @@ use return_shape::vararg_adjustment;
 use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_return_grows, main_generator, vararg_prep_grows};
 use super::statement::linear_goto::linear_function_cannot_goto;
 use super::statement::source_layout::{LayoutBlock, empty_layout, layout_block, pending_recorded};
-use super::statement::statement_runs::{grouped_runs,layout_image};
+use super::statement::statement_runs::{group_pool_prefix, grouped_runs,layout_image};
 use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane, ended_heap, leave_store_heap,
     function_block_view, function_statement_exit, housed, leave_store_quiet_cut, linear_block_run, runs, statements, steps, stmt_run,
     terminal_entry_goto, terminal_goto_block, upto};
@@ -27,8 +27,9 @@ verus! {
 // The linear body certificate alone cannot recover either after a goto.
 closed spec fn body_layout(a:Gen,b:Gen,body:Block,l:LayoutBlock) -> bool {
     let unpatched=layout_image(l,a);
-    &&& layout_block(body,l) && l.left==a.code.len() && l.right==b.code.len()
+    &&& layout_block(body,l) && l.left==a.code.len() && l.right==b.code.len()<=usize::MAX
     &&& grouped_runs(body@,l.sites,l.runs,a,unpatched) && unpatched.code.len()==b.code.len()
+    &&& unpatched.constants==b.constants
     &&& goto_lowering::patched_scope(unpatched.code,b.code,l.labels)
     &&& goto_lowering::keeps_goto_closes(unpatched.code,b.code,l.labels)
     &&& goto_lowering::scope_sites(l.labels,unpatched.code,a.code.len() as usize)
@@ -50,8 +51,61 @@ closed spec fn body_pipeline(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Ge
 }
 
 pub(crate) closed spec fn function_body_words(a:Gen,b:Gen,body:Block,adj:int,main:bool) -> bool {
-    exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+    sane(b) && exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
 }
+
+// The end of statement emission, before the implicit return and final passes.
+pub(super) closed spec fn emitted_body_words(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen) -> bool {
+    exists |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+}
+
+pub(super) closed spec fn emitted_group(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,site:Gen,pc:int) -> bool {
+    exists |raw:Gen,special:Seq<u32>,layout:LayoutBlock,j:int|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+        && 0<=j<layout.runs.len() && (#[trigger] layout.runs[j]).post==site
+        && layout.runs[j].pre.code.len()<=pc<site.code.len()
+}
+
+// A reached non-JMP did not come from a label patch. Recover its group
+// word and constant prefix from the same function-body emission witness.
+pub(super) proof fn emitted_group_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,site:Gen,entry:int,pc:int)
+    requires emitted_group(a,b,body,adj,main,emitted,site,entry),
+        0<=pc<site.code.len() && pc<emitted.code.len(), tag(emitted.code[pc])!=56,
+    ensures emitted_body_words(a,b,body,adj,main,emitted),
+        prefix(site.constants,emitted.constants), site.code[pc]==emitted.code[pc],
+{
+    let (raw,special,layout,j)=choose |raw:Gen,special:Seq<u32>,layout:LayoutBlock,j:int|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+        && 0<=j<layout.runs.len() && (#[trigger] layout.runs[j]).post==site
+        && layout.runs[j].pre.code.len()<=entry<site.code.len();
+    reveal(body_pipeline);
+    reveal(body_layout);
+    let unpatched=layout_image(layout,a);
+    group_pool_prefix(body@,layout.sites,layout.runs,a,unpatched,j);
+    goto_lowering::patch_keeps_non_jump(unpatched.code,emitted.code,layout.labels,pc);
+    assert(site.code[pc]==unpatched.code[pc]);
+}
+
+pub(super) proof fn finalized_body_word(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,pc:int)
+    requires emitted_body_words(a,b,body,adj,main,emitted), 0<=pc<emitted.code.len(),
+        tag(emitted.code[pc])!=56 && tag(emitted.code[pc])!=69 && tag(emitted.code[pc])!=70,
+    ensures prefix(emitted.constants,b.constants), 0<=pc<b.code.len(), b.code[pc]==emitted.code[pc],
+{
+    let (raw,special,layout)=choose |raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout);
+    reveal(body_pipeline);
+    implicit_return_grows(emitted,raw,adj);
+    reveal(grows); reveal(later);
+    assert(raw.code[pc]==emitted.code[pc]);
+    assert(special[pc]==raw.code[pc]);
+    unchanged_non_jump(special,b.code,pc);
+}
+
+pub(super) proof fn body_frame(a:Gen,b:Gen,body:Block,adj:int,main:bool)
+    requires function_body_words(a,b,body,adj,main),
+    ensures sane(b),
+{}
 
 proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool,special:Seq<u32>,layout:LayoutBlock)
     requires entered(a,emitted), housed(a,emitted), body_layout(a,emitted,body,layout),
@@ -62,7 +116,7 @@ proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool
         special.len()==raw.code.len(),
         special==raw.code || (forall |i:int| 0<=i<raw.code.len() ==> rewritten(raw.code[i],#[trigger] special[i])),
         same_jump_exits(special,b.code), b==(Gen {code:b.code,..raw}),
-    ensures function_body_words(a,b,body,adj,main),
+    ensures function_body_words(a,b,body,adj,main), emitted_body_words(a,b,body,adj,main,emitted),
 {
     reveal(body_pipeline);
     assert(layout.pending.is_empty()) by {
@@ -71,6 +125,10 @@ proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool
         }
     }
     assert(body_pipeline(a,b,body,adj,main,emitted,raw,special,layout));
+    entered_sane(a,emitted);
+    implicit_return_grows(emitted,raw,adj);
+    reveal(grows); reveal(later); reveal(sane);
+    frame_pipeline::frame_finalizes(raw.code,special,b.code,raw.stack);
     reveal(function_body_words);
 }
 
@@ -82,7 +140,7 @@ pub(crate) closed spec fn main_seed(a:Gen) -> bool {
 pub(super) proof fn seeded_main(a:Gen)
     requires a.code.len()==0, a.top==0, a.scope.fixed==0, a.scope.flags==1, a.exits.len()==0,
         a.scope.locals.len()==0, a.captured.len()==1, a.captured[0]@=="_ENV"@,
-        a.hashed, a.index.is_none(), a.constants.len()==0, a.stack==2,
+        a.hashed, a.index.is_none(), a.constants.len()==0, a.stack==2, a.children.len()==0,
     ensures main_seed(a),
 {
     reveal(main_seed);
@@ -105,6 +163,7 @@ pub(crate) closed spec fn published_main(proto:Proto, body:Block) -> bool {
     &&& proto.upvalues@.len()==1 && proto.upvalues@[0].in_stack
     &&& proto.upvalues@[0].index==0 && proto.upvalues@[0].kind==0
     &&& exists |a:Gen,b:Gen| #[trigger] main_words(a,b,body) && main_seed(a) && pool_consumers::pool_image(proto,b)
+        && lowered_frame::published_frame(proto,b)
 }
 
 proof fn main_word_fields(a:Gen,b:Gen,body:Block)
@@ -126,7 +185,8 @@ proof fn main_word_fields(a:Gen,b:Gen,body:Block)
 }
 
 proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
-    requires main_seed(a), main_words(a,b,body), p.code@==b.code, p.constants@==b.constants,
+    requires main_seed(a), main_words(a,b,body), sane(b), p.code@==b.code, p.constants@==b.constants,
+        p.max_stack==b.stack, p.protos@==b.children,
         p.flags==b.scope.flags, p.num_params==b.scope.fixed, p.upvalues@.len()==1,
         p.upvalues@[0].in_stack, p.upvalues@[0].index==0, p.upvalues@[0].kind==0,
         same_executable(p,out),
@@ -135,6 +195,7 @@ proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
     main_word_fields(a,b,body);
     published_header(p,out);
     pool_consumers::publish_pool(p,out,b);
+    lowered_frame::publish_frame(p,out,b);
     reveal(published_main);
 }
 

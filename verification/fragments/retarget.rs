@@ -118,6 +118,19 @@ pub(crate) open spec fn result_word(w:u32) -> bool {
         || tag(w)==81 || tag(w)==80 && c_of(w)==2
 }
 
+pub(in crate::bindings::interleave::expression) proof fn retarget_keeps_operand_fields(a:Gen,b:Gen,start:int,from:int,to:int,at:int,pc:int)
+    requires retargeted(a,b,start,from,to), 0<=start<=at, result_suffix(a,from,at), 0<=pc<a.code.len(),
+    ensures a.constants==b.constants, a.code.len()==b.code.len(), tag(b.code[pc])==tag(a.code[pc]),
+        b_of(b.code[pc])==b_of(a.code[pc]), c_of(b.code[pc])==c_of(a.code[pc]),
+        bx_of(b.code[pc])==bx_of(a.code[pc]), b.code[pc]&32768u32==a.code[pc]&32768u32,
+        pc!=at || tag(a.code[pc])==84 ==> b.code[pc]==a.code[pc],
+{
+    reveal(result_suffix);
+    selected_word(a,b,start,at,from,to);
+    assert(tag(a.code[at])!=84);
+    if pc!=at { assert(b.code[pc]==a.code[pc]); }
+}
+
 proof fn same_open_before(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,at:int,top:Option<OpenTop>,n:nat)
     requires 0<=s.3<=at<a.len()==b.len(), result_word(a[at]), result_word(b[at]),
         forall |p:int| 0<=p<at ==> #[trigger] a[p]==b[p],
@@ -684,7 +697,7 @@ proof fn retargets_mixed_result(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:&
 }
 
 proof fn undo_retarget(a:Gen,b:Gen,start:int,at:int,from:int,to:int)
-    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
     ensures retargeted(b,a,start,to,from), pending_at(b,start,to,at),
 {
     selected_word(a,b,start,at,from,to);
@@ -748,8 +761,9 @@ proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:La
     assert forall |i:int| 0<=i<old.0.len() && i!=from && i!=to implies #[trigger] new.0[i]==old.0[i] by {}
 }
 
+#[verifier::spinoff_prover]
 proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s:Snapshot)
-    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
         0<=from<l.regs.len()<=s.0.len(), 0<=to<l.regs.len(),
         forall |i:int| 0<=i<l.regs.len() ==> #[trigger] l.regs@[i]==i,
         world_enabled(l,s,a.code),
@@ -857,6 +871,58 @@ proof fn dispatch_on_run(l:Layout,code:Seq<u32>,s:Snapshot,d:Snapshot,done:Snaps
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(75)]
+proof fn replay_key_prefix(a:Gen,read:Gen,b:Gen,edit:Gen,end:Gen,e:Expr,from:int,to:int,id:int,at:int,
+    x:Ctx,code:Seq<u32>,c:Snapshot) -> (result:(Seq<u32>,Seq<u32>,Snapshot,Snapshot))
+    requires grows(a,read), grows(read,b), b.code==read.code, expression_emitted(a,read,e,from),
+        tail_reached(a,read,e,from,at), at==relocation_pc(e,read.code.len() as int),
+        retargeted(b,edit,a.code.len() as int,from,to), emitted(edit,end,9,from,id,0,false),
+        a.top<=from<to<end.stack, 0<=id<x.l.up.len(), starts(a.code.len() as int,end,x,code,c),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+        if e is Binary || e is Chain { 21<=tag(b.code[at])<=45 } else { !(21<=tag(b.code[at])<=45) },
+    ensures ({
+        let (original,probe,d,done)=result;
+        &&& original==code.update(at,b.code[at]) && probe==tail_probe(original,b.code.len()-1)
+        &&& d.3==at && reaches(x.l,code,c,d) && world_enabled(x.l,d,probe)
+        &&& reaches(x.l,probe,world_step(x.l,d,probe),done)
+        &&& lands(read,x,probe,c,eval(e,a.scope,x,store(a,x,c)).unwrap(),done,from,from,false)
+    }),
+{
+    let start=a.code.len() as int;
+    let cut=b.code.len()-1;
+    let l=x.l;
+    assert(pending_at(b,start,from,at));
+    selected_word(b,edit,start,at,from,to);
+    earlier(start,edit,end,x,code,c);
+    assert(code[at]==edit.code[at]);
+    let original=code.update(at,b.code[at]);
+    assert(same_except(original,code,at));
+    let probe=tail_probe(original,cut);
+    assert(cut==at || cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]));
+    allocation_probe_schedule(x,code,original,c,at,cut);
+    assert(wired(start,b,x,probe,c)) by {
+        reveal(starts);
+        reveal(wired);
+        assert(probe.len()==code.len());
+        if x.l.hidden || read.scope.flags==2 { assert(probe[0]==code[0]); }
+        assert forall |i:int| start<=i<b.code.len() implies #[trigger] probe[i]==b.code[i] by {
+            if i!=at { assert(original[i]==code[i] && b.code[i]==edit.code[i]); }
+        }
+    }
+    earlier_wired(start,read,b,x,probe,c);
+    assert(starts(start,read,x,probe,c));
+    let done=run(start,read,meaning(e,a.scope),from,from,false,x,probe,c);
+    let fuel=choose |m:nat| #[trigger] replied_prefix_to(l,probe,c,at,m).is_some();
+    let d=replied_prefix_to(l,probe,c,at,fuel).unwrap();
+    let run_fuel=choose |m:nat| #[trigger] world_trace(l,c,probe,m)==Some(done);
+    dispatch_on_run(l,probe,c,d,done,at,fuel,run_fuel);
+    replay_probe_prefix(l,original,c,at,cut,fuel,d);
+    replay_prefix(original,code,at,l,c,fuel);
+    replied_prefix_reaches(l,code,c,at,fuel,d);
+    (original,probe,d,done)
+}
+
 // The real continuation's first word may access the receiver after the
 // key reply. Freeze it for the original key observation, then replay only
 // the stopped prefix and relocate the one reached result in the real code.
@@ -881,35 +947,12 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     let cut=b.code.len()-1;
     let l=x.l;
     let n=l.regs.len() as int;
+    let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    let (original,probe,d,done)=replay_key_prefix(a,read,b,edit,end,e,from,to,id,at,x,code,c);
     assert(pending_at(b,start,from,at));
     selected_word(b,edit,start,at,from,to);
     earlier(start,edit,end,x,code,c);
     assert(code[at]==edit.code[at]);
-    let original=code.update(at,b.code[at]);
-    assert(same_except(original,code,at));
-    let probe=tail_probe(original,cut);
-    assert(cut==at || cut==at+1 && 21<=tag(original[at])<=45 && fallback_word(original[cut]));
-    allocation_probe_schedule(x,code,original,c,at,cut);
-    assert(wired(start,b,x,probe,c)) by {
-        reveal(starts);
-        reveal(wired);
-        assert(probe.len()==code.len());
-        if x.l.hidden || read.scope.flags==2 { assert(probe[0]==code[0]); }
-        assert forall |i:int| start<=i<b.code.len() implies #[trigger] probe[i]==b.code[i] by {
-            if i!=at { assert(original[i]==code[i] && b.code[i]==edit.code[i]); }
-        }
-    }
-    earlier_wired(start,read,b,x,probe,c);
-    assert(starts(start,read,x,probe,c));
-    let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
-    let done=run(start,read,meaning(e,a.scope),from,from,false,x,probe,c);
-    let fuel=choose |m:nat| #[trigger] replied_prefix_to(l,probe,c,at,m).is_some();
-    let d=replied_prefix_to(l,probe,c,at,fuel).unwrap();
-    let run_fuel=choose |m:nat| #[trigger] world_trace(l,c,probe,m)==Some(done);
-    dispatch_on_run(l,probe,c,d,done,at,fuel,run_fuel);
-    replay_probe_prefix(l,original,c,at,cut,fuel,d);
-    replay_prefix(original,code,at,l,c,fuel);
-    replied_prefix_reaches(l,code,c,at,fuel,d);
     let before=Gen {code:probe.take(b.code.len() as int),..b};
     let after=Gen {code:code.take(edit.code.len() as int),..edit};
     assert(pending_at(before,start,from,at));

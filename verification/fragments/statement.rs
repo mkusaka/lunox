@@ -492,9 +492,14 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
         !table_lowering::table_expr(e),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
     ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
+        field_of(op,t,i).is_some() ==> pool_consumers::selected_source_at(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e),
 {
     grown(a, mid, b);
     if let Some(p) = field_of(op, t, i) {
+        reveal(field_of); reveal(emitted); reveal(pushed);
+        assert(b.constants[at]==mid.constants[at]);
+        pool_consumers::certify_abc(mid,b,b,op.number(),t as int,i as int,at,true,pool_consumers::PoolUse::Stored,at,k);
+        pool_consumers::certify_source(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e,k);
         assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,v:Value,u:Store,r:Ref| #[trigger] starts(a.code.len() as int,b,x,code,c)
             && assignment_places::formed(x,p) && is_index(r) && #[trigger] field_target_ref(b,x,c,p,u)==Some(r)
             && eval(e,table_lowering::at_slot(e,a.scope,lo),x,store(b,x,c))==Some((v,u))
@@ -1255,6 +1260,17 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+proof fn scoped_binding(a:Gen,b:Gen,names:Seq<String>)
+    requires scoped(a,b,names),
+    ensures b.scope==bound(a.scope,names,a.top), b.top==a.top+names.len(),
+{
+    reveal(scoped);
+    reveal(bound);
+    reveal(prefix);
+    let h=bound(a.scope,names,a.top);
+    assert(b.scope.locals =~= h.locals);
+}
+
 pub(crate) closed spec fn close_init(names: Seq<String>, values: Seq<Expr>, g: Scope, i: usize) -> Steps {
     |x: Ctx, s: Store| {
         let slot = s.locals.len() + i;
@@ -1340,7 +1356,7 @@ pub(crate) closed spec fn declared(a: Gen, b: Gen, names: Seq<String>) -> bool {
 proof fn next_name(a: Gen, mid: Gen, b: Gen, names: Seq<String>, i: int)
     requires
         0 <= i < names.len(), declared(a, mid, names.take(i)), b.scope.locals.len() == mid.scope.locals.len() + 1,
-        b.scope.locals.last().0 == names[i], b.scope.locals.last().1 == mid.top,
+        b.scope.locals.last().0 == names[i], b.scope.locals.last().1 == mid.top, b.top<=mid.stack,
         b == (Gen { scope: Scope { locals: mid.scope.locals.push(b.scope.locals.last()), ..mid.scope }, top: mid.top + 1, ..mid }),
     ensures declared(a, b, names.take(i + 1)),
 {
@@ -1547,6 +1563,17 @@ proof fn split_words(g:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,base:int,r:int,s:Store
 
 // SELF, or the key load, MOVE and GETTABLE that stand for it.
 #[verifier::spinoff_prover]
+proof fn method_key(a:Gen,b:Gen,name:Seq<char>,base:int,receiver:int,i:int)
+    requires emitted(a,b,20,base,receiver,i,false), 0<=i<a.constants.len(),
+        a.constants[i] is Bytes, a.constants[i]->Bytes_0@==vstd::utf8::encode_utf8(name),
+    ensures pool_consumers::selected_key_at(b,a.code.len() as int,vstd::utf8::encode_utf8(name)),
+{
+    reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant); reveal(constant_key);
+    assert(b.constants[i]==a.constants[i]);
+    pool_consumers::certify_abc(a,b,b,20,base,receiver,i,false,pool_consumers::PoolUse::Key,i,a.constants[i]);
+    pool_consumers::certify_key_source(b,a.code.len() as int,vstd::utf8::encode_utf8(name),a.constants[i]);
+}
+
 #[verifier::rlimit(60)]
 proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<char>, r: int, base: int,
                      next: int, k: int, direct: bool, sized: Gen, loaded: Gen, copied: Gen)
@@ -1638,6 +1665,21 @@ proof fn method_window_join(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,e:Snapshot
     assert(e.0[base]==d.0[base] && e.0[base+1]==d.0[base+1]);
 }
 
+proof fn method_window_parts(obj:Expr,name:Seq<char>,args:Seq<Expr>,g:Scope,x:Ctx,s:Store)
+    requires method_values(obj,name,args,g,x,s).is_some(),
+    ensures ({
+        let head=method_values(obj,name,Seq::empty(),g,x,s);
+        &&& head.is_some() && head.unwrap().0.len()==2
+        &&& evals(args,g,x,head.unwrap().1).is_some()
+        &&& method_values(obj,name,args,g,x,s)==Some((head.unwrap().0+evals(args,g,x,head.unwrap().1).unwrap().0,
+            evals(args,g,x,head.unwrap().1).unwrap().1))
+    }),
+{
+    let (t,u)=eval(obj,g,x,s).unwrap();
+    let (_,h)=read_ref(x,field(t,text(x.l,vstd::utf8::encode_utf8(name))).unwrap(),u).unwrap();
+    assert(evals(Seq::<Expr>::empty(),g,x,h)==Some((Seq::<Value>::empty(),h)));
+}
+
 // The arguments follow the method and the receiver.
 #[verifier::spinoff_prover]
 proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
@@ -1647,17 +1689,16 @@ proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, a
         computed(ready, b, args, base + 2),
     ensures selected(a, b, obj, name, args, base),
 {
+    hide(method_values);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && method_values(obj, name, args, a.scope, x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] holds(x, code, c, d,
             method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().0, base, b.code.len() as int)
             && reflects(b,x,d, method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
-        let (t, before) = eval(obj, a.scope, x, s).unwrap();
-        let u = read_ref(x, field(t, text(x.l, vstd::utf8::encode_utf8(name))).unwrap(), before).unwrap().1;
-        assert(evals(Seq::<Expr>::empty(), a.scope, x, u) == Some((Seq::<Value>::empty(), u)));
+        method_window_parts(obj,name,args,a.scope,x,s);
+        let (head,u)=method_values(obj,name,Seq::empty(),a.scope,x,s).unwrap();
         earlier(a.code.len() as int, ready, b, x, code, c);
-        let head = method_values(obj, name, Seq::empty(), a.scope, x, s).unwrap().0;
         let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, head, base, ready.code.len() as int)
             && reflects(ready,x,d, u);
         carried_on(a.code.len() as int, ready, b, x, code, c, d, u, base);
@@ -2816,7 +2857,7 @@ pub(super) proof fn label_index_view(ss:Seq<Stmt>,name:Seq<char>)
     }
 }
 
-pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
+pub(crate) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
     decreases i,
 {
     if i==0 { g } else {
@@ -2829,6 +2870,28 @@ pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) ->
         }
     }
 }
+
+pub(crate) open spec fn lexical_at(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen) -> bool {
+    b.scope==lexical_prefix(ss,i,a.scope,a.top) && b.top==a.top+goto_lowering::declared_slots(ss,i)
+}
+
+pub(crate) open spec fn lexical_step(st:Stmt,a:Gen,b:Gen) -> bool {
+    match st {
+        Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) =>
+            b.scope==bound(a.scope,names@,a.top) && b.top==a.top+names.len(),
+        Stmt::LocalFunction(name,_) => b.scope==bound(a.scope,seq![name],a.top) && b.top==a.top+1,
+        _ => b.scope==a.scope && b.top==a.top,
+    }
+}
+
+pub(super) proof fn lexical_start(ss:Seq<Stmt>,a:Gen)
+    ensures lexical_at(ss,0,a,a),
+{ reveal(lexical_prefix); goto_lowering::no_declared_slots(ss); }
+
+pub(super) proof fn lexical_append(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen,c:Gen)
+    requires i<ss.len(), lexical_at(ss,i,a,b), lexical_step(ss[i as int],b,c),
+    ensures lexical_at(ss,i+1,a,c),
+{ reveal_with_fuel(lexical_prefix,1); goto_lowering::next_declared_slots(ss,i); }
 
 // A trailing label is outside the local scope being left, except in a
 // repeat body: its test still runs in the body's scope.
@@ -3657,6 +3720,26 @@ pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
 // The words a break jumps from, between these two states.
 pub(crate) closed spec fn stopped(a: Gen, b: Gen, i: int) -> bool {
     exists|j: int| a.exits.len() <= j < b.exits.len() && #[trigger] b.exits[j] == i
+}
+
+pub(super) proof fn no_break_in_span(a:Gen,b:Gen,lo:int,hi:int)
+    requires lo<=hi, forall |i:int| a.exits.len()<=i<b.exits.len() ==> !(lo<=#[trigger] b.exits[i]<=hi),
+    ensures !stopped(a,b,lo), !stopped(a,b,hi),
+{}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn finish_loop_parks(body:Block,l:LayoutBlock,a:Gen,raw:Gen,done:Gen)
+    requires layout_block(body,l), pending_parks(l,raw.code), l.right<=raw.code.len()<=done.code.len(),
+        a.exits==l.image.unwrap().entry.exits && raw.exits==layout_image(l,l.image.unwrap().entry).exits,
+        forall |i:int| l.left<=i<l.right && !stopped(a,raw,i) ==> #[trigger] done.code[i]==raw.code[i],
+    ensures pending_parks(l,done.code),
+{
+    let p=l.image.unwrap().entry;
+    let q=layout_image(l,p);
+    assert forall |i:int| l.left<=i<l.right && !stopped(p,q,i) implies #[trigger] done.code[i]==raw.code[i] by {
+        assert(stopped(p,q,i)==stopped(a,raw,i));
+    }
+    pending_parks_after_breaks(body,l,raw.code,done.code);
 }
 
 // b with the pending jumps as `code` has them.
@@ -5058,7 +5141,7 @@ proof fn fused_step(a: Gen, m: Gen, g: Gen, h: Gen, f: Gen, before: Steps, last:
 // declares a label has no meaning.
 proof fn relabelled(a: Gen, b: Gen, f: Gen, body: Block)
     requires
-        entered(a, b), declares_label(body@), f == (Gen { code: f.code, ..b }), f.code.len() == b.code.len(),
+        entered(a,b), sane(f), declares_label(body@), f==(Gen {code:f.code,..b}), f.code.len()==b.code.len(),
         forall |i: int| 0 <= i < a.code.len() && i < b.code.len() ==> #[trigger] f.code[i] == b.code[i],
     ensures entered(a,f), runs(a,f,body_meaning(body,a.scope)),
 {
@@ -5187,6 +5270,15 @@ proof fn fused_nil(m: Gen, g: Gen, h: Gen, f: Gen, first: Steps, second: spec_fn
     let (v, u, w) = (g.code.last(), h.code.last(), f.code.last());
     assert(entered(m, f)) by {
         joined(m, g, h);
+        entered_sane(g,h);
+        reveal(sane); reveal(entered); reveal(covers); reveal(written_by);
+        words();
+        let i=a_of(w)+b_of(w);
+        assert(a_of(w)<=i && written_by(u,i)==(a_of(u)<=i<=a_of(u)+b_of(u)));
+        assert(lowered_frame::fixed_end(w)<=h.stack);
+        assert forall |j:int| 0<=j<f.code.len() implies lowered_frame::fixed_end(#[trigger] f.code[j])<=f.stack by {
+            if j<m.code.len() { assert(f.code[j]==h.code[j]); }
+        }
         assert forall |i: int| 0 <= i < m.code.len() implies #[trigger] f.code[i] == m.code[i] by {}
     }
     let act = chain(first, second);
@@ -5510,6 +5602,7 @@ impl Generator<'_> {
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits && closure_extension(old(self)@,final(self)@)
             && final(self)@.goto_sites==old(self)@.goto_sites
+            && final(self)@.scope==old(self)@.scope && final(self)@.top==old(self)@.top
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
     { failure("not modeled") }
 
@@ -6015,6 +6108,35 @@ proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c
     }
 }
 
+// The owner patch supplies the JMP, and no break fixup can replace it
+// or the adjacent CLOSE on the way to the executing image.
+#[verifier::spinoff_prover]
+pub(super) proof fn executing_park_words(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,
+    i:int,o:goto_lowering::SiteOrigin,path:Seq<int>)
+    requires layout_block(body,l), l.closed==Some(b), halts(l.image.unwrap().entry,b,x,code,c,to),
+        prefix(l.image.unwrap().patched,b.code),
+        0<=i<body.len(), site_goto(l.sites[i],o), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+    ensures park_in(code,l.left,l.right,o), code[o.pc as int]==l.image.unwrap().patched[o.pc as int],
+        code[goto_lowering::goto_entry(o)]==l.image.unwrap().patched[goto_lowering::goto_entry(o)],
+{
+    hide(layout_block);
+    layout_emitted(body,l);
+    let a=l.image.unwrap().entry;
+    let patched=l.image.unwrap().patched;
+    let aimed=aim(a,b,code);
+    park_in_image(body,l,i,o);
+    layout_named_not_break(body,l,path,o);
+    let at=goto_lowering::goto_entry(o);
+    assert(a.code.len()==l.left && l.left<=at<=o.pc<l.right);
+    assert(l.right==patched.len()<=b.code.len()) by { reveal(prefix); }
+    assert(aimed.code.len()==b.code.len() && b.code.len()<code.len()
+        && code[at]==aimed.code[at] && code[o.pc as int]==aimed.code[o.pc as int]) by {
+        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+    }
+    assert(aimed.code[at]==b.code[at] && aimed.code[o.pc as int]==b.code[o.pc as int]) by { reveal(aim); }
+    assert(b.code[at]==patched[at] && b.code[o.pc as int]==patched[o.pc as int]);
+}
+
 // The entry is either the first physical run group or an empty scope's end.
 #[verifier::spinoff_prover]
 proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
@@ -6138,7 +6260,9 @@ pub(super) proof fn emitted_scope_departure(body:Block,l:LayoutBlock,x:Ctx,code:
 // A generator that has emitted nothing: these parameters, no literal, and
 // captures its enclosing functions have.
 pub(crate) closed spec fn made(g: Gen, locals: Seq<(String, usize)>, count: int) -> bool {
-    &&& g.scope.locals == locals && g.top == count && locals.len() == count && g.stack <= 255 && g.hashed
+    &&& g.scope.locals == locals && g.top == count && locals.len() == count && count<=g.stack<=255 && g.hashed
+    &&& lowered_frame::frame_covers(g.code,g.stack) && lowered_frame::children_fit(g.children,g.stack)
+    &&& 0<=g.scope.fixed<=g.stack && (g.scope.flags==2 ==> g.scope.fixed<g.stack)
     &&& g.constants.len() == 0 && g.index is None
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
 }

@@ -53,27 +53,9 @@ pub(crate) fn extra_count_key(key: &[u8]) -> bool {
     key.len() == 1 && key[0] == b'n'
 }
 
-// Lua 5.5 getnumargs validates the raw integer independently of wanted.
-// Lua validates the raw n field before limiting the number of reads.
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures
-        out.is_some() <==> 0 <= n <= 1073741823,
-        out.is_some() ==> out.unwrap() <= n,
-        out.is_some() ==> out.unwrap() == match wanted {
-            Some(limit) if limit < n => limit as int,
-            _ => n as int,
-        },
-))]
-pub(crate) fn vararg_count(n: i64, wanted: Option<usize>) -> Option<usize> {
-    let count = usize::try_from(n).ok()?;
-    if count > i32::MAX as usize / 2 {
-        return None;
-    }
-    match wanted {
-        Some(limit) if limit < count => Some(limit),
-        _ => Some(count),
-    }
-}
+#[path = "vararg_count.rs"]
+mod vararg_count;
+pub(crate) use vararg_count::vararg_count;
 
 // A full call includes the selector itself. The prefix survives the
 // split and is visible below the results through a native return hook.

@@ -410,6 +410,28 @@ mod tests {
     use crate::kernels::sequence::specialize_return;
 
     #[test]
+    fn lowering_goto_cannot_enter_an_outer_local_from_a_child() {
+        let mut body = compile(
+            b"do do local fake <close> = false; print('placeholder') end; local real; ::land::; return real end",
+        )
+        .unwrap();
+        let Stmt::Do(outer) = &mut body[0] else {
+            unreachable!();
+        };
+        let Stmt::Do(inner) = &mut outer[0] else {
+            unreachable!();
+        };
+        inner[1] = Stmt::Goto("land".to_owned());
+        assert_eq!(generate(&body).unwrap_err(), "goto enters a local scope");
+
+        let Stmt::Do(outer) = &mut body[0] else {
+            unreachable!();
+        };
+        outer.pop(); // A trailing label is outside the new local's scope.
+        assert!(generate(&body).is_ok());
+    }
+
+    #[test]
     fn source_identifiers_share_one_scanner_owner() -> Result<()> {
         use std::rc::Rc;
         for n in [40, 41, 257] {
@@ -1490,6 +1512,17 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn fixed_frame_covers_child_captures_and_open_list_prefixes() -> Result<()> {
+        let source = include_bytes!("../tests/lua/lowering-frame.lua");
+        let proto = compile_chunk(source, b"=frame")?;
+        crate::validate::validate(&proto)?;
+        let mut vm = crate::Lua::new();
+        vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        assert_eq!(vm.take_output(), b"26\t2\n");
+        Ok(())
+    }
+
+    #[test]
     fn literal_keys_use_specialized_ops_only_when_they_fit() -> Result<()> {
         let src = b"local t={x=1, [255]=2, [256]=3} return t.x,t[255],t[256]";
         let p = compile_chunk(src, b"=fields")?;
@@ -1649,6 +1682,21 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         assert!(unrecorded.debug.line_deltas.is_empty());
         recorded.debug = unrecorded.debug.clone();
         assert_eq!(recorded, unrecorded);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_binary_values_survive_stripping() -> Result<()> {
+        let source = b"local function f(a,z) return function()\n\
+                       return a +\n 129, a ==\n 7, 1 / (z -\n 0) end end\n\
+                       return f(7, -0.0)()";
+        let proto = compile_chunk(source, b"=observer-erasure")?;
+        assert!(!proto.protos[0].protos[0].debug.line_deltas.is_empty());
+        let expected = crate::Lua::new().run(source)?;
+        for strip in [false, true] {
+            let chunk = crate::chunk::dump(&proto, strip)?;
+            assert_eq!(crate::Lua::new().run_bytecode(&chunk)?, expected);
+        }
         Ok(())
     }
 

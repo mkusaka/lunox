@@ -598,7 +598,7 @@ proof fn index_leaf_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,
 
 #[verifier::spinoff_prover]
 pub(crate) proof fn retarget_fault(a:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,f:M,from:int,to:int,at:int)
-    requires grows(a,read), grows(read,ready), read.code==ready.code, grows(edit,b),
+    requires grows(a,read), grows(read,ready), read.code==ready.code, grows(edit,b), sane(edit),
         a.code.len()<=at, result_suffix(read,from,at), retargeted(ready,edit,a.code.len() as int,from,to),
         a.top<=from<to<b.stack,
         faulting(a,read,f,from,from,false),

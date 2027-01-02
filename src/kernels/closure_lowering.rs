@@ -25,7 +25,8 @@ pub(crate) fn child_vararg_flags(variadic: Option<&str>, indexed: bool) -> u8 {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@), captures_named(old(self)@,child),
+        requires sane(old(self)@), dest<old(self)@.stack, lowered_frame::framed(child),
+            lowered_frame::capture_fits(child,old(self)@.stack), captures_named(old(self)@,child),
         ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
             final(self).line == old(self).line,
             out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int)
@@ -39,11 +40,13 @@ impl Generator<'_> {
         self.proto.protos.push(child);
         #[cfg(verus_keep_ghost)]
         proof! {
-            let a=old(self)@;
-            let b=self@;
-            assert(sane(a));
-            assert(b==(Gen {children:a.children.push(child),..a}));
-            assert(sane(b)) by { reveal(sane); }
+            reveal(sane);
+            assert(self@==(Gen {children:old(self)@.children.push(child),..old(self)@}));
+            assert forall |i:int| 0<=i<self@.children.len() implies lowered_frame::framed(#[trigger] self@.children[i])
+                && lowered_frame::capture_fits(self@.children[i],self@.stack) by {
+                if i<index { assert(self@.children[i]==old(self)@.children[i]); }
+            }
+            assert(sane(self@));
         }
         // Only CLOSURE belongs to the closing token; a named assignment
         // after it can still fail on the declaration line.

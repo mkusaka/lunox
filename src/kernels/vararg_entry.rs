@@ -160,7 +160,7 @@ impl PackedFields {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@) || (name.is_some() && prelude_sane(old(g)@)),
     ensures out.is_ok() ==> sane(final(g)@)
         && child_prologue(old(g)@,final(g)@,match name { Some(n)=>Some(n@), None=>None }),
 ))]

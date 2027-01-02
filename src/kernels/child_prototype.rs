@@ -19,7 +19,8 @@ use crate::{
         forall |name:String| #[trigger] bytes.requires((name,)),
         forall |captures:Vec<String>| #[trigger] names.requires((captures,)),
     ensures final(parent).proto.protos@==old(parent).proto.protos@,
-        out.is_ok() ==> prepared_child(old(parent)@,final(parent)@,child@,out.unwrap().proto,*body),
+        out.is_ok() ==> prepared_child(old(parent)@,final(parent)@,child@,out.unwrap().proto,*body)
+        && lowered_frame::framed(out.unwrap().proto) && lowered_frame::capture_fits(out.unwrap().proto,final(parent)@.stack),
     decreases body,4int,
 ))]
 pub(crate) fn lower_and_bind_child(
@@ -60,7 +61,7 @@ pub(crate) fn lower_and_bind_child(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(parent)@),
+    requires sane(old(parent)@), dest<old(parent)@.stack,
         forall |name:String| #[trigger] encode.0.requires((name,)),
         forall |captures:Vec<String>| #[trigger] encode.1.requires((captures,)),
     ensures out.is_ok() ==> appended_closure(old(parent)@,final(parent)@,dest as int)
@@ -134,6 +135,8 @@ pub(crate) fn emit_child(
     let lowered = lower_and_bind_child(parent, child, body, info.return_line, encode.0, encode.1)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared=parent@; let ghost child_proto=lowered.proto; }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(prepared_child); reveal(grows); reveal(later); }
     parent.record_child(info, lowered.children);
     #[cfg(verus_keep_ghost)]
     let index = parent.proto.protos.len();

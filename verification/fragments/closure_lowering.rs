@@ -12,7 +12,8 @@ pub(super) use main_lowering::kernels::main_generator;
 verus! {
 
 pub(crate) closed spec fn binds_child_slot(a:Gen,b:Gen,name:Seq<char>) -> bool {
-    &&& sane(b) && b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a})
+    &&& (sane(b) || pending_slot(b)) && (a.top<a.stack ==> sane(b))
+    &&& b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a})
     &&& b.scope.locals.drop_last()==a.scope.locals
     &&& b.scope.locals.last().0@==name && b.scope.locals.last().1==a.top
     &&& slot(name,b.scope)==Some(a.top as usize)
@@ -34,7 +35,7 @@ pub(super) proof fn child_slot_is_visible(a:Gen,b:Gen,name:Seq<char>)
 
 pub(super) proof fn child_slot_layout(a:Gen,b:Gen,name:Seq<char>)
     requires binds_child_slot(a,b,name),
-    ensures sane(b), b.top==a.top+1, b.code==a.code,
+    ensures sane(b) || pending_slot(b), a.top<a.stack ==> sane(b), b.top==a.top+1, b.code==a.code,
         b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a}),
         b.scope.locals.drop_last()==a.scope.locals,
         b.scope.locals.last().0@==name, b.scope.locals.last().1==a.top,
@@ -47,6 +48,8 @@ pub(super) proof fn local_for_child(a:Gen,b:Gen,name:Seq<char>)
         b == (Gen { top: a.top+1, scope: Scope { locals: b.scope.locals, ..a.scope }, ..a }),
     ensures binds_child_slot(a,b,name),
 {
+    reveal(pending_slot);
+    assert(a==(Gen {top:b.top-1,scope:Scope {locals:b.scope.locals.drop_last(),..b.scope},..b}));
     assert forall |i:int| 0<=i<b.scope.locals.len() implies #[trigger] b.scope.locals[i].1<b.top by {
         if i<a.scope.locals.len() { assert(b.scope.locals[i]==b.scope.locals.drop_last()[i]); }
         else { assert(b.scope.locals[i]==b.scope.locals.last()); }
@@ -494,7 +497,6 @@ proof fn fallthrough_returns_empty(a:Gen,body:Gen,raw:Gen,st:Block,x:Ctx,c:Snaps
     requires body.exits==a.exits, implicit_return(body,raw,adjustment), body.top<=x.l.regs.len(),
         statement::runs(a,Gen { top:a.top,..body },statement::block_meaning(st,a.scope)),
         statement::begins(a.code.len() as int,Gen { top:a.top,..body },x,raw.code,c),
-        capture::detached(&x.l,a.top),
         statement::linear_block_run(st,a.scope,x,store(a,x,c)).is_some(),
         statement::linear_block_run(st,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
         raw.code.len()==special.len(), forall |i:int| 0<=i<raw.code.len() ==>

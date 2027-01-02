@@ -38,12 +38,7 @@ closed spec fn get(x: Ctx, receiver: Value, key: Value, s: Store) -> Option<(Val
 closed spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) -> Option<Store> {
     match field(receiver, key) {
         Some(r) => put_ref(x, s, r, value),
-        None => if crate::bindings::capture::detached(&x.l, 0) {
-            match ask(Request::NewIndex, seq![receiver, key, value], store_heap(s)) {
-                Some((_, h)) => Some(reply_store(s,h)),
-                None => None,
-            }
-        } else { None },
+        None => None,
     }
 }
 
@@ -387,6 +382,32 @@ closed spec fn global_fault(x:Ctx,w:u32) -> Value {
     error_message(x,name)
 }
 
+closed spec fn published_fault_name(p:Proto,x:Ctx,pc:int) -> Seq<u8> {
+    match pool_consumers::pool_value(p,x.l,pc,pool_consumers::PoolUse::DiagnosticName) {
+        Some(v) if v is Text => strings::data(&x.l,v),
+        _ => vstd::utf8::encode_utf8("?"@),
+    }
+}
+
+proof fn published_errnnil_name_refines(a:Gen,site:Gen,b:Gen,p:Proto,x:Ctx,dest:int,key:int,name:Seq<char>)
+    requires emits_global_check(a,site,dest,key), grows(site,b), pool_consumers::pool_image(p,b),
+        serves(x,b), sane(b), literal_frame(x,b), 0<=key<b.constants.len(),
+        constant_key(b.constants[key])==Key::Bytes(vstd::utf8::encode_utf8(name)),
+    ensures
+        published_fault_name(p,x,a.code.len() as int)
+            == vstd::utf8::encode_utf8(if key<131071 {name} else {"?"@}),
+        global_fault(x,site.code.last())==error_message(x,published_fault_name(p,x,a.code.len() as int)),
+{
+    reveal(constant_key);
+    assert(b.constants[key] is Bytes);
+    pool_consumers::published_diagnostic_name(a,site,b,p,x,dest,key,name);
+    if key<131071 {
+        pool_key(x,b,vstd::utf8::encode_utf8(name),key);
+        reveal(text);
+    }
+    reveal(global_fault);
+}
+
 closed spec fn ran_check(b:Gen,x:Ctx,code:Seq<u32>,start:Snapshot,p:Place,temp:int,value:int,d:CheckedResult) -> bool {
     exists |addressed:Snapshot,check:Place,test:Snapshot|
         #![trigger global_load(b,x,code,addressed,check,temp), reaches(x.l,code,start,addressed),test.0[temp]] {
@@ -430,14 +451,8 @@ proof fn put_frame(x:Ctx,receiver:Value,key:Value,v:Value,s:Store,t:Store)
     ensures expression_effect(s,t),
 {
     reveal(put);
-    reveal(ask);
-    if let Some(r)=field(receiver,key) {
-        reveal(field);
-        field_put_keeps_frame(x,s,r,v,t);
-    } else {
-        let (_,h)=ask(Request::NewIndex,seq![receiver,key,v],store_heap(s)).unwrap();
-        reply_keeps_locals(s,h);
-    }
+    reveal(field);
+    field_put_keeps_frame(x,s,field(receiver,key).unwrap(),v,t);
 }
 
 proof fn new_heap(x:Ctx,b:Gen,d:Snapshot,s:Store,pc:int)
@@ -476,7 +491,11 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         if read.0 is Nil {
             res.error.is_none() && res.state.3==end.code.len()
             && store(b,x,res.state)==put(x,receiver(env,t,read.1),t.key,c.0[value],read.1).unwrap()
-        } else { res.error==Some(already_defined(x,t)) && store(b,x,res.state)==read.1 },
+        } else {
+            &&& res.error==Some(already_defined(x,t)) && store(b,x,res.state)==read.1
+            &&& forall |proto:Proto| #[trigger] pool_consumers::pool_image(proto,b) ==>
+                res.error==Some(error_message(x,published_fault_name(proto,x,res.state.3)))
+        },
 {
     reveal(checked_store_words);
     let r=choose |r:CheckedWords| #[trigger] check_range(a,end,t.name,p,key,temp,value,r);
@@ -545,6 +564,12 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         reveal(already_defined);
         let error=global_fault(x,code[test.3]);
         assert(error==already_defined(x,t));
+        grown(r.checked,end,b);
+        assert(test.3==r.loaded.code.len());
+        assert forall |proto:Proto| #[trigger] pool_consumers::pool_image(proto,b) implies
+            error==error_message(x,published_fault_name(proto,x,test.3)) by {
+            published_errnnil_name_refines(r.loaded,r.checked,b,proto,x,temp,key,t.name);
+        }
         CheckedResult { state:test,error:Some(error) }
     };
     reveal(ran_check);
@@ -794,27 +819,35 @@ proof fn reach_prepared(a:Gen,located:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn checked_prefix_growth(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,checks:Seq<CheckRange>,base:int,n:nat)
+    requires sane(rhs), checked(rhs,b,names,plan,checks,base), n<=checks.len(),
+    ensures grows(rhs,if n==0 {rhs} else {checks[n-1].after}),
+    decreases n,
+{
+    hide(sane);
+    hide(grows);
+    hide(checked);
+    hide(checked_store_words);
+    if n==0 { same(rhs); }
+    else {
+        let i=n-1;
+        let q=checks[i];
+        let j=names.len()-n;
+        let p=plan[j];
+        checked_at(rhs,b,names,plan,checks,base,i);
+        checked_prefix_growth(rhs,b,names,plan,checks,base,i as nat);
+        checked_store_grows(q.before,q.after,names[j]@,p.place,p.key as int,base+j+1,base+j);
+        grown(rhs,q.before,q.after);
+    }
+}
+
 proof fn checked_growth(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,checks:Seq<CheckRange>,base:int)
     requires sane(rhs), checked(rhs,b,names,plan,checks,base),
     ensures grows(rhs,b),
-    decreases checks.len(),
 {
-    hide(prefix);
-    hide(sane);
-    hide(grows);
-    hide(later);
     checked_end(rhs,b,names,plan,checks,base);
-    if checks.len()==0 { same(rhs); }
-    else {
-        split_check(rhs,b,names,plan,checks,base);
-        let q=checks[0];
-        let j=names.len()-1;
-        let p=plan[j];
-        checked_store_grows(rhs,q.after,names[j]@,p.place,p.key as int,base+j+1,base+j);
-        assert(sane(q.after)) by { reveal(grows); reveal(later); }
-        checked_growth(q.after,b,names.drop_last(),plan.drop_last(),checks.drop_first(),base);
-        grown(rhs,q.after,b);
-    }
+    checked_prefix_growth(rhs,b,names,plan,checks,base,checks.len());
 }
 
 proof fn checked_at(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,checks:Seq<CheckRange>,base:int,i:int)
@@ -977,7 +1010,8 @@ proof fn carry_checked_prefix(b:Gen,x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<G
     }
 }
 
-#[verifier::rlimit(30)]
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,names:Seq<String>,plan:Seq<Prepared>,
     checks:Seq<CheckRange>,base:int,ts:Seq<GlobalTarget>,vs:Seq<Value>) -> (res:CheckedResult)
     requires
@@ -1000,17 +1034,21 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         }),
     decreases names.len(),
 {
-    hide(prefix);
     hide(sane);
+    hide(checked);
+    hide(checked_store_words);
+    hide(targets_ready);
+    hide(ran_check);
+    hide(global_trace);
+    hide(prefix);
     hide(distinct);
     hide(grows);
     hide(later);
-    hide(checked);
     if names.len()==0 {
         let res=CheckedResult {state:c,error:None};
+        checked_end(rhs,end,names,plan,checks,base);
         reveal(global_trace);
         reveal(checked_stores);
-        reveal(checked);
         res
     } else {
         split_check(rhs,end,names,plan,checks,base);
@@ -1022,7 +1060,7 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         let t=ts[j];
         let s=store(b,x,c);
         assert(t==ts.last() && vs[j]==vs.last());
-        reveal(targets_ready);
+        assert(write_target(x,c,env,t,p.place,b.top,base)) by { reveal(targets_ready); }
         assert(!(p.place is Local)) by { reveal(write_target); }
         checked_store_grows(rhs,q.after,names[j]@,p.place,p.key as int,temp,value);
         assert(sane(q.after)) by { reveal(grows); reveal(later); }
@@ -1035,6 +1073,11 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         assert(s.locals.len()==b.top && s.outside.len()==c.0.len()-x.l.regs.len());
         stable_binding(b,x,env,s,s);
         assert(t.name==names[j]@ && t.key==text(x.l,vstd::utf8::encode_utf8(t.name)));
+        nonnegative_top(b);
+        assert(b.top<=x.l.regs.len()<=c.0.len()) by { reveal(wired); }
+        assert(s.locals.len()==b.top && s.outside.len()==c.0.len()-x.l.regs.len()) by { reveal(store); }
+        assert(env is Slot ==> 0<=env->Slot_0<b.top) by { reveal(binding); }
+        assert(env is Outside ==> 0<=env->Outside_0<c.0.len()-x.l.regs.len()) by { reveal(binding); }
         assert(constant_key(b.constants[p.key as int])==Key::Bytes(vstd::utf8::encode_utf8(t.name)));
         let read=source_check(x,env,ts,vs,s);
         let first=reached_check(rhs,q.after,b,x,code,c,env,t,p.place,p.key as int,temp,value,read);

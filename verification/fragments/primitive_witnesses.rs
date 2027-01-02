@@ -343,7 +343,7 @@ fn native_division_examples(Ghost(x):Ghost<Ctx>)
 }
 
 fn default_string_subtraction(Ghost(x):Ghost<Ctx>)
-    requires super::super::super::capture::detached(&x.l,0), x.l.strings.len()>0,
+    requires x.l.strings.len()>0,
         x.l.strings@[0]@==seq![45u8,48u8,46u8,48u8],
         numeric_string_bytes(seq![45u8,48u8,46u8,48u8])==Some(Value::FloatBits(0x8000_0000_0000_0000u64)),
         folding::numeric_binary_reply(7,Value::FloatBits(0x8000_0000_0000_0000u64),Value::Int(0))
@@ -379,8 +379,7 @@ fn default_string_subtraction(Ghost(x):Ghost<Ctx>)
 }
 
 fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
-    requires super::super::super::capture::detached(&x.l,0),
-        ask(Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],
+    requires ask(Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],
             Heap { outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:0 })
             ==Some((seq![Value::Int(42)],Heap { outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:0 })),
 {
@@ -471,7 +470,6 @@ fn string_receiver_method(Ghost(h):Ghost<Heap>)
         let x=Ctx { l,cap:Seq::empty(),child_at:Map::empty(),table_widths:Map::empty() };
         let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
         let s=Store { locals:seq![Value::Text(0,1)],outside:h.outside,log:h.log,id:h.id };
-        super::super::super::capture::detached_without_children(&l,0);
         assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
         assert(place_of(obj,g,x,s)==Some((Ref::Slot(0),s)));
         assert(eval(obj,g,x,s)==Some((Value::Text(0,1),s)));

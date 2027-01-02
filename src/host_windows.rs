@@ -57,8 +57,19 @@ impl Windows {
     pub(super) fn save_api(&mut self, thread: usize, frame: usize, top: usize, popped: &[Value]) {
         let (start, values) = self.api.entry((thread, frame)).or_default();
         let end = top + popped.len();
-        if values.is_empty() || end < *start || end >= *start + values.len() {
+        let gap = start.saturating_sub(end);
+        if values.is_empty() || gap > usize::from(u8::MAX) || end >= *start + values.len() {
             *values = popped.to_vec();
+        } else if gap != 0 {
+            // Keep a nearby untouched suffix without making an unbounded
+            // allocation for gaps outside a Lua register window.
+            values.splice(
+                ..0,
+                popped
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::repeat_n(Value::Nil, gap)),
+            );
         } else {
             let tail = end - *start;
             values.splice(..tail, popped.iter().cloned());

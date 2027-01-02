@@ -10,6 +10,12 @@ serializes the same lowered form with `chunk`. Binary chunks also run in
 `bytevm`. Test text and binary chunks separately, since their debug metadata
 and ownership differ.
 
+For source text, use `codegen::compile_chunk` to retain the parser's lexical
+checks. The lower-level `codegen::generate` accepts a `Block` directly and
+is not a verifier for hand-built or modified ASTs. The emitter independently
+rejects a goto that would enter a local in the declaring block, even when the
+jumping child has enough live registers to reach that local's slot.
+
 ## Source map
 
 | Lua 5.5.1 | Lunox under `src/` | Current approach |

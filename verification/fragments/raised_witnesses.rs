@@ -204,7 +204,7 @@ proof fn never_returns(e:Expr,g:Scope,x:Ctx,s:Store)
 
 #[verifier::spinoff_prover]
 proof fn only_return_certificates(a:Gen,vals:Seq<Expr>,call:Expr)
-    requires sane(a), a.top==4, vals.len()==2, vals[0]==Expr::Paren(Box::new(call)), vals[1]==Expr::Int(99),
+    requires sane(a), a.top==4, 6<=a.stack, vals.len()==2, vals[0]==Expr::Paren(Box::new(call)), vals[1]==Expr::Int(99),
         call is Call, *call->Call_0==Expr::Int(7), call->Call_1@.len()==0,
         forall |h:Heap| #[trigger] ask(Request::Call(1),seq![Value::Int(7)],h).is_none(),
     ensures ({let b=Gen {code:a.code.push(0x00038246u32),..a};
@@ -214,6 +214,13 @@ proof fn only_return_certificates(a:Gen,vals:Seq<Expr>,call:Expr)
     let b=Gen {code:a.code.push(w),..a};
     assert(word(0x00038246u32,70,4,3,0,true)) by (compute_only);
     super::super::closure_lowering::appended_plain_closures(a,b,w);
+    reveal(sane);
+    assert(lowered_frame::fixed_end(0x00038246u32)==6) by (compute_only);
+    assert(lowered_frame::frame_covers(b.code,b.stack)) by {
+        assert forall |i:int| 0<=i<b.code.len() implies lowered_frame::fixed_end(#[trigger] b.code[i])<=b.stack by {
+            if i==a.code.len() { assert(b.code[i]==w); } else { assert(b.code[i]==a.code[i]); }
+        }
+    }
     super::super::super::kept(a,b);
     same(a);
     assert(appended_word(a,b,70,a.top,3,0,true));

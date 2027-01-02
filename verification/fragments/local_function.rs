@@ -59,6 +59,7 @@ pub(super) proof fn installed_local(a:Gen,reserved:Gen,b:Gen,name:String,rhs:Exp
         grows(reserved,b), a.top<b.stack,
         emits(reserved,b,rhs,a.top,255,true),
     ensures entered(a,b), housed(a,b), a.exits==b.exits, a.goto_sites==b.goto_sites,
+        b.scope==bound(a.scope,seq![name],a.top), b.top==a.top+1,
         steps(a,b,one(Stmt::LocalFunction(name,rhs),a.scope)),
 {
     child_slot_layout(a,reserved,name@);

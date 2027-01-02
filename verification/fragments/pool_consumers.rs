@@ -2,11 +2,11 @@
 //! prototype and the ordinary evaluator. Prototype and jump offsets are not
 //! constant indexes. In particular NEWTABLE's EXTRAARG is not LOADKX's Ax.
 use super::*;
-use super::function_body::{body_returns, body_supported, compiled_block_returns, function_body_words};
+use super::function_body::{body_returns, body_supported, compiled_block_returns, emitted_body_words, emitted_group, emitted_group_word, finalized_body_word, function_body_words};
 use super::statement::{begins, block_run};
 
 verus! {
-pub(crate) enum PoolUse { Load, Key, Stored, Compare, Arithmetic, Helper }
+pub(crate) enum PoolUse { Load, Key, Stored, Compare, Arithmetic, Helper, DiagnosticName }
 
 // Key and stored value are distinct: SETTABUP and SETFIELD can read two slots.
 pub(crate) open spec fn pool_index(code:Seq<u32>,pc:int,use_:PoolUse) -> Option<int> {
@@ -22,8 +22,136 @@ pub(crate) open spec fn pool_index(code:Seq<u32>,pc:int,use_:PoolUse) -> Option<
         PoolUse::Compare => if t==60 { Some(b_of(w)) } else { None },
         PoolUse::Arithmetic => if 22<=t<=31 { Some(c_of(w)) } else { None },
         PoolUse::Helper => if t==48 { Some(b_of(w)) } else { None },
+        PoolUse::DiagnosticName => if t==82 && bx_of(w)>0 { Some(bx_of(w)-1) } else { None },
     } }
 }
+
+// These witnesses are the inputs to the shared emitters, not operands
+// decoded back out of the final prototype.
+pub(crate) enum PoolEmission {
+    Load(Gen, int, int),
+    Abc(Gen, u32, int, int, int, bool),
+    Diagnostic(Gen, int, int),
+}
+
+pub(crate) open spec fn emission_pc(w:PoolEmission) -> int {
+    match w {
+        PoolEmission::Load(a, ..) | PoolEmission::Abc(a, ..) | PoolEmission::Diagnostic(a, ..) => a.code.len() as int,
+    }
+}
+
+pub(crate) open spec fn abc_operand(tag:u32,left:int,right:int,k:bool,use_:PoolUse,index:int) -> bool {
+    match use_ {
+        PoolUse::Key => ((tag==11 || tag==14 || tag==20) && index==right)
+            || ((tag==15 || tag==18) && index==left),
+        PoolUse::Stored => 15<=tag<=18 && k && index==right,
+        PoolUse::Compare => tag==60 && index==left,
+        PoolUse::Arithmetic => 22<=tag<=31 && index==right,
+        PoolUse::Helper => tag==48 && index==left,
+        _ => false,
+    }
+}
+
+pub(crate) closed spec fn operand_emitted(b:Gen,w:PoolEmission,use_:PoolUse,index:int) -> bool {
+    match w {
+        PoolEmission::Load(a,dest,slot) => use_ is Load && index==slot && index_load(a,b,dest,slot),
+        PoolEmission::Diagnostic(a,dest,slot) => use_ is DiagnosticName && index==slot && 0<=slot<131071
+            && declarations::emits_global_check(a,b,dest,slot),
+        PoolEmission::Abc(a,tag,dest,left,right,k) => emitted(a,b,tag,dest,left,right,k)
+            && abc_operand(tag,left,right,k,use_,index),
+    }
+}
+
+pub(super) proof fn decoded_emission(b:Gen,w:PoolEmission,use_:PoolUse,index:int)
+    requires operand_emitted(b,w,use_,index),
+    ensures pool_index(b.code,emission_pc(w),use_)==Some(index),
+{
+    match w {
+        PoolEmission::Load(a,dest,slot) => load_index(a,b,b.code,dest,slot),
+        PoolEmission::Diagnostic(a,dest,slot) => diagnostic_index(a,b,dest,slot),
+        PoolEmission::Abc(a,tag,dest,left,right,k) => { reveal(emitted); reveal(pushed); },
+    }
+}
+
+pub(crate) closed spec fn selected_at(site:Gen,pc:int,use_:PoolUse,value:Constant) -> bool {
+    exists |after:Gen,w:PoolEmission,i:int| #[trigger] operand_emitted(after,w,use_,i)
+        && pc==emission_pc(w) && pool_index(site.code,pc,use_)==Some(i) && prefix(after.constants,site.constants)
+        && 0<=i<after.constants.len() && same_constant(after.constants[i],value)
+}
+
+pub(super) proof fn certify_selection(after:Gen,site:Gen,w:PoolEmission,use_:PoolUse,index:int,value:Constant)
+    requires operand_emitted(after,w,use_,index), prefix(after.code,site.code), prefix(after.constants,site.constants),
+        0<=index<after.constants.len(), same_constant(after.constants[index],value),
+    ensures selected_at(site,emission_pc(w),use_,value),
+{
+    preserve_decoded_operand(after,site,w,use_,index);
+}
+
+pub(super) proof fn certify_load(a:Gen,b:Gen,dest:int,index:int,value:Constant)
+    requires index_load(a,b,dest,index), 0<=index<b.constants.len(), same_constant(b.constants[index],value),
+    ensures selected_at(b,a.code.len() as int,PoolUse::Load,value),
+{
+    certify_selection(b,b,PoolEmission::Load(a,dest,index),PoolUse::Load,index,value);
+}
+
+pub(super) proof fn certify_abc(a:Gen,after:Gen,site:Gen,tag:u32,dest:int,left:int,right:int,k:bool,
+    use_:PoolUse,index:int,value:Constant)
+    requires emitted(a,after,tag,dest,left,right,k), abc_operand(tag,left,right,k,use_,index),
+        prefix(after.code,site.code), prefix(after.constants,site.constants),
+        0<=index<after.constants.len(), same_constant(after.constants[index],value),
+    ensures selected_at(site,a.code.len() as int,use_,value),
+{
+    certify_selection(after,site,PoolEmission::Abc(a,tag,dest,left,right,k),use_,index,value);
+}
+
+pub(crate) open spec fn place_key(p:Place) -> Option<int> {
+    match p { Place::Field(_,i) | Place::Upfield(_,i) => Some(i as int), _ => None }
+}
+
+// The place was selected before emission, while the key was still a source operand.
+pub(super) proof fn certify_field_key(a:Gen,b:Gen,p:Place,tag:u32,dest:int,left:int,right:int,k:bool)
+    requires emitted(a,b,tag,dest,left,right,k),
+        place_key(p).is_some() ==> abc_operand(tag,left,right,k,PoolUse::Key,place_key(p).unwrap()),
+    ensures match place_key(p) {
+        Some(i) if 0<=i<a.constants.len() => selected_at(b,a.code.len() as int,PoolUse::Key,a.constants[i]),
+        _ => true,
+    },
+{
+    reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant);
+    if let Some(i)=place_key(p) {
+        if 0<=i<a.constants.len() {
+            assert(b.constants[i]==a.constants[i]);
+            certify_abc(a,b,b,tag,dest,left,right,k,PoolUse::Key,i,a.constants[i]);
+        }
+    }
+}
+
+pub(super) proof fn certify_diagnostic(a:Gen,b:Gen,dest:int,i:int)
+    requires declarations::emits_global_check(a,b,dest,i), 0<=i<131071, i<a.constants.len(),
+    ensures selected_at(b,a.code.len() as int,PoolUse::DiagnosticName,a.constants[i]),
+{
+    reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant);
+    assert(b.constants[i]==a.constants[i]);
+    certify_selection(b,b,PoolEmission::Diagnostic(a,dest,i),PoolUse::DiagnosticName,i,a.constants[i]);
+}
+
+pub(crate) closed spec fn selected_key_at(site:Gen,pc:int,bytes:Seq<u8>) -> bool {
+    exists |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Key,k) && constant_key(k)==Key::Bytes(bytes)
+}
+
+pub(super) proof fn certify_key_source(site:Gen,pc:int,bytes:Seq<u8>,k:Constant)
+    requires selected_at(site,pc,PoolUse::Key,k), constant_key(k)==Key::Bytes(bytes),
+    ensures selected_key_at(site,pc,bytes),
+{}
+
+pub(crate) closed spec fn selected_source_at(site:Gen,pc:int,use_:PoolUse,e:Expr) -> bool {
+    exists |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k)
+}
+
+pub(super) proof fn certify_source(site:Gen,pc:int,use_:PoolUse,e:Expr,k:Constant)
+    requires selected_at(site,pc,use_,k), stands_constant(e,k),
+    ensures selected_source_at(site,pc,use_,e),
+{}
 
 pub(crate) closed spec fn pool_image(p:Proto,g:Gen) -> bool {
     p.code@==g.code && p.constants@.len()==g.constants.len()
@@ -66,6 +194,44 @@ pub(super) proof fn load_index(a:Gen,b:Gen,code:Seq<u32>,dest:int,k:int)
         b.code.len()==a.code.len()+2 ==> code[a.code.len() as int+1]==b.code[a.code.len() as int+1],
     ensures pool_index(code,a.code.len() as int,PoolUse::Load)==Some(k),
 {}
+
+// ERRNNIL keeps the declaration name when key+1 fits in Bx. Zero
+// deliberately carries no constant operand.
+proof fn diagnostic_index(a:Gen,b:Gen,dest:int,key:int)
+    requires declarations::emits_global_check(a,b,dest,key), key>=0,
+    ensures pool_index(b.code,a.code.len() as int,PoolUse::DiagnosticName)
+        == if key<131071 {Some(key)} else {None},
+{ reveal(pushed); }
+
+pub(super) proof fn published_diagnostic_name(a:Gen,site:Gen,b:Gen,p:Proto,x:Ctx,dest:int,key:int,name:Seq<char>)
+    requires declarations::emits_global_check(a,site,dest,key), grows(site,b), pool_image(p,b), serves(x,b),
+        0<=key<b.constants.len(), b.constants[key] is Bytes,
+        constant_key(b.constants[key])==Key::Bytes(vstd::utf8::encode_utf8(name)),
+    ensures pool_value(p,x.l,a.code.len() as int,PoolUse::DiagnosticName)
+        == if key<131071 {Some(text(x.l,vstd::utf8::encode_utf8(name)))} else {None},
+        key<131071 ==> x.l.constants@[key]==text(x.l,vstd::utf8::encode_utf8(name)),
+{
+    diagnostic_index(a,site,dest,key);
+    reveal(grows); reveal(later);
+    let pc=a.code.len() as int;
+    assert(0<=pc<site.code.len() && p.code@[pc]==site.code[pc]);
+    if key<131071 {
+        if key<a.constants.len() {
+            certify_diagnostic(a,site,dest,key);
+            selected_slot(site,pc,PoolUse::DiagnosticName,a.constants[key]);
+        }
+        all_pool_reads(p,b,x);
+        reveal(constant_value);
+        reveal(constant_key);
+    }
+}
+
+proof fn diagnostic_slot_example()
+    ensures pool_index(seq![32850u32],0,PoolUse::DiagnosticName)==Some(0),
+        pool_index(seq![82u32],0,PoolUse::DiagnosticName)==None,
+{
+    assert(tag(32850u32)==82 && bx_of(32850u32)==1 && tag(82u32)==82 && bx_of(82u32)==0) by(compute_only);
+}
 
 // Every source-selected slot is interpreted identically in the runtime
 // pool. Both the source operand and the instruction field are needed.
@@ -116,34 +282,202 @@ proof fn source_slot(p:Proto,b:Gen,x:Ctx,pc:int,use_:PoolUse,e:Expr,k:Constant,g
     reveal(constant_value);
 }
 
+proof fn preserve_decoded_operand(after:Gen,site:Gen,w:PoolEmission,use_:PoolUse,index:int)
+    requires operand_emitted(after,w,use_,index), prefix(after.code,site.code),
+    ensures pool_index(site.code,emission_pc(w),use_)==Some(index),
+{
+    decoded_emission(after,w,use_,index);
+    reveal(prefix);
+    let pc=emission_pc(w);
+    assert(after.code[pc]==site.code[pc]);
+    if tag(after.code[pc])==4 && use_ is Load {
+        assert(after.code[pc+1]==site.code[pc+1]);
+    }
+}
+
+pub(super) proof fn selected_slot(site:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires selected_at(site,pc,use_,k),
+    ensures pool_index(site.code,pc,use_).is_some(),
+        0<=pool_index(site.code,pc,use_).unwrap()<site.constants.len(),
+        same_constant(site.constants[pool_index(site.code,pc,use_).unwrap()],k),
+{
+    let (after,w,index)=choose |after:Gen,w:PoolEmission,i:int| #[trigger] operand_emitted(after,w,use_,i)
+        && pc==emission_pc(w) && pool_index(site.code,pc,use_)==Some(i) && prefix(after.constants,site.constants)
+        && 0<=i<after.constants.len() && same_constant(after.constants[i],k);
+    reveal(prefix);
+    assert(site.constants[index]==after.constants[index]);
+}
+
+proof fn carry_selected(site:Gen,end:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires selected_at(site,pc,use_,k), prefix(site.constants,end.constants),
+        pool_index(site.code,pc,use_)==pool_index(end.code,pc,use_),
+    ensures selected_at(end,pc,use_,k),
+{
+    let (after,w,i)=choose |after:Gen,w:PoolEmission,i:int| #[trigger] operand_emitted(after,w,use_,i)
+        && pc==emission_pc(w) && pool_index(site.code,pc,use_)==Some(i) && prefix(after.constants,site.constants)
+        && 0<=i<after.constants.len() && same_constant(after.constants[i],k);
+    reveal(prefix);
+    assert(prefix(after.constants,end.constants)) by {
+        assert forall |j:int| 0<=j<after.constants.len() implies #[trigger] end.constants[j]==after.constants[j] by {
+            assert(end.constants[j]==site.constants[j]);
+        }
+    }
+}
+
+proof fn carry_group_operand(a:Gen,b:Gen,body:Block,adj:int,main:bool,site:Gen,end:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires emitted_group(a,b,body,adj,main,end,site,pc), selected_at(site,pc,use_,k),
+        pool_index(end.code,pc,use_).is_some(),
+    ensures emitted_body_words(a,b,body,adj,main,end), selected_at(end,pc,use_,k),
+{
+    selected_slot(site,pc,use_,k);
+    emitted_group_word(a,b,body,adj,main,end,site,pc,pc);
+    if use_ is Load && tag(end.code[pc])==4 {
+        emitted_group_word(a,b,body,adj,main,end,site,pc,pc+1);
+    }
+    carry_selected(site,end,pc,use_,k);
+}
+
+proof fn published_key(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,site:Gen,pc:int,bytes:Seq<u8>)
+    requires pool_image(p,b), serves(x,b), selected_key_at(site,pc,bytes), emitted_body_words(a,b,body,adj,main,site),
+    ensures pool_value(p,x.l,pc,PoolUse::Key)==Some(text(x.l,bytes)),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Key,k) && constant_key(k)==Key::Bytes(bytes);
+    selected_slot(site,pc,PoolUse::Key,k);
+    finalized_operand(a,b,body,adj,main,site,pc,PoolUse::Key);
+    let i=pool_index(site.code,pc,PoolUse::Key).unwrap();
+    assert(b.constants[i]==site.constants[i]);
+    all_pool_reads(p,b,x);
+    read_pool(b,x,b.code,pc,PoolUse::Key,i,k);
+    reveal(constant_key); reveal(constant_value);
+}
+
+proof fn published_operand(p:Proto,b:Gen,x:Ctx,site:Gen,pc:int,use_:PoolUse,e:Expr,g:Scope,s:Store)
+    requires pool_image(p,b), serves(x,b), selected_source_at(site,pc,use_,e), eval(e,g,x,s).is_some(),
+        prefix(site.constants,b.constants), pool_index(site.code,pc,use_)==pool_index(b.code,pc,use_),
+    ensures pool_value(p,x.l,pc,use_)==Some(eval(e,g,x,s).unwrap().0),
+        x.l.constants@[pool_index(b.code,pc,use_).unwrap()]==eval(e,g,x,s).unwrap().0,
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    selected_slot(site,pc,use_,k);
+    let index=pool_index(site.code,pc,use_).unwrap();
+    assert(b.constants[index]==site.constants[index]);
+    assert(source_pool_site(b,pc,use_,e,k));
+    source_slot(p,b,x,pc,use_,e,k,g,s);
+}
+
+proof fn finalized_operand(a:Gen,b:Gen,body:Block,adj:int,main:bool,site:Gen,pc:int,use_:PoolUse)
+    requires emitted_body_words(a,b,body,adj,main,site), pool_index(site.code,pc,use_).is_some(),
+    ensures prefix(site.constants,b.constants), pool_index(site.code,pc,use_)==pool_index(b.code,pc,use_),
+{
+    finalized_body_word(a,b,body,adj,main,site,pc);
+    if use_ is Load && tag(site.code[pc])==4 {
+        finalized_body_word(a,b,body,adj,main,site,pc+1);
+    }
+}
+
 pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
-                                             pc:int,use_:PoolUse,e:Expr,k:Constant,s:Store)
+    site:Gen,pc:int,use_:PoolUse,e:Expr,s:Store)
     requires
         function_body_words(a,b,body,adj,main), pool_image(p,b), begins(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
-        source_pool_site(b,pc,use_,e,k), eval(e,a.scope,x,s).is_some(),
+        !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
+        body_supported(body,a.scope,x,store(a,x,c)),
+        emitted_body_words(a,b,body,adj,main,site), selected_source_at(site,pc,use_,e), eval(e,a.scope,x,s).is_some(),
     ensures
         pool_value(p,x.l,pc,use_)==Some(eval(e,a.scope,x,s).unwrap().0),
-        x.l.constants@[pool_index(p.code@,pc,use_).unwrap()]==eval(e,a.scope,x,s).unwrap().0,
+        x.l.constants@[pool_index(b.code,pc,use_).unwrap()]==eval(e,a.scope,x,s).unwrap().0,
         body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    selected_slot(site,pc,use_,k);
+    finalized_operand(a,b,body,adj,main,site,pc,use_);
     statement::begins_frame(a.code.len() as int,b,x,b.code,c);
     reveal(starts);
-    source_slot(p,b,x,pc,use_,e,k,a.scope,s);
+    published_operand(p,b,x,site,pc,use_,e,a.scope,s);
     compiled_block_returns(a,b,body,adj,main,x,c);
 }
 
+// Appending bytes before the group closes cannot change a selected index.
+proof fn carry_appended_operand(site:Gen,group:Gen,pc:int,use_:PoolUse,k:Constant)
+    requires selected_at(site,pc,use_,k), prefix(site.code,group.code), prefix(site.constants,group.constants),
+    ensures selected_at(group,pc,use_,k),
+{
+    selected_slot(site,pc,use_,k);
+    reveal(prefix);
+    assert(site.code[pc]==group.code[pc]);
+    if use_ is Load && tag(site.code[pc])==4 { assert(site.code[pc+1]==group.code[pc+1]); }
+    carry_selected(site,group,pc,use_,k);
+}
+
+// Moving a pending result edits A only, including when the pool index
+// lives in Bx or C and the fallback still uses B for its own pool read.
+proof fn carry_retargeted_operand(site:Gen,group:Gen,start:int,from:int,to:int,at:int,pc:int,use_:PoolUse,e:Expr)
+    requires retargeted(site,group,start,from,to), 0<=start<=at, result_suffix(site,from,at),
+        selected_source_at(site,pc,use_,e),
+    ensures selected_source_at(group,pc,use_,e),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    selected_slot(site,pc,use_,k);
+    retarget::retarget_keeps_operand_fields(site,group,start,from,to,at,pc);
+    if use_ is Load && tag(site.code[pc])==4 {
+        retarget::retarget_keeps_operand_fields(site,group,start,from,to,at,pc+1);
+    }
+    carry_selected(site,group,pc,use_,k);
+    certify_source(group,pc,use_,e,k);
+}
+
+// At a reached pool-reading word the label patch cannot have replaced
+// either its word or its LOADKX suffix with a branch.
+proof fn published_reached_pool(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,
+    site:Gen,group:Gen,end:Gen,pc:int,use_:PoolUse,e:Expr,s:Store)
+    requires function_body_words(a,b,body,adj,main), pool_image(p,b), begins(a.code.len() as int,b,x,b.code,c),
+        0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        !close_pending(store(a,x,c).log,a.top), crate::bindings::capture::open_below(c.1,a.top),
+        body_supported(body,a.scope,x,store(a,x,c)),
+        emitted_group(a,b,body,adj,main,end,group,pc), pool_index(end.code,pc,use_).is_some(),
+        prefix(site.code,group.code), prefix(site.constants,group.constants),
+        selected_source_at(site,pc,use_,e), eval(e,a.scope,x,s).is_some(),
+    ensures pool_value(p,x.l,pc,use_)==Some(eval(e,a.scope,x,s).unwrap().0),
+        x.l.constants@[pool_index(b.code,pc,use_).unwrap()]==eval(e,a.scope,x,s).unwrap().0,
+        body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
+    carry_appended_operand(site,group,pc,use_,k);
+    carry_group_operand(a,b,body,adj,main,group,end,pc,use_,k);
+    certify_source(end,pc,use_,e,k);
+    published_pool_composes(a,b,p,body,adj,main,x,c,end,pc,use_,e,s);
+}
+
+// Method and lexical environment names are source bytes rather than
+// separate expression nodes, but use the same transported certificate.
+proof fn published_reached_named_key(a:Gen,b:Gen,p:Proto,body:Block,adj:int,main:bool,x:Ctx,
+    site:Gen,group:Gen,end:Gen,pc:int,bytes:Seq<u8>)
+    requires pool_image(p,b), serves(x,b),
+        emitted_group(a,b,body,adj,main,end,group,pc), pool_index(end.code,pc,PoolUse::Key).is_some(),
+        prefix(site.code,group.code), prefix(site.constants,group.constants), selected_key_at(site,pc,bytes),
+    ensures pool_value(p,x.l,pc,PoolUse::Key)==Some(text(x.l,bytes)),
+{
+    let k=choose |k:Constant| #[trigger] selected_at(site,pc,PoolUse::Key,k) && constant_key(k)==Key::Bytes(bytes);
+    carry_appended_operand(site,group,pc,PoolUse::Key,k);
+    carry_group_operand(a,b,body,adj,main,group,end,pc,PoolUse::Key,k);
+    certify_key_source(end,pc,bytes,k);
+    published_key(p,a,b,body,adj,main,x,end,pc,bytes);
+}
+
 // A source integer outside LOADI's range, loaded from slot zero.
-proof fn loadk_example(p:Proto,b:Gen,x:Ctx,g:Scope,s:Store)
-    requires pool_image(p,b), serves(x,b), b.code==seq![3u32], b.constants==seq![Constant::Int(65537)],
+proof fn loadk_example(p:Proto,a:Gen,b:Gen,x:Ctx,g:Scope,s:Store)
+    requires pool_image(p,b), serves(x,b), a.code.len()==0, index_load(a,b,0,0), b.constants==seq![Constant::Int(65537)],
     ensures eval(Expr::Int(65537),g,x,s)==Some((Value::Int(65537),s)),
         pool_value(p,x.l,0,PoolUse::Load)==Some(Value::Int(65537)),
 {
     let e=Expr::Int(65537);
-    assert(bx_of(3u32)==0 && tag(3u32)==3) by(compute_only);
-    literal_constant(e,Constant::Int(65537));
-    source_slot(p,b,x,0,PoolUse::Load,e,Constant::Int(65537),g,s);
+    let k=Constant::Int(65537);
+    reveal(same_constant);
+    certify_load(a,b,0,0,k);
+    literal_constant(e,k);
+    certify_source(b,0,PoolUse::Load,e,k);
+    published_operand(p,b,x,b,0,PoolUse::Load,e,g,s);
 }
 }
