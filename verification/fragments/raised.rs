@@ -26,8 +26,24 @@ spec fn call_request(count:int) -> Request {
     if count==0 { Request::CallAll } else { Request::Call(count-1) }
 }
 
-// This first group covers a call once its callee and operands are prepared,
-// as well as a call in any earlier callee/argument expression.
+pub(crate) open spec fn vararg_count_message(l:Layout) -> Value {
+    text(l,vstd::utf8::encode_utf8("vararg table has no proper 'n'"@))
+}
+
+closed spec fn invalid_packed_count(l:Layout,log:Seq<Entry>,table:Value) -> bool {
+    table is Table && super::super::super::variadic::packed(&l,log,table).is_none()
+}
+
+// A malformed raw n is an intrinsic validation fault, not a reply.
+// A non-table receiver and an open window's resource limit are distinct.
+closed spec fn raised_vararg(g:Scope,l:Layout,s:Store) -> Option<(Value,Store)> {
+    if g.flags==2 && !l.hidden && 0<=g.fixed==l.fixed<l.regs.len() && g.fixed<s.locals.len()
+        && invalid_packed_count(l,s.log,s.locals[g.fixed]) { Some((vararg_count_message(l),s)) }
+    else { None }
+}
+
+// Include faults in an earlier callee/argument expression, not just the
+// call after its operands are prepared.
 pub(crate) closed spec fn raised_count(e:Expr,g:Scope,x:Ctx,s:Store,count:int) -> Option<(Value,Store)>
     decreases e, 2int,
 {
@@ -36,6 +52,7 @@ pub(crate) closed spec fn raised_count(e:Expr,g:Scope,x:Ctx,s:Store,count:int) -
             raised_request(call_request(count),args,ready)
         } else { raised_window(e,g,x,s) },
         Expr::Paren(inner) => raised_count(*inner,g,x,s,2),
+        Expr::Vararg => raised_vararg(g,x.l,s),
         Expr::Var(..) => load_reply_fault(e,g,x,s),
         Expr::Index(table,key) if hidden(*table,g) => if hidden_args(g,x.l) { raised_count(*key,g,x,s,2) } else { None },
         Expr::Index(..) => if place_of(e,g,x,s).is_some() { load_reply_fault(e,g,x,s) } else { raised_target(e,g,x,s) },
@@ -98,6 +115,9 @@ pub(super) proof fn raised_conservative(e:Expr,g:Scope,x:Ctx,s:Store)
     decreases e,
 {
     if let Expr::Paren(inner)=e { raised_conservative(*inner,g,x,s); }
+    if e is Vararg {
+        reveal(extra_values); reveal(hidden_args); reveal_with_fuel(eval,1);
+    }
     if let Expr::Index(table,key)=e {
         if hidden(*table,g) { raised_conservative(*key,g,x,s); }
     }
@@ -152,9 +172,34 @@ pub(crate) closed spec fn index_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,req:Re
     &&& raising_reply(req,args,heap(x.l,d))==Some(r)
 }
 
-pub(crate) closed spec fn fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
-    call_fault_word(x,code,d,top,req,args,r) || (top.is_none() && index_fault_word(x,code,d,req,args,r))
+pub(crate) closed spec fn vararg_count_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,r:(Value,Heap)) -> bool {
+    let l=x.l;
+    let w=code[d.3];
+    &&& 0<d.3<code.len() && tag(code[0])==83 && tag(w)==80 && w&32768u32!=0
+    &&& !l.hidden && 0<=b_of(w)==l.fixed<l.regs.len()<=d.0.len()
+    &&& a_of(w)<l.regs.len() && (c_of(w)>0 ==> a_of(w)+c_of(w)-1<=l.regs.len())
+    &&& invalid_packed_count(l,d.1,d.0[b_of(w)])
+    &&& r==(vararg_count_message(l),heap(l,d))
 }
+
+pub(crate) closed spec fn fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
+    call_fault_word(x,code,d,top,req,args,r) || (top.is_none() && (index_fault_word(x,code,d,req,args,r)
+        || (req is VarargCount && args.len()==0 && vararg_count_fault_word(x,code,d,r))))
+}
+
+pub(in crate::bindings::interleave::expression) proof fn invalid_named_count_raises(g:Scope,x:Ctx,s:Store,count:int)
+    requires g.flags==2, !x.l.hidden, 0<=g.fixed==x.l.fixed<x.l.regs.len(), g.fixed<s.locals.len(),
+        s.locals[g.fixed] is Table, extra_values(g,x.l,s).is_none(),
+    ensures raised_count(Expr::Vararg,g,x,s,count)==Some((vararg_count_message(x.l),s)),
+{ reveal(extra_values); reveal(hidden_args); }
+
+pub(in crate::bindings::interleave::expression) proof fn fetched_named_count_fault(x:Ctx,code:Seq<u32>,d:Snapshot)
+    requires 0<d.3<code.len() && tag(code[0])==83 && tag(code[d.3])==80 && code[d.3]&32768u32!=0,
+        !x.l.hidden && 0<=b_of(code[d.3])==x.l.fixed<x.l.regs.len()<=d.0.len(),
+        a_of(code[d.3])<x.l.regs.len(), c_of(code[d.3])>0 ==> a_of(code[d.3])+c_of(code[d.3])-1<=x.l.regs.len(),
+        d.0[x.l.fixed as int] is Table, super::super::super::variadic::packed(&x.l,d.1,d.0[x.l.fixed as int]).is_none(),
+    ensures fault_word(x,code,d,None,Request::VarargCount,Seq::empty(),(vararg_count_message(x.l),heap(x.l,d))),
+{}
 
 pub(crate) closed spec fn call_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
     &&& 0<=d.3<code.len() && (tag(code[d.3])==68 || tag(code[d.3])==69)
@@ -209,14 +254,44 @@ pub(crate) proof fn reached_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,x:C
 {}
 
 pub(crate) proof fn no_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
-    requires !(e is Call || e is Method || e is Paren || e is Var || e is Index),
+    requires !(e is Call || e is Method || e is Paren || e is Var || e is Index || e is Vararg),
     ensures faults(a,b,e,r,lo,direct),
 {}
 
-pub(crate) proof fn no_multiple_fault(a:Gen,b:Gen,e:Expr,base:int,count:int)
-    requires e is Vararg,
-    ensures call_faults(a,b,e,base,count),
-{}
+#[verifier::spinoff_prover]
+pub(in crate::bindings::interleave::expression) proof fn vararg_emitted_fault(a:Gen,m:Gen,b:Gen,dest:int,count:int)
+    requires grows(a,m), a.code==m.code, a.top<=dest<m.stack,
+        count>1 ==> dest+count-1<=m.stack,
+        emitted(m,b,80,dest,m.scope.fixed,count,m.scope.flags==2),
+    ensures call_faults(a,b,Expr::Vararg,dest,count),
+{
+    grown(a,m,b);
+    let start=a.code.len() as int;
+    let f=fault_meaning(Expr::Vararg,a.scope,count);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),dest,0,false) by {
+        let s=store(b,x,c);
+        reveal(starts); reveal(wired); reveal(grows); reveal(later); reveal(serves); reveal(store);
+        reveal(reflects); reveal(emitted); reveal(pushed);
+        assert(c.3==start && code[c.3]==b.code.last());
+        assert(s.locals[a.scope.fixed]==c.0[a.scope.fixed]);
+        assert(reflects(b,x,c,s));
+        let h=heap(x.l,c);
+        reflected_heap(b,x,c,s);
+        let out=(vararg_count_message(x.l),s);
+        assert(vararg_count_fault_word(x,code,c,(out.0,h)));
+        assert(reply_shape(h,h));
+        publish_fault(b,x,c,s,h);
+        capture::refresh_published(capture::open_slots(s.log),s.locals);
+        assert(reply_store(s,h)==s) by { reveal(reply_store); reveal(store_heap); }
+        assert(frame(x,c,fault_bank(x.l,c,h),dest,0,false)) by { reveal(frame); }
+        assert(fault_word(x,code,c,None,Request::VarargCount,Seq::empty(),(out.0,h)));
+        assert(open_run(x.l,c,code,None,0)==Some((c,None)));
+        assert(world_trace(x.l,c,code,0)==Some(c));
+        assert(reaches(x.l,code,c,c));
+        assert(faulted(a,b,x,code,c,out,dest,0,false));
+    }
+}
 
 pub(crate) proof fn bare_fault(e:Expr,g:Scope,x:Ctx,s:Store)
     ensures raised(e,g,x,s)==raised(bare(e),g,x,s),
@@ -226,7 +301,7 @@ pub(crate) proof fn bare_fault(e:Expr,g:Scope,x:Ctx,s:Store)
 }
 
 pub(crate) proof fn no_retained_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int)
-    requires !(bare(e) is Call || bare(e) is Method || bare(e) is Index),
+    requires !(bare(e) is Call || bare(e) is Method || bare(e) is Index || bare(e) is Vararg),
         bare(e) is Var ==> slot(bare(e)->Var_0@,a.scope).is_some(),
     ensures faults(a,b,e,r,lo,false),
 {
@@ -239,7 +314,7 @@ pub(crate) proof fn no_retained_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int)
 }
 
 pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,r:int,lo:int)
-    requires faults(a,b,target,r,lo,false), !(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index)
+    requires faults(a,b,target,r,lo,false), !(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index || bare(e) is Vararg)
         || target==bare(e),
     ensures faults(a,b,e,r,lo,false),
 {
@@ -249,7 +324,7 @@ pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,r:int,lo:int
         let s=store(b,x,c);
         bare_fault(e,a.scope,x,s);
         not_paren_bare(e);
-        assert(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index);
+        assert(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index || bare(e) is Vararg);
         assert(raised(e,a.scope,x,s)==fault_meaning(target,a.scope,2)(x,s));
     }
 }
@@ -514,7 +589,8 @@ pub(crate) proof fn captured_target_fault(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,id:
 pub(crate) proof fn captured_pure_target(a:Gen,b:Gen,e:Expr,id:int,lo:int)
     requires e is Index, *e->Index_0 is Var, slot((*e->Index_0)->Var_0@,a.scope).is_none(),
         captures(b,(*e->Index_0)->Var_0@,id),
-        !(bare(*e->Index_1) is Call || bare(*e->Index_1) is Method || bare(*e->Index_1) is Var || bare(*e->Index_1) is Index),
+        !(bare(*e->Index_1) is Call || bare(*e->Index_1) is Method || bare(*e->Index_1) is Var || bare(*e->Index_1) is Index
+            || bare(*e->Index_1) is Vararg),
     ensures target_faults(a,b,e,lo),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
@@ -638,7 +714,15 @@ pub(crate) proof fn retarget_fault(a:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,f:M,f
         retarget::probe_fault_open(x.l,original,code,first,d,None,top,at,cut,n);
         let fuel=choose |fuel:nat| #[trigger] world_trace(x.l,c,probe,fuel)==Some(first);
         retarget::probe_fault_trace(x.l,original,code,c,first,at,cut,fuel);
-        if d.3==at {
+        if req is VarargCount {
+            assert(vararg_count_fault_word(x,probe,d,(out.0,h)));
+            assert(0<d.3<=at && probe[0]==code[0]);
+            if d.3==at {
+                assert(c_of(probe[at])==2) by { reveal(result_suffix); }
+                assert(lindex_within(x.l,to));
+            } else { assert(probe[d.3]==code[d.3]); }
+            assert(vararg_count_fault_word(x,code,d,(out.0,h)));
+        } else if d.3==at {
             assert(!call_fault_word(x,probe,d,top,req,args,(out.0,h)));
             assert(index_fault_word(x,probe,d,req,args,(out.0,h)));
             assert(11<=tag(probe[at])<=14);

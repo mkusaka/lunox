@@ -1,5 +1,6 @@
 //! E-Vararg.one/open: classify count errors separately from open spill.
 use super::*;
+use super::statement::raised;
 
 #[path = "../../src/kernels/vararg_count.rs"]
 mod count;
@@ -106,20 +107,12 @@ fn admit_named(l:&Layout,log:&Vec<Entry>,id:usize,open:bool,live:usize,limit:usi
     else { Admission::Read(k) }
 }
 
-// Invalid n is not a missing reply. This is the one named assumption
-// to replace when the source raised-error adapter can see the fault.
-closed spec fn invalid_named_count_raises(out:VarargRead,at:int,raised:Option<(int,Seq<u8>)>) -> bool {
-    out is InvalidCount ==> raised==Some((at,vstd::utf8::encode_utf8("vararg table has no proper 'n'"@)))
-}
-
-proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,count:int,live:usize,limit:usize,
-    raised:Option<(int,Seq<u8>)>)
+proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,count:int,live:usize,limit:usize)
     requires emitted(a,b,80,dest,a.scope.fixed,count,a.scope.flags==2), count==0 || count==2,
         hidden_args(a.scope,x.l) || (a.scope.flags==2 && !x.l.hidden && a.scope.fixed==x.l.fixed
             && 0<=a.scope.fixed<a.top && a.scope.fixed<x.l.regs.len() && d.0[a.scope.fixed] is Table),
         0<=dest<x.l.regs.len()<=d.0.len(), 0<=a.top<=x.l.regs.len(),
         0<d.3<code.len() && d.3==a.code.len() && code[d.3]==b.code.last() && tag(code[0])==83,
-        invalid_named_count_raises(source_vararg(a.scope,x.l,store(a,x,d),count==0,limit as int-live),d.3,raised),
     ensures ({
         let s=store(a,x,d);
         match word_vararg(x.l,d,code[d.3],limit as int-live) {
@@ -137,7 +130,11 @@ proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,coun
                     e.3==d.3+1 && open_values(x.l,e,dest,top)==vs && store(a,x,e).outside==s.outside
                 }
             },
-            VarargRead::InvalidCount => raised==Some((d.3,vstd::utf8::encode_utf8("vararg table has no proper 'n'"@))),
+            VarargRead::InvalidCount => {
+                let err=raised::vararg_count_message(x.l);
+                &&& raised::raised_count(Expr::Vararg,a.scope,x,s,count)==Some((err,s))
+                &&& raised::fault_word(x,code,d,None,Request::VarargCount,Seq::empty(),(err,heap(x.l,d)))
+            },
             VarargRead::SpillLimit => count==0 && live+super::super::variadic::bulk(&x.l,d.0,d.1,code[d.3]).unwrap().len()>limit,
             VarargRead::NotTable => false,
         }
@@ -145,9 +142,16 @@ proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,coun
 {
     let budget=limit as int-live;
     vararg_outcomes(a,b,x,d,dest,count,budget);
-    reveal(invalid_named_count_raises); reveal(emitted); reveal(word); reveal(hidden_args);
+    reveal(emitted); reveal(word); reveal(hidden_args);
     let w=code[d.3];
     let args=super::super::variadic::bulk(&x.l,d.0,d.1,w);
+    if word_vararg(x.l,d,w,budget) is InvalidCount {
+        reveal(extra_values); reveal(store);
+        let s=store(a,x,d);
+        assert(!hidden_args(a.scope,x.l));
+        raised::invalid_named_count_raises(a.scope,x,s,count);
+        raised::fetched_named_count_fault(x,code,d);
+    }
     if let VarargRead::Values(vs)=word_vararg(x.l,d,w,budget) {
         let all=args.unwrap();
         if count==2 {
@@ -218,11 +222,9 @@ proof fn vararg_one_after_reply(a:Gen,b:Gen,x:Ctx,c:Snapshot,code:Seq<u32>,dest:
 {
     reached_vararg_reply(a,b,x,c,code,dest,2,h,vs);
     reveal(call_before_vararg);
-    reveal(invalid_named_count_raises);
     let d=answered(x.l,c,code);
-    let w=code[d.3];
     classify_word(a,b,x,d,dest,2,0);
-    fetched_vararg(a,b,x,d,code,dest,2,0,0,None);
+    fetched_vararg(a,b,x,d,code,dest,2,0,0);
     reveal(first_result);
     if vs.len()>0 { assert(vs.take(1)[0]==vs[0]); }
     let e=(d.0.update(dest,first_result(vs)),d.1,d.2,d.3+1);
@@ -247,10 +249,9 @@ proof fn vararg_open_after_reply(a:Gen,b:Gen,x:Ctx,c:Snapshot,code:Seq<u32>,dest
 {
     reached_vararg_reply(a,b,x,c,code,dest,0,h,vs);
     reveal(call_before_vararg);
-    reveal(invalid_named_count_raises);
     let d=answered(x.l,c,code);
     classify_word(a,b,x,d,dest,0,limit as int-live);
-    fetched_vararg(a,b,x,d,code,dest,0,live,limit,None);
+    fetched_vararg(a,b,x,d,code,dest,0,live,limit);
     let (e,top)=open_step(x.l,d,code,None).unwrap();
     reveal(open_step); reveal(store); reveal(emitted); reveal(word);
     assert(e.0.take(a.top) =~= d.0.take(a.top));

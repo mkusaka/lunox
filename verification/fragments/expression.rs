@@ -729,6 +729,8 @@ pub(crate) enum Request {
     Compare(u32),
     Index,
     NewIndex,
+    // Intrinsic fault marker; not a request sent to the reply world.
+    VarargCount,
     Concat,
     // The number-spelling/interning interface, checked against joined bytes.
     CheckCloser(usize),
@@ -3213,12 +3215,13 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
     requires
         sane(a), extended(a, mid), 0 <= index < mid.constants.len(), same_constant(mid.constants[index], value),
         index_load(mid, b, dest, index), dest < a.stack,
+        pool_consumers::leaves_pool(b,pool_consumers::PoolEmission::Load(mid,dest,index)),
     ensures grows(a, b), yields(a.code.len() as int, b, constant(value), dest, 255, true),
         pool_consumers::selected_at(b,a.code.len() as int,pool_consumers::PoolUse::Load,value),
 {
     grown(a, mid, b);
     assert(b.constants[index]==mid.constants[index]);
-    pool_consumers::certify_load(mid,b,dest,index,value);
+    pool_consumers::emitted_constant(b,pool_consumers::PoolEmission::Load(mid,dest,index),pool_consumers::PoolUse::Load,index,value);
     {
         let start = a.code.len() as int;
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) implies
@@ -4823,6 +4826,8 @@ pub(crate) open spec fn arithmetic_sources(b:Gen,e:Expr) -> bool {
 
 proof fn certify_indexed_arithmetic(read:Gen,fast:Gen,b:Gen,e:Expr,k:Constant,i:int,event:int,flip:bool,w:u32,h:u32)
     requires pushed(read,fast,w), pushed(fast,b,h), 6<=event<=15,
+        pool_consumers::leaves_pool(fast,pool_consumers::PoolEmission::Word(read,w)),
+        pool_consumers::leaves_pool(b,pool_consumers::PoolEmission::Word(fast,h)),
         tag(w)==event+16, c_of(w)==i, w&32768u32==0,
         tag(h)==48, b_of(h)==i, c_of(h)==event, (h&32768u32!=0)==flip,
         0<=i<read.constants.len(), same_constant(read.constants[i],k), folds_to(e,k),
@@ -4832,9 +4837,10 @@ proof fn certify_indexed_arithmetic(read:Gen,fast:Gen,b:Gen,e:Expr,k:Constant,i:
     literal_constant(e,k);
     assert(fast.constants[i]==read.constants[i] && b.constants[i]==fast.constants[i]);
     assert(prefix(fast.code,b.code));
-    pool_consumers::certify_abc(read,fast,b,tag(w),a_of(w),b_of(w),i,false,pool_consumers::PoolUse::Arithmetic,i,k);
+    pool_consumers::emitted_constant(fast,pool_consumers::PoolEmission::Word(read,w),pool_consumers::PoolUse::Arithmetic,i,k);
+    pool_consumers::carry_appended_operand(fast,b,read.code.len() as int,pool_consumers::PoolUse::Arithmetic,k);
     pool_consumers::certify_source(b,read.code.len() as int,pool_consumers::PoolUse::Arithmetic,e,k);
-    pool_consumers::certify_abc(fast,b,b,48,a_of(h),i,event,flip,pool_consumers::PoolUse::Helper,i,k);
+    pool_consumers::emitted_constant(b,pool_consumers::PoolEmission::Word(fast,h),pool_consumers::PoolUse::Helper,i,k);
     pool_consumers::certify_source(b,fast.code.len() as int,pool_consumers::PoolUse::Helper,e,k);
 }
 
@@ -5285,7 +5291,9 @@ proof fn certify_comparison(read:Gen,b:Gen,e:Expr,op:Seq<char>,reg:int,k:Constan
     reveal(pushed); reveal(emitted); reveal(grows); reveal(later); reveal(prefix);
     let i=b_of(w);
     assert(b.constants[i]==read.constants[i]);
-    pool_consumers::certify_abc(read,b,b,60,a_of(w),i,c_of(w),w&32768u32!=0,pool_consumers::PoolUse::Compare,i,k);
+    let input=pool_consumers::PoolEmission::Word(read,w);
+    pool_consumers::seal_emission(b,input);
+    pool_consumers::emitted_constant(b,input,pool_consumers::PoolUse::Compare,i,k);
     pool_consumers::certify_source(b,b.code.len()-1,pool_consumers::PoolUse::Compare,e,k);
 }
 

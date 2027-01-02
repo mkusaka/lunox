@@ -174,21 +174,20 @@ pub(super) proof fn emitted_selection(after:Gen,input:PoolEmission,usage:PoolUse
         pool_index(after.code,emission_pc(input),usage)==Some(i),
 {}
 
+pub(super) proof fn emitted_constant(after:Gen,input:PoolEmission,usage:PoolUse,i:int,k:Constant)
+    requires leaves_pool(after,input), input_slot(input,usage)==Some(i), 0<=i<emitter_start(input).constants.len(),
+        same_constant(emitter_start(input).constants[i],k),
+    ensures selected_at(after,emission_pc(input),usage,k),
+{
+    emitted_selection(after,input,usage,i);
+    reveal(same_constant);
+}
+
 pub(super) proof fn certify_load(a:Gen,b:Gen,dest:int,index:int,value:Constant)
     requires index_load(a,b,dest,index), 0<=index<b.constants.len(), same_constant(b.constants[index],value),
     ensures selected_at(b,a.code.len() as int,PoolUse::Load,value),
 {
     certify_selection(b,b,PoolEmission::Load(a,dest,index),PoolUse::Load,index,value);
-}
-
-pub(super) proof fn certify_abc(a:Gen,after:Gen,site:Gen,tag:u32,dest:int,left:int,right:int,k:bool,
-    use_:PoolUse,index:int,value:Constant)
-    requires emitted(a,after,tag,dest,left,right,k), abc_operand(tag,left,right,k,use_,index),
-        prefix(after.code,site.code), prefix(after.constants,site.constants),
-        0<=index<after.constants.len(), same_constant(after.constants[index],value),
-    ensures selected_at(site,a.code.len() as int,use_,value),
-{
-    certify_selection(after,site,PoolEmission::Abc(a,tag,dest,left,right,k),use_,index,value);
 }
 
 pub(crate) open spec fn place_key(p:Place) -> Option<int> {
@@ -197,18 +196,16 @@ pub(crate) open spec fn place_key(p:Place) -> Option<int> {
 
 // The place was selected before emission, while the key was still a source operand.
 pub(super) proof fn certify_field_key(a:Gen,b:Gen,p:Place,tag:u32,dest:int,left:int,right:int,k:bool)
-    requires emitted(a,b,tag,dest,left,right,k),
+    requires leaves_pool(b,PoolEmission::Abc(a,tag,dest,left,right,k)),
         place_key(p).is_some() ==> abc_operand(tag,left,right,k,PoolUse::Key,place_key(p).unwrap()),
     ensures match place_key(p) {
         Some(i) if 0<=i<a.constants.len() => selected_at(b,a.code.len() as int,PoolUse::Key,a.constants[i]),
         _ => true,
     },
 {
-    reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant);
     if let Some(i)=place_key(p) {
         if 0<=i<a.constants.len() {
-            assert(b.constants[i]==a.constants[i]);
-            certify_abc(a,b,b,tag,dest,left,right,k,PoolUse::Key,i,a.constants[i]);
+            emitted_selection(b,PoolEmission::Abc(a,tag,dest,left,right,k),PoolUse::Key,i);
         }
     }
 }
@@ -493,7 +490,7 @@ pub(super) proof fn published_pool_composes(a:Gen,b:Gen,p:Proto,body:Block,adj:i
 }
 
 // Appending bytes before the group closes cannot change a selected index.
-proof fn carry_appended_operand(site:Gen,group:Gen,pc:int,use_:PoolUse,k:Constant)
+pub(super) proof fn carry_appended_operand(site:Gen,group:Gen,pc:int,use_:PoolUse,k:Constant)
     requires selected_at(site,pc,use_,k), prefix(site.code,group.code), prefix(site.constants,group.constants),
     ensures selected_at(group,pc,use_,k), pool_index(group.code,pc,use_)==pool_index(site.code,pc,use_),
 {
@@ -506,19 +503,59 @@ proof fn carry_appended_operand(site:Gen,group:Gen,pc:int,use_:PoolUse,k:Constan
 
 // Moving a pending result edits A only, including when the pool index
 // lives in Bx or C and the fallback still uses B for its own pool read.
-proof fn carry_retargeted_operand(site:Gen,group:Gen,start:int,from:int,to:int,at:int,pc:int,use_:PoolUse,e:Expr)
+proof fn carry_retargeted_selection(site:Gen,group:Gen,start:int,from:int,to:int,at:int,pc:int,use_:PoolUse,k:Constant)
     requires retargeted(site,group,start,from,to), 0<=start<=at, result_suffix(site,from,at),
-        selected_source_at(site,pc,use_,e),
-    ensures selected_source_at(group,pc,use_,e),
+        selected_at(site,pc,use_,k),
+    ensures selected_at(group,pc,use_,k), pool_index(group.code,pc,use_)==pool_index(site.code,pc,use_),
 {
-    let k=choose |k:Constant| #[trigger] selected_at(site,pc,use_,k) && stands_constant(e,k);
     selected_slot(site,pc,use_,k);
     retarget::retarget_keeps_operand_fields(site,group,start,from,to,at,pc);
     if use_ is Load && tag(site.code[pc])==4 {
         retarget::retarget_keeps_operand_fields(site,group,start,from,to,at,pc+1);
     }
     carry_selected(site,group,pc,use_,k);
+}
+
+proof fn carry_retargeted_operand(site:Gen,group:Gen,start:int,from:int,to:int,at:int,pc:int,use_:PoolUse,e:Expr)
+    requires retargeted(site,group,start,from,to), 0<=start<=at, result_suffix(site,from,at),
+        selected_source_at(site,pc,use_,e),
+    ensures selected_source_at(group,pc,use_,e),
+{
+    let k=selected_source_constant(site,pc,use_,e);
+    carry_retargeted_selection(site,group,start,from,to,at,pc,use_,k);
     certify_source(group,pc,use_,e,k);
+}
+
+// The word's route to the group comes from ordinary emitter and retarget
+// contracts; no equality of decoded pool operands is supplied by callers.
+enum Placement {
+    Appended,
+    Retargeted { before:Gen, after:Gen, start:int, at:int, from:int, to:int },
+}
+
+closed spec fn placed_in(a:Gen,b:Gen,p:Placement) -> bool {
+    match p {
+        Placement::Appended => prefix(a.code,b.code) && prefix(a.constants,b.constants),
+        Placement::Retargeted {before,after,start,at,from,to} => {
+            &&& prefix(a.code,before.code) && prefix(a.constants,before.constants)
+            &&& retargeted(before,after,start,from,to) && 0<=start<=at && result_suffix(before,from,at)
+            &&& prefix(after.code,b.code) && prefix(after.constants,b.constants)
+        },
+    }
+}
+
+proof fn placed_selection(a:Gen,b:Gen,p:Placement,pc:int,usage:PoolUse,k:Constant)
+    requires placed_in(a,b,p), selected_at(a,pc,usage,k),
+    ensures selected_at(b,pc,usage,k), pool_index(b.code,pc,usage)==pool_index(a.code,pc,usage),
+{
+    match p {
+        Placement::Appended => carry_appended_operand(a,b,pc,usage,k),
+        Placement::Retargeted {before,after,start,at,from,to} => {
+            carry_appended_operand(a,before,pc,usage,k);
+            carry_retargeted_selection(before,after,start,from,to,at,pc,usage,k);
+            carry_appended_operand(after,b,pc,usage,k);
+        },
+    }
 }
 
 // Recover both words of an extended load; all other operand fields live
@@ -552,10 +589,9 @@ pub(super) proof fn final_group_selection(a:Gen,b:Gen,body:Block,adj:int,main:bo
 // packing inputs, not an equality supplied about the published operand.
 #[verifier::spinoff_prover]
 proof fn reached_emitted_pool(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot,d:Snapshot,
-    end:Gen,group:Gen,after:Gen,input:PoolEmission,usage:PoolUse,i:int)
+    end:Gen,group:Gen,after:Gen,route:Placement,input:PoolEmission,usage:PoolUse,i:int)
     requires pool_image(p,b), serves(x,b), reaches(x.l,p.code@,c,d),
-        emitted_group(a,b,body,adj,main,end,group,d.3),
-        prefix(after.code,group.code), prefix(after.constants,group.constants),
+        emitted_group(a,b,body,adj,main,end,group,d.3), placed_in(after,group,route),
         leaves_pool(after,input), emission_pc(input)==d.3,
         input_slot(input,usage)==Some(i), 0<=i<emitter_start(input).constants.len(),
     ensures pool_index(p.code@,d.3,usage).is_some() ==> {
@@ -569,7 +605,7 @@ proof fn reached_emitted_pool(p:Proto,a:Gen,b:Gen,body:Block,adj:int,main:bool,x
     let k=emitter_start(input).constants[i];
     if pool_index(p.code@,pc,usage).is_some() {
         emitted_selection(after,input,usage,i);
-        carry_appended_operand(after,group,pc,usage,k);
+        placed_selection(after,group,route,pc,usage,k);
         final_group_selection(a,b,body,adj,main,end,group,pc,usage,k);
         reveal(pool_image); reveal(same_constant); reveal(constant_key); reveal(constant_value);
         selected_slot(b,pc,usage,k);

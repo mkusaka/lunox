@@ -274,7 +274,7 @@ pub(crate) fn multiple(
                 grown(start, framed, g@);
                 if count == 0 { open_args_emitted(start, framed, g@, base as int); }
                 else { fixed_varargs_emitted(start, framed, g@, base as int, count - 1int); }
-                raised::no_multiple_fault(start,g@,*expr,base as int,count as int);
+                raised::vararg_emitted_fault(start,framed,g@,base as int,count as int);
             }
         }
         _ => return Ok(false),

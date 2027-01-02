@@ -1739,7 +1739,7 @@ pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
 // call result instead occupies its register before GETUPVAL.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures *expr is Var ==> out, out && !(*expr is Var) ==> pure_key(*expr),
-        out ==> !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index),
+        out ==> !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index || bare(*expr) is Vararg),
 ))]
 fn deferred_key(expr: &Expr) -> bool {
     match expr {
@@ -1923,7 +1923,7 @@ fn expression_with_folding(
             #[cfg(verus_keep_ghost)]
             proof! {
                 fixed_arg(start, begin, g@, dest as int);
-                raised::no_expression_fault(start,g@,*expr,dest as int,dest as int,false);
+                raised::vararg_emitted_fault(start,begin,g@,dest as int,2);
             }
             Ok(())
         }

@@ -55,6 +55,24 @@ local refreshed = table.pack(open_after_call('old', 'second'))
 assert(read_seen() == 1 and refreshed.n == 3)
 assert(refreshed[1] == 'updated' and refreshed[2] == 'second' and refreshed[3] == nil)
 
+local function invalid_after_call(open, ...args)
+    local n = 0
+    read_seen = function() return n end
+    local function poison()
+        n = 9
+        args.n = false
+    end
+    poison()
+    if open then return ... end
+    local first = ...
+    return first
+end
+for _, open in ipairs{false, true} do
+    local ok, err = pcall(invalid_after_call, open, 'original')
+    assert(not ok and err:find("vararg table has no proper 'n'", 1, true), err)
+    assert(read_seen() == 9)
+end
+
 -- The open window extends beyond the fixed register frame.
 local positional = table.pack(all('first', table.unpack({[260] = 'last'}, 1, 260)))
 assert(positional.n == 261 and positional[1] == 'first' and positional[260] == nil and positional[261] == 'last')

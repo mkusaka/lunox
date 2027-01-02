@@ -491,6 +491,7 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
         sane(a), extended(a, mid), stands_constant(e, k), 0 <= at < mid.constants.len(), same_constant(mid.constants[at], k),
         !table_lowering::table_expr(e),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
+        pool_consumers::leaves_pool(b,pool_consumers::PoolEmission::Abc(mid,op.number(),t as int,i as int,at,true)),
     ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
         field_of(op,t,i).is_some() ==> pool_consumers::selected_source_at(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e),
 {
@@ -498,7 +499,8 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
     if let Some(p) = field_of(op, t, i) {
         reveal(field_of); reveal(emitted); reveal(pushed);
         assert(b.constants[at]==mid.constants[at]);
-        pool_consumers::certify_abc(mid,b,b,op.number(),t as int,i as int,at,true,pool_consumers::PoolUse::Stored,at,k);
+        pool_consumers::emitted_constant(b,pool_consumers::PoolEmission::Abc(mid,op.number(),t as int,i as int,at,true),
+            pool_consumers::PoolUse::Stored,at,k);
         pool_consumers::certify_source(b,b.code.len()-1,pool_consumers::PoolUse::Stored,e,k);
         assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,v:Value,u:Store,r:Ref| #[trigger] starts(a.code.len() as int,b,x,code,c)
             && assignment_places::formed(x,p) && is_index(r) && #[trigger] field_target_ref(b,x,c,p,u)==Some(r)
@@ -1564,13 +1566,12 @@ proof fn split_words(g:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,base:int,r:int,s:Store
 // SELF, or the key load, MOVE and GETTABLE that stand for it.
 #[verifier::spinoff_prover]
 proof fn method_key(a:Gen,b:Gen,name:Seq<char>,base:int,receiver:int,i:int)
-    requires emitted(a,b,20,base,receiver,i,false), 0<=i<a.constants.len(),
+    requires pool_consumers::leaves_pool(b,pool_consumers::PoolEmission::Abc(a,20,base,receiver,i,false)), 0<=i<a.constants.len(),
         a.constants[i] is Bytes, a.constants[i]->Bytes_0@==vstd::utf8::encode_utf8(name),
     ensures pool_consumers::selected_key_at(b,a.code.len() as int,vstd::utf8::encode_utf8(name)),
 {
-    reveal(emitted); reveal(pushed); reveal(grows); reveal(later); reveal(prefix); reveal(same_constant); reveal(constant_key);
-    assert(b.constants[i]==a.constants[i]);
-    pool_consumers::certify_abc(a,b,b,20,base,receiver,i,false,pool_consumers::PoolUse::Key,i,a.constants[i]);
+    reveal(constant_key);
+    pool_consumers::emitted_selection(b,pool_consumers::PoolEmission::Abc(a,20,base,receiver,i,false),pool_consumers::PoolUse::Key,i);
     pool_consumers::certify_key_source(b,a.code.len() as int,vstd::utf8::encode_utf8(name),a.constants[i]);
 }
 

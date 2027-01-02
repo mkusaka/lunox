@@ -11,7 +11,7 @@ verus! {
 pub(super) fn folded_number(expr: &Expr) -> (out: Option<Constant>)
     ensures number_option(out)==unfolded_number(*expr),
         out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var)
-            && !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index),
+            && !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index || bare(*expr) is Vararg),
 {
     let out=kernels::fold_number(expr, &fold_native_unary, &fold_native_binary);
     proof! { if out.is_some() { unfolded_not_lookup(*expr); } }
@@ -276,7 +276,7 @@ proof fn computed_zero_is_not_a_foldable_literal()
 
 pub(super) proof fn unfolded_not_lookup(e:Expr)
     requires unfolded_number(e).is_some(),
-    ensures !(bare(e) is Call || bare(e) is Method || bare(e) is Index || bare(e) is Var),
+    ensures !(bare(e) is Call || bare(e) is Method || bare(e) is Index || bare(e) is Var || bare(e) is Vararg),
     decreases e,
 {
     if let Expr::Paren(inner)=e { unfolded_not_lookup(*inner); }
