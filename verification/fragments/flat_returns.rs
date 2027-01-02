@@ -172,7 +172,7 @@ pub(super) proof fn direct_do(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
     ensures step_direct(Stmt::Do(b),g,x,s,resolve)==checked_step(Stmt::Do(b),s,kept(g,run_block(b,g,x,s,resolve))),
 { reveal_with_fuel(step_direct,2); }
 
-proof fn direct_while(test:Expr,b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+pub(super) proof fn direct_while(test:Expr,b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
     ensures step_direct(Stmt::While(test,b),g,x,s,resolve)==checked_step(Stmt::While(test,b),s,
         kept(g,settle(test,g,rounds_in(b,g,x,resolve),x,s))),
 { reveal_with_fuel(step_direct,2); }

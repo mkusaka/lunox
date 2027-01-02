@@ -1166,6 +1166,8 @@ pub(crate) fn statement(
     #[cfg(verus_keep_ghost)]
     let mut tests = verus_exec_expr!(Ghost(Seq::<IfTest>::empty()));
     #[cfg(verus_keep_ghost)]
+    let mut loop_finish: Ghost<Option<LoopFinish>> = verus_exec_expr!(Ghost(None));
+    #[cfg(verus_keep_ghost)]
     let mut jump: Ghost<Option<goto_lowering::SiteOrigin>> = verus_exec_expr!(Ghost(None));
     let out = match stmt {
         Stmt::LocalFunction(name, rhs) => local_function(g, name, rhs),
@@ -1291,6 +1293,8 @@ pub(crate) fn statement(
                 body,
                 #[cfg(verus_keep_ghost)]
                 &mut child,
+                #[cfg(verus_keep_ghost)]
+                &mut loop_finish,
             )?;
             #[cfg(verus_keep_ghost)]
             {
@@ -1388,7 +1392,7 @@ pub(crate) fn statement(
         *layout = verus_exec_expr!(Ghost(LayoutSite {
             left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@,
             mark:if *stmt is Label {Some(active_mark(stack@))} else {None}, jump:jump@,
-            jump_words:if *stmt is Goto {Some((start,g@))} else {None}, tests:tests@,
+            jump_words:if *stmt is Goto {Some((start,g@))} else {None}, tests:tests@, loop_finish:loop_finish@,
         }));
         proof! {
             if out.is_ok() {
@@ -1570,6 +1574,7 @@ pub(crate) fn statements(
             jump: None,
             jump_words: None,
             tests: Seq::empty(),
+            loop_finish: None,
         }));
         statement(
             g,
@@ -1921,6 +1926,7 @@ use super::sequence as close_scan;
         && pending_parks(final(layout)@,final(g)@.code)
         && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
+        && final(finish)@.is_some() && while_layout(old(g)@,final(g)@,*test,*body,final(layout)@,final(finish)@.unwrap())
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left_loop(*test, *body, old(g)@.scope, n)),
     decreases Stmt::While(*test,*body),4int,
 ))]
@@ -1931,6 +1937,7 @@ pub(crate) fn while_loop(
     test: &Expr,
     body: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
+    #[cfg(verus_keep_ghost)] finish: &mut Ghost<Option<LoopFinish>>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -1968,15 +1975,27 @@ pub(crate) fn while_loop(
             }
             looped_out(start, words, patched, g@, body_start as int, *test, *body);
         }
+        #[cfg(verus_keep_ghost)]
+        {
+            *finish = verus_exec_expr!(Ghost(Some(LoopFinish { words, patched })));
+        }
     } else {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(words.exits =~= start.exits);
             looped_out(start, words, words, words, body_start as int, *test, *body);
         }
+        #[cfg(verus_keep_ghost)]
+        {
+            *finish = verus_exec_expr!(Ghost(Some(LoopFinish {
+                words,
+                patched: words
+            })));
+        }
     }
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(while_layout(start,g@,*test,*body,layout@,finish@.unwrap()));
         label_stack_extends(stack@,words.code.len() as int,g@.code.len() as int);
         goto_lowering::retain_jump_ownership(start,words,g@);
         assert(start.exits==layout@.image.unwrap().entry.exits
@@ -2038,6 +2057,9 @@ impl Generator<'_> {
         && final(layout)@.closed.is_some() && pending_parks(final(layout)@,final(g)@.code)
         && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
+        && !final(layout)@.image.unwrap().repeat && out.unwrap().1==final(layout)@.left
+        && final(layout)@.left==final(layout)@.image.unwrap().entry.code.len()
+        && goto_lowering::jump_ownership(old(g)@,final(layout)@.image.unwrap().entry)
         && loop_parts(old(g)@,final(layout)@.image.unwrap().entry,final(layout)@.closed.unwrap(),final(g)@,*test,*body)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n))
             && no_tbc_exit(old(g)@,final(g)@,out.unwrap().1 as int,looped(*test,*body,old(g)@.scope,n)),
@@ -2093,6 +2115,8 @@ pub(crate) fn while_words(
     #[cfg(verus_keep_ghost)]
     proof! {
         loop_runs(start, tested, ran, closed, g@, *test, *body);
+        assert(layout@.left==tested.code.len());
+        goto_lowering::no_new_owner(start,tested);
         goto_lowering::lift_jump_ownership(start,tested,ran,g@);
         assert forall |i:int| layout@.left<=i<layout@.right implies #[trigger] g@.code[i]==ran.code[i] by { reveal(loop_parts); }
         pending_parks_slice(layout@,ran.code,g@.code);

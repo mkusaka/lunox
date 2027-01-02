@@ -63,6 +63,12 @@ pub(crate) struct LayoutSite {
     pub jump: Option<goto_lowering::SiteOrigin>,
     pub jump_words: Option<(Gen,Gen)>,
     pub tests: Seq<IfTest>,
+    pub loop_finish: Option<LoopFinish>,
+}
+
+pub(crate) struct LoopFinish {
+    pub words: Gen,
+    pub patched: Gen,
 }
 
 pub(crate) struct IfTest {
@@ -1210,6 +1216,11 @@ pub(crate) closed spec fn source_child(st:Stmt,i:int) -> Option<Block> {
     }
 }
 
+pub(super) proof fn while_source_child(st:Stmt)
+    requires st is While,
+    ensures source_child(st,0)==Some(st->While_1),
+{}
+
 pub(super) proof fn if_source_child(st:Stmt,j:int)
     requires st is If, 0<=j<=st->If_0.len(),
     ensures source_child(st,j)==Some(if j<st->If_0.len() {st->If_0@[j].1} else {st->If_1}),
@@ -1481,18 +1492,26 @@ proof fn emitted_child_route(sites:Seq<LayoutSite>,i:int,o:goto_lowering::SiteOr
 }
 
 #[verifier::spinoff_prover]
-pub(super) proof fn do_pending_route(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
-    requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do, l.sites[i].blocks[0].pending.contains(o),
+pub(super) proof fn single_pending_route(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), l.sites[i].blocks.len()==1 && l.sites[i].jump.is_none(),
+        l.sites[i].blocks[0].pending.contains(o),
     ensures site_goto(l.sites[i],o), l.routes[o]==seq![i,0int]+l.sites[i].blocks[0].routes[o],
 {
     hide(layout_block);
-    root_layout_site(b,l,i);
     goto_in_site(l.sites[i],o,0);
     let path=route_from_site(b,l,i,o);
     assert(l.routes==emitted_routes(l.sites)) by { layout_emitted(b,l); reveal(route_history); }
     assert(path==emitted_route(l.sites,o));
     let child=emitted_child_route(l.sites,i,o,path);
     assert(child==0);
+}
+
+pub(super) proof fn do_pending_route(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do, l.sites[i].blocks[0].pending.contains(o),
+    ensures site_goto(l.sites[i],o), l.routes[o]==seq![i,0int]+l.sites[i].blocks[0].routes[o],
+{
+    root_layout_site(b,l,i);
+    single_pending_route(b,l,i,o);
 }
 
 pub(super) proof fn pending_entry_pc(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)

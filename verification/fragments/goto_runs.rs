@@ -152,7 +152,8 @@ closed spec fn body_out(p:ImageCase,o:Outcome,s:Store,d:Snapshot) -> bool {
             && input(p).locals.len()<=s.locals.len() && d.0.len()==p.initial.0.len(),
         Outcome::Goto(name,live) => exists |o:SiteOrigin| #[trigger] p.layout.pending.contains(o)
             && parked(p,name,live,o,d) && bank(p.x,s,d),
-        Outcome::Broke(regs) => d.3==p.break_to && bank(p.x,s,d) && d.0.take(regs.len() as int)==regs,
+        Outcome::Broke(regs) => p.layout.image.unwrap().entry.exits.len()<p.done.exits.len()
+            && d.3==p.break_to && bank(p.x,s,d) && regs.len()<=p.x.l.regs.len() && d.0.take(regs.len() as int)==regs,
         Outcome::Raised(err) => d.3 == -1 && bank(p.x,clip(s,input(p).locals.len() as int),d)
             && d.1.last()==Entry::CloseError(err),
         Outcome::Returned(values,regs) => result_suffix(p,d,values,regs,s),
@@ -391,6 +392,8 @@ pub(super) closed spec fn statement_execution(p:ImageCase,i:int,s:Store,c:Snapsh
             &&& entered_frames(p,r.route,name,live,c,w.ticks,r.frames)
             &&& t==clip(live,s.locals.len() as int) && preserves_registrations(s,live)
         }),
+        Outcome::Broke(regs) => w.named.is_none() && body_out(p,o,t,d) && s.locals.len()<=regs.len()
+            && preserves_registrations(s,Store{locals:regs,..t}),
         _ => w.named.is_none() && body_out(p,o,t,d),
     }
 }
@@ -634,7 +637,7 @@ proof fn flat_physical_arrival(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Sc
 #[verifier::spinoff_prover]
 proof fn flat_step_shape(st:Stmt,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store)
     requires flat_returns::flat_statement(st), step_in(st,g,x,s,true)==Some((h,o,t)),
-    ensures !(o is Goto || o is LoopDone), o is Broke ==> st is Break && t==s,
+    ensures !(o is Goto || o is LoopDone), o is Broke ==> st is Break && t==s && o->Broke_0==s.locals,
 {
     hide(step_in);
     step_mode_view(st,g,x,s);
@@ -757,6 +760,7 @@ proof fn group_error(p:ImageCase,r:RunGroup,c:Snapshot,d:Snapshot,t:Store,err:Va
 proof fn group_break(p:ImageCase,r:RunGroup,c:Snapshot,d:Snapshot,t:Store,regs:Seq<Value>)
     requires entered(r.pre,r.post), halts(r.pre,r.post,p.x,p.code,c,p.break_to),
         arrived(r.pre,r.post,p.x,p.code,c,d,Outcome::Broke(regs),t,p.break_to), t.locals.len()==r.pre.top,
+        p.layout.image.unwrap().entry.exits.len()<=r.pre.exits.len() && r.post.exits.len()<=p.done.exits.len(),
     ensures body_out(p,Outcome::Broke(regs),t,d), reaches(p.x.l,p.code,c,d), d.0.len()==c.0.len(),
 {
     reveal(arrived); reveal(reached_with_locals);
@@ -824,6 +828,9 @@ proof fn abrupt_flat_landing(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scop
             group_live_bounds(p,r,c,c);
             group_base(p,i,k);
             break_group_store(p,i,r,g,s,c);
+            raw_group_frame(p,i);
+            assert(p.layout.image.unwrap().entry.exits.len()<=r.pre.exits.len() && r.post.exits.len()<=p.done.exits.len())
+                by { reveal(entered); reveal(prefix); }
             group_break(p,r,c,d,t,regs);
             d
         },
@@ -874,6 +881,7 @@ proof fn flat_word_run(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,o:Ou
         d
     } else { abrupt_flat_landing(p,i,g,s,c,h,o,t,d) };
     flat_step_shape(p.body@[i],g,p.x,s,h,o,t);
+    assert(preserves_registrations(s,s)) by { reveal(preserves_registrations); reveal(prefix); }
     let ticks=choose |n:nat| #[trigger] world_trace(p.x.l,c,p.code,n)==Some(end);
     assert(first_park(p.layout,p.x,p.code,i,c,ticks)) by {
         assert(layout_block(p.body,p.layout)) by { reveal(compiled); }

@@ -6120,6 +6120,25 @@ pub(crate) closed spec fn loop_parts(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr,
     }
 }
 
+spec fn loop_finish_frame(a:Gen,done:Gen,start:int,finish:LoopFinish) -> bool {
+    let w=finish.words;
+    let f=finish.patched;
+    &&& f==(Gen{code:f.code,exits:a.exits,..w}) && f.code.len()==w.code.len()
+    &&& (forall |pc:int| 0<=pc<w.code.len() && !stopped(a,w,pc) ==> #[trigger] f.code[pc]==w.code[pc])
+    &&& (forall |j:int| a.exits.len()<=j<w.exits.len() ==> jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int))
+    &&& (done==f || emitted(f,done,54,a.top,0,0,false))
+    &&& (done==f && a.exits.len()<w.exits.len() ==> no_tbc_words(a,w,start))
+}
+
+pub(crate) closed spec fn while_layout(a:Gen,b:Gen,test:Expr,body:Block,l:LayoutBlock,f:LoopFinish) -> bool {
+    let t=l.image.unwrap().entry;
+    &&& l.image.is_some() && !l.image.unwrap().repeat && l.closed.is_some()
+    &&& l.left==t.code.len()
+    &&& loop_parts(a,t,l.closed.unwrap(),f.words,test,body)
+    &&& loop_finish_frame(a,b,l.left,f)
+    &&& goto_lowering::jump_ownership(a,t)
+}
+
 // Replay with unrelated registrations disabled, preserving the allocation
 // schedule even if the body reaches a word outside its own range.
 #[verifier::spinoff_prover]
@@ -6822,7 +6841,8 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body
             jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int),
         b == f || emitted(f,b,54,a.top,0,0,false),
         b == f && a.exits.len() < w.exits.len() ==> no_tbc_words(a,w,start),
-    ensures control_grows(a,b), forall |n: nat| runs(a,b,#[trigger] left_loop(test,body,a.scope,n)),
+    ensures control_grows(a,b), loop_finish_frame(a,b,start,LoopFinish{words:w,patched:f}),
+        forall |n: nat| runs(a,b,#[trigger] left_loop(test,body,a.scope,n)),
 {
     assert(control_grows(a,b)) by {
         assert(later(0,a,Gen {goto_sites:a.goto_sites,..b})) by {

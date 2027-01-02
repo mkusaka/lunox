@@ -69,6 +69,8 @@ pub(crate) open spec fn group_child(st:Stmt,r:RunGroup,p:LayoutSite) -> bool {
         && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post))
     &&& (st is Label ==> r.pre==r.post)
     &&& (st is If ==> if_tests(r.pre,r.post,st->If_0@,p.blocks,p.tests))
+    &&& (st is While ==> p.blocks.len()==1 && p.loop_finish.is_some()
+        && while_layout(r.pre,r.post,st->While_0,st->While_1,p.blocks[0],p.loop_finish.unwrap()))
 }
 
 closed spec fn grouped_width(ss:Seq<Stmt>,r:RunGroup) -> bool {
@@ -119,7 +121,7 @@ pub(super) proof fn append_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<R
         }),
     ensures grouped_runs(ss,sites.push(p),groups.push(RunGroup {from:sites.len() as int,to:sites.len() as int+1,pre:b,post:f}),a,f),
 {
-    hide(group_site);
+    hide(group_site); hide(group_child);
     let n=groups.len() as int;
     let i=sites.len() as int;
     let r=RunGroup {from:i,to:i+1,pre:b,post:f};
@@ -152,7 +154,7 @@ pub(super) proof fn append_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<R
     }
     assert forall |k:int,j:int| 0<=k<next.len() && next[k].from<=j<next[k].to implies
         group_site(#[trigger] next[k],#[trigger] positions[j]) && group_child(ss[j],next[k],positions[j]) by {
-        if k==n { assert(positions[j]==p); }
+        if k==n { assert(next[k]==r && j==i && positions[j]==p); }
         else { assert(next[k]==groups[k] && positions[j]==sites[j]); }
     }
 }

@@ -79,7 +79,7 @@ proof fn masked_step(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
     reveal(world_step);
 }
 
-proof fn masked_trace(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot,n:nat)
+pub(super) proof fn masked_trace(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot,n:nat)
     requires masked_registrations(a,b), world_trace(l,s,b,n)==Some(d),
     ensures world_trace(l,s,a,n)==Some(d),
     decreases n,

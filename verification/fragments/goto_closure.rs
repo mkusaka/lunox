@@ -1,4 +1,4 @@
-//! Scope walks and named-edge replay for the flat/Do/If fragment.
+//! Scope walks and named-edge replay, including repeated While turns.
 use super::*;
 #[path = "goto_cells.rs"]
 mod detach_projection;
@@ -188,6 +188,96 @@ proof fn first_true_frame(bs:Seq<(Expr,Block)>,g:Scope,x:Ctx,s:Store,i:int,u:Sto
         eval_locals(e,g,x,s);
         reveal(meaning);
         if !live(v) { first_true_frame(bs.skip(1),g,x,t,i-1,u); }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_source_step(st:Stmt,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store) -> (turn:(bool,nat,Outcome,Store))
+    requires st is While, step_in(st,g,x,s,true)==Some((h,o,t)),
+    ensures ({let (resolve,n,exit,u)=turn;
+        &&& h==g && !close_pending(s.log,s.locals.len() as int)
+        &&& whirl(st->While_0,g,rounds_in(st->While_1,g,x,resolve),n,x,s)==Some((exit,u))
+        &&& while_leave(s,Some((exit,u)))==Some((o,t))
+    }),
+{
+    hide(run_block); hide(step_in); hide(step_direct); hide(whirl); hide(while_leave);
+    step_mode_view(st,g,x,s);
+    let resolve=!step_direct(st,g,x,s,false).is_some();
+    let test=st->While_0;
+    let body=st->While_1;
+    let round=rounds_in(body,g,x,resolve);
+    assert(st==Stmt::While(test,body));
+    flat_returns::direct_while(test,body,g,x,s,resolve);
+    assert(settle(test,g,round,x,s)==Some((o,t)) && h==g) by { reveal(checked_step); reveal(kept); }
+    reveal(settle);
+    let n=choose |n:nat| #[trigger] whirl(test,g,round,n,x,s).is_some();
+    let (exit,u)=whirl(test,g,round,n,x,s).unwrap();
+    assert(!close_pending(s.log,s.locals.len() as int)) by { reveal(while_leave); }
+    (resolve,n,exit,u)
+}
+
+#[verifier::spinoff_prover]
+proof fn successful_whirl_head(test:Expr,g:Scope,x:Ctx,s:Store,round:spec_fn(Store)->Run,n:nat,o:Outcome,t:Store)
+    requires whirl(test,g,round,n,x,s)==Some((o,t)),
+    ensures n>0, meaning(test,g)(x,s).is_some(), ({let (v,u)=meaning(test,g)(x,s).unwrap();
+        if live(v) {
+            let r=round(u);
+            &&& r.is_some()
+            &&& if r.unwrap().0 is Normal { whirl(test,g,round,(n-1) as nat,x,r.unwrap().1)==Some((o,t)) }
+                else { r==Some((o,t)) }
+        } else { o is Normal && t==u }
+    }),
+{
+    reveal_with_fuel(whirl,1);
+}
+
+#[verifier::spinoff_prover]
+proof fn completed_scope_mode(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+    requires run_block(b,g,x,s,resolve).is_some(),
+    ensures run_block(b,g,x,s,resolve)==block_run(b,g,x,s),
+{
+    hide(run_block);
+    if !resolve {
+        assert(linear_block_run(b,g,x,s).is_some()) by { reveal(linear_block_run); }
+        linear_agrees(b,g,x,s);
+        reveal(linear_block_run);
+    } else { reveal(block_run); }
+}
+
+proof fn test_store_frame(e:Expr,g:Scope,x:Ctx,s:Store,v:Value,t:Store)
+    requires meaning(e,g)(x,s)==Some((v,t)),
+    ensures t.locals==s.locals, registrations(t)==registrations(s),
+{
+    eval_locals(e,g,x,s);
+    reveal(meaning);
+}
+
+proof fn while_round_view(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+    ensures rounds_in(b,g,x,resolve)(s)==run_block(b,g,x,s,resolve),
+{ reveal(rounds_in); }
+
+#[verifier::spinoff_prover]
+proof fn while_head_source(test:Expr,body:Block,g:Scope,x:Ctx,s:Store,resolve:bool,n:nat,o:Outcome,t:Store)
+    requires whirl(test,g,rounds_in(body,g,x,resolve),n,x,s)==Some((o,t)),
+    ensures n>0, meaning(test,g)(x,s).is_some(), ({let (v,u)=meaning(test,g)(x,s).unwrap();
+        &&& u.locals==s.locals && registrations(u)==registrations(s)
+        &&& if live(v) {
+            let r=run_block(body,g,x,u,resolve);
+            &&& r.is_some() && r==block_run(body,g,x,u)
+            &&& if r.unwrap().0 is Normal {
+                whirl(test,g,rounds_in(body,g,x,resolve),(n-1) as nat,x,r.unwrap().1)==Some((o,t))
+            } else { r==Some((o,t)) }
+        } else { o is Normal && t==u }
+    }),
+{
+    hide(whirl); hide(run_block); hide(rounds_in); hide(meaning); hide(block_run);
+    let round=rounds_in(body,g,x,resolve);
+    successful_whirl_head(test,g,x,s,round,n,o,t);
+    let (v,u)=meaning(test,g)(x,s).unwrap();
+    test_store_frame(test,g,x,s,v,u);
+    if live(v) {
+        while_round_view(body,g,x,u,resolve);
+        completed_scope_mode(body,g,x,u,resolve);
     }
 }
 
@@ -755,6 +845,7 @@ proof fn fenced_flat_word(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,o
     span_one(b@,i,g);
     let end=run_from_group_position(b,l,i,p.x,fenced,c,p.break_to,g,s);
     flat_step_shape(b@[i],g,p.x,s,h,o,t);
+    assert(preserves_registrations(s,s)) by { reveal(preserves_registrations); reveal(prefix); }
     barrier_arrived(r.pre,r.post,p.x,p.code,fenced,c,end,o,t,p.break_to);
     let d=if o is Normal {
         ended_at(r.post,p.x,p.code,c,end,t);
@@ -997,6 +1088,277 @@ proof fn if_test_starts(p:ImageCase,i:int,j:int,c:Snapshot,s:Store)
     assert(store(t.tested,p.x,c)==s) by { reveal(bank); reveal(store); reveal(heap); reveal(store_heap); }
 }
 
+closed spec fn while_child(p:ImageCase,i:int,d:Snapshot) -> ImageCase {
+    let s=p.layout.sites[i];
+    let l=s.blocks[0];
+    ImageCase{body:p.body@[i]->While_1,layout:l,done:l.closed.unwrap(),x:p.x,code:p.code,initial:d,
+        break_to:s.loop_finish.unwrap().words.code.len() as int}
+}
+
+#[verifier::spinoff_prover]
+proof fn while_group(p:ImageCase,i:int) -> (r:RunGroup)
+    requires compiled(p), 0<=i<p.body.len(), p.body@[i] is While,
+    ensures ({let s=p.layout.sites[i]; let f=s.loop_finish.unwrap(); let st=p.body@[i]; let l=s.blocks[0];
+        &&& r==p.layout.runs[group_index(p.layout.runs,i)] && r.from==i && r.to==i+1
+        &&& r.pre.code.len()==s.left && r.post.code.len()==s.right
+        &&& s.blocks.len()==1 && s.jump.is_none() && s.loop_finish.is_some()
+        &&& layout_block(st->While_1,l) && while_layout(r.pre,r.post,st->While_0,st->While_1,l,f)
+        &&& r.pre.top==r.post.top && r.pre.scope==r.post.scope && r.pre.exits==r.post.exits
+        &&& p.layout.left<=s.left<=l.left<=l.right<=l.closed.unwrap().code.len()<f.words.code.len()<=s.right<=p.layout.right
+    }),
+{
+    hide(layout_block);
+    let b=p.body;
+    let l=p.layout;
+    let st=b@[i];
+    let s=l.sites[i];
+    let f=s.loop_finish.unwrap();
+    let child=s.blocks[0];
+    assert(layout_block(b,l)) by { reveal(compiled); }
+    let k=group_at(b,l,i);
+    let r=l.runs[k];
+    root_layout_site(b,l,i);
+    site_child(st,s,0);
+    while_source_child(st);
+    assert(layout_block(st->While_1,child));
+    layout_emitted(st->While_1,child);
+    assert(l.left<=s.left && s.right<=l.right) by { reveal(layout_block); }
+    reveal(while_layout); reveal(loop_parts); reveal(loop_finish_frame); reveal(widened); reveal(entered); reveal(grows);
+    reveal(emitted); reveal(pushed);
+    r
+}
+
+#[verifier::spinoff_prover]
+proof fn while_control_word(p:ImageCase,i:int,pc:int)
+    requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While,
+        ({let s=p.layout.sites[i]; s.left<=pc<s.right && !outward_word(s.blocks[0],pc)}),
+    ensures p.code[pc]==p.layout.runs[group_index(p.layout.runs,i)].post.code[pc],
+{
+    hide(layout_block);
+    let b=p.body;
+    let l=p.layout;
+    let s=l.sites[i];
+    let r=while_group(p,i);
+    assert(layout_block(b,l)) by { reveal(compiled); }
+    raw_group_frame(p,i);
+    if owned_at(l,pc) {
+        let o=named_patch_at_site(b,l,i,pc);
+        only_child_pending(s,o);
+        pending_entry_pc(b@[i]->While_1,s.blocks[0],o);
+    }
+    if outward_word(l,pc) {
+        let o=choose |o:SiteOrigin| #[trigger] l.pending.contains(o) && o.pc==pc;
+        pending_patch_at_site(b,l,i,o);
+        only_child_pending(s,o);
+        pending_entry_pc(b@[i]->While_1,s.blocks[0],o);
+    }
+    raw_group_word(p,r.pre,r.post,pc);
+    reveal(aim); reveal(stopped);
+}
+
+proof fn while_outside_child(l:LayoutBlock,b:Block,pc:int)
+    requires layout_block(b,l), pc<l.left || l.right<=pc,
+    ensures !outward_word(l,pc),
+{
+    hide(layout_block);
+    if outward_word(l,pc) {
+        let o=choose |o:SiteOrigin| #[trigger] l.pending.contains(o) && o.pc==pc;
+        pending_entry_pc(b,l,o);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_control_targets(p:ImageCase,i:int)
+    requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While,
+    ensures ({let s=p.layout.sites[i]; let l=s.blocks[0]; let w=s.loop_finish.unwrap().words; let back=l.closed.unwrap().code.len() as int;
+        &&& jumps_to(p.code,back,s.left) && s.right<p.code.len()
+        &&& (w.code.len()<s.right ==> s.right==w.code.len()+1 && word(p.code[w.code.len() as int],54,l.image.unwrap().entry.top,0,0,false))
+    }),
+{
+    let r=while_group(p,i);
+    let s=p.layout.sites[i];
+    let l=s.blocks[0];
+    let f=s.loop_finish.unwrap();
+    let w=f.words;
+    let back=l.closed.unwrap().code.len() as int;
+    image_extent(p);
+    reveal(while_layout); reveal(loop_parts); reveal(loop_finish_frame); reveal(widened); reveal(entered);
+    reveal(emitted); reveal(pushed); reveal(stopped); reveal(jumps_to);
+    let t=l.image.unwrap().entry;
+    let h=l.closed.unwrap();
+    goto_lowering::break_ownership_bounds(r.pre,t);
+    assert(!stopped(r.pre,w,back)) by {
+        assert forall |k:int| r.pre.exits.len()<=k<w.exits.len() implies #[trigger] w.exits[k]<back by {
+            assert(w.exits[k]==h.exits[k]);
+            if k<t.exits.len() { assert(h.exits[k]==t.exits[k]) by { reveal(prefix); } }
+        }
+    }
+    while_outside_child(l,p.body@[i]->While_1,back);
+    while_control_word(p,i,back);
+    if w.code.len()<s.right {
+        while_outside_child(l,p.body@[i]->While_1,w.code.len() as int);
+        while_control_word(p,i,w.code.len() as int);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_backedge(p:ImageCase,i:int,q:ImageCase,c:Snapshot,s:Store,outer:ISet<int>) -> (d:Snapshot)
+    requires compiled(p), compiled(q), patch_frame(p), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial), machine_result(q,Outcome::Normal,s,c),
+    ensures d.3==p.layout.sites[i].left && bank(p.x,s,d) && d.0.len()==c.0.len(),
+        world_trace(p.x.l,c,p.code,1)==Some(d), skips(p.x,p.code,c,1,if_test_parks(p.layout,i,outer)),
+{
+    let r=while_group(p,i);
+    while_control_targets(p,i);
+    while_parks(p,i,outer);
+    assert(c.3==q.done.code.len() && p.x.l.regs.len()<=c.0.len()) by { reveal(machine_result); reveal(bank); }
+    let start=r.pre.code.len() as int;
+    goto_lowering::jump_at(p.x.l,p.code,c,start);
+    let d=(c.0,c.1,c.2,start);
+    assert(bank(p.x,s,d)) by { reveal(bank); reveal(heap); }
+    let stop=if_test_parks(p.layout,i,outer);
+    assert(!stop.contains(c.3));
+    assert forall |k:nat| k<1 && #[trigger] world_trace(p.x.l,c,p.code,k).is_some()
+        implies !stop.contains(world_trace(p.x.l,c,p.code,k).unwrap().3) by { assert(k==0); }
+    d
+}
+
+#[verifier::spinoff_prover]
+proof fn while_exit_close(p:ImageCase,i:int,d:Snapshot,live:Store,o:Outcome,t:Store) -> (out:(Snapshot,nat))
+    requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While, bank(p.x,live,d),
+        ({let site=p.layout.sites[i]; let r=p.layout.runs[group_index(p.layout.runs,i)];
+            &&& d.3==site.loop_finish.unwrap().words.code.len() && 0<=r.pre.top<=live.locals.len()
+            &&& leave_store(r.pre.top as usize,live)==Some((o,t))
+            &&& (d.3==site.right ==> !close_pending(live.log,r.pre.top))
+        }),
+    ensures ({let site=p.layout.sites[i]; let r=p.layout.runs[group_index(p.layout.runs,i)]; let (e,n)=out;
+        &&& n<=1 && n==site.right-d.3 && e.0.len()==d.0.len() && world_trace(p.x.l,d,p.code,n)==Some(e)
+        &&& bank(p.x,t,e) && t.locals.len()==r.pre.top
+        &&& if o is Normal { e.3==site.right } else { o is Raised && e.3== -1 && e.1.last()==Entry::CloseError(o->Raised_0) }
+    }),
+{
+    let r=while_group(p,i);
+    let site=p.layout.sites[i];
+    while_control_targets(p,i);
+    if d.3<site.right {
+        let a=r.pre;
+        stay(p.x.l,p.code,d);
+        assert(tag(p.code[d.3])==54 && a_of(p.code[d.3])==a.top) by { reveal(word); reveal(while_layout); reveal(loop_parts); reveal(grows); }
+        reveal(bank);
+        let e=lexical_close(a,p.x,p.code,d,d,live);
+        assert(bank(p.x,t,e) && t.locals.len()==a.top) by { reveal(store); reveal(heap); reveal(store_heap); }
+        assert(o is Normal || o is Raised) by { reveal(leave_store); }
+        (e,1nat)
+    } else {
+        assert(o is Normal && t==clip(live,r.pre.top)) by { reveal(leave_store); reveal(drain_scope); reveal(clip); }
+        clipped_bank(p.x,live,d,r.pre.top);
+        assert(t.locals.len()==r.pre.top) by { reveal(clip); }
+        (d,0nat)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_test_start(p:ImageCase,i:int,c:Snapshot,s:Store)
+    requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While,
+        ({let r=p.layout.runs[group_index(p.layout.runs,i)]; c.3==r.pre.code.len() && s.locals.len()==r.pre.top}),
+        reaches(p.x.l,p.code,p.initial,c), c.0.len()==p.initial.0.len(), bank(p.x,s,c),
+    ensures ({let site=p.layout.sites[i]; let r=p.layout.runs[group_index(p.layout.runs,i)];
+        let t=site.blocks[0].image.unwrap().entry;
+        let test=IfTest{before:r.pre,tested:t,next:site.loop_finish.unwrap().words.code.len() as int};
+        &&& if t==r.pre { known_truth(p.body@[i]->While_0,true) } else {
+            &&& chooses(r.pre,t,meaning(p.body@[i]->While_0,r.pre.scope)) && if_test_words(test,p.code)
+            &&& starts(r.pre.code.len() as int,open(t),p.x,p.code,c) && store(t,p.x,c)==s
+            &&& t.code.len()<p.code.len() && test.next<p.code.len()
+        }
+    }),
+{
+    let r=while_group(p,i);
+    let site=p.layout.sites[i];
+    let l=site.blocks[0];
+    let t=l.image.unwrap().entry;
+    if t==r.pre {
+        reveal(while_layout); reveal(loop_parts);
+    } else {
+        let f=site.loop_finish.unwrap();
+        let w=f.words;
+        let h=l.closed.unwrap();
+        let test=IfTest{before:r.pre,tested:t,next:w.code.len() as int};
+        let open_t=open(t);
+        reveal(while_layout); reveal(loop_parts); reveal(loop_finish_frame); reveal(emitted); reveal(pushed);
+        assert(widened(t,h));
+        assert(prefix(open_t.constants,r.post.constants) && prefix(open_t.captured,r.post.captured)
+            && open_t.outer==r.post.outer && open_t.stack<=r.post.stack) by { reveal(entered); reveal(widened); reveal(prefix); reveal(open); }
+        arm_served(p,i,open_t);
+        assert forall |pc:int| r.pre.code.len()<=pc<t.code.len() implies #[trigger] p.code[pc]==w.code[pc] by {
+            while_outside_child(l,p.body@[i]->While_1,pc);
+            while_control_word(p,i,pc);
+            goto_lowering::break_ownership_bounds(r.pre,t);
+            assert(!stopped(r.pre,w,pc)) by {
+                reveal(stopped); reveal(grows); reveal(widened); reveal(entered);
+                if stopped(r.pre,w,pc) {
+                    let j=choose |j:int| r.pre.exits.len()<=j<w.exits.len() && #[trigger] w.exits[j]==pc;
+                    assert(h.exits[j]==pc && j>=t.exits.len());
+                }
+            }
+        }
+        assert(if_test_words(test,p.code)) by { assert(p.code[t.code.len()-1]==w.code[t.code.len()-1]); }
+        assert(open_t.scope.flags==p.layout.image.unwrap().entry.scope.flags && open_t.top<=p.x.l.regs.len()) by {
+            raw_group_frame(p,i);
+            reveal(entered); reveal(open); reveal(grows); reveal(bank);
+        }
+        image_extent(p);
+        starts_in_scope(p,open_t,c);
+        assert(store(t,p.x,c)==s) by { reveal(store); reveal(bank); reveal(heap); reveal(store_heap); reveal(grows); }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_body_word(p:ImageCase,i:int,pc:int)
+    requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While,
+        ({let l=p.layout.sites[i].blocks[0]; l.left<=pc<l.closed.unwrap().code.len()}),
+    ensures ({let site=p.layout.sites[i]; let l=site.blocks[0]; let t=l.image.unwrap().entry; let h=l.closed.unwrap();
+        &&& stopped(t,h,pc) ==> jumps_to(p.code,pc,site.loop_finish.unwrap().words.code.len() as int)
+        &&& !stopped(t,h,pc) && !outward_word(l,pc) ==> p.code[pc]==h.code[pc]
+    }),
+{
+    hide(layout_block);
+    let b=p.body;
+    let st=b@[i];
+    let r=while_group(p,i);
+    let site=p.layout.sites[i];
+    let l=site.blocks[0];
+    let t=l.image.unwrap().entry;
+    let h=l.closed.unwrap();
+    let f=site.loop_finish.unwrap();
+    let w=f.words;
+    reveal(while_layout); reveal(loop_parts); reveal(loop_finish_frame);
+    goto_lowering::break_ownership_bounds(r.pre,t);
+    if stopped(t,h,pc) {
+        let j=choose |j:int| t.exits.len()<=j<h.exits.len() && #[trigger] h.exits[j]==pc;
+        assert(r.pre.exits.len()<=j<w.exits.len() && w.exits[j]==pc) by { reveal(prefix); }
+        if outward_word(l,pc) {
+            let o=choose |o:SiteOrigin| #[trigger] l.pending.contains(o) && o.pc==pc;
+            assert(block_goto(l.sites,o)) by { reveal(layout_block); }
+            let path=select_route(st->While_1,l,o);
+            layout_named_not_break(st->While_1,l,path,o);
+        }
+        while_control_word(p,i,pc);
+        assert(r.post.code[pc]==f.patched.code[pc]) by { reveal(emitted); reveal(pushed); }
+        reveal(jumps_to);
+    } else if !outward_word(l,pc) {
+        while_control_word(p,i,pc);
+        assert(!stopped(r.pre,w,pc)) by {
+            reveal(stopped); reveal(prefix); reveal(widened); reveal(entered);
+            if stopped(r.pre,w,pc) {
+                let j=choose |j:int| r.pre.exits.len()<=j<w.exits.len() && #[trigger] w.exits[j]==pc;
+                assert(h.exits[j]==pc);
+                if j<t.exits.len() { assert(t.exits[j]==pc); }
+            }
+        }
+        assert(r.post.code[pc]==f.patched.code[pc]==w.code[pc]==h.code[pc]) by { reveal(emitted); reveal(pushed); }
+    }
+}
+
 closed spec fn if_arm_case(p:ImageCase,i:int,j:int,c:Snapshot) -> ImageCase {
     let st=p.body@[i];
     let l=p.layout.sites[i].blocks[j];
@@ -1115,6 +1477,45 @@ proof fn if_arm_code_word(p:ImageCase,i:int,j:int,pc:int)
 }
 
 #[verifier::spinoff_prover]
+proof fn nested_image(p:ImageCase,q:ImageCase,i:int,s:Store)
+    requires compiled(p), 0<=i<p.body.len(), layout_block(q.body,q.layout), q.x==p.x && q.code==p.code,
+        q.layout.closed==Some(q.done) && !q.layout.image.unwrap().repeat && sane(q.layout.image.unwrap().entry),
+        q.initial.3==q.layout.left && q.initial.0.len()==p.initial.0.len(), reaches(p.x.l,p.code,p.initial,q.initial),
+        bank(q.x,s,q.initial), s.locals.len()==q.layout.image.unwrap().entry.top,
+        ({let a=q.layout.image.unwrap().entry; let r=p.layout.runs[group_index(p.layout.runs,i)];
+            &&& a.scope.flags==p.layout.image.unwrap().entry.scope.flags
+            &&& prefix(q.done.constants,r.post.constants) && prefix(q.done.captured,r.post.captured)
+            &&& q.done.outer==r.post.outer && q.done.stack<=r.post.stack && q.done.code.len()<p.code.len()
+            &&& a.exits.len()<q.done.exits.len() ==> q.done.code.len()<=q.break_to<p.code.len()
+        }),
+        forall |pc:int| q.layout.left<=pc<q.done.code.len() && !outward_word(q.layout,pc)
+            && !stopped(q.layout.image.unwrap().entry,q.done,pc) ==> #[trigger] q.code[pc]==q.done.code[pc],
+        forall |j:int| q.layout.image.unwrap().entry.exits.len()<=j<q.done.exits.len()
+            ==> jumps_to(q.code,#[trigger] q.done.exits[j] as int,q.break_to),
+    ensures compiled(q), input(q)==s,
+{
+    hide(layout_block); hide(compiled);
+    layout_emitted(q.body,q.layout);
+    let a=q.layout.image.unwrap().entry;
+    let v=masked_done(q);
+    let aimed=aim(a,v,p.code);
+    assert(aimed.code.len()==q.done.code.len() && v.exits==q.done.exits) by { reveal(masked_done); reveal(aim); }
+    arm_served(p,i,aimed);
+    assert forall |pc:int| a.code.len()<=pc<aimed.code.len() implies #[trigger] p.code[pc]==aimed.code[pc] by {
+        reveal(aim); reveal(masked_done); reveal(stopped);
+    }
+    assert(aimed.scope.flags==a.scope.flags && aimed.top==a.top<=p.x.l.regs.len()) by {
+        reveal(aim); reveal(masked_done); reveal(widened); reveal(bank);
+    }
+    starts_in_scope(p,aimed,q.initial);
+    assert(begins(a.code.len() as int,aimed,q.x,q.code,q.initial)) by {
+        reveal(compiled); reveal(masked_halts); reveal(halts); reveal(begins);
+    }
+    assert(compiled(q)) by { reveal(compiled); reveal(masked_halts); reveal(halts); }
+    assert(input(q)==s) by { reveal(input); reveal(bank); reveal(store); reveal(heap); reveal(store_heap); }
+}
+
+#[verifier::spinoff_prover]
 proof fn compile_if_arm(p:ImageCase,i:int,j:int,c:Snapshot,s:Store) -> (q:ImageCase)
     requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is If, 0<=j<=p.body@[i]->If_0.len(),
         ({let r=p.layout.runs[group_index(p.layout.runs,i)]; c.3==p.layout.sites[i].blocks[j].left && s.locals.len()==r.pre.top}),
@@ -1140,35 +1541,88 @@ proof fn compile_if_arm(p:ImageCase,i:int,j:int,c:Snapshot,s:Store) -> (q:ImageC
     assert(layout_block(q.body,q.layout));
     layout_emitted(q.body,q.layout);
     image_extent(p);
-    let v=masked_done(q);
-    let aimed=aim(q0,v,p.code);
-    assert(aimed.code.len()==q.done.code.len() && v.exits==q.done.exits) by { reveal(masked_done); reveal(aim); }
-    assert(prefix(aimed.constants,r.post.constants) && prefix(aimed.captured,r.post.captured)
-        && aimed.outer==r.post.outer && aimed.stack<=r.post.stack) by { reveal(aim); reveal(masked_done); }
-    arm_served(p,i,aimed);
-    assert forall |pc:int| q0.code.len()<=pc<aimed.code.len() implies #[trigger] p.code[pc]==aimed.code[pc] by {
-        if !outward_word(q.layout,pc) && !stopped(q0,q.done,pc) { if_arm_code_word(p,i,j,pc); }
-        reveal(aim); reveal(masked_done); reveal(stopped);
-    }
-    assert(aimed.scope.flags==a.scope.flags && aimed.top<=p.x.l.regs.len()) by {
-        reveal(aim); reveal(masked_done); reveal(widened); reveal(entered); reveal(bank);
-    }
-    starts_in_scope(p,aimed,c);
-    assert(begins(q0.code.len() as int,aimed,p.x,q.code,c)) by {
-        reveal(begins); reveal(masked_halts); reveal(halts); reveal(wired); reveal(starts);
-    }
+    assert forall |pc:int| q.layout.left<=pc<q.done.code.len() && !outward_word(q.layout,pc) && !stopped(q0,q.done,pc)
+        implies #[trigger] p.code[pc]==q.done.code[pc] by { if_arm_code_word(p,i,j,pc); }
     goto_lowering::break_ownership_bounds(r.pre,q0);
     goto_lowering::break_ownership_bounds(q0,q.done);
     goto_lowering::break_ownership_bounds(q.done,r.post);
     assert(prefix(q.done.exits,p.done.exits)) by { reveal(prefix); reveal(entered); }
-    assert(halts(q0,v,p.x,q.code,c,q.break_to)) by {
-        reveal(halts); reveal(masked_halts); reveal(prefix); reveal(masked_done); reveal(aim); reveal(entered);
-        assert(q0.exits.len()<v.exits.len() ==> a.exits.len()<p.done.exits.len() && v.code.len()<=p.done.code.len());
-        assert forall |h:int| q0.exits.len()<=h<v.exits.len() implies jumps_to(q.code,#[trigger] v.exits[h] as int,q.break_to)
-            by { assert(a.exits.len()<=h<p.done.exits.len() && p.done.exits[h]==v.exits[h]); }
+    assert forall |h:int| q0.exits.len()<=h<q.done.exits.len() implies jumps_to(q.code,#[trigger] q.done.exits[h] as int,q.break_to) by {
+        reveal(masked_halts); reveal(halts); reveal(prefix); reveal(masked_done); reveal(entered);
+        assert(a.exits.len()<=h<p.done.exits.len() && p.done.exits[h]==q.done.exits[h]);
     }
-    assert(compiled(q)) by { reveal(compiled); reveal(masked_halts); }
-    assert(input(q)==s) by { reveal(input); reveal(bank); reveal(store); reveal(heap); reveal(store_heap); }
+    reveal(masked_halts); reveal(halts); reveal(masked_done); reveal(entered); reveal(prefix);
+    nested_image(p,q,i,s);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn while_child_without_tbc(p:ImageCase,q:ImageCase,i:int)
+    requires compiled(p), compiled(q), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While,
+        q==while_child(p,i,q.initial), pending_parks(q.layout,q.code),
+        ({let site=p.layout.sites[i]; let r=p.layout.runs[group_index(p.layout.runs,i)]; let w=site.loop_finish.unwrap().words;
+            r.pre.exits.len()<w.exits.len() && w.code.len()==site.right}),
+    ensures forall |pc:int| q.layout.left<=pc<q.done.code.len() ==> tag(#[trigger] q.code[pc])!=55 && tag(q.code[pc])!=75,
+{
+    hide(layout_block); hide(compiled);
+    let r=while_group(p,i);
+    let f=p.layout.sites[i].loop_finish.unwrap();
+    let w=f.words;
+    let l=q.layout;
+    let t=l.image.unwrap().entry;
+    let h=q.done;
+    reveal(while_layout); reveal(loop_finish_frame); reveal(loop_parts); reveal(emitted); reveal(pushed);
+    assert(r.post==f.patched && no_tbc_words(r.pre,w,l.left));
+    goto_lowering::break_ownership_bounds(r.pre,t);
+    assert forall |pc:int| l.left<=pc<h.code.len() implies tag(#[trigger] q.code[pc])!=55 && tag(q.code[pc])!=75 by {
+        if stopped(t,h,pc) {
+            while_body_word(p,i,pc);
+            reveal(jumps_to);
+        } else if outward_word(l,pc) {
+            let o=choose |o:SiteOrigin| #[trigger] l.pending.contains(o) && o.pc==pc;
+            pending_park_words(l,q.code,o);
+        } else {
+            while_body_word(p,i,pc);
+            assert(!stopped(r.pre,w,pc)) by {
+                reveal(stopped); reveal(prefix);
+                if stopped(r.pre,w,pc) {
+                    let j=choose |j:int| r.pre.exits.len()<=j<w.exits.len() && #[trigger] w.exits[j]==pc;
+                    assert(h.exits[j]==pc);
+                    if j<t.exits.len() { assert(t.exits[j]==pc); }
+                }
+            }
+            assert(q.code[pc]==h.code[pc]==w.code[pc]);
+            reveal(no_tbc_words);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn compile_while_child(p:ImageCase,i:int,c:Snapshot,s:Store) -> (q:ImageCase)
+    requires compiled(p), patch_frame(p), 0<=i<p.body.len(), p.body@[i] is While,
+        ({let r=p.layout.runs[group_index(p.layout.runs,i)]; c.3==p.layout.sites[i].blocks[0].left && s.locals.len()==r.pre.top}),
+        reaches(p.x.l,p.code,p.initial,c), c.0.len()==p.initial.0.len(), bank(p.x,s,c),
+    ensures q==while_child(p,i,c), compiled(q), input(q)==s, q.layout.image.unwrap().entry.scope==p.layout.runs[group_index(p.layout.runs,i)].pre.scope,
+{
+    hide(layout_block); hide(compiled);
+    let r=while_group(p,i);
+    let q=while_child(p,i,c);
+    let t=q.layout.image.unwrap().entry;
+    let w=p.layout.sites[i].loop_finish.unwrap().words;
+    reveal(while_layout); reveal(loop_parts); reveal(loop_finish_frame);
+    assert(sane(t) && t.scope==r.pre.scope && t.top==r.pre.top) by { reveal(grows); reveal(widened); reveal(entered); }
+    assert(t.scope.flags==p.layout.image.unwrap().entry.scope.flags) by { raw_group_frame(p,i); reveal(entered); }
+    assert(prefix(q.done.constants,r.post.constants) && prefix(q.done.captured,r.post.captured)
+        && q.done.outer==r.post.outer && q.done.stack<=r.post.stack) by { reveal(emitted); reveal(pushed); }
+    assert forall |pc:int| q.layout.left<=pc<q.done.code.len() && !outward_word(q.layout,pc) && !stopped(t,q.done,pc)
+        implies #[trigger] q.code[pc]==q.done.code[pc] by { while_body_word(p,i,pc); }
+    assert forall |j:int| t.exits.len()<=j<q.done.exits.len() implies jumps_to(q.code,#[trigger] q.done.exits[j] as int,q.break_to) by {
+        let pc=q.done.exits[j] as int;
+        assert(q.layout.left<=pc<q.done.code.len() && stopped(t,q.done,pc)) by { reveal(widened); reveal(entered); }
+        while_body_word(p,i,pc);
+    }
+    image_extent(p);
+    nested_image(p,q,i,s);
     q
 }
 
@@ -1264,6 +1718,76 @@ proof fn if_test_stops(p:ImageCase,i:int,j:int,outer:ISet<int>)
             }
             if o.level<o.top { assert(tag(p.code[pc])==54) by { reveal(word); } }
         }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_parks(p:ImageCase,i:int,outer:ISet<int>)
+    requires compiled(p), pending_parks(p.layout,p.code), foreign_parks(p,outer), 0<=i<p.body.len(), p.body@[i] is While,
+    ensures ({let l=p.layout.sites[i].blocks[0]; let stop=if_test_parks(p.layout,i,outer);
+        forall |pc:int| #[trigger] stop.contains(pc) ==> 0<=pc<p.code.len()
+            && (tag(p.code[pc])==54 || tag(p.code[pc])==56)
+            && (p.layout.sites[i].left<=pc<p.layout.sites[i].right ==> l.left<=pc<l.right)
+    }),
+{
+    hide(layout_block); hide(compiled);
+    let b=p.body;
+    let l=p.layout;
+    let site=l.sites[i];
+    let child=site.blocks[0];
+    let stop=if_test_parks(l,i,outer);
+    let r=while_group(p,i);
+    assert(layout_block(b,l)) by { reveal(compiled); }
+    assert forall |pc:int| #[trigger] stop.contains(pc) implies 0<=pc<p.code.len()
+        && (tag(p.code[pc])==54 || tag(p.code[pc])==56) && (site.left<=pc<site.right ==> child.left<=pc<child.right) by {
+        if !outer.contains(pc) {
+            let o=choose |o:SiteOrigin| #[trigger] if_park_origin(l,i,o) && pc==goto_entry(o);
+            assert(l.pending.contains(o) || site_goto(site,o)) by { reveal(if_park_origin); }
+            if site_goto(site,o) { executing_site_park(p,i,o); }
+            else { pending_park_words(l,p.code,o); }
+            if site.left<=pc<site.right {
+                assert(block_goto(l.sites,o)) by {
+                    reveal(layout_block);
+                    if site_goto(site,o) { goto_in_block(l.sites,i,o); }
+                }
+                park_at_site(b,l,i,o);
+                only_child_pending(site,o);
+                pending_entry_pc(b@[i]->While_1,child,o);
+            }
+            if o.level<o.top { assert(tag(p.code[pc])==54) by { reveal(word); } }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn run_while_test(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,v:Value,u:Store,outer:ISet<int>) -> (out:(Snapshot,nat))
+    requires compiled(p), patch_frame(p), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, meaning(p.body@[i]->While_0,g)(p.x,s)==Some((v,u)),
+        ({let r=p.layout.runs[group_index(p.layout.runs,i)]; g==r.pre.scope && s.locals.len()==r.pre.top && c.3==r.pre.code.len()}),
+        reaches(p.x.l,p.code,p.initial,c), c.0.len()==p.initial.0.len(), bank(p.x,s,c),
+    ensures ({let site=p.layout.sites[i]; let l=site.blocks[0];
+        &&& out.0.3==if live(v) { l.left } else { site.loop_finish.unwrap().words.code.len() as int }
+        &&& world_trace(p.x.l,c,p.code,out.1)==Some(out.0) && out.0.0.len()==c.0.len() && bank(p.x,u,out.0)
+        &&& skips(p.x,p.code,c,out.1,if_test_parks(p.layout,i,outer))
+    }),
+{
+    let r=while_group(p,i);
+    let site=p.layout.sites[i];
+    let l=site.blocks[0];
+    let t=l.image.unwrap().entry;
+    let e=p.body@[i]->While_0;
+    while_test_start(p,i,c,s);
+    if t==r.pre {
+        assert(live(v) && u==s) by { reveal(known_truth); reveal(meaning); }
+        (c,0nat)
+    } else {
+        while_parks(p,i,outer);
+        let w=site.loop_finish.unwrap().words;
+        let test=IfTest{before:r.pre,tested:t,next:w.code.len() as int};
+        let stop=if_test_parks(p.layout,i,outer);
+        assert(l.left==t.code.len() && t.scope==r.pre.scope && t.top==r.pre.top) by { reveal(while_layout); reveal(loop_parts); reveal(grows); }
+        let out=execute_if_test_skipping(test,e,p.x,p.code,c,v,u,stop);
+        out
     }
 }
 
@@ -1434,21 +1958,16 @@ closed spec fn if_arm_parks(p:ImageCase,i:int,j:int,outer:ISet<int>) -> ISet<int
 }
 
 #[verifier::spinoff_prover]
-proof fn if_arm_pending(p:ImageCase,i:int,j:int,q:ImageCase)
+proof fn child_pending_words(p:ImageCase,i:int,j:int,q:ImageCase)
     requires compiled(p), compiled(q), pending_parks(p.layout,p.code),
-        0<=i<p.body.len(), p.body@[i] is If, 0<=j<=p.body@[i]->If_0.len(), q==if_arm_case(p,i,j,q.initial),
+        0<=i<p.body.len(), 0<=j<p.layout.sites[i].blocks.len(), q.layout==p.layout.sites[i].blocks[j], q.code==p.code,
     ensures pending_parks(q.layout,q.code),
 {
     hide(layout_block); hide(compiled);
     assert(layout_block(p.body,p.layout) && layout_block(q.body,q.layout)) by { reveal(compiled); }
-    root_layout_site(p.body,p.layout,i);
-    let st=p.body@[i];
-    let k=group_at(p.body,p.layout,i);
-    let r=p.layout.runs[k];
-    let site=p.layout.sites[i];
-    if_arm_at(r.pre,r.post,st->If_0@,site.blocks,site.tests,j);
     image_extent(q);
     let l=q.layout;
+    assert(0<=l.left) by { layout_emitted(q.body,l); }
     assert forall |o:SiteOrigin| #[trigger] l.pending.contains(o) implies park_in(q.code,l.left,l.right,o) by {
         goto_in_site(p.layout.sites[i],o,j);
         executing_site_park(p,i,o);
@@ -1494,6 +2013,85 @@ proof fn if_arm_foreign(p:ImageCase,i:int,j:int,q:ImageCase,outer:ISet<int>)
             if o.level<o.top { assert(tag(p.code[pc])==54) by { reveal(word); } }
         }
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_child_foreign(p:ImageCase,q:ImageCase,i:int,outer:ISet<int>)
+    requires compiled(p), compiled(q), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial),
+    ensures foreign_parks(q,if_arm_parks(p,i,0,outer)),
+{
+    hide(layout_block); hide(compiled);
+    let r=while_group(p,i);
+    let l=p.layout;
+    let site=l.sites[i];
+    let stop=if_arm_parks(p,i,0,outer);
+    let full=if_test_parks(l,i,outer);
+    while_parks(p,i,outer);
+    assert(layout_block(p.body,l)) by { reveal(compiled); }
+    assert forall |pc:int| #[trigger] stop.contains(pc) implies 0<=pc<q.code.len()
+        && (pc<q.layout.left || q.layout.right<=pc) && (tag(q.code[pc])==54 || tag(q.code[pc])==56) by {
+        if !outer.contains(pc) {
+            let o=choose |o:SiteOrigin| #[trigger] if_park_origin(l,i,o) && !q.layout.pending.contains(o) && pc==goto_entry(o);
+            assert(full.contains(pc));
+            assert(!site_goto(site,o)) by { if site_goto(site,o) { only_child_pending(site,o); } }
+            assert(l.pending.contains(o)) by { reveal(if_park_origin); }
+            if q.layout.left<=pc<q.layout.right {
+                assert(block_goto(l.sites,o)) by { reveal(layout_block); }
+                park_at_site(p.body,l,i,o);
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn without_tbc_image(q:ImageCase,outer:ISet<int>) -> (p:ImageCase)
+    requires compiled(q), pending_parks(q.layout,q.code), foreign_parks(q,outer),
+        forall |pc:int| q.layout.left<=pc<q.done.code.len() ==> tag(#[trigger] q.code[pc])!=55 && tag(q.code[pc])!=75,
+    ensures p==(ImageCase{code:p.code,..q}), world_threading::masked_registrations(q.code,p.code),
+        compiled(p), input(p)==input(q), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        forall |pc:int| 0<=pc<p.code.len() ==> tag(#[trigger] p.code[pc])!=55 && tag(p.code[pc])!=75,
+{
+    hide(layout_block); hide(compiled);
+    let a=q.layout.image.unwrap().entry;
+    let code=Seq::new(q.code.len(),|pc:int| world_threading::without_registration(q.code[pc]));
+    let p=ImageCase{code,..q};
+    assert(world_threading::masked_registrations(q.code,code));
+    assert forall |pc:int| 0<=pc<code.len() implies tag(#[trigger] code[pc])!=55 && tag(code[pc])!=75 by {
+        assert(tag(127u32)==127) by (bit_vector);
+    }
+    assert(layout_block(q.body,q.layout) && q.layout.closed==Some(q.done) && masked_halts(q)) by { reveal(compiled); }
+    layout_emitted(q.body,q.layout);
+    image_extent(q);
+    let old=aim(a,masked_done(q),q.code);
+    let new=aim(a,masked_done(p),code);
+    assert forall |pc:int| q.layout.left<=pc<q.done.code.len() implies #[trigger] code[pc]==q.code[pc] by {};
+    assert(allocation_schedule(q.x,q.code,q.initial)) by { reveal(masked_halts); reveal(halts); reveal(begins); reveal(starts); }
+    world_threading::masked_allocations(q.x,q.code,code,q.initial);
+    assert forall |pc:int| a.code.len()<=pc<new.code.len() implies #[trigger] code[pc]==new.code[pc] by {
+        assert(q.code[pc]==old.code[pc]) by { reveal(masked_halts); reveal(halts); reveal(begins); reveal(starts); reveal(wired); }
+        assert(new.code[pc]==old.code[pc]) by { reveal(masked_done); reveal(aim); reveal(stopped); }
+    }
+    assert(begins(a.code.len() as int,new,q.x,code,q.initial)) by {
+        reveal(masked_halts); reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(masked_done); reveal(aim);
+        if tag(q.code[0])==83 { assert(code[0]==q.code[0]); }
+    }
+    assert(masked_halts(p)) by {
+        reveal(masked_halts); reveal(halts); reveal(masked_done); reveal(stopped);
+        assert forall |j:int| a.exits.len()<=j<q.done.exits.len() implies jumps_to(code,#[trigger] q.done.exits[j] as int,q.break_to) by {
+            let pc=q.done.exits[j] as int;
+            assert(jumps_to(q.code,pc,q.break_to));
+            assert(tag(q.code[pc])==56) by { reveal(jumps_to); }
+            assert(0<=pc<code.len()) by { reveal(widened); reveal(entered); }
+            assert(code[pc]==q.code[pc]);
+            reveal(jumps_to);
+        }
+    }
+    assert(compiled(p)) by { reveal(compiled); }
+    pending_parks_slice(q.layout,q.code,code);
+    assert forall |pc:int| #[trigger] outer.contains(pc) implies 0<=pc<code.len()
+        && (pc<q.layout.left || q.layout.right<=pc) && (tag(code[pc])==54 || tag(code[pc])==56) by { assert(code[pc]==q.code[pc]); }
+    p
 }
 
 #[verifier::spinoff_prover]
@@ -1727,6 +2325,11 @@ proof fn do_nongoto_result(p:ImageCase,q:ImageCase,i:int,g:Scope,s:Store,c:Snaps
             assert(l.left<=q.layout.left && q.layout.right<=l.right) by { reveal(layout_block); reveal(layout_site); }
             reveal(result_suffix);
         },
+        Outcome::Broke(_) => {
+            raw_group_frame(p,i);
+            assert(q.done==r.post) by { reveal(compiled); }
+            reveal(body_out); reveal(entered); reveal(prefix);
+        },
         _=>{},
     }
 }
@@ -1766,19 +2369,115 @@ proof fn if_start(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot)
     reveal(mapped); reveal(group_mapped);
 }
 
+proof fn while_start(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot)
+    requires compiled(p), 0<=i<p.body.len(), p.body@[i] is While, mapped(p,i,g,s,c),
+    ensures ({let r=p.layout.runs[group_index(p.layout.runs,i)];
+        &&& c.3==r.pre.code.len() && g==r.pre.scope && s.locals.len()==r.pre.top && bank(p.x,s,c)
+        &&& reaches(p.x.l,p.code,p.initial,c) && c.0.len()==p.initial.0.len()
+    }),
+{
+    let r=while_group(p,i);
+    assert(!terminal_labels(p,i)) by { reveal(terminal_labels); }
+    reveal(mapped); reveal(cut_mapped); reveal(group_mapped);
+    span_empty(p.body@,i,r.pre.scope,p.x,store(r.pre,p.x,c));
+    reveal(store); reveal(bank); reveal(heap); reveal(store_heap);
+}
+
+#[verifier::spinoff_prover]
+proof fn while_again_mapped(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,t:Store,d:Snapshot)
+    requires compiled(p), 0<=i<p.body.len(), p.body@[i] is While, mapped(p,i,g,s,c),
+        d.3==p.layout.sites[i].left && d.0.len()==c.0.len() && bank(p.x,t,d), reaches(p.x.l,p.code,c,d),
+        t.locals.len()==s.locals.len() && registrations(t)==registrations(s),
+    ensures mapped(p,i,g,t,d),
+{
+    let r=while_group(p,i);
+    while_start(p,i,g,s,c);
+    assert(store(r.pre,p.x,d)==t) by { reveal(store); reveal(bank); reveal(heap); reveal(store_heap); }
+    span_empty(p.body@,i,g,p.x,t);
+    join(p.x.l,p.code,p.initial,c,d);
+    reveal(mapped); reveal(group_mapped);
+    assert(quiet_when_no_close(p,t)) by { reveal(quiet_when_no_close); reveal(close_pending); reveal(registrations); }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_exit_landing(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,d:Snapshot,live:Store,outer:ISet<int>,o:Outcome,t:Store)
+    -> (out:(Snapshot,nat))
+    requires compiled(p), patch_frame(p), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, mapped(p,i,g,s,c), reaches(p.x.l,p.code,c,d), d.0.len()==c.0.len(),
+        !close_pending(s.log,s.locals.len() as int), preserves_registrations(s,live), s.locals.len()<=live.locals.len(), bank(p.x,live,d),
+        ({let site=p.layout.sites[i];
+            &&& d.3==site.loop_finish.unwrap().words.code.len() && leave_store(s.locals.len() as usize,live)==Some((o,t))
+            &&& (d.3==site.right ==> !close_pending(live.log,s.locals.len() as int))
+        }),
+    ensures world_trace(p.x.l,d,p.code,out.1)==Some(out.0), out.0.0.len()==d.0.len(),
+        skips(p.x,p.code,d,out.1,if_test_parks(p.layout,i,outer)),
+        if o is Normal { mapped(p,i+1,g,t,out.0) && preserves_registrations(s,t) && s.locals.len()==t.locals.len() }
+        else { body_out(p,o,t,out.0) && o is Raised },
+{
+    hide(layout_block);
+    let r=while_group(p,i);
+    while_start(p,i,g,s,c);
+    let (e,n)=while_exit_close(p,i,d,live,o,t);
+    let stop=if_test_parks(p.layout,i,outer);
+    if n==1 {
+        while_parks(p,i,outer);
+        assert(!stop.contains(d.3));
+    }
+    assert forall |j:nat| j<n && #[trigger] world_trace(p.x.l,d,p.code,j).is_some()
+        implies !stop.contains(world_trace(p.x.l,d,p.code,j).unwrap().3) by { assert(j==0); }
+    if o is Normal {
+        assert(s.locals.len()<=usize::MAX) by { reveal(bank); masked_entry_bounds(p); arm_served(p,i,r.post); reveal(serves); }
+        normal_scope_registration(s,live,t);
+        assert(preserves_registrations(s,t)) by { reveal(preserves_registrations); reveal(prefix); }
+        assert(t==store(r.post,p.x,e)) by { reveal(store); reveal(heap); reveal(store_heap); reveal(bank); }
+        quiet_after_flat(p,i,s,t);
+        assert(reaches(p.x.l,p.code,d,e));
+        join(p.x.l,p.code,c,d,e);
+        join(p.x.l,p.code,p.initial,c,e);
+        mapped_group_end(p,i,g,t,e);
+    } else {
+        let l=p.layout;
+        assert(layout_block(p.body,l)) by { reveal(compiled); }
+        let k=group_at(p.body,l,i);
+        group_base(p,i,k);
+        clipped_bank(p.x,t,e,input(p).locals.len() as int);
+        reveal(body_out);
+    }
+    (e,n)
+}
+
+#[verifier::spinoff_prover]
+proof fn while_abrupt_landing(p:ImageCase,q:ImageCase,i:int,o:Outcome,t:Store,d:Snapshot)
+    requires compiled(p), compiled(q), 0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial),
+        machine_result(q,o,t,d), o is Raised || o is Returned,
+    ensures body_out(p,o,t,d),
+{
+    let r=while_group(p,i);
+    reveal(machine_result); reveal(body_out); reveal(result_suffix);
+    if o is Raised {
+        scope_input_width(q);
+        reveal(while_layout); reveal(loop_parts); reveal(grows);
+        assert(layout_block(p.body,p.layout)) by { reveal(compiled); }
+        let k=group_at(p.body,p.layout,i);
+        group_base(p,i,k);
+        clipped_bank(p.x,clip(t,input(q).locals.len() as int),d,input(p).locals.len() as int);
+        clip_twice(t,input(p).locals.len() as int,input(q).locals.len() as int);
+    }
+}
+
 // This case fragment excludes the compound forms whose induction cases
 // have not yet been added. It is a syntax classification, not a run premise.
 closed spec fn covered_block(b:Block) -> bool {
     forall |pos:Seq<int>| ({
         let found=#[trigger] source_at(b,pos);
         let st=found.unwrap();
-        found.is_some() ==> flat_returns::flat_statement(st) || st is Label || st is Goto || st is Do || st is If
+        found.is_some() ==> flat_returns::flat_statement(st) || st is Label || st is Goto || st is Do || st is If || st is While
     })
 }
 
 proof fn covered_statement(b:Block,i:int)
     requires covered_block(b), 0<=i<b.len(),
-    ensures ({let st=b@[i]; flat_returns::flat_statement(st) || st is Label || st is Goto || st is Do || st is If}),
+    ensures ({let st=b@[i]; flat_returns::flat_statement(st) || st is Label || st is Goto || st is Do || st is If || st is While}),
 {
     source_root(b,i);
 }
@@ -1788,7 +2487,7 @@ proof fn covered_child(b:Block,i:int,j:int,child:Block)
     ensures covered_block(child),
 {
     assert forall |pos:Seq<int>| #[trigger] source_at(child,pos).is_some() implies ({
-        let st=source_at(child,pos).unwrap(); flat_returns::flat_statement(st) || st is Label || st is Goto || st is Do || st is If
+        let st=source_at(child,pos).unwrap(); flat_returns::flat_statement(st) || st is Label || st is Goto || st is Do || st is If || st is While
     }) by { source_descend(b,i,j,child,pos); }
 }
 
@@ -1808,7 +2507,12 @@ proof fn statement_witness(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,
     }
     covered_statement(p.body,i);
     if st is If { statement_if(p,i,g,s,c,h,o,t,stop) }
-    else { do_induction(p,i,g,s,c,h,o,t,stop) }
+    else if st is While {
+        let (resolve,n,exit,u)=while_source_step(st,g,p.x,s,h,o,t);
+        let w=statement_while(p,i,g,s,c,resolve,n,exit,u,o,t,stop);
+        if_skip_projections(p,i,c,w.ticks,stop);
+        w
+    } else { do_induction(p,i,g,s,c,h,o,t,stop) }
 }
 
 // G4: the ordinary outcome and machine endpoint are from the same run.
@@ -2370,8 +3074,29 @@ closed spec fn walk_execution(p:ImageCase,c:Snapshot,o:Outcome,t:Store,w:Stateme
             &&& clip(t,input(p).locals.len() as int)==clip(live,input(p).locals.len() as int)
             &&& entered_frames(p,r.route,name,live,c,w.ticks,r.frames)
         }),
+        Outcome::Normal => w.named.is_none() && preserves_registrations(input(p),t),
+        Outcome::Broke(regs) => w.named.is_none() && input(p).locals.len()<=regs.len()
+            && preserves_registrations(input(p),Store{locals:regs,..t}),
         _ => w.named.is_none(),
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn unmask_break_walk(q:ImageCase,p:ImageCase,regs:Seq<Value>,t:Store,w:StatementRun,outer:ISet<int>)
+    requires p==(ImageCase{code:p.code,..q}), world_threading::masked_registrations(q.code,p.code),
+        walk_execution(p,p.initial,Outcome::Broke(regs),t,w), skips(p.x,p.code,p.initial,w.ticks,outer),
+        !close_pending(q.initial.1,input(q).locals.len() as int),
+        forall |pc:int| 0<=pc<p.code.len() ==> tag(#[trigger] p.code[pc])!=55 && tag(p.code[pc])!=75,
+    ensures walk_execution(q,q.initial,Outcome::Broke(regs),t,w), skips(q.x,q.code,q.initial,w.ticks,outer),
+        !close_pending(w.end.1,input(q).locals.len() as int),
+{
+    let d=q.initial;
+    assert forall |k:nat| k<=w.ticks implies #[trigger] world_trace(q.x.l,d,q.code,k)==world_trace(p.x.l,d,p.code,k) by {
+        trace_has_prefix(p.x.l,d,p.code,w.ticks,k);
+        world_threading::masked_trace(q.x.l,q.code,p.code,d,world_trace(p.x.l,d,p.code,k).unwrap(),k);
+    }
+    trace_without_tbc(p.x.l,p.code,d,w.end,w.ticks,input(q).locals.len() as int);
+    reveal(body_out); reveal(input);
 }
 
 #[verifier::spinoff_prover]
@@ -2488,10 +3213,12 @@ proof fn do_park_origin(p:ImageCase,q:ImageCase,i:int,name:Seq<char>,live:Store,
 }
 
 #[verifier::spinoff_prover]
-proof fn if_prepend_entry(p:ImageCase,q:ImageCase,i:int,j:int,s:Store,c:Snapshot,n:nat,m:nat,name:Seq<char>,live:Store,r:NamedRun)
+proof fn prepend_compound_entry(p:ImageCase,q:ImageCase,i:int,j:int,s:Store,c:Snapshot,n:nat,m:nat,name:Seq<char>,live:Store,r:NamedRun)
     -> (out:NamedRun)
-    requires compiled(p), compiled(q), 0<=i<p.body.len(), p.body@[i] is If, 0<=j<=p.body@[i]->If_0.len(),
-        q==if_arm_case(p,i,j,q.initial), input(q)==s, bank(q.x,s,q.initial),
+    requires compiled(p), compiled(q), 0<=i<p.body.len(),
+        ({let st=p.body@[i]; if st is If { 0<=j<=st->If_0.len() && q==if_arm_case(p,i,j,q.initial) }
+            else { st is While && j==0 && q==while_child(p,i,q.initial) }}),
+        input(q)==s, bank(q.x,s,q.initial),
         q.layout.pending.contains(r.site), r.site.name==name, r.route==q.layout.routes[r.site],
         block_run(q.body,q.layout.image.unwrap().entry.scope,q.x,s)==Some((Outcome::Goto(name,live),clip(live,s.locals.len() as int))),
         world_trace(p.x.l,c,p.code,n)==Some(q.initial), entered_frames(q,r.route,name,live,q.initial,m,r.frames),
@@ -2502,9 +3229,15 @@ proof fn if_prepend_entry(p:ImageCase,q:ImageCase,i:int,j:int,s:Store,c:Snapshot
     let l=p.layout;
     let start=q.layout.image.unwrap().entry;
     assert(layout_block(p.body,l) && layout_block(q.body,q.layout) && !q.layout.image.unwrap().repeat) by { reveal(compiled); }
-    if_source_child(p.body@[i],j);
     root_layout_site(p.body,l,i);
-    if_pending_route(p.body,l,i,j,r.site);
+    if p.body@[i] is If {
+        if_source_child(p.body@[i],j);
+        if_pending_route(p.body,l,i,j,r.site);
+    } else {
+        while_group(p,i);
+        while_source_child(p.body@[i]);
+        single_pending_route(p.body,l,i,r.site);
+    }
     let pos=route_from_site(p.body,l,i,r.site);
     assert(pos==seq![i,j]+r.route && pos.skip(2) =~= r.route);
     scope_path_step(p.body,l,pos,|id:ScopeId,_:LayoutBlock| id);
@@ -2593,6 +3326,9 @@ proof fn statement_do(p:ImageCase,q:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h
     split(p.x.l,p.code,c,w.ticks,m);
     do_first_park(p,q,i,c,w.end,w.ticks,m);
     do_nongoto_result(p,q,i,g,s,c,h,o,t,d);
+    if let Outcome::Broke(regs)=o {
+        assert(exit==o && Store{locals:regs,..t}==Store{locals:regs,..u}) by { reveal(leave_store); reveal(clip); }
+    }
     StatementRun{end:d,ticks:w.ticks+m,named:None}
 }
 
@@ -2662,8 +3398,8 @@ proof fn do_skip_words(p:ImageCase,q:ImageCase,i:int,c:Snapshot,w:StatementRun,v
 }
 
 #[verifier::spinoff_prover]
-proof fn if_skip_child(p:ImageCase,q:ImageCase,i:int,j:int,c:Snapshot,n:nat,outer:ISet<int>)
-    requires q==if_arm_case(p,i,j,c), avoids_pending(q.layout,q.x,q.code,c,n),
+proof fn skip_child_parks(p:ImageCase,q:ImageCase,i:int,j:int,c:Snapshot,n:nat,outer:ISet<int>)
+    requires q.layout==p.layout.sites[i].blocks[j], q.x==p.x && q.code==p.code, avoids_pending(q.layout,q.x,q.code,c,n),
         skips(q.x,q.code,c,n,if_arm_parks(p,i,j,outer)),
     ensures skips(p.x,p.code,c,n,if_test_parks(p.layout,i,outer)),
 {
@@ -2680,19 +3416,29 @@ proof fn if_skip_child(p:ImageCase,q:ImageCase,i:int,j:int,c:Snapshot,n:nat,oute
     }
 }
 
+proof fn if_park_contains(l:LayoutBlock,i:int,outer:ISet<int>,o:SiteOrigin)
+    requires l.pending.contains(o) || site_goto(l.sites[i],o),
+    ensures if_test_parks(l,i,outer).contains(goto_entry(o)),
+{
+    let pc=goto_entry(o);
+    assert(if_park_origin(l,i,o)) by { reveal(if_park_origin); }
+    assert(exists |a:SiteOrigin| #[trigger] if_park_origin(l,i,a) && pc==goto_entry(a));
+    reveal(if_test_parks);
+}
+
+#[verifier::spinoff_prover]
 proof fn if_skip_projections(p:ImageCase,i:int,c:Snapshot,n:nat,outer:ISet<int>)
     requires skips(p.x,p.code,c,n,if_test_parks(p.layout,i,outer)),
     ensures avoids_pending(p.layout,p.x,p.code,c,n), skips(p.x,p.code,c,n,outer), first_park(p.layout,p.x,p.code,i,c,n),
 {
     let l=p.layout;
-    let stop=if_test_parks(l,i,outer);
     assert forall |k:nat,o:SiteOrigin| k<n && #[trigger] world_trace(p.x.l,c,p.code,k).is_some()
         && #[trigger] l.pending.contains(o) implies world_trace(p.x.l,c,p.code,k).unwrap().3!=goto_entry(o) by {
-        assert(if_park_origin(l,i,o) && stop.contains(goto_entry(o)));
+        if_park_contains(l,i,outer,o);
     }
     assert forall |k:nat,o:SiteOrigin| k<n && #[trigger] world_trace(p.x.l,c,p.code,k).is_some()
         && #[trigger] site_goto(l.sites[i],o) implies world_trace(p.x.l,c,p.code,k).unwrap().3!=goto_entry(o) by {
-        assert(if_park_origin(l,i,o) && stop.contains(goto_entry(o)));
+        if_park_contains(l,i,outer,o);
     }
 }
 
@@ -2795,6 +3541,12 @@ proof fn if_nongoto_landing(p:ImageCase,q:ImageCase,i:int,j:int,g:Scope,s:Store,
             assert(l.left<=q.layout.left && q.layout.right<=l.right) by { reveal(layout_block); reveal(layout_site); }
             reveal(result_suffix);
         },
+        Outcome::Broke(_) => {
+            raw_group_frame(p,i);
+            goto_lowering::break_ownership_bounds(r.pre,q.layout.image.unwrap().entry);
+            goto_lowering::break_ownership_bounds(q.done,r.post);
+            reveal(entered); reveal(prefix);
+        },
         _ => {},
     }
 }
@@ -2840,10 +3592,12 @@ proof fn do_induction(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,o:Out
 }
 
 #[verifier::spinoff_prover]
-proof fn if_finish_goto(p:ImageCase,q:ImageCase,i:int,j:int,s:Store,u:Store,c:Snapshot,h:Scope,name:Seq<char>,live:Store,t:Store,
+proof fn compound_finish_goto(p:ImageCase,q:ImageCase,i:int,j:int,s:Store,u:Store,c:Snapshot,h:Scope,name:Seq<char>,live:Store,t:Store,
     n:nat,post:Store,w:StatementRun) -> (out:StatementRun)
-    requires compiled(p), compiled(q), 0<=i<p.body.len(), p.body@[i] is If, 0<=j<=p.body@[i]->If_0.len(),
-        q==if_arm_case(p,i,j,q.initial), input(q)==u, bank(q.x,u,q.initial), s.locals.len()==u.locals.len(),
+    requires compiled(p), compiled(q), 0<=i<p.body.len(),
+        ({let st=p.body@[i]; if st is If { 0<=j<=st->If_0.len() && q==if_arm_case(p,i,j,q.initial) }
+            else { st is While && j==0 && q==while_child(p,i,q.initial) }}),
+        input(q)==u, bank(q.x,u,q.initial), s.locals.len()==u.locals.len(),
         registrations(s)==registrations(u), t==clip(live,s.locals.len() as int),
         block_run(q.body,q.layout.image.unwrap().entry.scope,q.x,u)==Some((Outcome::Goto(name,live),t)),
         walk_execution(q,q.initial,Outcome::Goto(name,live),post,w),
@@ -2857,7 +3611,7 @@ proof fn if_finish_goto(p:ImageCase,q:ImageCase,i:int,j:int,s:Store,u:Store,c:Sn
     assert(r.site.name==name) by { reveal(walk_execution); reveal(parked); }
     assert(r.route==q.layout.routes[r.site]) by { reveal(walk_execution); reveal(prefix_of_route); }
     reveal(walk_execution);
-    let r=if_prepend_entry(p,q,i,j,u,c,n,w.ticks,name,live,r);
+    let r=prepend_compound_entry(p,q,i,j,u,c,n,w.ticks,name,live,r);
     assert(parked(p,name,live,r.site,w.end)) by { reveal(parked); }
     assert(preserves_registrations(s,live)) by { reveal(preserves_registrations); }
     split(p.x.l,p.code,c,n,w.ticks);
@@ -2886,7 +3640,14 @@ proof fn statement_if(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,o:Out
     covered_child(p.body,i,j,q.body);
     let foreign=if_arm_parks(p,i,j,stop);
     let all=if_test_parks(p.layout,i,stop);
-    if_arm_pending(p,i,j,q);
+    assert(j<p.layout.sites[i].blocks.len()) by {
+        assert(layout_block(p.body,p.layout)) by { reveal(compiled); }
+        let index=group_at(p.body,p.layout,i);
+        let r=p.layout.runs[index];
+        let site=p.layout.sites[i];
+        if_arm_at(r.pre,r.post,bs,site.blocks,site.tests,j);
+    }
+    child_pending_words(p,i,j,q);
     if_arm_foreign(p,i,j,q,stop);
     let (e,m,suffix)=if q.body.len()==0 {
         empty_result(q);
@@ -2910,13 +3671,18 @@ proof fn statement_if(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,o:Out
         let (scope,exit,post)=block_steps(q.body,g,q.x,u,false).unwrap();
         ordinary_exit(q.body,g,q.x,u,scope,exit,post);
         assert(avoids_pending(q.layout,q.x,q.code,d,run.ticks) && body_out(q,exit,post,run.end)) by { reveal(walk_execution); }
-        if_skip_child(p,q,i,j,d,run.ticks,stop);
+        skip_child_parks(p,q,i,j,d,run.ticks,stop);
         join_skips(p.x,p.code,c,d,n,run.ticks,all);
+        if let Outcome::Broke(regs)=o {
+            assert(exit==o && Store{locals:regs,..t}==Store{locals:regs,..post}) by { reveal(leave_store); reveal(clip); }
+            assert(s.locals.len()<=regs.len() && preserves_registrations(u,Store{locals:regs,..t})) by { reveal(walk_execution); }
+            assert(preserves_registrations(s,Store{locals:regs,..t})) by { reveal(preserves_registrations); }
+        }
         if let Outcome::Goto(name,live)=o {
             assert(exit==o) by { reveal(leave_store); }
             assert(t==clip(live,s.locals.len() as int)) by { reveal(walk_execution); }
             if_skip_projections(p,i,c,n+run.ticks,stop);
-            return if_finish_goto(p,q,i,j,s,u,c,h,name,live,t,n,post,run);
+            return compound_finish_goto(p,q,i,j,s,u,c,h,name,live,t,n,post,run);
         }
         let (end,k)=if exit is Normal {
             let e=normal_epilogue(q,post,run.end);
@@ -2946,6 +3712,351 @@ proof fn statement_if(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,h:Scope,o:Out
     if_skip_projections(p,i,c,n+m+k,stop);
     if_nongoto_landing(p,q,i,j,g,s,c,h,o,t,e,f);
     StatementRun{end:f,ticks:n+m+k,named:None}
+}
+
+#[verifier::spinoff_prover]
+proof fn normal_scope_registration(s:Store,post:Store,t:Store)
+    requires !close_pending(s.log,s.locals.len() as int), s.locals.len()<=post.locals.len(), s.locals.len()<=usize::MAX,
+        preserves_registrations(s,post), leave_store(s.locals.len() as usize,post)==Some((Outcome::Normal,t)),
+    ensures registrations(t)==registrations(s), t.locals.len()==s.locals.len(), !close_pending(t.log,t.locals.len() as int),
+{
+    let level=s.locals.len() as usize;
+    reveal(preserves_registrations); reveal(registrations); reveal(close_pending); reveal(prefix);
+    if level==post.locals.len() {
+        if registrations(s).len()<registrations(post).len() {
+            let i=registrations(s).len() as int;
+            assert(level<=registrations(post)[i]<post.locals.len());
+        }
+        assert(registrations(s) =~= registrations(post));
+        assert(!close_pending(post.log,level as int));
+        assert(post.locals.take(level as int) =~= post.locals);
+        assert(t==post) by { reveal(leave_store); reveal(drain_scope); reveal(clip); reveal(store_heap); }
+    } else {
+        leave_jump_view(level,post);
+        cut_keeps_registrations(s,post,level,t);
+        if registrations(s).len()<registrations(t).len() {
+            let i=registrations(s).len() as int;
+            assert(level<=registrations(t)[i]<t.locals.len());
+        }
+        assert(registrations(s) =~= registrations(t));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn while_break_has_word(p:ImageCase,q:ImageCase,i:int,o:Outcome,t:Store,d:Snapshot)
+    requires compiled(p), compiled(q), 0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial),
+        o is Broke, body_out(q,o,t,d),
+    ensures p.layout.runs[group_index(p.layout.runs,i)].pre.exits.len()<p.layout.sites[i].loop_finish.unwrap().words.exits.len(),
+{
+    let r=while_group(p,i);
+    reveal(body_out); reveal(while_layout); reveal(loop_parts);
+    goto_lowering::break_ownership_bounds(r.pre,q.layout.image.unwrap().entry);
+    reveal(prefix);
+}
+
+#[verifier::spinoff_prover]
+proof fn walk_while_child(p:ImageCase,q:ImageCase,i:int,u:Store,g:Scope,o:Outcome,t:Store,outer:ISet<int>) -> (run:StatementRun)
+    requires compiled(p), compiled(q), patch_frame(p), covered_block(q.body),
+        0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial), q.body.len()>0,
+        input(q)==u && g==q.layout.image.unwrap().entry.scope,
+        block_run(q.body,g,q.x,u)==Some((o,t)), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+    ensures ({let (_,exit,post)=block_steps(q.body,g,q.x,u,false).unwrap();
+        &&& block_steps(q.body,g,q.x,u,false).is_some() && !close_pending(u.log,u.locals.len() as int)
+        &&& walk_execution(q,q.initial,exit,post,run) && skips(q.x,q.code,q.initial,run.ticks,if_test_parks(p.layout,i,outer))
+        &&& (exit is Broke && q.break_to==p.layout.sites[i].right ==> !close_pending(run.end.1,u.locals.len() as int))
+    }),
+    decreases p.body,0nat,0nat,0nat,
+{
+    hide(layout_block); hide(compiled); hide(walk_execution); hide(block_steps);
+    let r=while_group(p,i);
+    let site=p.layout.sites[i];
+    let st=p.body@[i];
+    let d=q.initial;
+    let fuel=selected_scope_fuel(q.body,g,q.x,u,o,t);
+    let (_,exit,post)=block_steps(q.body,g,q.x,u,false).unwrap();
+    assert(decreases_to!(p.body => p.body@));
+    assert(decreases_to!(p.body@ => st));
+    assert(decreases_to!(st => q.body));
+    child_pending_words(p,i,0,q);
+    while_child_foreign(p,q,i,outer);
+    let stop=if_arm_parks(p,i,0,outer);
+    let no_close=q.break_to==site.right && exit is Broke;
+    let has_break=r.pre.exits.len()<site.loop_finish.unwrap().words.exits.len();
+    let child=if no_close && has_break {
+        while_child_without_tbc(p,q,i);
+        without_tbc_image(q,stop)
+    } else { q };
+    assert(compiled(child) && input(child)==u && child==(ImageCase{code:child.code,..q}));
+    assert(quiet_when_no_close(child,u)) by { reveal(quiet_when_no_close); }
+    seed(child);
+    frame(child);
+    let run=walk_trace_fuel(child,0,g,u,d,fuel,stop);
+    if no_close && has_break {
+        assert(!close_pending(d.1,u.locals.len() as int)) by { reveal(input); reveal(store); }
+        unmask_break_walk(q,child,exit->Broke_0,post,run,stop);
+    } else if no_close {
+        assert(body_out(q,exit,post,run.end)) by { reveal(walk_execution); }
+        while_break_has_word(p,q,i,exit,post,run.end);
+    }
+    assert(avoids_pending(q.layout,q.x,q.code,d,run.ticks)) by { reveal(walk_execution); }
+    skip_child_parks(p,q,i,0,d,run.ticks,outer);
+    run
+}
+
+#[verifier::spinoff_prover]
+proof fn finish_while_child(p:ImageCase,q:ImageCase,i:int,u:Store,g:Scope,o:Outcome,t:Store,outer:ISet<int>,run:StatementRun) -> (out:StatementRun)
+    requires compiled(p), compiled(q), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial), q.body.len()>0,
+        input(q)==u && g==q.layout.image.unwrap().entry.scope && !close_pending(u.log,u.locals.len() as int),
+        block_run(q.body,g,q.x,u)==Some((o,t)),
+        ({let r=block_steps(q.body,g,q.x,u,false);
+            r.is_some() && walk_execution(q,q.initial,r.unwrap().1,r.unwrap().2,run)
+        }),
+        skips(q.x,q.code,q.initial,run.ticks,if_test_parks(p.layout,i,outer)),
+    ensures world_trace(p.x.l,q.initial,p.code,out.ticks)==Some(out.end), out.end.0.len()==q.initial.0.len(),
+        machine_result(q,o,t,out.end), skips(p.x,p.code,q.initial,out.ticks,if_test_parks(p.layout,i,outer)),
+        o is Normal ==> registrations(t)==registrations(u) && t.locals.len()==u.locals.len(),
+        o is Broke ==> u.locals.len()<=o->Broke_0.len() && preserves_registrations(u,Store{locals:o->Broke_0,..t}),
+        !(o is Normal || o is Raised) ==> out==run,
+{
+    hide(layout_block); hide(block_steps); hide(walk_execution);
+    let (h,exit,post)=block_steps(q.body,g,q.x,u,false).unwrap();
+    ordinary_exit(q.body,g,q.x,u,h,exit,post);
+    assert(body_out(q,exit,post,run.end) && world_trace(q.x.l,q.initial,q.code,run.ticks)==Some(run.end)
+        && run.end.0.len()==q.initial.0.len()) by { reveal(walk_execution); }
+    if exit is Normal {
+        let e=normal_epilogue(q,post,run.end);
+        let k=(q.done.code.len()-q.layout.right) as nat;
+        assert(k<=1 && run.end.3==q.layout.right) by { reveal(body_out); }
+        let stop=if_test_parks(p.layout,i,outer);
+        if k==1 {
+            while_parks(p,i,outer);
+            while_group(p,i);
+            assert(p.layout.sites[i].left<=run.end.3<p.layout.sites[i].right);
+            assert(!stop.contains(run.end.3));
+        }
+        assert forall |j:nat| j<k && #[trigger] world_trace(p.x.l,run.end,p.code,j).is_some()
+            implies !stop.contains(world_trace(p.x.l,run.end,p.code,j).unwrap().3) by { assert(j==0); }
+        join_skips(p.x,p.code,q.initial,run.end,run.ticks,k,stop);
+        split(p.x.l,p.code,q.initial,run.ticks,k);
+        assert(o is Normal || o is Raised) by { reveal(leave_store); }
+        if o is Normal {
+            assert(u.locals.len()<=post.locals.len() && preserves_registrations(u,post)) by { reveal(walk_execution); reveal(body_out); }
+            masked_entry_bounds(q);
+            scope_input_width(q);
+            normal_scope_registration(u,post,t);
+        }
+        StatementRun{end:e,ticks:run.ticks+k,named:None}
+    } else {
+        abrupt_epilogue(q,exit,post,run.end);
+        if let Outcome::Broke(regs)=o {
+            assert(exit==o && Store{locals:regs,..t}==Store{locals:regs,..post}) by { reveal(clip); }
+            reveal(walk_execution);
+        }
+        run
+    }
+}
+
+proof fn while_ordinary_run(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,o:Outcome,t:Store,d:Snapshot,n:nat,outer:ISet<int>) -> (w:StatementRun)
+    requires world_trace(p.x.l,c,p.code,n)==Some(d), d.0.len()==c.0.len(), skips(p.x,p.code,c,n,if_test_parks(p.layout,i,outer)),
+        !(o is Goto || o is Broke),
+        if o is Normal { mapped(p,i+1,g,t,d) && preserves_registrations(s,t) && t.locals.len()==s.locals.len() }
+        else { body_out(p,o,t,d) },
+    ensures statement_execution(p,i,s,c,g,o,t,w), avoids_pending(p.layout,p.x,p.code,c,n), skips(p.x,p.code,c,n,outer),
+        w.ticks==n, o is Normal ==> t.locals.len()==s.locals.len(),
+{
+    if_skip_projections(p,i,c,n,outer);
+    StatementRun{end:d,ticks:n,named:None}
+}
+
+#[verifier::spinoff_prover]
+proof fn extend_while_turn(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,u:Store,d:Snapshot,o:Outcome,t:Store,
+    n:nat,tail:StatementRun,outer:ISet<int>) -> (w:StatementRun)
+    requires world_trace(p.x.l,c,p.code,n)==Some(d), d.0.len()==c.0.len(),
+        s.locals.len()==u.locals.len() && registrations(s)==registrations(u),
+        statement_execution(p,i,u,d,g,o,t,tail), !(o is Broke),
+        skips(p.x,p.code,c,n,if_test_parks(p.layout,i,outer)), skips(p.x,p.code,d,tail.ticks,if_test_parks(p.layout,i,outer)),
+    ensures statement_execution(p,i,s,c,g,o,t,w), skips(p.x,p.code,c,w.ticks,if_test_parks(p.layout,i,outer)), w.ticks==n+tail.ticks,
+{
+    let m=tail.ticks;
+    split(p.x.l,p.code,c,n,m);
+    join_skips(p.x,p.code,c,d,n,m,if_test_parks(p.layout,i,outer));
+    if_skip_projections(p,i,c,n+m,outer);
+    if let Outcome::Goto(name,live)=o {
+        let r=tail.named.unwrap();
+        let rows=shift_entered_frames(p,r.route,c,d,n,m,name,live,r.frames);
+        assert(preserves_registrations(s,live)) by { reveal(preserves_registrations); }
+        named_statement_run(p,i,s,c,g,name,live,t,tail.end,n+m,NamedRun{frames:rows,..r})
+    } else {
+        if o is Normal { assert(preserves_registrations(s,t)) by { reveal(preserves_registrations); } }
+        StatementRun{end:tail.end,ticks:n+m,named:None}
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn finish_while_turn(p:ImageCase,q:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,u:Store,e:Snapshot,k:nat,ex:Outcome,tu:Store,
+    o:Outcome,t:Store,outer:ISet<int>) -> (out:StatementRun)
+    requires compiled(p), compiled(q), patch_frame(p), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial), mapped(p,i,g,s,c),
+        input(q)==u && s.locals.len()==u.locals.len() && registrations(s)==registrations(u), !close_pending(s.log,s.locals.len() as int),
+        world_trace(p.x.l,c,p.code,k)==Some(e) && e.0.len()==c.0.len(), skips(p.x,p.code,c,k,if_test_parks(p.layout,i,outer)),
+        machine_result(q,ex,tu,e), !(ex is Normal || ex is Goto), while_leave(s,Some((ex,tu)))==Some((o,t)),
+        ({if let Outcome::Broke(regs)=ex {
+            &&& u.locals.len()<=regs.len() && preserves_registrations(u,Store{locals:regs,..tu})
+            &&& (q.break_to==p.layout.sites[i].right ==> !close_pending(e.1,u.locals.len() as int))
+        } else { true }}),
+    ensures statement_execution(p,i,s,c,g,o,t,out), skips(p.x,p.code,c,out.ticks,if_test_parks(p.layout,i,outer)),
+        o is Normal ==> t.locals.len()==s.locals.len(), !(o is Goto),
+{
+    let all=if_test_parks(p.layout,i,outer);
+    if let Outcome::Broke(regs)=ex {
+        let live=Store{locals:regs,..tu};
+        assert(bank(p.x,live,e) && q.break_to==e.3) by { reveal(machine_result); reveal(body_out); reveal(bank); reveal(store_heap); }
+        assert(preserves_registrations(s,live)) by { reveal(preserves_registrations); }
+        assert(leave_store(s.locals.len() as usize,live)==Some((o,t))) by { reveal(while_leave); }
+        assert(q.break_to==p.layout.sites[i].right ==> !close_pending(live.log,s.locals.len() as int)) by {
+            reveal(machine_result); reveal(body_out); reveal(bank); reveal(heap); reveal(store_heap);
+        }
+        assert(reaches(p.x.l,p.code,c,e));
+        let (last,close)=while_exit_landing(p,i,g,s,c,e,live,outer,o,t);
+        split(p.x.l,p.code,c,k,close);
+        join_skips(p.x,p.code,c,e,k,close,all);
+        while_ordinary_run(p,i,g,s,c,o,t,last,k+close,outer)
+    } else {
+        assert(o==ex && t==tu) by { reveal(while_leave); }
+        assert(o is Raised || o is Returned) by { reveal(machine_result); reveal(body_out); }
+        while_abrupt_landing(p,q,i,o,t,e);
+        while_ordinary_run(p,i,g,s,c,o,t,e,k,outer)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn finish_while_false(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,u:Store,d:Snapshot,m:nat,o:Outcome,t:Store,outer:ISet<int>) -> (out:StatementRun)
+    requires compiled(p), patch_frame(p), pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        0<=i<p.body.len(), p.body@[i] is While, mapped(p,i,g,s,c),
+        world_trace(p.x.l,c,p.code,m)==Some(d), d.0.len()==c.0.len(), skips(p.x,p.code,c,m,if_test_parks(p.layout,i,outer)),
+        d.3==p.layout.sites[i].loop_finish.unwrap().words.code.len(), bank(p.x,u,d),
+        s.locals.len()==u.locals.len() && registrations(s)==registrations(u), !close_pending(s.log,s.locals.len() as int),
+        while_leave(s,Some((Outcome::Normal,u)))==Some((o,t)),
+    ensures statement_execution(p,i,s,c,g,o,t,out), skips(p.x,p.code,c,out.ticks,if_test_parks(p.layout,i,outer)),
+        o is Normal ==> t.locals.len()==s.locals.len(), !(o is Goto),
+{
+    assert(leave_store(s.locals.len() as usize,u)==Some((o,t))) by { reveal(while_leave); }
+    assert(!close_pending(u.log,s.locals.len() as int)) by { reveal(close_pending); reveal(registrations); }
+    assert(preserves_registrations(s,u)) by { reveal(preserves_registrations); reveal(prefix); }
+    assert(reaches(p.x.l,p.code,c,d));
+    let (e,k)=while_exit_landing(p,i,g,s,c,d,u,outer,o,t);
+    split(p.x.l,p.code,c,m,k);
+    join_skips(p.x,p.code,c,d,m,k,if_test_parks(p.layout,i,outer));
+    while_ordinary_run(p,i,g,s,c,o,t,e,m+k,outer)
+}
+
+#[verifier::spinoff_prover]
+proof fn finish_while_named(p:ImageCase,q:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,u:Store,m:nat,name:Seq<char>,live:Store,tu:Store,
+    o:Outcome,t:Store,outer:ISet<int>,run:StatementRun) -> (out:StatementRun)
+    requires compiled(p), compiled(q), 0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial), q.body.len()>0,
+        input(q)==u && q.layout.image.unwrap().entry.scope==g && bank(q.x,u,q.initial),
+        s.locals.len()==u.locals.len() && registrations(s)==registrations(u), !close_pending(u.log,u.locals.len() as int),
+        world_trace(p.x.l,c,p.code,m)==Some(q.initial), c.0.len()==q.initial.0.len(),
+        skips(p.x,p.code,c,m,if_test_parks(p.layout,i,outer)), skips(p.x,p.code,q.initial,run.ticks,if_test_parks(p.layout,i,outer)),
+        block_run(q.body,g,q.x,u)==Some((Outcome::Goto(name,live),tu)),
+        ({let step=block_steps(q.body,g,q.x,u,false); step.is_some() && walk_execution(q,q.initial,step.unwrap().1,step.unwrap().2,run)}),
+        while_leave(s,Some((Outcome::Goto(name,live),tu)))==Some((o,t)),
+    ensures statement_execution(p,i,s,c,g,o,t,out), skips(p.x,p.code,c,out.ticks,if_test_parks(p.layout,i,outer)),
+        o==Outcome::Goto(name,live), s.locals.len()<=live.locals.len(),
+{
+    hide(block_steps); hide(walk_execution);
+    let d=q.initial;
+    let (h,sub,store)=block_steps(q.body,g,q.x,u,false).unwrap();
+    assert(o==Outcome::Goto(name,live) && t==tu) by { reveal(while_leave); }
+    ordinary_exit(q.body,g,q.x,u,h,sub,store);
+    assert(sub==o && s.locals.len()<=live.locals.len() && t==clip(live,s.locals.len() as int)) by { reveal(walk_execution); }
+    join_skips(p.x,p.code,c,d,m,run.ticks,if_test_parks(p.layout,i,outer));
+    if_skip_projections(p,i,c,m+run.ticks,outer);
+    compound_finish_goto(p,q,i,0,s,u,c,g,name,live,t,m,store,run)
+}
+
+#[verifier::spinoff_prover]
+proof fn while_ordinary_body(p:ImageCase,q:ImageCase,i:int,g:Scope,u:Store,ex:Outcome,t:Store,outer:ISet<int>) -> (out:StatementRun)
+    requires compiled(p), compiled(q), patch_frame(p), covered_block(q.body),
+        0<=i<p.body.len(), p.body@[i] is While, q==while_child(p,i,q.initial), input(q)==u, q.layout.image.unwrap().entry.scope==g,
+        pending_parks(p.layout,p.code), foreign_parks(p,outer), block_run(q.body,g,q.x,u)==Some((ex,t)), !(ex is Goto),
+    ensures world_trace(q.x.l,q.initial,q.code,out.ticks)==Some(out.end), out.end.0.len()==q.initial.0.len(),
+        machine_result(q,ex,t,out.end), skips(q.x,q.code,q.initial,out.ticks,if_test_parks(p.layout,i,outer)),
+        ex is Normal ==> registrations(t)==registrations(u) && t.locals.len()==u.locals.len(),
+        ex is Broke ==> u.locals.len()<=ex->Broke_0.len() && preserves_registrations(u,Store{locals:ex->Broke_0,..t}),
+        ex is Broke && q.break_to==p.layout.sites[i].right ==> !close_pending(out.end.1,u.locals.len() as int),
+    decreases p.body,0nat,0nat,1nat,
+{
+    if q.body.len()==0 {
+        empty_result(q);
+        StatementRun{end:q.initial,ticks:0,named:None}
+    } else {
+        let run=walk_while_child(p,q,i,u,g,ex,t,outer);
+        let body=finish_while_child(p,q,i,u,g,ex,t,outer,run);
+        if ex is Broke {
+            assert(block_steps(q.body,g,q.x,u,false).unwrap().1==ex) by {
+                let (h,o,post)=block_steps(q.body,g,q.x,u,false).unwrap();
+                ordinary_exit(q.body,g,q.x,u,h,o,post);
+                reveal(leave_store);
+            }
+        }
+        body
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn statement_while(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,resolve:bool,n:nat,exit:Outcome,post:Store,o:Outcome,t:Store,
+    outer:ISet<int>) -> (out:StatementRun)
+    requires compiled(p), patch_frame(p), covered_block(p.body), mapped(p,i,g,s,c),
+        0<=i<p.body.len(), p.body@[i] is While, pending_parks(p.layout,p.code), foreign_parks(p,outer),
+        !close_pending(s.log,s.locals.len() as int),
+        whirl(p.body@[i]->While_0,g,rounds_in(p.body@[i]->While_1,g,p.x,resolve),n,p.x,s)==Some((exit,post)),
+        while_leave(s,Some((exit,post)))==Some((o,t)),
+    ensures statement_execution(p,i,s,c,g,o,t,out), skips(p.x,p.code,c,out.ticks,if_test_parks(p.layout,i,outer)),
+        o is Normal ==> t.locals.len()==s.locals.len(), o is Goto ==> s.locals.len()<=o->Goto_1.locals.len(),
+    decreases p.body,0nat,n,0nat,
+{
+    hide(layout_block); hide(compiled); hide(block_steps); hide(whirl); hide(walk_execution); hide(while_leave);
+    assert(!(o is Broke)) by { reveal(while_leave); reveal(leave_store); }
+    let st=p.body@[i];
+    let test=st->While_0;
+    let b=st->While_1;
+    let all=if_test_parks(p.layout,i,outer);
+    while_start(p,i,g,s,c);
+    while_head_source(test,b,g,p.x,s,resolve,n,exit,post);
+    let (v,u)=meaning(test,g)(p.x,s).unwrap();
+    let (d,m)=run_while_test(p,i,g,s,c,v,u,outer);
+    assert(reaches(p.x.l,p.code,c,d));
+    if !live(v) { return finish_while_false(p,i,g,s,c,u,d,m,o,t,outer); }
+    join(p.x.l,p.code,p.initial,c,d);
+    let q=compile_while_child(p,i,d,u);
+    while_source_child(st);
+    covered_child(p.body,i,0,q.body);
+    let (ex,tu)=block_run(q.body,g,q.x,u).unwrap();
+    if let Outcome::Goto(name,live)=ex {
+        assert(q.body.len()>0) by { if q.body.len()==0 { empty_result(q); } }
+        let run=walk_while_child(p,q,i,u,g,ex,tu,outer);
+        return finish_while_named(p,q,i,g,s,c,u,m,name,live,tu,o,t,outer,run);
+    }
+    let body=while_ordinary_body(p,q,i,g,u,ex,tu,outer);
+    let e=body.end;
+    let k=m+body.ticks;
+    split(p.x.l,p.code,c,m,body.ticks);
+    join_skips(p.x,p.code,c,d,m,body.ticks,all);
+    if ex is Normal {
+        let again=while_backedge(p,i,q,e,tu,outer);
+        split(p.x.l,p.code,c,k,1);
+        join_skips(p.x,p.code,c,e,k,1,all);
+        assert(reaches(p.x.l,p.code,c,again));
+        while_again_mapped(p,i,g,s,c,tu,again);
+        assert(!close_pending(tu.log,tu.locals.len() as int) && while_leave(tu,Some((exit,post)))==Some((o,t))) by {
+            reveal(while_leave); reveal(close_pending); reveal(registrations);
+        }
+        let w=statement_while(p,i,g,tu,again,resolve,(n-1) as nat,exit,post,o,t,outer);
+        return extend_while_turn(p,i,g,s,c,tu,again,o,t,k+1,w,outer);
+    }
+    finish_while_turn(p,q,i,g,s,c,u,e,k,ex,tu,o,t,outer)
 }
 
 closed spec fn source_walk(p:ImageCase,i:int,g:Scope,s:Store,n:nat) -> Step {
@@ -3118,6 +4229,10 @@ proof fn walk_trace_fuel(p:ImageCase,i:int,g:Scope,s:Store,c:Snapshot,n:nat,stop
         _ => {
             walk_stops(b,a.scope,base,false,i,g,p.x,s,n,h,o,t);
             ordinary_edge(p,i,s,c,h,o,t,head);
+            if let Outcome::Broke(regs)=o {
+                assert(s.locals.len()<=regs.len() && preserves_registrations(s,Store{locals:regs,..t})) by { reveal(statement_execution); }
+                registration_transitive(input(p),s,Store{locals:regs,..t});
+            }
             assert(walk_execution(p,c,o,t,head)) by { reveal(walk_execution); reveal(statement_execution); }
             head
         },
@@ -3138,7 +4253,7 @@ proof fn empty_result(p:ImageCase)
 
 // A successful production scope, including a park for an unresolved outer goto.
 #[verifier::spinoff_prover]
-proof fn flat_do_if_refines_source(p:ImageCase) -> (end:Snapshot)
+proof fn covered_labels_refine_source(p:ImageCase) -> (end:Snapshot)
     requires strict_compiled(p), covered_block(p.body), block_run(p.body,p.layout.image.unwrap().entry.scope,p.x,input(p)).is_some(),
     ensures reaches(p.x.l,p.code,p.initial,end), ({
         let (o,s)=block_run(p.body,p.layout.image.unwrap().entry.scope,p.x,input(p)).unwrap();
