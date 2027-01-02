@@ -263,8 +263,11 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   global table after opening libraries. The light C function uses the
   first slot. A slow assignment can write the name and the global
   table into the next two slots. The saved string table and metatable
-  are deeper in the stack. An index metamethod invalidates the saved
-  suffix because it can write above the caller's registers. Other
+  are deeper in the stack. A separate case creates and pops a single
+  named metatable after opening libraries. The plain registry lookup,
+  table push, and field writes preserve the two deep slots across the
+  nested call. An index metamethod invalidates the saved suffix because
+  it can write above the caller's registers. Other
   fresh library opens can leave deeper scratch values from table
   growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive

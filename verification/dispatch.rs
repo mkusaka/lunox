@@ -3128,6 +3128,80 @@ fn immediate_order_reply(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruc
     }
 }
 
+// Register EQ can fall back to the right table's native handler. The
+// call arguments are read before the callback can edit the caller.
+// The reply and edit are adapter inputs; error propagation ends before
+// protected recovery removes the parked test.
+#[verifier::spinoff_prover]
+fn right_eq_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                         depth: usize, pending: usize, edit: Option<(usize, Value)>,
+                         reply: Result<Values>)
+    -> (out: (Ghost<Option<Follow<Error>>>, Result<()>))
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            let method = probe(old(vm).methods@, right, "__eq");
+            &&& left is Table && right is Table && left != right
+            &&& old(vm).meta@.contains(right)
+            &&& probe(old(vm).methods@, left, "__eq") is None
+            &&& method matches Some(f) && f is Native
+        }),
+        old(vm).unit is Ok, old(r).suspension.waiting is None,
+        native_call_error_at(depth as int + pending + 1) is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let before = fetched(*old(r));
+        let left = before.regs@[ins.ra as int];
+        let right = before.regs@[ins.rb as int];
+        let ready = Frame { regs: final(r).regs, ..before };
+        &&& out.0@ matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
+            && callee == probe(old(vm).methods@, right, "__eq")->0
+            && args@ == seq![left, right] && label == ("eq", "metamethod")
+        &&& final(vm).log@ == old(vm).log@.push(site(before, None))
+        &&& final(r).regs@ == callback_regs(before, edit)
+        &&& match reply {
+            Ok(items) => {
+                let first = if items@.len() == 0 { Value::Nil } else { items@[0] };
+                out.1 is Ok && *final(r) == if truthy(first) == ins.flag { paired(ready) }
+                    else { moved(ready, ready.pc + 1) }
+            },
+            Err(error) => out.1 == Err::<(), Error>(error)
+                && *final(r) == (Frame {
+                    suspension: Suspension { waiting: Some(Destination::Test(ins.flag)),
+                        ..ready.suspension },
+                    ..ready
+                }),
+        }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let ghost before = fetched(*old(r));
+    let (action, step) = register_follow(vm, r, &mut depth, pending, &mut charged);
+    let ghost entered = action;
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step@));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step@);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    apply_callback_edit(r, edit);
+    assert(r.regs@ == callback_regs(before, edit));
+    let result = match native_reply(reply) {
+        Ok(ByteExit::Return(values)) => deliver_lua_return(r, values),
+        Err(error) => Err(error),
+        _ => { assert(false); fail() },
+    };
+    (Ghost(entered), result)
+}
+
 // RETURN A=slot B=2 selects a local in the frame's register vector. C
 // describes the prototype's adjustment, not an offset into this vector.
 fn return_local(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Option<Step>>)

@@ -85,4 +85,50 @@ check_priority(function(x) if x < 17 then return true end return false end, "__l
 check_priority(function(x) if x <= 17.0 then return true end return false end, "__le", false, "float")
 check_priority(function(x) if x > 17 then return true end return false end, "__lt", true, "integer")
 check_priority(function(x) if x >= 17.0 then return true end return false end, "__le", true, "float")
+local function right_eq()
+    local left, right = {}, {}
+    local method = {}
+    setmetatable(right, method)
+    local function branch()
+        if left == right then return "T" end
+        return "F"
+    end
+    method.__eq = assert
+    assert(branch() == "T")
+    method.__eq = rawequal
+    assert(branch() == "F")
+
+    method.__eq = coroutine.yield
+    local ok, why = pcall(branch)
+    assert(not ok and why:find("yield", 1, true))
+    for _, reply in ipairs{table.pack(), table.pack(false, true), table.pack(0, false)} do
+        local co = coroutine.create(branch)
+        local ok, a, b = coroutine.resume(co)
+        assert(ok and rawequal(a, left) and rawequal(b, right))
+        local resumed, result = coroutine.resume(co, table.unpack(reply, 1, reply.n))
+        assert(resumed and result == (reply[1] and "T" or "F"))
+        assert(coroutine.status(co) == "dead")
+    end
+
+    local marker = {}
+    local changed = "before"
+    local function read_then_compare(raise)
+        local witness = "before"
+        method.__eq = function(a, b)
+            assert(rawequal(a, left) and rawequal(b, right))
+            witness = "after"
+            changed = witness
+            if raise then error(marker, 0) end
+            return false, true
+        end
+        if left == right then return true, witness end
+        return false, witness
+    end
+    local equal, witness = read_then_compare(false)
+    assert(not equal and witness == "after")
+    changed = "before"
+    local ok, caught = pcall(read_then_compare, true)
+    assert(not ok and rawequal(caught, marker) and changed == "after")
+end
+right_eq()
 print("yielding comparisons OK")
