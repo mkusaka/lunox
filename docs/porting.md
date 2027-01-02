@@ -215,8 +215,11 @@ instruction and line-info reallocations. Larger C source chunks still
 lack matching vector growth during parsing and the associated final
 reallocations. Empty variadic child functions match their final instruction
 and line-info reallocations in contiguous and streamed C and guest source
-loads. The quota tests check allocation timing, retry after emergency
-collection and ownership after success or permanent refusal.
+loads. A single-line child with only a variadic parameter and a return
+of two small integers also matches both growths for the implicit return
+and both final reallocations. The quota tests check allocation timing,
+retry after emergency collection and ownership after success or permanent
+refusal.
 
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache
