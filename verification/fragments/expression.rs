@@ -1588,6 +1588,7 @@ proof fn drain_prefix(level: usize, regs: Seq<Value>, locals: Seq<Value>, h: Hea
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn drained_step(l: Layout, code: Seq<u32>, a: Snapshot, level: int, reply: (Option<Value>, Heap)) -> (b: Snapshot)
     requires 0 <= a.3 < code.len(), tag(code[a.3]) == 54, a_of(code[a.3]) == level,
         0 <= level <= l.regs.len() <= a.0.len(),
@@ -1777,6 +1778,7 @@ pub(crate) struct Gen {
     pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
     // Jumps of breaks that the enclosing loop still has to patch.
     pub(crate) exits: Seq<usize>,
+    pub(crate) protos: Seq<Proto>,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -1796,11 +1798,26 @@ pub(crate) closed spec fn visible(outer: Set<String>, name: Seq<char>) -> bool {
 }
 
 pub(crate) closed spec fn sane(g: Gen) -> bool {
+    &&& lowered_frame::frame_covers(g.code,g.stack)
+    &&& lowered_frame::children_fit(g.protos,g.stack)
     &&& forall |i: int| 0 <= i < g.scope.locals.len() ==> #[trigger] g.scope.locals[i].1 < g.top
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
-    &&& 0 <= g.top && g.stack <= 255
+    &&& 0<=g.top<=g.stack<=255
+    &&& 0<=g.scope.fixed<=g.stack
+    &&& g.scope.flags==2 ==> g.scope.fixed<g.stack
     &&& g.hashed && distinct(g.constants)
     &&& match g.index { Some(m) => g.constants.len() >= 8 && indexes(m, g.constants), None => true }
+}
+
+// The named-vararg slot is reserved just before VARARGPREP.
+pub(crate) closed spec fn prelude_sane(g:Gen) -> bool {
+    g.code.len()==0 && g.scope.fixed==g.top && sane(Gen {scope:Scope {flags:1,..g.scope},..g})
+}
+
+// A recursive local function binds its own name before sizing its result slot.
+pub(crate) closed spec fn pending_slot(g:Gen) -> bool {
+    &&& g.scope.locals.len()>0 && g.scope.locals.last().1+1==g.top
+    &&& sane(Gen {top:g.top-1,scope:Scope {locals:g.scope.locals.drop_last(),..g.scope},..g})
 }
 
 pub(crate) closed spec fn prefix<T>(a: Seq<T>, b: Seq<T>) -> bool {
@@ -2348,8 +2365,13 @@ proof fn kept(a: Gen, b: Gen)
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
-    ensures grows(a, b),
+        lowered_frame::frame_covers(b.code,b.stack), a.protos==b.protos,
+    ensures grows(a,b),
 {
+    assert forall |i:int| 0<=i<b.protos.len() implies lowered_frame::framed(#[trigger] b.protos[i])
+        && lowered_frame::capture_fits(b.protos[i],b.stack) by {
+        assert(a.protos[i]==b.protos[i]);
+    }
 }
 
 proof fn same(a: Gen)
@@ -5728,7 +5750,7 @@ impl View for Generator<'_> {
                 vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
                 fixed: self.proto.num_params as int, flags: self.proto.flags,
             },
-            top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@,
+            top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@, protos: self.proto.protos@,
         }
     }
 }
@@ -5765,3 +5787,9 @@ mod source_arithmetic;
 mod pool_consumers;
 #[path = "comparison.rs"]
 mod comparison;
+
+#[path = "lowered_frame.rs"]
+mod lowered_frame;
+
+#[path = "frame_pipeline.rs"]
+mod frame_pipeline;

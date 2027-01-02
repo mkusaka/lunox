@@ -74,7 +74,7 @@ pub(crate) fn lower_function_body(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
-    ensures out.is_ok() ==> child_fallthrough(old(g)@,final(g)@,*body),
+    ensures out.is_ok() ==> sane(final(g)@) && child_fallthrough(old(g)@,final(g)@,*body),
     decreases body,3int,
 ))]
 pub(crate) fn lower_child_words(
@@ -87,13 +87,13 @@ pub(crate) fn lower_child_words(
     let adjustment = g.return_adjustment();
     lower_function_body(g, body, return_line, adjustment, false)?;
     #[cfg(verus_keep_ghost)]
-    proof! { child_return_rule(entry,g@,*body,adjustment as int); }
+    proof! { body_frame(entry,g@,*body,adjustment as int,false); child_return_rule(entry,g@,*body,adjustment as int); }
     Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires main_seed(old(g)@),
-    ensures out.is_ok() ==> main_words(old(g)@,final(g)@,*body),
+    ensures out.is_ok() ==> sane(final(g)@) && main_words(old(g)@,final(g)@,*body),
 ))]
 pub(crate) fn lower_main_words(
     g: &mut Generator<'_>,
@@ -111,7 +111,7 @@ pub(crate) fn lower_main_words(
     proof! { vararg_prep_grows(initial,entry); }
     lower_function_body(g, body, return_line, 1, true)?;
     #[cfg(verus_keep_ghost)]
-    proof! { main_body_words(initial,entry,g@,*body); }
+    proof! { body_frame(entry,g@,*body,1,true); main_body_words(initial,entry,g@,*body); }
     Ok(())
 }
 

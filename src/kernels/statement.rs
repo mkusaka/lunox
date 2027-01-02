@@ -117,7 +117,7 @@ pub(crate) fn condition(g: &mut Generator<'_>, expr: &Expr) -> Result<usize> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), lowered_frame::place_frame(place,old(g)@.stack), value<old(g)@.stack,
     ensures out.is_ok() ==> stored(old(g)@, final(g)@, place, value as int),
 ))]
 pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result<()> {
@@ -138,6 +138,8 @@ pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result
 // evaluated, so no key temporary is overwritten when C needs a register.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= next,
+        forall |p:Place| #[trigger] field_of(op,table,key)==Some(p) ==> lowered_frame::place_frame(p,old(g)@.stack),
+        field_of(op,table,key).is_some(),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && forall |p: Place|
         #[trigger] field_of(op, table, key) == Some(p) && settled(p, next as int)
             ==> field_stored(old(g)@, final(g)@, p, *value, next as int),
@@ -153,6 +155,13 @@ pub(crate) fn store_field(
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(field_of);
+        let p=field_of(op,table,key).unwrap();
+        assert(lowered_frame::place_frame(p,start.stack));
+        assert(op is Settabup || op is Settable || op is Seti || op is Setfield);
+    }
     let literal = match value {
         Expr::Bytes(s) => Some(Constant::Bytes(s.clone())),
         Expr::Bool(b) => Some(Constant::Bool(*b)),
@@ -339,7 +348,8 @@ pub(crate) fn adjust(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int),
+        && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int)
+        && (out.unwrap()>1 ==> base+out.unwrap()-1<=final(g)@.stack),
     decreases exprs@, 0int,
 ))]
 pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result<usize> {
@@ -351,7 +361,7 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= exprs.len(), start == old(g)@, sane(start), start.top <= base <= 255,
-            i > 0 ==> base + i <= 255, grows(start, g@),
+            i>0 ==> base+i<=g@.stack<=255, grows(start,g@),
             i == exprs.len() ==> !tail_open(exprs@),
             computed(start, g@, exprs@.take(i as int), base as int),
         decreases exprs.len() - i,
@@ -393,7 +403,8 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && base < final(g)@.stack
-        && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int),
+        && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int)
+        && (out.unwrap()>0 ==> base+out.unwrap()<=final(g)@.stack),
     decreases expr, 1int,
 ))]
 pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> Result<usize> {
@@ -491,7 +502,9 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
 
 // The call word carries the line of the call, not of the last argument.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), base<old(g)@.stack,
+        argc>0 ==> base+argc<=old(g)@.stack,
+        !tail && count>1 ==> base+count-1<=old(g)@.stack,
     ensures out.is_ok() ==> appended_word(old(g)@, final(g)@, if tail { 69 } else { 68 },
         base as int, argc as int, count as int, tail),
 ))]
@@ -523,6 +536,7 @@ pub(crate) fn emit_call(
 // count is the C of the CALL: the number of results plus one, or 0 for all.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= base <= 255,
+        count>1 ==> base+count-1<=old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && base < final(g)@.stack
         && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
     decreases expr, 2int,
@@ -564,7 +578,7 @@ pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Resu
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= parts.len(), start == old(g)@, sane(start), start.top <= dest <= 255,
-            i > 0 ==> dest + i <= 255, grows(start, g@),
+            i>0 ==> dest+i<=g@.stack<=255, grows(start,g@),
             computed(start, g@, parts@.take(i as int), dest as int),
         decreases parts.len() - i,
     ))]
@@ -596,7 +610,7 @@ pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Resu
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), base + lowered_frame::max(0,count as int-1)<=old(g)@.stack,
     ensures out.is_ok() ==> exists|adj: int| #[trigger] appended_word(old(g)@, final(g)@, 70, base as int, count as int, adj, true),
 ))]
 fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()> {
@@ -690,7 +704,10 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
 // t[i], i = x, y must save i before evaluating the right-hand side.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next),
+        lowered_frame::place_frame(target,old(g)@.stack),
+        forall |j:int| 0<=j<old(places).len() ==> lowered_frame::place_frame(#[trigger] old(places)@[j],old(g)@.stack),
     ensures out.is_ok() ==> *old(next) <= *final(next)
+        && (forall |j:int| 0<=j<final(places).len() ==> lowered_frame::place_frame(#[trigger] final(places)@[j],final(g)@.stack))
         && (*final(next) <= 255 || *final(next) == *old(next))
         && protected(old(g)@, final(g)@, old(places)@, final(places)@, target, *old(next), *final(next)),
 ))]
@@ -862,7 +879,8 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &Vec<Expr>, values: &Vec<Ex
         invariant
             i <= targets.len(), start == old(g)@, sane(start), start.top <= next <= 255,
             whole==Stmt::Assign(*targets,*values), grows(start, g@),
-            located(start, g@, targets@.take(i as int), places@, next as int),
+            located(start,g@,targets@.take(i as int),places@,next as int),
+            forall |j:int| 0<=j<places.len() ==> lowered_frame::place_frame(#[trigger] places@[j],g@.stack),
         decreases targets.len() - i,
     ))]
     while i < targets.len() {
@@ -904,6 +922,7 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &Vec<Expr>, values: &Vec<Ex
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= next <= 255, apart(places@, old(g)@.top),
+        forall |j:int| 0<=j<places.len() ==> lowered_frame::place_frame(#[trigger] places@[j],old(g)@.stack),
         forall |j: int| 0 <= j < places@.len() ==> settled(#[trigger] places@[j], next as int),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && fills(old(g)@, final(g)@, places@, values@),
@@ -976,7 +995,8 @@ fn assign_places(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= count, count == places.len(), start == old(g)@, sane(g@), sane(start), start.top <= next <= 255, grows(start, g@),
-            i > 0 ==> next + i <= 255, srcs == sources(next as int, count as int, direct), direct.is_some() ==> i < count,
+            i>0 ==> next+i<=g@.stack<=255, srcs==sources(next as int,count as int,direct), direct.is_some() ==> i<count,
+            forall |j:int| 0<=j<places.len() ==> lowered_frame::place_frame(#[trigger] places@[j],g@.stack),
             apart(places@, start.top), valued(start, ready, values@, srcs, next as int), grows(start, ready), grows(ready, g@),
             stores_down(ready, g@, places@, srcs, i as int),
         decreases i,

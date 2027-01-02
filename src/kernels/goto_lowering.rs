@@ -492,11 +492,11 @@ impl Generator<'_> {
 
     #[cold]
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires old(stack).len()>0, label_stack(old(stack)@,old(self).proto.code.len() as int),
+        requires sane(old(self)@), old(stack).len()>0, label_stack(old(stack)@,old(self).proto.code.len() as int),
             start==old(stack)@.last().opened@,
             forall |j:int| 0<=j<old(stack)@.last().entries.len() ==>
                 (#[trigger] old(stack)@.last().entries@[j]).1.marked@.is_some(),
-        ensures out.is_ok() ==> final(stack)@==old(stack)@.drop_last()
+        ensures out.is_ok() ==> sane(final(self)@) && final(stack)@==old(stack)@.drop_last()
             && final(self)@==(Gen {code:final(self)@.code,..old(self)@})
             && final(self)@.code.len()==old(self)@.code.len()
             && (forall |j:int| 0<=j<start && j<old(self)@.code.len() ==> #[trigger] final(self)@.code[j]==old(self)@.code[j])
@@ -520,6 +520,8 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             patch_prefix(labels.entries@,old(self).proto.code@,self.proto.code@,start);
+            reveal(sane);
+            patch_frame(old(self)@.code,self@.code,labels.entries@.to_set(),self@.stack);
             patch_keeps_goto_closes(labels.entries@,old(self).proto.code@,self.proto.code@,start);
         }
         Ok(())
@@ -535,7 +537,7 @@ impl Generator<'_> {
             return failure("goto enters a local scope");
         }
         #[cfg(verus_keep_ghost)]
-        proof! { same(self@); }
+        proof! { same(self@); reveal(sane); }
         if level < self.top {
             self.emit(Op::Close, level, 0, 0)?;
         }

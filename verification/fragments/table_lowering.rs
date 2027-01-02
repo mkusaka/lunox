@@ -122,7 +122,7 @@ spec fn initialized_table(a:Gen,b:Gen,l:Layout,cells:Seq<Value>,log:Seq<Entry>,i
 // Executable proof harness uses the actual header emitter, and proves
 // its successful raw allocation in the mixed VM model for every key.
 fn lower_table_header(g:&mut Generator<'_>, dest:usize, count:usize, array:usize) -> (out:Result<()>)
-    requires sane(old(g)@),
+    requires sane(old(g)@), dest<old(g)@.stack,
     ensures out.is_ok() ==> (forall |l:Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,key:Value|
         #[trigger] initialized_table(old(g)@,final(g)@,l,cells,log,id,dest as int,key)),
 {
@@ -288,7 +288,8 @@ pub(super) proof fn numeric_key(b:Gen,e:Expr,source:Expr,i:u8)
 
 pub(super) proof fn specialized_place(b:Gen,key:Expr,t:usize,op:Op,i:usize,n:int)
     requires specialized_key(b,key,op,i), t<n,
-    ensures field_of(op,t,i).is_some(), settled(field_of(op,t,i).unwrap(),n),
+    ensures field_of(op,t,i)==Some(Place::Field(t,i)) || field_of(op,t,i)==Some(Place::Integer(t,i)),
+        settled(field_of(op,t,i).unwrap(),n),
 {
     constructor_places(t,i);
 }

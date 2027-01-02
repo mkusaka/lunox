@@ -92,7 +92,7 @@ pub(crate) fn rejects_assignment(kind: &LocalKind, assignment: bool, direct: boo
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack,
         ensures out.is_ok() ==> emits_global_check(old(self)@,final(self)@,dest as int,key as int),
     ))]
     pub(crate) fn emit_global_check(&mut self, dest: usize, key: usize) -> Result<()> {

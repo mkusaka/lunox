@@ -1490,6 +1490,17 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn fixed_frame_covers_child_captures_and_open_list_prefixes() -> Result<()> {
+        let source = include_bytes!("../tests/lua/lowering-frame.lua");
+        let proto = compile_chunk(source, b"=frame")?;
+        crate::validate::validate(&proto)?;
+        let mut vm = crate::Lua::new();
+        vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        assert_eq!(vm.take_output(), b"26\t2\n");
+        Ok(())
+    }
+
+    #[test]
     fn literal_keys_use_specialized_ops_only_when_they_fit() -> Result<()> {
         let src = b"local t={x=1, [255]=2, [256]=3} return t.x,t[255],t[256]";
         let p = compile_chunk(src, b"=fields")?;

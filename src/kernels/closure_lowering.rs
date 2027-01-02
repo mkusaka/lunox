@@ -25,7 +25,8 @@ pub(crate) fn child_vararg_flags(variadic: Option<&str>, indexed: bool) -> u8 {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), dest<old(self)@.stack, lowered_frame::framed(child),
+            lowered_frame::capture_fits(child,old(self)@.stack),
         ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
             final(self).line == old(self).line,
             out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int),
@@ -33,6 +34,16 @@ impl Generator<'_> {
     pub(crate) fn install_child(&mut self, child: Proto, dest: usize, end_line: u32) -> Result<()> {
         let index = self.proto.protos.len();
         self.proto.protos.push(child);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal(sane);
+            assert(self@==(Gen {protos:old(self)@.protos.push(child),..old(self)@}));
+            assert forall |i:int| 0<=i<self@.protos.len() implies lowered_frame::framed(#[trigger] self@.protos[i])
+                && lowered_frame::capture_fits(self@.protos[i],self@.stack) by {
+                if i<index { assert(self@.protos[i]==old(self)@.protos[i]); }
+            }
+            assert(sane(self@));
+        }
         // Only CLOSURE belongs to the closing token; a named assignment
         // after it can still fail on the declaration line.
         let outer_line = self.current_line();

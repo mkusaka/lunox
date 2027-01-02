@@ -948,7 +948,10 @@ proof fn patch_keeps_goto_closes(entries:LabelEntries,raw:Seq<u32>,code:Seq<u32>
         let k=choose |k:int| 0<=k<entries.len() && #[trigger] entries[k]==p;
         let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
         let at=goto_entry(o);
-        assert(0<=at<raw.len()) by { assert(p.1.jumps@[i]==o.pc && o.pc<raw.len()); }
+        assert(p.1.origins@.len()==p.1.jumps.len());
+        let pc=p.1.jumps@[i];
+        assert(pc==o.pc && start<=pc<raw.len());
+        assert(0<=at<raw.len());
         if owns_site(pairs,at as usize) {
             let q=choose |q:(String,kernels::Label)| #[trigger] pairs.contains(q) && q.1.jumps@.contains(at as usize);
             let j=choose |j:int| 0<=j<entries.len() && #[trigger] entries[j]==q;
@@ -962,6 +965,20 @@ pub(crate) closed spec fn patched_scope(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(St
     &&& forall |p:(String,kernels::Label),k:usize| #[trigger] pairs.contains(p) && #[trigger] p.1.jumps@.contains(k) ==>
         0<=k<code.len() && tag(code[k as int])==56 && k+1+delta(code[k as int])==p.1.pc
     &&& forall |k:int| 0<=k<code.len() && !owns_site(pairs,k as usize) ==> #[trigger] code[k]==raw[k]
+}
+
+pub(super) proof fn patch_frame(a:Seq<u32>,b:Seq<u32>,pairs:Set<(String,kernels::Label)>,n:int)
+    requires patched_scope(a,b,pairs), lowered_frame::frame_covers(a,n), n>=0, b.len()<=usize::MAX,
+    ensures lowered_frame::frame_covers(b,n),
+{
+    assert forall |i:int| 0<=i<b.len() implies lowered_frame::fixed_end(#[trigger] b[i])<=n by {
+        if owns_site(pairs,i as usize) {
+            let k=i as usize;
+            let p=choose |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.1.jumps@.contains(k);
+            assert(pairs.contains(p) && p.1.jumps@.contains(k));
+            assert(tag(b[k as int])==56);
+        }
+    }
 }
 
 #[verifier::spinoff_prover]

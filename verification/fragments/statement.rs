@@ -1682,7 +1682,7 @@ pub(crate) closed spec fn declared(a: Gen, b: Gen, names: Seq<String>) -> bool {
 proof fn next_name(a: Gen, mid: Gen, b: Gen, names: Seq<String>, i: int)
     requires
         0 <= i < names.len(), declared(a, mid, names.take(i)), b.scope.locals.len() == mid.scope.locals.len() + 1,
-        b.scope.locals.last().0 == names[i], b.scope.locals.last().1 == mid.top,
+        b.scope.locals.last().0 == names[i], b.scope.locals.last().1 == mid.top, b.top<=mid.stack,
         b == (Gen { scope: Scope { locals: mid.scope.locals.push(b.scope.locals.last()), ..mid.scope }, top: mid.top + 1, ..mid }),
     ensures declared(a, b, names.take(i + 1)),
 {
@@ -4821,7 +4821,7 @@ proof fn fused_step(a: Gen, m: Gen, g: Gen, h: Gen, f: Gen, before: Steps, last:
 // declares a label has no meaning.
 proof fn relabelled(a: Gen, b: Gen, f: Gen, body: Block)
     requires
-        entered(a, b), declares_label(body@), f == (Gen { code: f.code, ..b }), f.code.len() == b.code.len(),
+        entered(a,b), sane(f), declares_label(body@), f==(Gen {code:f.code,..b}), f.code.len()==b.code.len(),
         forall |i: int| 0 <= i < a.code.len() && i < b.code.len() ==> #[trigger] f.code[i] == b.code[i],
     ensures entered(a, f), runs(a, Gen { top: a.top, ..f }, body_meaning(body, a.scope)),
 {
@@ -4949,6 +4949,15 @@ proof fn fused_nil(m: Gen, g: Gen, h: Gen, f: Gen, first: Steps, second: spec_fn
     let (v, u, w) = (g.code.last(), h.code.last(), f.code.last());
     assert(entered(m, f)) by {
         joined(m, g, h);
+        entered_sane(g,h);
+        reveal(sane); reveal(entered); reveal(covers); reveal(written_by);
+        words();
+        let i=a_of(w)+b_of(w);
+        assert(a_of(w)<=i && written_by(u,i)==(a_of(u)<=i<=a_of(u)+b_of(u)));
+        assert(lowered_frame::fixed_end(w)<=h.stack);
+        assert forall |j:int| 0<=j<f.code.len() implies lowered_frame::fixed_end(#[trigger] f.code[j])<=f.stack by {
+            if j<m.code.len() { assert(f.code[j]==h.code[j]); }
+        }
         assert forall |i: int| 0 <= i < m.code.len() implies #[trigger] f.code[i] == m.code[i] by {}
     }
     let act = chain(first, second);
@@ -5411,7 +5420,9 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
 // A generator that has emitted nothing: these parameters, no literal, and
 // captures its enclosing functions have.
 pub(crate) closed spec fn made(g: Gen, locals: Seq<(String, usize)>, count: int) -> bool {
-    &&& g.scope.locals == locals && g.top == count && locals.len() == count && g.stack <= 255 && g.hashed
+    &&& g.scope.locals == locals && g.top == count && locals.len() == count && count<=g.stack<=255 && g.hashed
+    &&& lowered_frame::frame_covers(g.code,g.stack) && lowered_frame::children_fit(g.protos,g.stack)
+    &&& 0<=g.scope.fixed<=g.stack && (g.scope.flags==2 ==> g.scope.fixed<g.stack)
     &&& g.constants.len() == 0 && g.index is None
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
 }

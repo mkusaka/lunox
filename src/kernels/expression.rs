@@ -223,7 +223,7 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
 // conflicts with it. Other operands are evaluated once, left to right.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
-    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && out.unwrap()<final(g)@.stack
         && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int)
         && (statement::source_layout::simple_operand(*expr) ==>
             *final(next) as int==statement::source_layout::after_operand(old(g)@.scope,*expr,*old(next) as int))
@@ -242,6 +242,7 @@ pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> R
             proof! {
                 assert(stands_for(*source, *expr));
                 same(g@);
+                slot_below(g@,name@);
                 bare_local(g@, *expr, name@, reg as int, *next as int);
             }
             return Ok(reg);
@@ -332,7 +333,7 @@ fn is_comparison(expr: &Expr) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(g@),
     ensures match out {
-        Some(r) => bare(*expr) is Var && slot(bare(*expr)->Var_0@, g@.scope) == Some(r),
+        Some(r) => r<g@.stack && bare(*expr) is Var && slot(bare(*expr)->Var_0@, g@.scope) == Some(r),
         None => true,
     },
 ))]
@@ -455,6 +456,8 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
     };
     match (local_operand(g, left), local_operand(g, right)) {
         (Some(lhs), Some(rhs)) => {
+            #[cfg(verus_keep_ghost)]
+            proof! { reveal(sane); assert(lhs<g@.stack && rhs<g@.stack); }
             if let Some((op_line, _)) = *span {
                 g.move_to_line(op_line);
             }
@@ -581,6 +584,8 @@ fn compare_left_literal(
             let Some(w) = relation(op, byte(reg)?, byte(next)?, jump) else {
                 return failure("invalid comparison");
             };
+            #[cfg(verus_keep_ghost)]
+            proof! { branch::relation_word_fields(op@,reg as u8,next as u8,jump); }
             g.push(w);
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -605,6 +610,8 @@ fn compare_left_literal(
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost read=g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { branch::small_tags(op@); assert(lowered_frame::fixed_end(w)<=g@.stack); }
     g.push(w);
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -714,6 +721,8 @@ fn compare_index_literal(
             let Some(word) = relation(op, byte(reg)?, byte(next)?, jump) else {
                 return failure("invalid comparison");
             };
+            #[cfg(verus_keep_ghost)]
+            proof! { branch::relation_word_fields(op@,reg as u8,next as u8,jump); }
             g.push(word);
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -738,6 +747,8 @@ fn compare_index_literal(
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost read=g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { branch::small_tags(op@); assert(lowered_frame::fixed_end(word)<=g@.stack); }
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -881,6 +892,14 @@ pub(crate) fn compare(
     if let Some((_, end_line)) = *span {
         g.move_to_line(end_line);
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        words(); branch::small_tags(op@);
+        if small.is_none() && pooled.is_none() {
+            branch::relation_word_fields(op@,a as u8,scratch as u8,jump_on_true);
+        }
+        assert(lowered_frame::fixed_end(word)<=g@.stack);
+    }
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -899,7 +918,7 @@ pub(crate) fn compare(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), dest < old(g)@.stack,
+    requires sane(old(g)@), dest<old(g)@.stack, lhs<old(g)@.stack, rhs<old(g)@.stack,
         op@ == ".."@ ==> lhs == dest && rhs == dest + 1,
     ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int),
 ))]
@@ -927,6 +946,8 @@ pub(crate) fn binary(
     let Some(word) = relation(op, byte(lhs)?, byte(rhs)?, true) else {
         return failure("unknown binary operator");
     };
+    #[cfg(verus_keep_ghost)]
+    proof! { branch::relation_word_fields(op@,lhs as u8,rhs as u8,true); }
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost test = g@; }
@@ -1304,9 +1325,9 @@ fn captured_table(g: &mut Generator<'_>, table: &Expr) -> Option<usize> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next), k < old(g)@.constants.len(),
         old(g)@.constants[k as int] is Bytes,
-        match source { TableSource::Register(reg) => reg < *old(next), _ => true },
+        match source { TableSource::Register(reg) => reg < *old(next) && reg < old(g)@.stack, _ => true },
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next) && !(out.unwrap() is Local)
-        && settled(out.unwrap(), *final(next) as int) && (*final(next) <= 255 || *final(next) == *old(next))
+        && lowered_frame::place_frame(out.unwrap(),final(g)@.stack) && settled(out.unwrap(), *final(next) as int) && (*final(next) <= 255 || *final(next) == *old(next))
         && field_place(old(g)@, final(g)@, source, k as int, out.unwrap(), *old(next) as int)
         && selected_field(source,k,len <= MAX_SHORT_STRING && k <= 255,
             *old(next) as int,*final(next) as int,out.unwrap()),
@@ -1363,6 +1384,7 @@ fn string_field(
     requires sane(old(g)@), old(g)@.top <= *old(next),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
         && settled(out.unwrap().0, *final(next) as int) && !(out.unwrap().0 is Local)
+        && lowered_frame::place_frame(out.unwrap().0,final(g)@.stack)
         && (*final(next) <= 255 || *final(next) == *old(next))
         && out.unwrap().1 < final(g)@.constants.len()
         && constant_key(final(g)@.constants[out.unwrap().1 as int]) == Key::Bytes(vstd::utf8::encode_utf8(name@))
@@ -1422,6 +1444,7 @@ pub(crate) fn global(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
+        && lowered_frame::place_frame(out.unwrap(),final(g)@.stack)
         && settled(out.unwrap(), *final(next) as int) && homed(out.unwrap(), old(g)@.top)
         && (*final(next) <= 255 || *final(next) == *old(next))
         && locates(old(g)@.code.len() as int, final(g)@, target(*expr, old(g)@.scope), out.unwrap(),
@@ -1547,6 +1570,12 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
             // luaK_indexed places the table before a pending result.
             // Keep the operands and move only the destination.
             if pending {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let at=relocation_pc(*key,read.code.len() as int);
+                    reveal(tail_reached); reveal(tail_for); reveal(extended);
+                    assert(result_suffix(g@,first as int,at));
+                }
                 g.retarget(from, first, second)?;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! { let ghost edited = g@; }
@@ -1648,7 +1677,7 @@ fn jumps(expr: &Expr) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), dest < old(g)@.stack,
+    requires sane(old(g)@), dest<old(g)@.stack, lowered_frame::place_frame(place,old(g)@.stack),
     ensures out.is_ok() ==> pushed(old(g)@, final(g)@, final(g)@.code.last())
         && loads(final(g)@.code.last(), place, dest as int),
 ))]
@@ -1664,7 +1693,8 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
+    requires sane(old(g)@) || (pending_slot(old(g)@) && dest+1==old(g)@.top && *expr is Function),
+        old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int)),
     decreases expr, 3int, 1int,
@@ -1674,7 +1704,8 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
+    requires sane(old(g)@) || (pending_slot(old(g)@) && dest+1==old(g)@.top && *expr is Function),
+        old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
         && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
         && (!fold && relocation_shape(*expr) ==>

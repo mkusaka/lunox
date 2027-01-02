@@ -3271,7 +3271,18 @@ ordinary function return theorem, and `all_pool_reads` covers successful
 reads of all roles without a source-term hypothesis. `loadk_example` and
 `tests/lua/lowering-pool.lua` provide witnesses. The certificate concerns
 executed operand reads; it does not establish frame bounds or debug
-observer equivalence.
+observer equivalence. The optional diagnostic name of ERRNNIL is outside
+this ordinary-evaluation certificate.
+
+[Frame coverage](fragments/lowered_frame.rs) bounds the fixed register
+operands of every emitted word, including unexecuted branches, and the
+in-stack descriptors of nested prototypes. Emission reserves each span;
+retargeting, LOADNIL fusion, branch patching, return specialization and jump
+threading preserve coverage. Main and child publication retain it, and
+`whole_function_frame` composes it with the ordinary body return theorem.
+Open call, return, vararg and list windows still use dynamic bounds.
+`tests/lua/lowering-frame.lua` exercises nested captures, a packed vararg
+list and an iterator in a dumped and reloaded prototype.
 
 A loop passes the store after its test to the body or exit. For `while`,
 `looped_out` closes a break at the patched destination, not at a lexical

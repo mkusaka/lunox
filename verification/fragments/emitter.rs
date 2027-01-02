@@ -23,7 +23,7 @@ mod line_records;
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;
-pub(crate) use prototype_lines::{published_constants, published_header, same_executable};
+pub(crate) use prototype_lines::{published_children, published_constants, published_header, same_executable};
 
 verus! {
 pub(crate) enum Op {
@@ -312,17 +312,23 @@ pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: 
 pub(crate) proof fn moved_field(w: u32, a: u8)
     ensures tag(with_a(w, a)) == tag(w), a_of(with_a(w, a)) == a, b_of(with_a(w, a)) == b_of(w),
         c_of(with_a(w, a)) == c_of(w), bx_of(with_a(w, a)) == bx_of(w),
+        (with_a(w,a)&32768u32)==(w&32768u32),
 {
     let v = with_a(w, a);
+    assert(v&32768u32==w&32768u32) by(bit_vector)
+        requires v==w^(((((w>>7u32)&255u32))^(a as u32))<<7u32);
     assert(v & 127u32 == w & 127u32 && (v >> 7u32) & 255u32 == a as u32 && (v >> 16u32) & 255u32 == (w >> 16u32) & 255u32
         && (v >> 24u32) & 255u32 == (w >> 24u32) & 255u32 && (v >> 15u32) & 131071u32 == (w >> 15u32) & 131071u32) by (bit_vector)
         requires v == w ^ (((((w >> 7u32) & 255u32)) ^ (a as u32)) << 7u32);
 }
 
 pub(crate) proof fn replaced(a: Gen, b: Gen, pc: int, word: u32)
-    requires sane(a), 0 <= pc < a.code.len(), b == (Gen { code: a.code.update(pc, word), ..a }),
-    ensures sane(b), b.code[pc] == word,
+    requires sane(a), 0<=pc<a.code.len(), b==(Gen {code:a.code.update(pc,word),..a}),
+        lowered_frame::fixed_end(word)<=a.stack,
+    ensures sane(b), b.code[pc]==word,
 {
+    reveal(sane);
+    frame_pipeline::frame_replace(a.code,pc,word,a.stack);
 }
 
 pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
@@ -347,7 +353,8 @@ impl Generator<'_> {
 
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int),
+        requires sane(old(self)@), dest<old(self)@.stack,
+        ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int),
         decreases body, 6int,
     {
         let variadic=match vararg { Some(name)=>Some(name.as_str()),None=>None };

@@ -372,6 +372,16 @@ pub(super) proof fn binary_integer(event:usize,x:i64,y:i64)
 {
 }
 
+pub(super) proof fn immediate_registers(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
+    requires i.op==21 || i.op==32 || i.op==33,
+    ensures ({ let w=emitted(code,i,dest,reg)[code.len() as int];
+        tag(w)==i.op && a_of(w)==dest && b_of(w)==reg }),
+        ({ let h=emitted(code,i,dest,reg)[code.len() as int+1]; tag(h)==47 && a_of(h)==reg }),
+{
+    fields(i.op,dest,reg,i.fast);
+    fallback_fields(reg,i.original,i.event,i.flip);
+}
+
 pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
     ensures emitted(code,i,dest,reg).len() == code.len()+2,
         forall |j:int| 0 <= j < code.len() ==> #[trigger] emitted(code,i,dest,reg)[j] == code[j],

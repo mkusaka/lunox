@@ -50,8 +50,13 @@ closed spec fn body_pipeline(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Ge
 }
 
 pub(crate) closed spec fn function_body_words(a:Gen,b:Gen,body:Block,adj:int,main:bool) -> bool {
-    exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
+    sane(b) && exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
 }
+
+pub(super) proof fn body_frame(a:Gen,b:Gen,body:Block,adj:int,main:bool)
+    requires function_body_words(a,b,body,adj,main),
+    ensures sane(b),
+{}
 
 proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool,special:Seq<u32>,layout:LayoutBlock)
     requires entered(a,emitted), housed(a,emitted), body_layout(a,emitted,body,layout),
@@ -71,6 +76,10 @@ proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool
         }
     }
     assert(body_pipeline(a,b,body,adj,main,emitted,raw,special,layout));
+    entered_sane(a,emitted);
+    implicit_return_grows(emitted,raw,adj);
+    reveal(grows); reveal(later); reveal(sane);
+    frame_pipeline::frame_finalizes(raw.code,special,b.code,raw.stack);
     reveal(function_body_words);
 }
 
@@ -82,7 +91,7 @@ pub(crate) closed spec fn main_seed(a:Gen) -> bool {
 pub(super) proof fn seeded_main(a:Gen)
     requires a.code.len()==0, a.top==0, a.scope.fixed==0, a.scope.flags==1, a.exits.len()==0,
         a.scope.locals.len()==0, a.captured.len()==1, a.captured[0]@=="_ENV"@,
-        a.hashed, a.index.is_none(), a.constants.len()==0, a.stack==2,
+        a.hashed, a.index.is_none(), a.constants.len()==0, a.stack==2, a.protos.len()==0,
     ensures main_seed(a),
 {
     reveal(main_seed);
@@ -105,6 +114,7 @@ pub(crate) closed spec fn published_main(proto:Proto, body:Block) -> bool {
     &&& proto.upvalues@.len()==1 && proto.upvalues@[0].in_stack
     &&& proto.upvalues@[0].index==0 && proto.upvalues@[0].kind==0
     &&& exists |a:Gen,b:Gen| #[trigger] main_words(a,b,body) && main_seed(a) && pool_consumers::pool_image(proto,b)
+        && lowered_frame::published_frame(proto,b)
 }
 
 proof fn main_word_fields(a:Gen,b:Gen,body:Block)
@@ -126,7 +136,8 @@ proof fn main_word_fields(a:Gen,b:Gen,body:Block)
 }
 
 proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
-    requires main_seed(a), main_words(a,b,body), p.code@==b.code, p.constants@==b.constants,
+    requires main_seed(a), main_words(a,b,body), sane(b), p.code@==b.code, p.constants@==b.constants,
+        p.max_stack==b.stack, p.protos@==b.protos,
         p.flags==b.scope.flags, p.num_params==b.scope.fixed, p.upvalues@.len()==1,
         p.upvalues@[0].in_stack, p.upvalues@[0].index==0, p.upvalues@[0].kind==0,
         same_executable(p,out),
@@ -135,6 +146,7 @@ proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
     main_word_fields(a,b,body);
     published_header(p,out);
     pool_consumers::publish_pool(p,out,b);
+    lowered_frame::publish_frame(p,out,b);
     reveal(published_main);
 }
 

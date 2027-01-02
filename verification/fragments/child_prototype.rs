@@ -37,15 +37,18 @@ pub(crate) closed spec fn closure_bindings(parent:Gen,p:Proto,order:Seq<String>)
 pub(crate) closed spec fn prepared_child(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block) -> bool {
     &&& grows(before,parent) && parent==(Gen {captured:parent.captured,..before})
     &&& upvalues::extends(before.captured,parent.captured)
+    &&& lowered_frame::framed(p) && lowered_frame::capture_fits(p,parent.stack)
     &&& exists |finished:Gen| #[trigger] child_fallthrough(entry,finished,body) && pool_consumers::pool_image(p,finished)
-        && closure_bindings(parent,p,finished.captured)
+        && closure_bindings(parent,p,finished.captured) && lowered_frame::published_frame(p,finished)
 }
 
 proof fn child_publication(before:Gen,parent:Gen,entry:Gen,finished:Gen,raw:Proto,p:Proto,body:Block,outer:&HashSet<String>)
     requires sane(before), parent.outer==outer@, parent==(Gen {captured:parent.captured,..before}),
         upvalues::extends(before.captured,parent.captured),
         forall |i:int| before.captured.len()<=i<parent.captured.len() ==> upvalues::visible(outer,(#[trigger] parent.captured[i])@),
-        child_fallthrough(entry,finished,body), raw.code@==finished.code, raw.constants@==finished.constants, same_executable(raw,p),
+        sane(finished), child_fallthrough(entry,finished,body), raw.code@==finished.code, raw.constants@==finished.constants,
+        raw.max_stack==finished.stack, raw.num_params==finished.scope.fixed, raw.flags==finished.scope.flags,
+        raw.protos@==finished.protos, same_executable(raw,p),
         raw.upvalues.len()==finished.captured.len(),
         forall |i:int| 0<=i<finished.captured.len() ==>
             upvalues::selects(parent.scope.locals,parent.captured,finished.captured[i]@,#[trigger] raw.upvalues@[i]),
@@ -53,7 +56,13 @@ proof fn child_publication(before:Gen,parent:Gen,entry:Gen,finished:Gen,raw:Prot
 {
     published_header(raw,p);
     pool_consumers::publish_pool(raw,p,finished);
+    lowered_frame::publish_frame(raw,p,finished);
     reveal(sane);
+    assert forall |i:int| 0<=i<p.upvalues.len() && (#[trigger] p.upvalues@[i]).in_stack implies p.upvalues@[i].index<parent.stack by {
+        upvalues::selected_register(parent.scope.locals,parent.captured,finished.captured[i]@,raw.upvalues@[i]);
+        let j=choose |j:int| 0<=j<parent.scope.locals.len() && (#[trigger] parent.scope.locals[j]).1==raw.upvalues@[i].index;
+        assert(parent.scope.locals[j].1<parent.top);
+    }
     reveal(grows);
     reveal(later);
     upvalues::extension_indices(before.captured,parent.captured);
@@ -69,9 +78,10 @@ proof fn child_publication(before:Gen,parent:Gen,entry:Gen,finished:Gen,raw:Prot
 proof fn child_seed_sane(g:Gen,params:Seq<String>)
     requires g.top==params.len(), g.scope.locals.len()==params.len(),
         forall |i:int| 0<=i<params.len() ==> (#[trigger] g.scope.locals[i]).1==i,
-        g.captured.len()==0, g.stack<=255, g.constants.len()==0, g.hashed, g.index.is_none(),
-    ensures sane(g),
-{ reveal(sane); reveal(distinct); }
+        g.captured.len()==0, g.scope.fixed==g.top, g.top<=g.stack<=255, g.code.len()==0, g.protos.len()==0,
+        g.constants.len()==0, g.hashed, g.index.is_none(),
+    ensures prelude_sane(g), g.scope.flags!=2 ==> sane(g),
+{ reveal(prelude_sane); reveal(sane); reveal(distinct); }
 
 pub(crate) open spec fn appended_closure(a:Gen,b:Gen,dest:int) -> bool {
     grows(a,b) && b.code==a.code.push(b.code.last()) && tag(b.code.last())==79 && a_of(b.code.last())==dest
