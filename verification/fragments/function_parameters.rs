@@ -1,7 +1,7 @@
 //! Source parameter names and the real frame's value prefix.
 use super::*;
-use super::statement::{begins, block_run, linear_block_run, parameter_slots};
-use super::function_body::{body_adjustment, body_returns, compiled_block_returns, function_body_words};
+use super::statement::{begins, block_run, parameter_slots};
+use super::function_body::{body_adjustment, body_returns, body_supported, compiled_block_returns, function_body_words};
 
 #[path = "../../src/kernels/function_parameters.rs"]
 pub(super) mod kernels;
@@ -74,7 +74,7 @@ proof fn parameterized_child(a:Gen,b:Gen,x:Ctx,c:Snapshot,body:Block,params:Seq<
             && a.scope.locals[i].0@==params[i]@,
         c.0.take(params.len() as int)==parameter_cells(args,params.len()),
         !x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), body_supported(body,a.scope,x,store(a,x,c)),
     ensures forall |i:int| 0<=i<params.len() ==> #[trigger] store(a,x,c).locals[a.scope.locals[i].1 as int]==padded_arg(args,i),
         body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {

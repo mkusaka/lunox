@@ -48,11 +48,22 @@ assert(tab[1] == 1 and fun() == 23 and tab ~= tab2 and fun ~= fun2)
 
 -- A record write overlapping a list slot sees Lua's actual flush order.
 local fields = '{1,2,3,4,5,6,7,8,9,10,11,12,[1]="record"}'
-local function from_params(n)
+local function from_params(n, body, ...)
   local names = {}
   for i = 1, n do names[i] = 'p' .. i end
   local maker = assert(load('return function(' .. table.concat(names, ',') ..
-    ') local t = ' .. fields .. '; return t[1] end'))()
-  return maker()
+    ') ' .. body .. ' end'))()
+  return maker(...)
 end
-print(from_params(0), from_params(180))
+local body = 'local t = ' .. fields .. '; return t[1]'
+print(from_params(0, body), from_params(180, body))
+
+-- A bare local leaves 80 free slots (batch 10); its arithmetic result
+-- occupies one temporary, leaving 79 (batch 1) for the same RHS.
+local receiver = setmetatable({}, {__add = function(a, b)
+  if a == b then return a end
+  return b[1]
+end})
+local rhs = ' + {1,[1]="record"}'
+assert(from_params(174, 'return p1' .. rhs, receiver) == 1)
+assert(from_params(174, 'return (p1+p1)' .. rhs, receiver) == 'record')

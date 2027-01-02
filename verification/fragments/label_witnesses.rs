@@ -10,17 +10,11 @@ fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
         reveal_strlit("done");
         assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
         assert(label_index(body@,"done"@)==Some(2));
-        source_goto(body,g,0,false,0,g,x,s,1,"done"@,2);
-        assert(label_frontier(body@,2,false)==0);
-        goto_lowering::no_declared_slots(body@);
-        leave_jump_view(0,s);
-        walk_end(body,g,0,false,g,x,s,0);
-        assert(label_walk(body,g,0,false,0,g,x,s,1)==Some((g,Outcome::Normal,s)));
-        completed_walk(body,g,x,s,false,1);
-        ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
-        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
-        quiet_leave(s,s);
+        terminal_goto_block(body,g,x,s);
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
+        reveal(linear_block_run);
+        reveal(run_block);
+        assert(linear_block_run(body,g,x,s).is_none());
     }
 }
 proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
