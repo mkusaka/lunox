@@ -5778,6 +5778,7 @@ pub(crate) closed spec fn pending_ends(a: Gen, b: Gen, ends: Seq<usize>, x: Ctx,
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> jumps_to(code, #[trigger] b.exits[j] as int, bt)
     &&& a.exits.len() < b.exits.len() ==> b.code.len() <= bt < code.len()
     &&& c.3 == a.code.len() && a.top <= x.l.regs.len() <= c.0.len()
+    &&& super::super::super::capture::open_below(c.1,a.top)
     &&& forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len()
     &&& forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j]
 }
@@ -5791,11 +5792,11 @@ pub(crate) closed spec fn passed(a: Gen, b: Gen, bs: Seq<(Expr, Block)>, fallbac
     let s = store(a, x, c);
     ||| (o is Returned || o is Raised || o is Goto) && arrived(a, b, x, code, c, d, o, t, bt)
     ||| reaches(x.l, code, c, d) && d.0.len() == c.0.len() && {
-        ||| o is Normal && d.3 == to && store(a, x, d) == t
+        ||| o is Normal && d.3 == to && reflects(a,x,d,t)
         ||| o is Broke && a.exits.len() < b.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0)
-        ||| d.3 == b.code.len()
+        ||| d.3 == b.code.len() && super::super::super::capture::open_below(d.1,a.top)
             && chosen(bs, fallback, a.scope, x, s) == chosen(bs.skip(i), fallback, a.scope, x, store(a, x, d))
-        ||| o is Normal && d.3 == b.code.len() && store(a, x, d) == t && i == bs.len() && empty_block(fallback)
+        ||| o is Normal && d.3 == b.code.len() && reflects(a,x,d,t) && i == bs.len() && empty_block(fallback)
     }
 }
 proof fn no_branches(a: Gen, bs: Seq<(Expr, Block)>, fallback: Block)
@@ -5906,7 +5907,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
             jumps_to(code, #[trigger] g0.exits[j] as int, bt) by { assert(g4.exits[j] == g0.exits[j]); }
         assert(pending_ends(a, g0, before, x, code, c, to, bt));
         let d = choose |d: Snapshot| #[trigger] passed(a, g0, bs, fallback, i, x, code, c, to, bt, d, o, t);
-        if (o is Normal && d.3 == to && store(a, x, d) == t)
+        if (o is Normal && d.3 == to && reflects(a,x,d,t))
             || (o is Broke && a.exits.len() < g0.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0))
             || ((o is Returned || o is Raised || o is Goto) && arrived(a, g0, x, code, c, d, o, t, bt)) {
             assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, d, o, t));
@@ -5981,6 +5982,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
                     jump_step(x.l, code, f, to);
                     let h: Snapshot = (f.0, f.1, f.2, to);
                     join(x.l, code, c, f, h);
+                    assert(reflects(a,x,h,t));
                     assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, h, o, t));
                 } else {
                     assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, f, o, t));
@@ -6041,7 +6043,7 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
             jumps_to(code, #[trigger] g.exits[j] as int, bt) by { assert(f.exits[j] == g.exits[j]); }
         assert(pending_ends(a, g, ends, x, code, c, to, bt));
         let d = choose |d: Snapshot| #[trigger] passed(a, g, bs, fallback, bs.len() as int, x, code, c, to, bt, d, o, t);
-        if o is Normal && d.3 == to && store(a, x, d) == t {
+        if o is Normal && d.3 == to && reflects(a,x,d,t) {
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         } else if (o is Broke && a.exits.len() < g.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0))
             || ((o is Returned || o is Raised || o is Goto) && arrived(a, g, x, code, c, d, o, t, bt)) {
@@ -6072,7 +6074,7 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
             }
             assert(arrived(a, f, x, code, c, e, o, t, bt));
         } else {
-            assert(o is Normal && d.3 == g.code.len() && store(a, x, d) == t && empty_block(fallback));
+            assert(o is Normal && d.3 == g.code.len() && reflects(a,x,d,t) && empty_block(fallback));
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         }
     }
