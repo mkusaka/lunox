@@ -91,4 +91,38 @@ for _, run in ipairs({exercise, from_chunk}) do
     run(3, "original")
     run(4, "replacement")
 end
+
+local function complete(parenthesized)
+    local captured = {slot = "original"}
+    local yield = coroutine.yield
+    local function read()
+        if parenthesized then
+            return captured[(yield("key"))]
+        end
+        return captured[yield("key")]
+    end
+
+    local co = coroutine.create(read)
+    local ok, value = coroutine.resume(co)
+    assert(ok and value == "key")
+    local redirected
+    redirected = setmetatable({}, {
+        __index = function(t, key)
+            assert(t == redirected and key == "slot")
+            assert(yield("lookup") == "complete")
+            return "replacement", "discarded lookup reply"
+        end,
+    })
+    captured = setmetatable({}, {__index = redirected})
+    ok, value = coroutine.resume(co, "slot", "discarded key reply")
+    assert(ok and value == "lookup")
+    local result = table.pack(coroutine.resume(co, "complete"))
+    assert(result.n == 2 and result[1] and result[2] == "replacement")
+    assert(coroutine.status(co) == "dead")
+end
+
+for _, run in ipairs({complete, assert(load(string.dump(complete, true)))}) do
+    run(false)
+    run(true)
+end
 print("captured index suspension ok")

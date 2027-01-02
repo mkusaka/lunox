@@ -1989,7 +1989,13 @@ impl Lua {
                     && !existing_string
                     && !matches!(
                         op.as_str(),
-                        "top" | "type" | "dbhook" | "callhandler" | "framebytes" | "stackbytes"
+                        "top"
+                            | "type"
+                            | "dbhook"
+                            | "callhandler"
+                            | "framebytes"
+                            | "stackbytes"
+                            | "setwarn"
                     )
                 {
                     // A deeper API write may use the pending base call's retired slots.
@@ -2073,12 +2079,12 @@ impl Lua {
                     "dump" if base_row && b == 1 => {}
                     "tostring" if existing_string => {}
                     "open" => {}
-                    // These edits write only slots below the current top.
+                    // These requests leave inactive slots intact.
                     "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"
                     | "dbgethook" | "dbcount" | "dbmask" | "dbptr" | "status" | "gc"
-                    | "gcparam" | "emergency" | "type" | "integer" | "truth" | "toint"
-                    | "tonum" | "rawlen" | "equal" | "isc" | "cfunc" | "rawget" | "checkstack"
-                    | "stackbytes" | "framebytes" => {}
+                    | "gcparam" | "setwarn" | "emergency" | "type" | "integer" | "truth"
+                    | "toint" | "tonum" | "rawlen" | "equal" | "isc" | "cfunc" | "rawget"
+                    | "checkstack" | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }

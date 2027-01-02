@@ -6068,6 +6068,7 @@ proof fn upvalue_place(a: Gen, b: Gen, e: Expr, id: int, lo: int)
 }
 
 // The environment is a table source like any other.
+#[verifier::spinoff_prover]
 proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<char>, k: int, p: Place, lo: int)
     requires
         sane(a), extended(a, mid), grows(mid, b), a.top <= lo, 0 <= k < mid.constants.len(), mid.constants[k] is Bytes,
@@ -6315,6 +6316,28 @@ proof fn target_after_key(e:Expr,key:Expr,g:Scope,x:Ctx,s:Store,id:int)
     assert(place_of(e,g,x,s).is_some());
     assert(eval(*e->Index_1,g,x,s).is_some());
     assert(eval(key,g,x,s)==eval(*e->Index_1,g,x,s));
+}
+
+// A direct call can replace the capture before returning its single key.
+// The subsequent read starts with the call's store and the new receiver.
+proof fn calling_index_reads_rebound_capture(
+    e: Expr, g: Scope, x: Ctx, s: Store, id: int, key: Value, t: Store, receiver: Value, r: Ref,
+)
+    requires
+        e is Index, !hidden(*e->Index_0, g), bare(*e->Index_1) is Call,
+        captured_receiver(*e->Index_0, g, x) == Some(id), 0 <= id < x.l.up.len(),
+        eval(*e->Index_1, g, x, s) == Some((key, t)),
+        ({
+            let at = x.l.up@[id] - x.l.regs.len();
+            0 <= at < s.outside.len() && 0 <= at < t.outside.len()
+                && t.outside[at] == receiver && s.outside[at] != receiver
+        }),
+        field(receiver, key) == Some(r),
+    ensures
+        !unplaced(*e->Index_1),
+        place_of(e, g, x, s) == Some((r, t)),
+        eval(e, g, x, s) == read_ref(x, r, t),
+{
 }
 
 proof fn captured_value(g: Gen, table: Expr, id: int, x: Ctx, c: Snapshot, start: int, code: Seq<u32>)

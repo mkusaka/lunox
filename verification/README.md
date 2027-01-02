@@ -3049,11 +3049,21 @@ to a yielding callback. A second relocated-key case yields in the inner
 write to the relocated result register before the captured receiver is read.
 The fixture checks the outer callback's error identity
 in the `xpcall` handler, nested `pcall` completion, and the transformed
-error identity in the closer and the protected result. It runs in source,
-dumped, and stripped reference chunk form. These execution checks do
-not prove the raised-error path. For answered keys, `place_of` reads
-the bare capture from the reached store; `captured_last` and `retarget`
-relate the deferred and relocated reads to their corresponding words.
+error identity in the closer and the protected result. In the successful
+direct-call case, the resumer replaces the captured table before supplying
+the key. The redirected `__index` yields, then supplies the final value.
+The read takes one result from the resumed key call and one from the
+resumed `__index` callback. The fixture runs in source, debug and stripped
+reference chunks.
+
+For a successful direct `Call` key, with or without parentheses,
+`calling_index_reads_rebound_capture` selects the field from the capture
+in the key's resulting store. `captured_last` relates the ordinary emitted
+placement to that store: the call keeps its result slot and GETUPVAL
+reads the replacement capture. `retarget` covers the moved destination
+for relocatable keys. The model takes the call and index replies as
+inputs. Suspension, redirection and protected error delivery are tested
+by the fixture.
 
 [Source arithmetic selection](fragments/source_arithmetic.rs) states the
 numeric choice independently of emitted instructions: subtracting a

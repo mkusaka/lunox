@@ -662,6 +662,8 @@ typedef struct {
     int collect;
     int automatic;
     int hooks;
+    int warn_in_callback;
+    int warnings;
 } FirstOpen;
 
 static void check_first_open_strings(lua_State *L, int collect) {
@@ -786,6 +788,14 @@ static void hook_nested_open(lua_State *L, lua_Debug *ar) {
     check_nested_open_slots(L, probe->collect);
 }
 
+static void receive_nested_warning(void *ud, const char *message, int more) {
+    int *warnings = ud;
+    assert(*warnings < 2);
+    assert(!strcmp(message, *warnings == 0 ? "first" : "second"));
+    assert(more == (*warnings == 0));
+    ++*warnings;
+}
+
 static int enter_nested_open(lua_State *L) {
     FirstOpen *probe = *(FirstOpen **)lua_getextraspace(L);
     assert(lua_gettop(L) == 2 && lua_isfunction(L, 2));
@@ -796,6 +806,7 @@ static int enter_nested_open(lua_State *L) {
         lua_pushinteger(L, 52);
         lua_pop(L, 2);
     }
+    if (probe->warn_in_callback) lua_setwarnf(L, receive_nested_warning, &probe->warnings);
     lua_sethook(L, hook_nested_open, LUA_MASKCALL, 0);
     lua_call(L, 0, 0);
     lua_sethook(L, NULL, 0, 0);
@@ -805,12 +816,15 @@ static int enter_nested_open(lua_State *L) {
 enum nested_open_route {
     NESTED_CAPTURED, NESTED_LOOKUP, NESTED_REGISTER, NESTED_METATABLE,
     NESTED_LOAD_TEXT, NESTED_LOAD_BINARY, NESTED_DUMP, NESTED_SETUP_CALL,
-    NESTED_USERDATA
+    NESTED_USERDATA, NESTED_WARNING_BASE, NESTED_WARNING_CALLBACK
 };
 
 static void run_nested_open(int binary, int automatic, enum nested_open_slots mode, int refusals,
                             enum nested_open_route route) {
-    FirstOpen probe = {.allocation = {.refusals = refusals}, .collect = mode};
+    FirstOpen probe = {
+        .allocation = {.refusals = refusals}, .collect = mode,
+        .warn_in_callback = route == NESTED_WARNING_CALLBACK
+    };
     lua_State *L = lua_newstate(window_alloc, &probe.allocation, 42);
     assert(L);
     *(FirstOpen **)lua_getextraspace(L) = &probe;
@@ -864,6 +878,9 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     assert(lua_gettop(L) == 0);
     lua_pushinteger(L, 27);
     lua_pushinteger(L, 38);
+    // A fresh lua_newstate sends its first warning registration to the VM.
+    if (route == NESTED_WARNING_BASE)
+        lua_setwarnf(L, receive_nested_warning, &probe.warnings);
     if (route == NESTED_USERDATA) {
         finalized = 0;
         for (unsigned id = 1; id <= 2; ++id) {
@@ -904,12 +921,22 @@ static void run_nested_open(int binary, int automatic, enum nested_open_slots mo
     } else {
         assert(lua_gettop(L) == 2);
     }
+    if (route == NESTED_WARNING_BASE || route == NESTED_WARNING_CALLBACK) {
+        assert(probe.warnings == 0);
+        lua_getglobal(L, "warn");
+        lua_pushliteral(L, "first");
+        lua_pushliteral(L, "second");
+        assert(lua_pcall(L, 2, 0, 0) == LUA_OK && probe.warnings == 2);
+        assert(lua_gettop(L) == (status == LUA_ERRMEM ? 3 : 2));
+        assert(lua_tointeger(L, 1) == 27 && lua_tointeger(L, 2) == 38);
+    }
     static const char *const routes[] = {
         [NESTED_CAPTURED] = "open", [NESTED_LOOKUP] = "lookup",
         [NESTED_REGISTER] = "register", [NESTED_METATABLE] = "metatable",
         [NESTED_LOAD_TEXT] = "load-text", [NESTED_LOAD_BINARY] = "load-binary",
         [NESTED_DUMP] = "dump", [NESTED_SETUP_CALL] = "setup-call",
         [NESTED_USERDATA] = "userdata",
+        [NESTED_WARNING_BASE] = "warning-base", [NESTED_WARNING_CALLBACK] = "warning-callback",
     };
     printf("nested %s binary=%d automatic=%d mode=%d refusals=%d status=%d requests=%d (%zu,%zu)\n",
            routes[route], binary, automatic, mode, refusals, status,
@@ -940,6 +967,8 @@ static void nested_open_matrix(void) {
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_SETUP_CALL);
             run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_USERDATA);
             run_nested_open(binary, 1, NESTED_COLLECT, refusals, NESTED_USERDATA);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_WARNING_BASE);
+            run_nested_open(binary, 1, NESTED_RETAIN, refusals, NESTED_WARNING_CALLBACK);
         }
 }
 
