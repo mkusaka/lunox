@@ -556,6 +556,15 @@ impl Frame {
     fn read(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.regs@, n as int) {
         if n < self.regs.len() { Ok(self.regs[n]) } else { fail() }
     }
+    fn move_register(&mut self, to: usize, from: usize) -> (out: Result<()>)
+        ensures match got(old(self).regs@, from as int) {
+            Ok(v) => written(*old(self), *final(self), to as int, v, out is Ok),
+            Err(_) => out is Err,
+        }, out is Err ==> *final(self) == *old(self) && out->Err_0 == raw(),
+    {
+        let value = self.read(from)?;
+        self.write(to, value)
+    }
     fn constant(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.consts@, n as int) {
         if n < self.consts.len() { Ok(self.consts[n]) } else { fail() }
     }

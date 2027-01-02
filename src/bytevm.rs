@@ -756,6 +756,17 @@ impl Frame {
 
     #[inline]
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
+        self.write_register(n, v)
+    }
+
+    #[inline(always)]
+    pub(crate) fn move_register(&self, to: usize, from: usize) -> Result<()> {
+        let value = self.reg(from)?.borrow().clone();
+        self.write_register(to, value)
+    }
+
+    #[inline(always)]
+    fn write_register(&self, n: usize, v: Value) -> Result<()> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(window) = &self.inactive {
             window.overwrite(n, 1);
@@ -2435,6 +2446,22 @@ assert(ok==false and line==origin and calls==2)
 
     fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(op, a, b, c, false)?.0)
+    }
+
+    #[test]
+    fn move_preserves_string_owner_even_when_registers_alias() -> Result<()> {
+        let proto = Proto {
+            max_stack: 2,
+            ..Proto::default()
+        };
+        let frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let text = Rc::new(b"move".to_vec());
+        frame.write(0, Value::Bytes(text.clone()))?;
+        frame.move_register(0, 0)?;
+        frame.move_register(1, 0)?;
+        assert!(frame.move_register(1, 2).is_err());
+        assert!(matches!(frame.read(1)?, Value::Bytes(value) if Rc::ptr_eq(&value, &text)));
+        Ok(())
     }
 
     #[test]

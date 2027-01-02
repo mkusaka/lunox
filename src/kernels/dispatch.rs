@@ -532,7 +532,7 @@ pub(crate) fn execute(
 ) -> Result<Option<Step>> {
     let (a, b, c) = (ins.a(), ins.b(), ins.c());
     match name {
-        Opcode::Move => r.write(a, r.read(b)?)?,
+        Opcode::Move => r.move_register(a, b)?,
         Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
         Opcode::Loadf => r.write(a, whole_float(ins.sbx()))?,
         Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,

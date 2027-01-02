@@ -1193,6 +1193,17 @@ def check(module, model, name):
 
     #[inline]
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
+        self.write_register(n, v)
+    }
+
+    #[inline(always)]
+    pub(crate) fn move_register(&self, to: usize, from: usize) -> Result<()> {
+        let value = self.reg(from)?.borrow().clone();
+        self.write_register(to, value)
+    }
+
+    #[inline(always)]
+    fn write_register(&self, n: usize, v: Value) -> Result<()> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(window) = &self.inactive {
             window.overwrite(n, 1);
@@ -7226,7 +7237,11 @@ def check_register_fragment():
                 raise ValueError(f"expected one {name} dispatch arm")
             return dedent(matches[0])
 
-        if arm(dispatch, 8) != arm(model, 8):
+        live = arm(dispatch, 8)
+        if live == "Opcode::Move => r.move_register(a, b)?,":
+            # The register access excerpt checks the fused read and write.
+            live = "Opcode::Move => r.write(a, r.read(b)?)?,"
+        if live != arm(model, 8):
             raise ValueError(f"register proof: {name} dispatch mismatch")
     unary_arm = """fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
     let op = match name {
@@ -7884,7 +7899,7 @@ pub(crate) fn binary64(
         raise ValueError("review numeric folding and instruction emission")
     comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
     if (dispatch.count(comparison_upvalue) != 1
-            or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
+            or dispatch.count("Opcode::Move => r.move_register(a, b)?,") != 1):
         raise ValueError("review source comparison selection")
     closure_lowering = (ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8")
     logical_return_emit = """    pub(crate) fn emit_implicit_return(&mut self, adjustment: usize) -> Result<()> {
