@@ -45,6 +45,40 @@ fn single_escaped_goto(Ghost(x):Ghost<Ctx>) {
     }
 }
 
+#[verifier::spinoff_prover]
+fn repeat_escapes_before_test(Ghost(x):Ghost<Ctx>) {
+    let body=vec![Stmt::Repeat(vec![Stmt::Goto("done".to_string())],Expr::Bool(false)),
+        Stmt::Label("done".to_string())];
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
+    proof {
+        reveal_strlit("done");
+        assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
+        let child=body@[0]->Repeat_0;
+        let test=body@[0]->Repeat_1;
+        label_index_view(child@,"done"@);
+        walk_outer_goto(child,g,0,true,0,g,x,s,1,"done"@);
+        completed_walk(child,g,x,s,true,1);
+        assert(clip(s,0)==s) by { assert(s.locals.take(0) =~= s.locals); }
+        let o=Outcome::Goto("done"@,s);
+        let round=passes_in(child,test,g,x,true);
+        assert(round(s)==Some((Some(o),s)));
+        assert forall |n:nat| n>0 implies #[trigger] turns(round,n,s)==Some((o,s)) by {};
+        assert(turns(round,1,s)==Some((o,s)));
+        assert(step_in(body@[0],g,x,s,true)==Some((g,o,s)));
+        assert(label_index(body@,"done"@)==Some(1));
+        goto_lowering::no_declared_slots(body@);
+        leave_jump_view(0,s);
+        walk_end(body,g,0,false,g,x,s,0);
+        walk_jump(body,g,0,false,0,g,x,s,1,g,"done"@,s,s,1);
+        completed_walk(body,g,x,s,false,1);
+        ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
+        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        quiet_leave(s,s);
+        assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
+    }
+}
+
 proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
     requires st is Assign, st->Assign_0@.len()==1, st->Assign_0@[0] is Var,
         st->Assign_1@==seq![Expr::Bool(false)],
