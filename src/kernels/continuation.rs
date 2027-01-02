@@ -62,13 +62,13 @@ pub(crate) fn accept_call(r: &mut Frame, results: Values) -> Result<Option<Value
     Ok(None)
 }
 
-// The Lua delivery lemmas start with a regular or already resumed caller.
+// Destination projection used by the single-frame delivery lemmas.
 #[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires can_accept(*old(r), results@),
-        !(old(r).suspension.waiting matches Some(Destination::NativeTail(_))),
     ensures delivered(*old(r), *final(r), results@, out),
 ))]
 pub(crate) fn accept_return(r: &mut Frame, results: Values) -> Result<()> {
-    accept_call(r, results).map(|_| ())
+    accept_call(r, results)?;
+    Ok(())
 }

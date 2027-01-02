@@ -697,7 +697,7 @@ spec fn edge(code:Seq<u32>,i:int,j:int) -> bool {
     let op=tag(code[i]);
     let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
     (can_continue && j==i+(if wide(code[i]) { 2int } else { 1int }))
-        || (op==69 && j==i+1 && open_return(code,j,base(code[i])))
+        || (op==69 && j==i+1 && j<code.len() && input(code[j]).is_some() && linked(code,j))
         || transfers(code,i,j)
 }
 
@@ -724,7 +724,8 @@ fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
     match op {
         70..=72 => return None,
         69 => {
-            // For TAILCALL the decision denotes a native callee.
+            // The uninterrupted projection follows only the matching
+            // native trailer. resume_call covers interrupted tails.
             if !take { return None; }
             if pc<code.len() { assert(linked(c,i+1)); }
             if !native_tail_return(code,pc,ins.a()).unwrap() { return None; }

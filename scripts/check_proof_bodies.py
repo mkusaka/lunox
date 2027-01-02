@@ -6174,7 +6174,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         }
         self.resume_wrapped_from(id, args, Some(cells))"""
         active = """        self.roots.value(&Value::Thread(id));
-        self.activate_stack(&mut stack);
+        self.activate_frames::<true>(&mut stack);
         let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));"""
         if (host.count("self.capture_native(function, WRAP_ENTRY, Thread(thread))") != 1
                 or host.count("self.call_host_wrapper(&slots, args, Some(caller))") != 1
