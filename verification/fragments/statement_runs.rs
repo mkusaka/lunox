@@ -333,6 +333,20 @@ pub(super) proof fn goto_group_entry(ast:Block,l:LayoutBlock,i:int,o:goto_loweri
 }
 
 #[verifier::spinoff_prover]
+pub(super) proof fn label_lexical(ast:Block,l:LayoutBlock,i:int)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Label,
+    ensures lexical_at(ast@,i as nat,l.image.unwrap().entry,l.runs[group_index(l.runs,i)].pre),
+{
+    hide(layout_block);
+    layout_emitted(ast,l);
+    root_layout_site(ast,l,i);
+    let a=l.image.unwrap().entry;
+    let k=group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),i);
+    let r=l.runs[k];
+    assert(r.to==r.from+1 && r.from==i);
+}
+
+#[verifier::spinoff_prover]
 pub(super) proof fn label_group_successor(ast:Block,l:LayoutBlock,i:int,x:Ctx,s:Store)
     requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Label,
     ensures ({ let r=l.runs[group_index(l.runs,i)];

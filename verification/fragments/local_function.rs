@@ -27,6 +27,7 @@ pub(super) proof fn local_preserves_closing(name:String,rhs:Expr,g:Scope,x:Ctx,s
     requires local_definition(name,rhs,g,x,s).is_some(),
     ensures no_live_exit(s,local_definition(name,rhs,g,x,s).unwrap().2),
         local_definition(name,rhs,g,x,s).unwrap().1 is Normal,
+        local_definition(name,rhs,g,x,s).unwrap().2.locals.len()==s.locals.len()+1,
 {
     reveal(local_definition);
     reveal(eval);

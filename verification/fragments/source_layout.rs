@@ -126,13 +126,103 @@ pub(crate) closed spec fn site_goto(p:LayoutSite,o:goto_lowering::SiteOrigin) ->
     p.jump==Some(o) || exists |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o)
 }
 
+pub(super) proof fn only_child_pending(p:LayoutSite,o:goto_lowering::SiteOrigin)
+    requires p.jump.is_none(), p.blocks.len()==1, site_goto(p,o),
+    ensures p.blocks[0].pending.contains(o),
+{}
+
 pub(super) proof fn empty_site_no_goto(p:LayoutSite,o:goto_lowering::SiteOrigin)
     requires p.jump.is_none(), p.blocks.len()==0,
     ensures !site_goto(p,o),
 {}
 
+pub(super) proof fn label_site_no_goto(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
+    requires layout_site(st,p), st is Label,
+    ensures !site_goto(p,o),
+{}
+
 pub(crate) closed spec fn block_goto(sites:Seq<LayoutSite>,o:goto_lowering::SiteOrigin) -> bool {
     exists |j:int| 0<=j<sites.len() && #[trigger] site_goto(sites[j],o)
+}
+
+pub(crate) open spec fn outward_children(children:Seq<LayoutBlock>) -> ISet<goto_lowering::SiteOrigin> {
+    ISet::new(|o:goto_lowering::SiteOrigin| exists |j:int| 0<=j<children.len() && (#[trigger] children[j]).pending.contains(o))
+}
+
+pub(crate) open spec fn outward_site(p:LayoutSite) -> ISet<goto_lowering::SiteOrigin> {
+    ISet::new(|o:goto_lowering::SiteOrigin| site_goto(p,o))
+}
+
+pub(crate) open spec fn outward_sites(sites:Seq<LayoutSite>) -> ISet<goto_lowering::SiteOrigin> {
+    ISet::new(|o:goto_lowering::SiteOrigin| block_goto(sites,o))
+}
+
+pub(super) proof fn same_outward_site(a:LayoutSite,b:LayoutSite)
+    requires a.jump==b.jump, a.blocks==b.blocks,
+    ensures outward_site(a)==outward_site(b),
+{
+    assert(outward_site(a) =~= outward_site(b));
+}
+
+pub(super) proof fn new_site_records(before:Seq<goto_lowering::kernels::Labels>,after:Seq<goto_lowering::kernels::Labels>,p:LayoutSite)
+    requires if p.jump.is_some() { goto_lowering::records_from(before,after,ISet::empty().insert(p.jump.unwrap())) }
+        else { goto_lowering::records_from(before,after,outward_children(p.blocks)) },
+        p.jump.is_some() ==> p.blocks.len()==0,
+    ensures goto_lowering::records_from(before,after,outward_site(p)),
+{
+    if let Some(o)=p.jump { assert(outward_site(p) =~= ISet::empty().insert(o)); }
+    else { assert(outward_site(p) =~= outward_children(p.blocks)); }
+}
+
+pub(super) proof fn new_child_records(a:Seq<goto_lowering::kernels::Labels>,b:Seq<goto_lowering::kernels::Labels>,c:Seq<goto_lowering::kernels::Labels>,ls:Seq<LayoutBlock>,p:LayoutBlock)
+    requires goto_lowering::records_from(a,b,outward_children(ls)), goto_lowering::records_from(b,c,p.pending),
+    ensures goto_lowering::records_from(a,c,outward_children(ls.push(p))),
+{
+    let next=ls.push(p);
+    let more=outward_children(ls).union(p.pending);
+    goto_lowering::records_join(a,b,c,outward_children(ls),p.pending);
+    assert(outward_children(next) =~= more) by {
+        assert forall |o:goto_lowering::SiteOrigin| #[trigger] outward_children(next).contains(o) == more.contains(o) by {
+            if outward_children(next).contains(o) {
+                let j=choose |j:int| 0<=j<next.len() && (#[trigger] next[j]).pending.contains(o);
+                if j==ls.len() { assert(next[j]==p); } else { assert(next[j]==ls[j]); }
+            }
+            if outward_children(ls).contains(o) {
+                let j=choose |j:int| 0<=j<ls.len() && (#[trigger] ls[j]).pending.contains(o);
+                assert(next[j]==ls[j]);
+            }
+            if p.pending.contains(o) { assert(next[ls.len() as int]==p); }
+        }
+    }
+}
+
+pub(super) proof fn new_group_records(a:Seq<goto_lowering::kernels::Labels>,b:Seq<goto_lowering::kernels::Labels>,c:Seq<goto_lowering::kernels::Labels>,ls:Seq<LayoutSite>,p:LayoutSite)
+    requires goto_lowering::records_from(a,b,outward_sites(ls)), goto_lowering::records_from(b,c,outward_site(p)),
+    ensures goto_lowering::records_from(a,c,outward_sites(ls.push(p))),
+{
+    let next=ls.push(p);
+    let more=outward_sites(ls).union(outward_site(p));
+    goto_lowering::records_join(a,b,c,outward_sites(ls),outward_site(p));
+    assert(outward_sites(next) =~= more) by {
+        assert forall |o:goto_lowering::SiteOrigin| #[trigger] outward_sites(next).contains(o) == more.contains(o) by {
+            if block_goto(next,o) {
+                let j=goto_site_index(next,o);
+                if j==ls.len() { assert(next[j]==p); } else {
+                    assert(next[j]==ls[j]);
+                    goto_in_block(ls,j,o);
+                }
+            }
+            if block_goto(ls,o) {
+                let j=goto_site_index(ls,o);
+                assert(next[j]==ls[j]);
+                goto_in_block(next,j,o);
+            }
+            if site_goto(p,o) {
+                assert(next[ls.len() as int]==p);
+                goto_in_block(next,ls.len() as int,o);
+            }
+        }
+    }
 }
 
 pub(super) proof fn goto_site_not_nil(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
@@ -169,6 +259,16 @@ pub(crate) closed spec fn site_parks(p:LayoutSite,code:Seq<u32>) -> bool {
 pub(crate) closed spec fn pending_parks(l:LayoutBlock,code:Seq<u32>) -> bool {
     forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) ==> park_in(code,l.left,l.right,o)
 }
+
+pub(super) proof fn pending_park_words(l:LayoutBlock,code:Seq<u32>,o:goto_lowering::SiteOrigin)
+    requires pending_parks(l,code), l.pending.contains(o),
+    ensures park_in(code,l.left,l.right,o),
+{}
+
+pub(super) proof fn pending_parks_from_words(l:LayoutBlock,code:Seq<u32>)
+    requires forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) ==> park_in(code,l.left,l.right,o),
+    ensures pending_parks(l,code),
+{}
 
 pub(super) proof fn stmt_park_words(p:LayoutSite,code:Seq<u32>)
     requires 0<=p.left<=p.right<=code.len(),
@@ -275,6 +375,7 @@ pub(super) proof fn named_landing_width(b:Block,l:LayoutBlock,i:int,o:goto_lower
 pub(in super::super) proof fn park_in_image(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), 0<=i<b.len(), site_goto(l.sites[i],o),
     ensures park_in(l.image.unwrap().patched,l.left,l.right,o),
+        l.sites[i].left<=goto_lowering::goto_entry(o)<l.sites[i].right,
 {
     let s=l.sites[i];
     assert(park_in(l.image.unwrap().patched,s.left,s.right,o));
@@ -446,7 +547,7 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     &&& goto_lowering::jump_ownership(m.entry,ran)
     &&& recorded_parks(l.sites,m.patched)
     &&& goto_lowering::patched_scope(raw,m.patched,l.labels)
-    &&& label_history(l)
+    &&& label_history(l) && route_history(l)
     &&& goto_lowering::scope_sites(l.labels,raw,l.left as usize)
     &&& goto_lowering::keeps_goto_closes(raw,m.patched,l.labels)
     &&& goto_lowering::layout_targets(b@,l.sites,l.labels)
@@ -455,6 +556,8 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
         && goto_lowering::jump_ownership(m.entry,l.closed.unwrap())
         && (l.closed.unwrap().goto_sites==ran.goto_sites && l.closed.unwrap().exits==ran.exits)
         && scope_storage(m.entry,ran,l.closed.unwrap()) && scope_ending(m.entry,l.right,l.closed.unwrap())
+        && prefix(m.patched,l.closed.unwrap().code)
+        && (b.len()==0 ==> l.closed.unwrap()==m.entry)
         && (declares_closer(b@,b.len() as int) ==> l.right<l.closed.unwrap().code.len())
         && (!declares_label(b@) ==> scope_raw_entry(m.entry,layout_image(l,m.entry),l.closed.unwrap()))
 }
@@ -509,26 +612,18 @@ pub(crate) closed spec fn child_origin(l:LayoutBlock,o:goto_lowering::SiteOrigin
 }
 
 pub(crate) closed spec fn label_history(l:LayoutBlock) -> bool {
-    forall |o:goto_lowering::SiteOrigin| #[trigger] bound_goto(l.labels,o) ==> child_origin(l,o)
+    forall |o:goto_lowering::SiteOrigin| #[trigger] bound_goto(l.labels,o) ==> block_goto(l.sites,o)
 }
 
 pub(super) proof fn recorded_label_history(l:LayoutBlock,row:goto_lowering::kernels::Labels)
-    requires l.image.is_some(), l.labels==row.entries@.to_set(),
-        l.image.unwrap().entry.goto_sites.len()<=layout_image(l,l.image.unwrap().entry).goto_sites.len(),
-        (forall |o:goto_lowering::SiteOrigin| #[trigger] goto_lowering::row_holds(row,o) ==>
-            layout_image(l,l.image.unwrap().entry).goto_sites.skip(l.image.unwrap().entry.goto_sites.len() as int).contains(o)),
+    requires l.labels==row.entries@.to_set(),
+        (forall |o:goto_lowering::SiteOrigin| #[trigger] goto_lowering::row_holds(row,o) ==> outward_sites(l.sites).contains(o)),
     ensures label_history(l),
 {
-    let a=l.image.unwrap().entry;
-    let b=layout_image(l,a);
-    assert forall |o:goto_lowering::SiteOrigin| #[trigger] bound_goto(l.labels,o) implies child_origin(l,o) by {
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] bound_goto(l.labels,o) implies block_goto(l.sites,o) by {
         let p=choose |p:(String,goto_lowering::kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
         let j=choose |j:int| 0<=j<row.entries.len() && #[trigger] row.entries@[j]==p;
         goto_lowering::recorded_at(row,j,o);
-        let tail=b.goto_sites.skip(a.goto_sites.len() as int);
-        let k=choose |k:int| 0<=k<tail.len() && #[trigger] tail[k]==o;
-        assert(b.goto_sites[k+a.goto_sites.len()]==o);
-        origin_added(a,b,k+a.goto_sites.len());
     }
 }
 
@@ -713,6 +808,24 @@ pub(crate) closed spec fn source_at(b:Block,path:Seq<int>) -> Option<Stmt>
     }
 }
 
+pub(super) proof fn source_root(b:Block,i:int)
+    requires 0<=i<b.len(),
+    ensures source_at(b,seq![i])==Some(b@[i]),
+{}
+
+pub(super) proof fn do_source_child(b:Block,i:int)
+    requires 0<=i<b.len(), b@[i] is Do,
+    ensures source_child(b@[i],0)==Some(b@[i]->Do_0),
+{}
+
+pub(super) proof fn source_descend(b:Block,i:int,j:int,child:Block,path:Seq<int>)
+    requires 0<=i<b.len(), source_child(b@[i],j)==Some(child),
+    ensures source_at(b,seq![i,j]+path)==source_at(child,path),
+{
+    assert((seq![i,j]+path).skip(2) =~= path);
+    reveal_with_fuel(source_at,1);
+}
+
 pub(crate) struct ScopeId { pub body:Block, pub pc:int }
 
 // The root is not crossed. Traverse the selected children outermost
@@ -773,9 +886,16 @@ closed spec fn emitted_route(sites:Seq<LayoutSite>,o:goto_lowering::SiteOrigin) 
     }
 }
 
-pub(super) closed spec fn emitted_routes(sites:Seq<LayoutSite>) -> IMap<goto_lowering::SiteOrigin,Seq<int>> {
+pub(crate) closed spec fn emitted_routes(sites:Seq<LayoutSite>) -> IMap<goto_lowering::SiteOrigin,Seq<int>> {
     IMap::new(|o:goto_lowering::SiteOrigin| block_goto(sites,o), |o:goto_lowering::SiteOrigin| emitted_route(sites,o))
 }
+
+pub(crate) closed spec fn route_history(l:LayoutBlock) -> bool { l.routes==emitted_routes(l.sites) }
+
+pub(super) proof fn emitted_route_history(l:LayoutBlock)
+    requires l.routes==emitted_routes(l.sites),
+    ensures route_history(l),
+{}
 
 closed spec fn routed(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin) -> bool {
     let path=l.routes[o];
@@ -919,6 +1039,24 @@ pub(super) proof fn route_from_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering:
     path
 }
 
+#[verifier::spinoff_prover]
+pub(super) proof fn do_pending_route(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), b@[i] is Do, l.sites[i].blocks[0].pending.contains(o),
+    ensures site_goto(l.sites[i],o), l.routes[o]==seq![i,0int]+l.sites[i].blocks[0].routes[o],
+{
+    hide(layout_block);
+    root_layout_site(b,l,i);
+    goto_in_site(l.sites[i],o,0);
+    let path=route_from_site(b,l,i,o);
+    assert(l.routes==emitted_routes(l.sites)) by { layout_emitted(b,l); reveal(route_history); }
+    let j=choose |j:int| 0<=j<l.sites.len() && #[trigger] site_goto(l.sites[j],o);
+    let site=l.sites[j];
+    assert(path==emitted_route(l.sites,o));
+    assert(path[0]==j);
+    assert(j==i && site.jump.is_none() && site.blocks.len()==1);
+    assert(path==seq![i,0int]+site.blocks[0].routes[o]);
+}
+
 pub(crate) proof fn one_child_route(b:Block,l:LayoutBlock,path:Seq<int>)
     requires b.len()==2, b@[0] is Do, b@[1] is Label,
         b@[0]->Do_0.len()>0 && b@[0]->Do_0@.last() is Goto,
@@ -1038,38 +1176,79 @@ pub(crate) proof fn origin_path(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigi
 }
 
 #[verifier::spinoff_prover]
+pub(super) proof fn origin_at_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), block_goto(l.sites,o), l.sites[i].left<=o.pc<l.sites[i].right,
+    ensures site_goto(l.sites[i],o),
+{
+    hide(layout_block);
+    let s=l.sites;
+    layout_size(b,l);
+    let j=goto_site_index(s,o);
+    root_layout_site(b,l,j);
+    site_goto_span(b@[j],s[j],o);
+    if i!=j {
+        assert(ordered_sites(s) && tiled_sites(s,l.left,l.right)) by { reveal(layout_block); }
+        if j<i { wide_site_before(s,l.left,l.right,j,i); }
+        else {
+            assert(adjoining(s[j-1],s[j]) && s[j-1].right==s[j].left);
+            assert(s[i].right<=s[j-1].right);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn park_at_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), block_goto(l.sites,o),
+        l.sites[i].left<=goto_lowering::goto_entry(o)<l.sites[i].right,
+    ensures site_goto(l.sites[i],o),
+{
+    hide(layout_block);
+    layout_size(b,l);
+    let j=goto_site_index(l.sites,o);
+    root_layout_site(b,l,j);
+    site_goto_span(b@[j],l.sites[j],o);
+    if i!=j {
+        assert(ordered_sites(l.sites) && tiled_sites(l.sites,l.left,l.right)) by { reveal(layout_block); }
+        if j<i { wide_site_before(l.sites,l.left,l.right,j,i); }
+        else {
+            assert(adjoining(l.sites[j-1],l.sites[j]));
+            assert(l.sites[i].right<=l.sites[j-1].right==l.sites[j].left);
+        }
+    }
+}
+
+pub(super) proof fn pending_patch_at_site(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), l.sites[i].left<=o.pc<l.sites[i].right, l.pending.contains(o),
+    ensures site_goto(l.sites[i],o),
+{
+    assert(block_goto(l.sites,o));
+    origin_at_site(b,l,i,o);
+}
+
+pub(super) proof fn named_patch_at_site(b:Block,l:LayoutBlock,i:int,k:int) -> (o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), l.sites[i].left<=k<l.sites[i].right,
+        goto_lowering::owns_site(l.labels,k as usize),
+    ensures o.pc==k, site_goto(l.sites[i],o), bound_goto(l.labels,o),
+{
+    hide(layout_block);
+    layout_emitted(b,l);
+    assert(0<=k<l.right<=usize::MAX) by { reveal(layout_block); }
+    let a=l.image.unwrap().entry;
+    let o=goto_lowering::owned_origin(l.labels,layout_image(l,a).code,l.left as usize,k as usize);
+    assert(block_goto(l.sites,o)) by { reveal(label_history); }
+    origin_at_site(b,l,i,o);
+    o
+}
+
 pub(super) proof fn leaf_has_no_patch(b:Block,l:LayoutBlock,i:int,k:int)
     requires layout_block(b,l), 0<=i<b.len(), l.sites[i].jump.is_none(), l.sites[i].blocks.len()==0,
         l.sites[i].left<=k<l.sites[i].right,
     ensures !goto_lowering::owns_site(l.labels,k as usize),
 {
     hide(layout_block);
-    layout_emitted(b,l);
-    assert(0<=k<l.right<=usize::MAX) by { reveal(layout_block); }
     if goto_lowering::owns_site(l.labels,k as usize) {
-        let a=l.image.unwrap().entry;
-        let o=goto_lowering::owned_origin(l.labels,layout_image(l,a).code,l.left as usize,k as usize);
-        assert(o.pc==k);
-        assert(child_origin(l,o)) by { reveal(label_history); }
-        layout_history(b,l,o);
-        let path=origin_path(b,l,o);
-        layout_lookup(b,l,path);
-        let leaf=layout_at(l,path).unwrap();
-        let j=path[0];
-        let s=l.sites;
-        assert(s[j].left<=leaf.left<=o.pc<leaf.right<=s[j].right && leaf.left+2==leaf.right);
-        if i==j {
-            assert(path.len()==1) by { reveal_with_fuel(layout_at,1); }
-            assert(layout_at(l,path)==Some(s[i])) by { reveal_with_fuel(layout_at,1); }
-        } else {
-            assert(ordered_sites(s) && tiled_sites(s,l.left,l.right) && s.len()==b.len()) by { reveal(layout_block); }
-            if j<i { wide_site_before(s,l.left,l.right,j,i); }
-            else {
-                assert(adjoining(s[j-1],s[j]) && s[j-1].right==s[j].left);
-                assert(s[i].right<=s[j-1].right);
-            }
-        }
-        assert(false);
+        let o=named_patch_at_site(b,l,i,k);
+        empty_site_no_goto(l.sites[i],o);
     }
 }
 
@@ -1124,6 +1303,19 @@ pub(super) proof fn layout_route_history(b:Block,l:LayoutBlock,path:Seq<int>,o:g
     assert(site_origin(s,o) && block_origin(l.sites,o));
 }
 
+pub(super) proof fn separate_layout_origins(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin,t:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), child_origin(l,o), child_origin(l,t), o!=t,
+    ensures o.pc<goto_lowering::goto_entry(t) || t.pc<goto_lowering::goto_entry(o),
+{
+    hide(layout_block);
+    layout_emitted(b,l);
+    let a=l.image.unwrap().entry;
+    let raw=layout_image(l,a);
+    let i=choose |i:int| a.goto_sites.len()<=i<raw.goto_sites.len() && #[trigger] raw.goto_sites[i]==o;
+    let j=choose |j:int| a.goto_sites.len()<=j<raw.goto_sites.len() && #[trigger] raw.goto_sites[j]==t;
+    goto_lowering::separate_named_words(a,raw,i,j);
+}
+
 #[verifier::spinoff_prover]
 pub(super) proof fn layout_named_not_break(b:Block,l:LayoutBlock,path:Seq<int>,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), l.closed.is_some(), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
@@ -1169,6 +1361,13 @@ pub(crate) proof fn layout_end(b:Block,l:LayoutBlock)
     requires layout_block(b,l), b.len()>0,
     ensures l.sites.len()==b.len() && l.sites.last().right==l.right,
 {}
+
+pub(super) proof fn pending_has_outer_owner(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), l.pending.contains(o),
+    ensures label_index(b@,o.name).is_none(),
+{
+    assert(block_goto(l.sites,o) && l.owner!=Some(o.scope));
+}
 
 pub(crate) proof fn layout_emitted(b:Block,l:LayoutBlock)
     requires layout_block(b,l),
@@ -1283,6 +1482,7 @@ pub(super) proof fn layout_left_scope(body:Block,l:LayoutBlock,done:Gen)
             scope_storage(l.image.unwrap().entry,raw,done) && done.goto_sites==raw.goto_sites && done.exits==raw.exits
         }),
         declares_closer(body@,body.len() as int) ==> l.right<done.code.len(),
+        prefix(l.image.unwrap().patched,done.code), body.len()==0 ==> done==l.image.unwrap().entry,
         pending_parks(l,done.code),
         !declares_label(body@) ==> scope_raw_entry(l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry),done),
     ensures layout_block(body,LayoutBlock {closed:Some(done),..l}),

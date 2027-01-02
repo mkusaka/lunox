@@ -168,7 +168,7 @@ proof fn flat_rounds(b:Block,g:Scope,x:Ctx)
     assert(a =~= z);
 }
 
-proof fn direct_do(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
+pub(super) proof fn direct_do(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool)
     ensures step_direct(Stmt::Do(b),g,x,s,resolve)==checked_step(Stmt::Do(b),s,kept(g,run_block(b,g,x,s,resolve))),
 { reveal_with_fuel(step_direct,2); }
 

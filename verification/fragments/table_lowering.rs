@@ -849,6 +849,15 @@ pub(super) closed spec fn settle_list(l:Layout,c:Snapshot,code:Seq<u32>,top:Open
     } else { None }
 }
 
+pub(super) proof fn settle_same_fetch(l:Layout,s:Snapshot,code:Seq<u32>,other:Seq<u32>,top:OpenTop)
+    requires code.len()==other.len(), 0<=s.3<code.len() ==> code[s.3]==other[s.3],
+        0<=s.3 && s.3+1<code.len() && (tag(code[s.3+1])==84 || tag(other[s.3+1])==84)
+            ==> code[s.3+1]==other[s.3+1],
+    ensures settle_list(l,s,code,top)==settle_list(l,s,other,top),
+{
+    reveal(settle_list); reveal(consume_list_tail);
+}
+
 pub(super) proof fn settle_forward(l:Layout,s:Snapshot,code:Seq<u32>,top:OpenTop,out:Snapshot)
     requires settle_list(l,s,code,top)==Some(out),
     ensures out.3>s.3,

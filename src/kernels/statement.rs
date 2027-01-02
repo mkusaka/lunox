@@ -1124,7 +1124,7 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
         && lexical_step(*stmt,old(g)@,final(g)@)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,outward_site(final(layout)@))
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && site_history(old(g)@,final(g)@,final(layout)@)
         && site_parks(final(layout)@,final(g)@.code)
@@ -1329,7 +1329,7 @@ pub(crate) fn statement(
             proof! {
                 marked_statement(start,*stmt);
                 active_mark_name(before_labels,stack@,name@,g.proto.code.len());
-                goto_lowering::records_mark(before_labels,stack@,name@,g.proto.code.len(),g@.goto_sites.skip(start.goto_sites.len() as int));
+                goto_lowering::records_mark(before_labels,stack@,name@,g.proto.code.len(),ISet::empty());
             }
             Ok(())
         }
@@ -1373,7 +1373,7 @@ pub(crate) fn statement(
                 || *stmt is ForIn || *stmt is Label || *stmt is Goto) {
                 label_stack_same(before_labels);
                 label_stack_extends(before_labels,start.code.len() as int,g@.code.len() as int);
-                goto_lowering::records_same(before_labels,g@.goto_sites.skip(start.goto_sites.len() as int));
+                goto_lowering::records_same(before_labels,ISet::empty());
             }
             if out.is_ok() && !(*stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
                 || *stmt is For || *stmt is ForIn || *stmt is Goto || *stmt is Break) {
@@ -1389,6 +1389,12 @@ pub(crate) fn statement(
         proof! {
             if out.is_ok() {
                 record_site(layout@,stack@);
+                if *stmt is Do || *stmt is While || *stmt is Repeat || *stmt is For || *stmt is ForIn {
+                    assert(outward_children(layout@.blocks) =~= layout@.blocks[0].pending);
+                } else if !(*stmt is If || *stmt is Goto) {
+                    assert(outward_children(layout@.blocks) =~= ISet::empty());
+                }
+                new_site_records(before_labels,stack@,layout@);
                 assert(site_parks(layout@,g@.code)) by {
                     if *stmt is Goto {
                         let o=jump@.unwrap();
@@ -1437,7 +1443,7 @@ pub(crate) fn statement(
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && out.unwrap() == declares_closer(body@, body@.len() as int)
         && (out.unwrap() ==> old(g)@.top < final(g)@.top)
         && final(g)@ == (Gen {code:final(g)@.code,..layout_image(final(layout)@,old(g)@)})
@@ -1491,8 +1497,7 @@ pub(crate) fn statements(
         no_statements(first,body@); no_groups(body@,first); empty_block_history(first,sites); lexical_start(body@,first);
         goto_lowering::no_new_owner(first,first);
         label_stack_same(declared_stack); empty_recorded(declared_stack);
-        goto_lowering::records_same(declared_stack,Seq::empty());
-        assert(first.goto_sites.skip(first.goto_sites.len() as int) =~= Seq::empty());
+        goto_lowering::records_same(declared_stack,outward_sites(sites));
         if declared { goto_lowering::no_marks(body@,declared_stack.last()); }
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -1507,7 +1512,7 @@ pub(crate) fn statements(
                 first.top+goto_lowering::declared_slots(body@,j as nat)),
             forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(first,g@,o) <==> block_origin(sites,o),
             label_stack(stack@,g@.code.len() as int), kept_label_stack(declared_stack,stack@),
-            goto_lowering::new_records(declared_stack,stack@,first,g@),
+            goto_lowering::records_from(declared_stack,stack@,outward_sites(sites)),
             declared==declares_label(body@), start==first.code.len(),
             goto_lowering::same_outer_frontiers(outer_stack,stack@),
             declared ==> stack@.last().frontier<=g@.top,
@@ -1544,9 +1549,9 @@ pub(crate) fn statements(
                 keep_block_recorded(sites,before,stack@);
                 goto_lowering::marks_same(body@,sites,before.last(),stack@.last());
                 goto_lowering::keep_frontiers(outer_stack,before.drop_last(),stack@);
-                goto_lowering::records_unchanged(before,stack@,g@.goto_sites.skip(g@.goto_sites.len() as int));
-                goto_lowering::no_new_owner(g@,g@);
-                goto_lowering::records_join(declared_stack,before,stack@,first,g@,g@);
+                goto_lowering::records_unchanged(before,stack@,ISet::empty());
+                goto_lowering::records_join(declared_stack,before,stack@,outward_sites(sites),ISet::empty());
+                assert(outward_sites(sites).union(ISet::empty()) =~= outward_sites(sites));
             }
         }
         let pc = g.position();
@@ -1574,7 +1579,6 @@ pub(crate) fn statements(
         proof! {
             one_more(first, old_gen, new_gen, body@, i as int);
             lexical_append(body@,i as nat,first,old_gen,new_gen);
-            goto_lowering::records_join(declared_stack,before_stmt,stack@,first,old_gen,new_gen);
         }
         let current_nil = matches!(body[i], Stmt::Assign(..) | Stmt::Local(..))
             && g.proto.code.len() - pc == 1
@@ -1663,6 +1667,8 @@ pub(crate) fn statements(
             }
             append_parks(sites,p,old_gen.code,g@.code);
             record_append(sites,p,before_stmt,stack@);
+            same_outward_site(p,site@);
+            new_group_records(declared_stack,before_stmt,stack@,sites,p);
             rebase_site_history(old_gen,new_gen,g@,site@,p);
             block_origins_append(sites,p,first,old_gen,g@);
             let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p),runs:groups,
@@ -1703,9 +1709,8 @@ pub(crate) fn statements(
         goto_lowering::scoped_stack_done(outer_stack,declared_stack,ran_stack,stack@,declared,g@.code.len() as int);
         goto_lowering::retain_jump_ownership(first,ran,g@);
         assert(goto_lowering::same_outer_frontiers(outer_stack,stack@));
-        let new=ran.goto_sites.skip(first.goto_sites.len() as int);
-        if declared { goto_lowering::records_drop(ran_stack,declared_stack,new); }
-        goto_lowering::records_to_outer(outer_stack,declared_stack,stack@,new);
+        if declared { goto_lowering::records_drop(ran_stack,declared_stack,outward_sites(sites)); }
+        goto_lowering::records_to_outer(outer_stack,declared_stack,stack@,outward_sites(sites));
     }
     #[cfg(verus_keep_ghost)]
     let end = g.position();
@@ -1726,10 +1731,14 @@ pub(crate) fn statements(
             group_image(body@,sites,groups,first,ran);
             assert(layout_image(layout@,first)==ran);
             if declared {
-                assert(first.goto_sites.len()<=ran.goto_sites.len()) by { reveal(entered); reveal(prefix); }
-                goto_lowering::records_in_opened_row(declared_stack,ran_stack,ran.goto_sites.skip(first.goto_sites.len() as int),ran.code.len() as int);
+                goto_lowering::records_in_opened_row(declared_stack,ran_stack,outward_sites(sites),ran.code.len() as int);
                 recorded_label_history(layout@,ran_stack.last());
             } else { empty_label_history(layout@); }
+            goto_lowering::records_restrict(outer_stack,stack@,outward_sites(sites),layout@.owner);
+            let owner=layout@.owner;
+            let escaped=ISet::new(|o:goto_lowering::SiteOrigin| outward_sites(sites).contains(o) && owner!=Some(o.scope));
+            assert(layout@.pending =~= escaped);
+            assert(goto_lowering::records_from(outer_stack,stack@,layout@.pending));
             if close_local {
                 let j=choose |j:int| 0<=j<body.len() && (#[trigger] body@[j]) is CloseLocal;
                 assert(layout_site(body@[j],sites[j]));
@@ -1739,6 +1748,7 @@ pub(crate) fn statements(
             assert(!declares_label(body@) ==> layout_image(layout@,first)==g@);
             child_block_history(layout@,first,ran);
             assert(layout@.right==end && layout@.right<=usize::MAX);
+            emitted_route_history(layout@);
             layout_finish(*body,layout@);
         }
     }
@@ -1752,7 +1762,7 @@ pub(crate) fn statements(
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, block_meaning(*body, old(g)@.scope))
         && scope_departures(old(g)@,final(g)@,*body)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && final(layout)@.closed==Some(final(g)@) && pending_parks(final(layout)@,final(g)@.code)
@@ -1904,7 +1914,7 @@ use super::sequence as close_scan;
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@) && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && pending_parks(final(layout)@,final(g)@.code)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left_loop(*test, *body, old(g)@.scope, n)),
     decreases Stmt::While(*test,*body),4int,
@@ -2021,7 +2031,7 @@ impl Generator<'_> {
         && out.unwrap().1 <= final(g)@.code.len() && pending_recorded(final(layout)@,final(stack)@)
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && final(layout)@.closed.is_some() && pending_parks(final(layout)@,final(g)@.code)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && loop_parts(old(g)@,final(layout)@.image.unwrap().entry,final(layout)@.closed.unwrap(),final(g)@,*test,*body)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n))
@@ -2096,7 +2106,7 @@ pub(crate) fn while_words(
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@) && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && pending_parks(final(layout)@,final(g)@.code)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && forall |n: nat| runs(old(g)@,final(g)@,#[trigger] repeat_finished(*body,*until,old(g)@.scope,n)),
     decreases Stmt::Repeat(*body,*until),3int,
@@ -2235,7 +2245,7 @@ pub(crate) fn repeat_loop(
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@) && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && pending_parks(final(layout)@,final(g)@.code)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, left(counted(*name, *first, *last, **step, *body, old(g)@.scope))),
     decreases Stmt::For(*name,*first,*last,*step,*body),3int,
@@ -2376,7 +2386,7 @@ pub(crate) fn numeric_loop(
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@) && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && pending_parks(final(layout)@,final(g)@.code)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,final(layout)@.pending)
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, generic_meaning(names@, values@, *body, old(g)@.scope)),
     decreases Stmt::ForIn(*names,*values,*body),3int,
@@ -2579,7 +2589,7 @@ pub(crate) fn generic_loop(
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope))
         && choice_departures(old(g)@,final(g)@,branches@,*fallback)
-        && goto_lowering::new_records(old(stack)@,final(stack)@,old(g)@,final(g)@)
+        && goto_lowering::records_from(old(stack)@,final(stack)@,outward_children(final(layout)@))
         && goto_lowering::same_outer_frontiers(old(stack)@,final(stack)@)
         && goto_lowering::jump_ownership(old(g)@,final(g)@)
         && final(layout)@.len()==branches@.len()+1
@@ -2607,7 +2617,7 @@ pub(crate) fn conditional(
     proof! {
         no_branches(start, branches@, *fallback); empty_child_history(start,blocks); label_stack_same(initial);
         goto_lowering::no_new_owner(start,start);
-        goto_lowering::records_same(initial,start.goto_sites.skip(start.goto_sites.len() as int));
+        goto_lowering::records_same(initial,outward_children(blocks));
     }
     let mut ends: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -2616,7 +2626,7 @@ pub(crate) fn conditional(
             i <= branches.len(), start == old(g)@, sane(start), widened(start, g@),
             branched(start, g@, branches@, *fallback, i as int, ends@), goto_lowering::jump_ownership(start,g@),
             label_stack(stack@,g@.code.len() as int), kept_label_stack(initial,stack@), blocks.len()==i,
-            goto_lowering::new_records(initial,stack@,start,g@),
+            goto_lowering::records_from(initial,stack@,outward_children(blocks)),
             goto_lowering::same_outer_frontiers(initial,stack@),
             forall |o:goto_lowering::SiteOrigin| #[trigger] added_origin(start,g@,o) <==> child_origins(blocks,o),
             forall |j:int| 0<=j<i ==> layout_block(branches@[j].1,#[trigger] blocks[j])
@@ -2670,7 +2680,7 @@ pub(crate) fn conditional(
         proof! {
             next_branch(start, g0, g1, g2, g3, g@, branches@, *fallback, i as int, before, ends@);
             goto_lowering::lift_jump_ownership(g0,g1,g2,g@);
-            goto_lowering::records_join(initial,before_branch,stack@,start,g0,g@);
+            new_child_records(initial,before_branch,stack@,blocks,child@);
             goto_lowering::append_jump_ownership(start,g0,g@);
             label_stack_extends(stack@,g2.code.len() as int,g@.code.len() as int);
             label_stack_kept(initial,before_branch,stack@);
@@ -2734,7 +2744,7 @@ pub(crate) fn conditional(
     proof_decl! { let ghost last = g@; }
     #[cfg(verus_keep_ghost)]
     proof! {
-        goto_lowering::records_join(initial,before_tail,stack@,start,tested,last);
+        new_child_records(initial,before_tail,stack@,blocks,tail@);
         goto_lowering::append_jump_ownership(start,tested,last);
     }
     let mut i = 0;

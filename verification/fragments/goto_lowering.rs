@@ -874,6 +874,12 @@ pub(super) proof fn named_owner_words(a:Gen,b:Gen,j:int)
     super::statement::no_break_in_span(a,b,goto_entry(o),o.pc as int);
 }
 
+pub(super) proof fn separate_named_words(a:Gen,b:Gen,i:int,j:int)
+    requires jump_ownership(a,b), a.goto_sites.len()<=i<b.goto_sites.len(),
+        a.goto_sites.len()<=j<b.goto_sites.len(), i!=j,
+    ensures b.goto_sites[i].pc<goto_entry(b.goto_sites[j]) || b.goto_sites[j].pc<goto_entry(b.goto_sites[i]),
+{}
+
 pub(super) proof fn one_break_owner(a:Gen,b:Gen,pc:usize)
     requires b.exits==a.exits.push(pc), b.goto_sites==a.goto_sites, a.code.len()<=pc<b.code.len(),
     ensures jump_ownership(a,b),
@@ -1006,12 +1012,8 @@ pub(crate) closed spec fn recorded_origin(stack:Seq<kernels::Labels>,o:SiteOrigi
     o.scope<stack.len() && row_holds(stack[o.scope as int],o)
 }
 
-pub(crate) closed spec fn records_from(before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,new:Seq<SiteOrigin>) -> bool {
+pub(crate) closed spec fn records_from(before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,new:ISet<SiteOrigin>) -> bool {
     forall |o:SiteOrigin| #[trigger] recorded_origin(after,o) && !recorded_origin(before,o) ==> new.contains(o)
-}
-
-pub(crate) open spec fn new_records(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,a:Gen,b:Gen) -> bool {
-    records_from(s,t,b.goto_sites.skip(a.goto_sites.len() as int))
 }
 
 pub(super) proof fn recorded_at(row:kernels::Labels,k:int,o:SiteOrigin)
@@ -1019,36 +1021,25 @@ pub(super) proof fn recorded_at(row:kernels::Labels,k:int,o:SiteOrigin)
     ensures row_holds(row,o),
 {}
 
-pub(super) proof fn records_same(s:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+pub(super) proof fn records_same(s:Seq<kernels::Labels>,new:ISet<SiteOrigin>)
     ensures records_from(s,s,new),
 {}
 
-pub(super) proof fn records_unchanged(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+pub(super) proof fn records_unchanged(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,new:ISet<SiteOrigin>)
     requires a.len()==b.len(), forall |j:int| 0<=j<b.len() ==> (#[trigger] b[j]).entries==a[j].entries,
     ensures records_from(a,b,new),
 {}
 
-pub(super) proof fn records_join(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,u:Seq<kernels::Labels>,a:Gen,b:Gen,c:Gen)
-    requires new_records(s,t,a,b),new_records(t,u,b,c),jump_ownership(a,b),jump_ownership(b,c),
-    ensures new_records(s,u,a,c),
+pub(super) proof fn records_join(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,u:Seq<kernels::Labels>,a:ISet<SiteOrigin>,b:ISet<SiteOrigin>)
+    requires records_from(s,t,a), records_from(t,u,b),
+    ensures records_from(s,u,a.union(b)),
 {
-    reveal(jump_ownership);
-    reveal(prefix);
-    assert forall |o:SiteOrigin| #[trigger] recorded_origin(u,o) && !recorded_origin(s,o)
-        implies c.goto_sites.skip(a.goto_sites.len() as int).contains(o) by {
-        let k=if recorded_origin(t,o) {
-            let v=b.goto_sites.skip(a.goto_sites.len() as int);
-            (choose |i:int| 0<=i<v.len() && #[trigger] v[i]==o)+a.goto_sites.len()
-        } else {
-            let v=c.goto_sites.skip(b.goto_sites.len() as int);
-            (choose |i:int| 0<=i<v.len() && #[trigger] v[i]==o)+b.goto_sites.len()
-        };
-        let tail=c.goto_sites.skip(a.goto_sites.len() as int);
-        assert(tail[k-a.goto_sites.len()]==o);
+    assert forall |o:SiteOrigin| #[trigger] recorded_origin(u,o) && !recorded_origin(s,o) implies a.union(b).contains(o) by {
+        if recorded_origin(t,o) { assert(a.contains(o)); } else { assert(b.contains(o)); }
     }
 }
 
-pub(super) proof fn records_drop(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+pub(super) proof fn records_drop(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,new:ISet<SiteOrigin>)
     requires s.len()>0, records_from(t,s,new),
     ensures records_from(t,s.drop_last(),new),
 {
@@ -1058,7 +1049,7 @@ pub(super) proof fn records_drop(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,n
     }
 }
 
-pub(super) proof fn records_mark(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize,new:Seq<SiteOrigin>)
+pub(super) proof fn records_mark(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize,new:ISet<SiteOrigin>)
     requires marked_active(a,b,name,pc),
     ensures records_from(a,b,new),
 {
@@ -1073,15 +1064,13 @@ pub(super) proof fn records_mark(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,n
     }
 }
 
-pub(super) proof fn records_jump(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,k:int,o:SiteOrigin,a:Gen,b:Gen)
-    requires s.len()==t.len(),o.scope<s.len(),b.goto_sites==a.goto_sites.push(o),
+pub(super) proof fn records_jump(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,k:int,o:SiteOrigin)
+    requires s.len()==t.len(),o.scope<s.len(),
         forall |i:int| 0<=i<s.len() && i!=o.scope ==> #[trigger] t[i]==s[i],
         recorded_site(s[o.scope as int].entries@,t[o.scope as int].entries@,k,o),
-    ensures new_records(s,t,a,b),
+    ensures records_from(s,t,ISet::empty().insert(o)),
 {
-    let tail=b.goto_sites.skip(a.goto_sites.len() as int);
-    assert(tail =~= seq![o]);
-    assert forall |p:SiteOrigin| #[trigger] recorded_origin(t,p) && !recorded_origin(s,p) implies tail.contains(p) by {
+    assert forall |p:SiteOrigin| #[trigger] recorded_origin(t,p) && !recorded_origin(s,p) implies p==o by {
         assert(p.scope==o.scope);
         let row=t[o.scope as int];
         let i=choose |i:int| 0<=i<row.entries.len() && (#[trigger] row.entries@[i]).1.origins@.contains(p);
@@ -1100,11 +1089,11 @@ pub(super) proof fn records_jump(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,k
             recorded_at(old,k,p);
             assert(recorded_origin(s,p));
         }
-        assert(p==o && tail[0]==p);
+        assert(p==o);
     }
 }
 
-pub(super) proof fn records_to_outer(s:Seq<kernels::Labels>,opened:Seq<kernels::Labels>,t:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+pub(super) proof fn records_to_outer(s:Seq<kernels::Labels>,opened:Seq<kernels::Labels>,t:Seq<kernels::Labels>,new:ISet<SiteOrigin>)
     requires s.len()==t.len(), opened==s || opened==s.push(opened.last()), records_from(opened,t,new),
     ensures records_from(s,t,new),
 {
@@ -1113,7 +1102,7 @@ pub(super) proof fn records_to_outer(s:Seq<kernels::Labels>,opened:Seq<kernels::
     }
 }
 
-pub(super) proof fn records_in_opened_row(opened:Seq<kernels::Labels>,ran:Seq<kernels::Labels>,new:Seq<SiteOrigin>,end:int)
+pub(super) proof fn records_in_opened_row(opened:Seq<kernels::Labels>,ran:Seq<kernels::Labels>,new:ISet<SiteOrigin>,end:int)
     requires 0<opened.len()==ran.len()<=usize::MAX, pending_scope(opened.last().entries@,(opened.len()-1) as usize,0),
         label_stack(ran,end), records_from(opened,ran,new),
     ensures forall |o:SiteOrigin| #[trigger] row_holds(ran.last(),o) ==> new.contains(o),
@@ -1134,6 +1123,14 @@ pub(super) proof fn records_in_opened_row(opened:Seq<kernels::Labels>,ran:Seq<ke
         if row_holds(opened[k],o) { row_end(opened[k],k as usize,0,o); }
         assert(recorded_origin(ran,o));
     }
+}
+
+pub(super) proof fn records_restrict(before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,all:ISet<SiteOrigin>,owner:Option<usize>)
+    requires records_from(before,after,all), owner.is_some() ==> owner.unwrap()==after.len(),
+    ensures records_from(before,after,ISet::new(|o:SiteOrigin| all.contains(o) && owner!=Some(o.scope))),
+{
+    assert forall |o:SiteOrigin| #[trigger] recorded_origin(after,o) && !recorded_origin(before,o)
+        implies all.contains(o) && owner!=Some(o.scope) by { assert(o.scope<after.len()); }
 }
 
 proof fn row_end(r:kernels::Labels,i:usize,end:int,o:SiteOrigin)
@@ -2120,7 +2117,7 @@ proof fn pending_goto_edge<R:crate::aliasing::Detach>(p:PendingGoto<R>,
 }
 
 #[verifier::spinoff_prover]
-proof fn layout_patch_target(ast:Block,l:LayoutBlock,o:SiteOrigin,to:int) -> (p:(String,kernels::Label))
+pub(super) proof fn layout_patch_target(ast:Block,l:LayoutBlock,o:SiteOrigin,to:int) -> (p:(String,kernels::Label))
     requires super::statement::source_layout::emitted_block(ast,l),
         bound_goto(l.labels,o), label_index(ast@,o.name)==Some(to), 0<=to<l.sites.len() && to<ast.len(),
     ensures l.labels.contains(p), p.1.origins@.contains(o), p.1.jumps@.contains(o.pc),
