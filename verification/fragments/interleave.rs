@@ -81,6 +81,12 @@ spec fn valid(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, cod
 
 type Snapshot = (Seq<Value>,Seq<Entry>,usize,int);
 
+// The argument pack and the hidden entry reserve the same abstract identity.
+// Only the packed entry publishes a table at that identity.
+pub(crate) open spec fn reserve_vararg_identity(c:Snapshot) -> Snapshot {
+    (c.0,c.1,(c.2+1) as usize,c.3)
+}
+
 spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>) -> Snapshot {
     let w = code[pc];
     if crate::tag(w)==53 {
@@ -345,6 +351,19 @@ fn execute(l:&Layout, r:&mut Frame, s:&mut State, fuel:usize) -> (out:crate::Res
         left -= 1;
     }
     Ok(())
+}
+
+proof fn hidden_vararg_entry(l:&Layout,c:Snapshot,code:Seq<u32>)
+    requires c.3==0, c.2<usize::MAX, l.hidden, l.fixed<l.regs.len()<=c.0.len(),
+        l.args.len()<=i64::MAX, code.len()>0, crate::tag(code[0])==83,
+    ensures ({let entry=reserve_vararg_identity(c);
+        &&& valid(l,entry.0,entry.1,entry.2,0,code)
+        &&& transition(l,entry.0,entry.1,entry.2,0,code)==(entry.0,entry.1,entry.2,1int)
+        &&& trace(l,entry.0,entry.1,entry.2,0,code,1)==Some((entry.0,entry.1,entry.2,1int))
+    }),
+{
+    variadic::prep_keeps_cells(l,c.0,c.1,code[0]);
+    reveal_with_fuel(trace,2);
 }
 
 // Couple a finite mixed prefix to its actual terminal instruction.

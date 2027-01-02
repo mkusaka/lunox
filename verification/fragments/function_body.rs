@@ -380,6 +380,26 @@ pub(super) proof fn compiled_if_while_returns(a:Gen,b:Gen,body:Block,adj:int,mai
     compiled_block_returns(a,b,body,adj,main,x,c);
 }
 
+pub(super) proof fn body_vararg_word(a:Gen,b:Gen,body:Block,adj:int,main:bool)
+    requires function_body_words(a,b,body,adj,main), a.code.len()>0, tag(a.code[0])==83,
+    ensures b.code.len()>0, b.code[0]==a.code[0], main ==> a.exits==b.exits,
+{
+    reveal(function_body_words);
+    let (mid,raw,special,_)=choose |mid:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,mid,raw,special,layout);
+    reveal(body_pipeline);
+    entered_sane(a,mid);
+    implicit_return_grows(mid,raw,adj);
+    reveal(grows);
+    reveal(later);
+    reveal(prefix);
+    assert(raw.code[0]==a.code[0]);
+    if special!=raw.code { assert(rewritten(raw.code[0],special[0])); }
+    assert(!is_jump(special,0));
+    unchanged_non_jump(special,b.code,0);
+    if main { assert(a.exits =~= mid.exits); }
+}
+
 proof fn main_entry_words(a:Gen,b:Gen,body:Block) -> (e:Gen)
     requires main_seed(a), main_words(a,b,body),
     ensures function_body_words(e,b,body,1,true),
@@ -390,21 +410,8 @@ proof fn main_entry_words(a:Gen,b:Gen,body:Block) -> (e:Gen)
     reveal(main_words);
     let e=choose |e:Gen| #[trigger] emits_vararg_prep(a,e) && function_body_words(e,b,body,1,true);
     vararg_prep_grows(a,e);
-    reveal(function_body_words);
-    let (mid,raw,special,_)=choose |mid:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
-        #[trigger] body_pipeline(e,b,body,1,true,mid,raw,special,layout);
-    reveal(body_pipeline);
-    entered_sane(e,mid);
-    implicit_return_grows(mid,raw,1);
-    reveal(grows);
-    reveal(later);
-    reveal(prefix);
     assert(e.code =~= seq![e.code.last()]);
-    assert(raw.code[0]==e.code[0]);
-    if special!=raw.code { assert(rewritten(raw.code[0],special[0])); }
-    assert(!is_jump(special,0));
-    unchanged_non_jump(special,b.code,0);
-    assert(e.exits =~= mid.exits);
+    body_vararg_word(e,b,body,1,true);
     e
 }
 
@@ -433,32 +440,30 @@ proof fn prepend_body_returns(b:Gen,x:Ctx,start:Snapshot,entry:Snapshot,base:int
 // Interpret the published main certificate at a hidden-argument frame.
 proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>)
     requires published_main(p,body), main_seed(a), main_words(a,b,body), p.code@==b.code,
-        begins(0,b,x,b.code,c),
+        c.3==0, begins(1,b,x,b.code,vm::reserve_vararg_identity((c.0,c.1,c.2,1))),
         x.l.hidden, x.l.fixed==0, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], c.0[x.l.regs.len() as int]==env,
-        !close_pending(c.1,0),
-        body_supported(body,a.scope,x,store(a,x,c)),
-    ensures body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))),
+        !close_pending(c.1,0), c.2<usize::MAX,
+        body_supported(body,a.scope,x,store(a,x,vm::reserve_vararg_identity(c))),
+    ensures body_returns(b,x,vm::reserve_vararg_identity(c),0,block_run(body,a.scope,x,store(a,x,vm::reserve_vararg_identity(c)))),
 {
     let e=main_entry_words(a,b,body);
-    let d:Snapshot=(c.0,c.1,c.2,1);
-    statement::begins_frame(0,b,x,b.code,c);
-    assert(c.3==0) by { reveal(starts); }
-    super::super::variadic::prep_keeps_cells(&x.l,c.0,c.1,b.code[0]);
-    assert(vm::valid(&x.l,c.0,c.1,c.2,0,b.code)) by { reveal(vm::valid); }
-    once(x.l,b.code,c);
-    assert(vm::transition(&x.l,c.0,c.1,c.2,0,b.code)==d);
-    statement::begins_pc(b,x,b.code,c,d);
+    let d=vm::reserve_vararg_identity((c.0,c.1,c.2,1));
+    statement::begins_frame(1,b,x,b.code,d);
+    let entry_frame=vm::reserve_vararg_identity(c);
+    vm::hidden_vararg_entry(&x.l,c,b.code);
+    once(x.l,b.code,entry_frame);
     reveal(main_seed);
-    assert(store(e,x,d)==store(a,x,c));
+    assert(store(e,x,d)==store(a,x,vm::reserve_vararg_identity(c)));
     compiled_block_returns(e,b,body,1,true,x,d);
-    prepend_body_returns(b,x,c,d,0,block_run(body,a.scope,x,store(a,x,c)));
+    prepend_body_returns(b,x,entry_frame,d,0,block_run(body,a.scope,x,store(a,x,entry_frame)));
 }
 
 closed spec fn main_frame(b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>) -> bool {
-    begins(0,b,x,b.code,c) && x.l.hidden && x.l.fixed==0 && x.l.args@==args && args.len()<=i64::MAX
+    c.3==0 && begins(1,b,x,b.code,vm::reserve_vararg_identity((c.0,c.1,c.2,1)))
+        && x.l.hidden && x.l.fixed==0 && x.l.args@==args && args.len()<=i64::MAX
         && 0<x.l.regs.len()<c.0.len() && x.l.up@==seq![x.l.regs.len()] && c.0[x.l.regs.len() as int]==env
-        && !close_pending(c.1,0)
+        && !close_pending(c.1,0) && c.2<usize::MAX
 }
 
 // This is the postcondition of the shared production main emitter,
@@ -468,8 +473,8 @@ pub(crate) closed spec fn main_refines(p:Proto,body:Block) -> bool {
     &&& forall |a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>|
         #![trigger main_words(a,b,body), main_frame(b,x,c,env,args)] {
         main_seed(a) && main_words(a,b,body) && p.code@==b.code && main_frame(b,x,c,env,args)
-            && body_supported(body,a.scope,x,store(a,x,c))
-            ==> body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c)))
+            && body_supported(body,a.scope,x,store(a,x,vm::reserve_vararg_identity(c)))
+            ==> body_returns(b,x,vm::reserve_vararg_identity(c),0,block_run(body,a.scope,x,store(a,x,vm::reserve_vararg_identity(c))))
     }
 }
 
@@ -481,8 +486,8 @@ proof fn main_refinement(p:Proto,body:Block)
     assert forall |a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>|
         #![trigger main_words(a,b,body),main_frame(b,x,c,env,args)] {
             main_seed(a) && main_words(a,b,body) && p.code@==b.code && main_frame(b,x,c,env,args)
-            && body_supported(body,a.scope,x,store(a,x,c))
-        } implies body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))) by {
+            && body_supported(body,a.scope,x,store(a,x,vm::reserve_vararg_identity(c)))
+        } implies body_returns(b,x,vm::reserve_vararg_identity(c),0,block_run(body,a.scope,x,store(a,x,vm::reserve_vararg_identity(c)))) by {
         reveal(main_frame);
         published_main_returns(p,a,b,body,x,c,env,args);
     }

@@ -1,6 +1,5 @@
 //! Main's _ENV descriptor and the hidden-frame instruction at PC zero.
 use super::*;
-use crate::bindings::variadic;
 use crate::lowering::fixed::sequence::Upvalue;
 use super::super::function_body::{main_seed, seeded_main};
 use super::super::statement::{begins, block_meaning, ended, ended_at, runs, unbroken_runs};
@@ -13,15 +12,14 @@ verus! {
 pub(crate) const PF_VAHID:u8=1;
 
 // The hidden-extra-argument layout is already installed by the caller
-// before VARARGPREP. The instruction leaves fixed cells and the _ENV
-// cell intact and enters the body at PC one.
+// and the identity reserved by entry are installed before VARARGPREP.
+// The instruction only advances to the body at PC one.
 proof fn main_entry(a:Gen,b:Gen,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
     requires emits_vararg_prep(a,b), a.code.len()==0, l.fixed==0,
-        vm::valid(l,cells,log,id,0,b.code),
-    ensures vm::trace(l,cells,log,id,0,b.code,1)==Some((cells,log,id,1)),
+        l.hidden, 0<l.regs.len()<=cells.len(), l.args.len()<=i64::MAX, id<usize::MAX,
+    ensures vm::trace(l,cells,log,(id+1) as usize,0,b.code,1)==Some(vm::reserve_vararg_identity((cells,log,id,1))),
 {
-    variadic::prep_keeps_cells(l,cells,log,b.code[0]);
-    reveal_with_fuel(vm::trace,2);
+    vm::hidden_vararg_entry(l,(cells,log,id,0),b.code);
 }
 
 // Composition before return specialization and jump threading. The
@@ -34,30 +32,31 @@ proof fn main_fallthrough(a:Gen,entry:Gen,body:Gen,terminal:Gen,source:Block,x:C
         runs(entry,Gen { top:0,..body },block_meaning(source,entry.scope)),
         x.l.fixed==0, x.l.hidden, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], x.l.descriptors.len()==0,
-        c.0[x.l.regs.len() as int]==env, c.3==0,
-        begins(1,Gen { top:0,..body },x,terminal.code,(c.0,c.1,c.2,1)),
+        c.0[x.l.regs.len() as int]==env, c.3==0, c.2<usize::MAX,
+        begins(1,Gen { top:0,..body },x,terminal.code,vm::reserve_vararg_identity((c.0,c.1,c.2,1))),
         prefix(entry.code,body.code),
-        block_meaning(source,entry.scope)(x,store(entry,x,c)).is_some(),
-        block_meaning(source,entry.scope)(x,store(entry,x,c)).unwrap().0 is Normal,
+        block_meaning(source,entry.scope)(x,store(entry,x,vm::reserve_vararg_identity(c))).is_some(),
+        block_meaning(source,entry.scope)(x,store(entry,x,vm::reserve_vararg_identity(c))).unwrap().0 is Normal,
     ensures
-        reaches(x.l,terminal.code,c,end), 0<=end.3==body.code.len()<terminal.code.len(),
-        store(Gen { top:0,..body },x,end)==block_meaning(source,entry.scope)(x,store(entry,x,c)).unwrap().1,
+        reaches(x.l,terminal.code,vm::reserve_vararg_identity(c),end), 0<=end.3==body.code.len()<terminal.code.len(),
+        store(Gen { top:0,..body },x,end)==block_meaning(source,entry.scope)(x,store(entry,x,vm::reserve_vararg_identity(c))).unwrap().1,
         forall |i:int| i>=0 ==> #[trigger] crate::result_at(end.0,terminal.code[end.3],i)==Value::Nil,
 {
     let code=terminal.code;
-    let d=(c.0,c.1,c.2,1);
+    let d=vm::reserve_vararg_identity((c.0,c.1,c.2,1));
     let scoped=Gen { top:0,..body };
     assert(entry.code.len()==1 && tag(code[0])==83);
-    variadic::prep_keeps_cells(&x.l,c.0,c.1,code[0]);
-    once(x.l,code,c);
-    assert(vm::transition(&x.l,c.0,c.1,c.2,0,code)==d);
+    let entry_frame=vm::reserve_vararg_identity(c);
+    vm::hidden_vararg_entry(&x.l,c,code);
+    once(x.l,code,entry_frame);
     super::super::super::super::capture::detached_without_children(&x.l,0);
     let m=block_meaning(source,entry.scope);
     unbroken_runs(entry,scoped,m,x,code,d);
-    let t=m(x,store(entry,x,c)).unwrap().1;
+    assert(store(entry,x,d)==store(entry,x,vm::reserve_vararg_identity(c)));
+    let t=m(x,store(entry,x,d)).unwrap().1;
     let end=choose |s:Snapshot| ended(scoped,x,code,d,s,t);
     ended_at(scoped,x,code,d,end,t);
-    join(x.l,code,c,d,end);
+    join(x.l,code,entry_frame,d,end);
     nothing_returned(body,terminal,1,end.0,0);
     assert(code[end.3]==terminal.code.last());
     end

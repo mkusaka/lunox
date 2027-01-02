@@ -3232,6 +3232,20 @@ receives its supplied argument or nil. The argument sequence may come
 from a fixed or open call window, and variadic functions use the same
 fixed prefix. The model observes the contents of the new register cells.
 
+**Resources: a new table is fresh.** The allocation identities in the
+register model are abstract names, not arena slots or runtime allocation
+counts. Variadic entry reserves the next name in both modes: packed entry
+installs the table there; hidden entry skips the name without adding a
+cell value or heap entry. This requires room for one abstract name, not a
+runtime allocation in hidden mode. The body layout is interpreted at the
+resulting frontier: the widths for reached `NEWTABLE`s and prototype indices
+for reached `CLOSURE`s are indexed by identities allocated from that
+frontier, not by shifting a layout interpreted before entry. The fixed-call
+trace only interprets scalar callees. The allocating-call rule instead resumes
+with the reply's heap and identity frontier; caller and callee need not
+allocate contiguous names. Address-derived text and debugger observations
+are not covered by the freshness premise.
+
 The **replies** premise permits ordinary call and metamethod effects. A
 reply neither observes nor changes a fresh table unreachable from its
 operands, outside cells, globals, and the existing heap. The
@@ -3243,7 +3257,9 @@ unrelated private table untouched. Debugger-local interference is under
 
 [Variadic entry](fragments/vararg_entry.rs) checks the production argument
 binder and named-table packing cursor. Its frame model relates the packed
-and hidden entry states to `block_run` via the shared body theorem. The
+and hidden entry states to `block_run` via the shared body theorem.
+`immediate_newtable_after_vararg_entry` checks the first body allocation
+uses the same identity in each mode and the hidden slot stays nil. The
 fresh packed fields agree with hidden indexed reads, including after a
 framed key reply. The production `indexed_only` scanner proves lexical
 confinement: only a direct indexed read uses the receiver itself, writes

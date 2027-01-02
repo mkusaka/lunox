@@ -1,6 +1,7 @@
 //! Argument tails and the two visible forms of a variadic entry.
 use super::*;
 use super::closure_lowering::{binds_child_slot, emits_vararg_prep, vararg_prep_grows};
+use super::super as vm;
 use super::super::variadic;
 use super::reply_frame::{fresh_entry_heap,framed_ask,framed_replies,inaccessible,private_log,private_lookup,private_write,public_heap};
 use super::vararg_scan::{child_vararg_choice,confined_block};
@@ -34,7 +35,7 @@ closed spec fn positional_fields(log:Seq<Entry>,id:usize,values:Seq<Value>) -> S
     }
 }
 
-closed spec fn packed_fields(l:&Layout,log:Seq<Entry>,id:usize,values:Seq<Value>) -> Seq<Entry> {
+pub(super) closed spec fn packed_fields(l:&Layout,log:Seq<Entry>,id:usize,values:Seq<Value>) -> Seq<Entry> {
     positional_fields(log,id,values).push(Entry::Write {
         at:Address {table:id,key:Value::Text(l.n_token,1)}, value:Value::Int(values.len() as i64),
     }).push(Entry::Metatable {table:id,meta:None})
@@ -374,8 +375,8 @@ proof fn no_entry_words(a:Gen)
     ensures child_prologue(a,a,None),
 { reveal(child_prologue); }
 
-closed spec fn after_packing(l:&Layout,c:Snapshot,id:usize) -> Snapshot {
-    (c.0.update(l.fixed as int,Value::Table(id)),packed_fields(l,c.1,id,l.args@),(id+1) as usize,c.3)
+pub(super) closed spec fn after_packing(l:&Layout,c:Snapshot,id:usize) -> Snapshot {
+    vm::reserve_vararg_identity((c.0.update(l.fixed as int,Value::Table(id)),packed_fields(l,c.1,id,l.args@),id,c.3))
 }
 
 proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
@@ -401,44 +402,104 @@ proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
     assert(heap(*l,d)==(Heap {log:packed,..h}));
 }
 
-// At entry the public objects are shared, but packing consumes one physical
-// identity. Give each view its actual fresh frontier in the relation.
+// The packed and hidden entry projections agree in the original
+// identity space. Only the packed mode publishes the reserved table.
 #[verifier::spinoff_prover]
-proof fn packed_entry_renamed(x:Ctx,g:Gen,initial:Snapshot,id:usize,r:super::vararg_identities::Renaming)
+pub(super) proof fn packed_entry_common(x:Ctx,g:Gen,initial:Snapshot,id:usize)
     requires bind::constructor::fresh(&x.l,initial.0,initial.1,id),
         x.l.fixed<g.top<=x.l.regs.len()<=initial.0.len(), x.l.args.len()<=i64::MAX,
         initial.2==id, initial.0[x.l.fixed as int]==Value::Nil,
-        super::vararg_identities::identity_names(r),
-        !r.dom().contains(super::vararg_identities::Identity::Table(id)),
-        super::vararg_identities::names_heap(r,heap(x.l,initial)),
-        super::vararg_identities::names_values(r,store(g,x,initial).locals),
-    ensures super::vararg_identities::related_frame(r,store(g,x,initial),store(g,x,after_packing(&x.l,initial,id)),id,x.l.fixed),
-        store(g,x,initial).id==id, store(g,x,after_packing(&x.l,initial,id)).id==id+1,
+    ensures ({let h=store(g,x,vm::reserve_vararg_identity(initial));
+        let t=store(g,x,after_packing(&x.l,initial,id));
+        &&& h.id==id+1 && t.id==h.id
+        &&& h.locals[x.l.fixed as int]==Value::Nil && !h.locals.contains(Value::Table(id))
+        &&& t.locals==h.locals.update(x.l.fixed as int,Value::Table(id))
+        &&& public_heap(id,store_heap(t))==store_heap(h)
+        &&& inaccessible(id,Seq::empty(),store_heap(t))
+        &&& private_log(id,t.log)==private_log(id,packed_fields(&x.l,initial.1,id,x.l.args@))
+    }),
 {
-    use super::vararg_identities::{Identity,identity_excludes,identity_heap,identity_values};
     use super::reply_frame::{owns,unowned_heap};
-    let h=heap(x.l,initial);
     packed_entry_is_private(&x.l,initial,id);
     bind::constructor::fresh_owners(&x.l,initial.0,initial.1,id);
-    identity_excludes(r,Identity::Table(id));
-    identity_heap(r,h,(id+1) as usize);
-    identity_values(r,store(g,x,initial).locals);
+    bind::constructor::fresh_refs(&x.l,initial.0,initial.1,id);
     reveal(heap);
     reveal(after_packing);
     reveal(store);
     reveal(store_heap);
-    let without=Heap{id:(id+1) as usize,..h};
+    let without=heap(x.l,vm::reserve_vararg_identity(initial));
     assert forall |i:int| 0<=i<without.log.len() implies !owns(id,#[trigger] without.log[i]) by {
         assert(without.log[i]==initial.1[i]);
     }
     unowned_heap(id,without);
-    let packed=after_packing(&x.l,initial,id);
-    assert(packed.0.take(g.top) =~= initial.0.take(g.top).update(x.l.fixed as int,Value::Table(id)));
+    let pack=after_packing(&x.l,initial,id);
+    let locals=initial.0.take(g.top);
+    assert(pack.0.take(g.top) =~= locals.update(x.l.fixed as int,Value::Table(id)));
+    if locals.contains(Value::Table(id)) {
+        let i=choose |i:int| 0<=i<locals.len() && locals[i]==Value::Table(id);
+        assert(locals[i]==initial.0[i]);
+        assert(initial.0.contains(Value::Table(id)));
+    }
 }
 
 // The two representations feed the same ordinary block semantics. The
 // packed representation keeps the installed table in the normal local
 // slot; subsequent reads of ... consult the updated fields, not l.args.
+// Exercise the entry boundary before interpreting any body layout: the first
+// NEWTABLE must allocate p+1 in both modes, and hidden must not expose p.
+#[verifier::spinoff_prover]
+proof fn immediate_newtable_after_vararg_entry(h:&Layout,p:&Layout)
+    requires h.hidden, !p.hidden, h.fixed==0, p.fixed==0,
+        h.regs@==seq![0usize,1usize], p.regs@==h.regs@,
+        h.constants@.len()==0, p.constants@.len()==0, h.args@.len()==0, p.args@.len()==0,
+    ensures ({let c=(seq![Value::Nil,Value::Nil],Seq::<Entry>::empty(),7usize,0int);
+        let entry=vm::reserve_vararg_identity(c);
+        let hidden=vm::trace(h,entry.0,entry.1,entry.2,0,seq![83u32,147u32,84u32],2);
+        let pack=after_packing(p,(c.0,c.1,c.2,1),c.2);
+        let packed=vm::trace(p,pack.0,pack.1,pack.2,1,seq![83u32,147u32,84u32],1);
+        &&& hidden==Some((seq![Value::Nil,Value::Table(8)],c.1,9usize,3int))
+        &&& packed==Some((seq![Value::Table(7),Value::Table(8)],pack.1,9usize,3int))
+    }),
+{
+    reveal_with_fuel(vm::trace,3);
+    reveal(vm::valid);
+    reveal(vm::transition);
+    reveal(after_packing);
+    reveal(packed_fields);
+    reveal(positional_fields);
+    let c=(seq![Value::Nil,Value::Nil],Seq::<Entry>::empty(),7usize,0int);
+    let code=seq![83u32,147u32,84u32];
+    let entry=vm::reserve_vararg_identity(c);
+    let hid=(entry.0,entry.1,entry.2,1int);
+    let pack=after_packing(p,(c.0,c.1,c.2,1),c.2);
+    assert(tag(83u32)==83 && tag(147u32)==19 && tag(84u32)==84
+        && a_of(147u32)==1 && bind::constructor::count(147u32)==0 && delta(84u32)==-16777215
+        && (147u32 & (1u32<<15))==0)
+        by (bit_vector);
+    variadic::prep_keeps_cells(h,entry.0,entry.1,code[0]);
+    assert(vm::valid(h,entry.0,entry.1,entry.2,0,code));
+    let w=code[1];
+    bind::constructor::fresh_empty(h,c.0,c.2);
+    bind::constructor::fresh_next(h,c.0,c.1,c.2);
+    bind::constructor::admit_newtable(h,hid.0,hid.1,hid.2,w,0);
+    bind::constructor::newtable_empty(h,hid.0,hid.1,hid.2,w,0,Value::Nil);
+    assert(vm::valid(h,hid.0,hid.1,hid.2,1,code));
+    bind::constructor::fresh_empty(p,pack.0,pack.2);
+    let bare=Seq::<Entry>::empty();
+    let count=Entry::Write {at:Address {table:7,key:Value::Text(p.n_token,1)},value:Value::Int(0)};
+    bind::constructor::fresh_append(p,pack.0,bare,count,pack.2);
+    bind::constructor::fresh_append(p,pack.0,bare.push(count),Entry::Metatable {table:7,meta:None},pack.2);
+    bind::constructor::admit_newtable(p,pack.0,pack.1,pack.2,w,0);
+    bind::constructor::newtable_empty(p,pack.0,pack.1,pack.2,w,0,Value::Nil);
+    assert(vm::valid(p,pack.0,pack.1,pack.2,1,code));
+    let width=table_lowering::batch_width(a_of(w));
+    let hx=Ctx {l:*h,cap:Seq::empty(),child_at:Map::empty(),table_widths:Map::empty().insert(hid.2,width)};
+    let px=Ctx {l:*p,cap:Seq::empty(),child_at:Map::empty(),table_widths:Map::empty().insert(pack.2,width)};
+    assert(allocation_word(hx,code,hid) && allocation_word(px,code,pack)) by { reveal(allocation_word); }
+    assert(hid.0.update(1,Value::Table(8)) =~= seq![Value::Nil,Value::Table(8)]);
+    assert(pack.0.update(1,Value::Table(8)) =~= seq![Value::Table(7),Value::Table(8)]);
+}
+
 proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,initial:Snapshot,id:usize,c:Snapshot,args:Seq<Value>)
     requires child_prologue(fixed,a,Some(name)), fixed.code.len()==0, fixed.top==a.scope.fixed,
         child_vararg_choice(Some(name),a.scope.vararg,a.scope.flags,body),
@@ -446,13 +507,16 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
         super::statement::begins(a.code.len() as int,b,x,b.code,c), a.exits==b.exits,
         0<=fixed.top, a.top<=255, a.top<=x.l.regs.len()<=c.0.len(), x.l.fixed==fixed.top,
         x.l.args@==extras(args,fixed.top,true),
-        if x.l.hidden {a.scope.flags==1 && c==initial && x.l.args.len()<=i64::MAX} else {
-            a.scope.flags==2 && id==initial.2 && id<usize::MAX && c==after_packing(&x.l,initial,id) && x.l.args.len()<=1073741823
+        id==initial.2, id<usize::MAX, initial.3==0,
+        if x.l.hidden {a.scope.flags==1 && c==vm::reserve_vararg_identity((initial.0,initial.1,id,1))
+            && x.l.args.len()<=i64::MAX} else {
+            a.scope.flags==2 && c==after_packing(&x.l,(initial.0,initial.1,id,1),id) && x.l.args.len()<=1073741823
             && bind::constructor::fresh(&x.l,initial.0,initial.1,id)
         },
         !close_pending(store(a,x,c).log,a.top), super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures a.scope.vararg.is_some() ==> confined_block(name,body,None),
-        extra_values(a.scope,x.l,store(a,x,c))==Some(extras(args,fixed.top,true)),
+        extra_values(a.scope,x.l,store(a,x,c))==Some(extras(args,fixed.top,true)), c.2==id+1,
+        x.l.hidden ==> vm::trace(&x.l,initial.0,initial.1,(id+1) as usize,0,b.code,1)==Some(c),
         !x.l.hidden ==> inaccessible(id,Seq::empty(),heap(x.l,c)) && bind::no_metatable(c.1,id),
         super::function_body::body_returns(b,x,c,a.top,super::statement::block_run(body,a.scope,x,store(a,x,c))),
 {
@@ -460,7 +524,10 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
     reveal(extra_values);
     reveal(hidden_args);
     assert(a.code.last()==a.code[0]);
-    if !x.l.hidden {
+    if x.l.hidden {
+        super::function_body::body_vararg_word(a,b,body,super::function_body::body_adjustment(a),false);
+        vm::hidden_vararg_entry(&x.l,initial,b.code);
+    } else {
         reveal(after_packing);
         packed_entry_is_private(&x.l,initial,id);
         bind::constructor::fresh_fields(&x.l,initial.0,initial.1,id);

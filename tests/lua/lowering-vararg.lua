@@ -96,6 +96,22 @@ for _, prefix in ipairs{'', 'if false then return args end; '} do
   assert(not ok and err == 'vararg close' and closer.closed == 2)
 end
 
+-- The first body instruction allocates, and callers can allocate again
+-- without aliasing that table or either child's returned closure.
+local function hidden_entry(...args)
+  return {}, function() return 7 end, args.n
+end
+local function packed_entry(...args)
+  if false then return args end
+  return {}, function() return 7 end, args.n
+end
+local hidden_table, hidden_child, hidden_n = hidden_entry(7, nil)
+local caller_table = {}
+local packed_table, packed_child, packed_n = packed_entry(7, nil)
+assert(hidden_table ~= packed_table and hidden_table ~= caller_table and packed_table ~= caller_table)
+assert(hidden_child ~= packed_child and hidden_child() == 7 and packed_child() == 7)
+assert(hidden_n == 2 and packed_n == 2)
+
 -- Allocating a fresh packed table must not inherit a recycled metatable.
 local function discard_with_handler()
   return setmetatable({}, {__index = function() return 'old handler' end})

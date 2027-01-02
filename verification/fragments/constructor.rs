@@ -51,6 +51,46 @@ pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
     }
 }
 
+pub(super) proof fn fresh_next(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
+    requires fresh(l,cells,log,id), id+1<usize::MAX,
+    ensures fresh(l,cells,log,(id+1) as usize),
+{
+    let next=(id+1) as usize;
+    assert forall |i:int| 0<=i<log.len() implies #[trigger] older(log[i],next) by {
+        assert(older(log[i],id));
+    }
+    assert forall |i:int| 0<=i<cells.len() && #[trigger] cells[i] is Table implies cells[i]->Table_0<next by {
+        assert(prior(cells,id));
+    }
+    assert forall |i:int| 0<=i<l.constants.len() && #[trigger] l.constants@[i] is Table implies l.constants@[i]->Table_0<next by {
+        assert(prior(l.constants@,id));
+    }
+    assert forall |i:int| 0<=i<l.args.len() && #[trigger] l.args@[i] is Table implies l.args@[i]->Table_0<next by {
+        assert(prior(l.args@,id));
+    }
+}
+
+pub(super) proof fn fresh_empty(l:&Layout,cells:Seq<Value>,id:usize)
+    requires id<usize::MAX, l.constants@.len()==0, l.args@.len()==0,
+        forall |i:int| 0<=i<cells.len() && #[trigger] cells[i] is Table ==> cells[i]->Table_0<id,
+    ensures fresh(l,cells,Seq::empty(),id),
+{}
+
+pub(super) proof fn fresh_append(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,e:Entry,id:usize)
+    requires fresh(l,cells,log,id), match e {
+        Entry::Write {at,value} => at.table<id && (at.key is Table ==> at.key->Table_0<id)
+            && (value is Table ==> value->Table_0<id),
+        Entry::Metatable {table,meta} => table<id && (meta.is_some() ==> meta.unwrap()<id),
+        _ => false,
+    },
+    ensures fresh(l,cells,log.push(e),id),
+{
+    assert forall |i:int| 0<=i<log.push(e).len() implies #[trigger] older(log.push(e)[i],id) by {
+        if i<log.len() { assert(log.push(e)[i]==log[i]); }
+        else { assert(log.push(e)[i]==e); }
+    }
+}
+
 // Derive emptiness from address separation, without assuming the raw
 // lookup result or adding artificial initialization writes.
 proof fn empty(log:Seq<Entry>,id:usize,key:Value)

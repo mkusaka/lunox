@@ -75,7 +75,7 @@ spec fn related_locals(v:Views,h:Seq<Value>,p:Seq<Value>) -> bool {
     &&& h==p.update(v.slot as int,Value::Nil) && !h.contains(Value::Table(v.private))
 }
 
-// Stores here use one logical identity space. This slice does not equate
+// Entry reserves one name in both projections; it does not equate
 // physical allocation counters at hidden and packed runtime entry.
 spec fn related_stores(v:Views,h:Store,p:Store) -> bool {
     &&& related_locals(v,h.locals,p.locals)
@@ -83,6 +83,18 @@ spec fn related_stores(v:Views,h:Store,p:Store) -> bool {
     &&& inaccessible(v.private,Seq::empty(),store_heap(p))
     &&& private_log(v.private,p.log)==private_log(v.private,
         packed_fields(&v.packed.l,v.seed.1,v.private,v.packed.l.args@))
+}
+
+proof fn related_entry(v:Views,a:Gen,b:Gen,hidden:Snapshot)
+    requires aligned(v), v.seed.2==v.private,
+        v.slot<b.top<=v.packed.l.regs.len()<=v.seed.0.len(), v.seed.0[v.slot as int]==Value::Nil,
+        store(a,v.hidden,hidden)==store(b,v.packed,vm::reserve_vararg_identity(v.seed)),
+    ensures related_stores(v,store(a,v.hidden,hidden),store(b,v.packed,after_packing(&v.packed.l,v.seed,v.private))),
+{
+    packed_entry_common(v.packed,b,v.seed,v.private);
+    let h=store(a,v.hidden,hidden);
+    let p=store(b,v.packed,after_packing(&v.packed.l,v.seed,v.private));
+    assert(h.locals =~= p.locals.update(v.slot as int,Value::Nil));
 }
 
 spec fn results<A>(v:Views,h:Option<(A,Store)>,p:Option<(A,Store)>, ok:spec_fn(A)->bool) -> bool {
