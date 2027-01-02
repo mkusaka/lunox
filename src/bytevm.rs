@@ -20,9 +20,7 @@ use crate::kernels::dispatch::{
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
-use crate::kernels::flow::{
-    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
-};
+use crate::kernels::flow::{fetch_arithmetic, fetch_extra, jump_pc, paired_jump};
 use crate::kernels::live_close::rebind_closers;
 #[cfg(kani)]
 use crate::kernels::open_results::{adopt_prefix, return_len};
@@ -124,6 +122,7 @@ fn slot(v: Value) -> Slot {
 
 pub(crate) enum Destination {
     Results(usize, usize),
+    NativeTail(usize),
     Register(usize),
     Test(bool),
     Discard,
@@ -546,7 +545,8 @@ impl Frame {
             }
             _ => return false,
         }
-        let (Some(mark), Some(Destination::Results(a, _))) = (self.mark, &self.suspension.waiting)
+        let (Some(mark), Some(Destination::Results(a, _) | Destination::NativeTail(a))) =
+            (self.mark, &self.suspension.waiting)
         else {
             return false;
         };
@@ -605,17 +605,7 @@ impl Frame {
                 .and_then(|pc| self.function.proto.code.get(pc))
                 .is_some_and(|word| {
                     let ins = Instruction(*word);
-                    // A native TAILCALL can suspend only when its open
-                    // trailing RETURN receives the results at this A.
-                    ins.a() == a
-                        && match ins.opcode() {
-                            Ok(Opcode::Call) => true,
-                            Ok(Opcode::Tailcall) => {
-                                native_tail_return(&self.function.proto.code, self.pc, a)
-                                    == Ok(true)
-                            }
-                            _ => false,
-                        }
+                    ins.a() == a && matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall))
                 })
     }
 
@@ -649,6 +639,7 @@ impl Frame {
         self.suspension.paused_hook.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
         crate::kernels::continuation::accept_return(self, results)
     }
@@ -729,7 +720,7 @@ impl Frame {
     pub(super) fn call_slot(&self) -> usize {
         self.register_base()
             + match self.suspension.waiting {
-                Some(Destination::Results(a, _)) => a,
+                Some(Destination::Results(a, _) | Destination::NativeTail(a)) => a,
                 _ => self.size(),
             }
     }
@@ -840,10 +831,6 @@ impl Frame {
             detach_listed(&mut self.regs, &child.upvalues).ok_or("invalid captured register")?;
         }
         Ok(())
-    }
-
-    pub(crate) fn tail_returns(&self, a: usize) -> Result<bool> {
-        native_tail_return(&self.function.proto.code, self.pc, a)
     }
 
     pub(crate) fn variadic(&self) -> bool {
@@ -1262,7 +1249,10 @@ impl Lua {
                         result?
                     };
                     self.collector.charge_result(&values);
-                    frame.accept(values)?
+                    if let Some(values) = crate::kernels::continuation::accept_call(frame, values)?
+                    {
+                        return Ok(ByteExit::Return(values));
+                    }
                 }
                 Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),
                 Step::End(exit) => {

@@ -19,6 +19,7 @@ pub(super) enum ByteExit {
 #[derive(Clone,Copy)]
 pub(crate) enum Destination {
     Results(usize, usize),
+    NativeTail(usize),
     Register(usize),
     Test(bool),
     Discard,
@@ -96,6 +97,7 @@ spec fn width(count:usize,values:Seq<Value>) -> int {
 spec fn fits(r:Frame,d:Destination,values:Seq<Value>) -> bool {
     match d {
         Destination::Discard => true,
+        Destination::NativeTail(_) => false,
         Destination::Register(i) => i < r.regs.len(),
         Destination::Results(a,c) => a+width(c,values) <= r.regs.len(),
         Destination::Test(expected) =>
@@ -114,7 +116,7 @@ spec fn state(r:Frame) -> State { (r.regs@,r.pc as int,r.top) }
 spec fn result(r:Frame,d:Destination,values:Seq<Value>) -> State {
     let x = item(values,0);
     match d {
-        Destination::Discard => state(r),
+        Destination::Discard | Destination::NativeTail(_) => state(r),
         Destination::Register(i) => (r.regs@.update(i as int,x),r.pc as int,r.top),
         Destination::Test(expected) => (r.regs@,r.pc+1+
             if live(x)==expected {delta(r.code@[r.pc as int])} else {0int},r.top),
@@ -126,7 +128,8 @@ spec fn result(r:Frame,d:Destination,values:Seq<Value>) -> State {
 }
 
 pub(super) closed spec fn can_accept(r:Frame,v:Seq<Value>) -> bool {
-    r.suspension.waiting.is_some() ==> fits(r,r.suspension.waiting.unwrap(),v)
+    r.suspension.waiting.is_some() && !(r.suspension.waiting.unwrap() is NativeTail)
+        ==> fits(r,r.suspension.waiting.unwrap(),v)
 }
 
 pub(super) closed spec fn delivered(r:Frame,next:Frame,v:Seq<Value>,out:Result<()>) -> bool {
@@ -136,6 +139,13 @@ pub(super) closed spec fn delivered(r:Frame,next:Frame,v:Seq<Value>,out:Result<(
     &&& next.suspension.waiting.is_none()
     &&& next.suspension.paused_hook == r.suspension.paused_hook
     &&& next.code@ == r.code@
+}
+
+pub(super) closed spec fn call_delivered(r:Frame,next:Frame,v:Values,out:Result<Option<Values>>) -> bool {
+    &&& delivered(r,next,v@,if out is Ok { Ok(()) } else { Err(out->Err_0) })
+    &&& (out is Ok ==> out->Ok_0 == if r.suspension.waiting matches Some(Destination::NativeTail(_)) {
+        Some(v)
+    } else { None })
 }
 
 impl Frame {
@@ -219,6 +229,7 @@ impl Frame {
             Destination::Test(_) => self.next_jump(),
             Destination::Discard => Ok(()),
             Destination::Results(start, count) => self.store_results(start, count, &[value]),
+            Destination::NativeTail(start) => self.store_results(start, 0, &[value]),
         }
         // END RUST
     }
@@ -365,7 +376,7 @@ mod arguments;
 verus! {
 pub(crate) open spec fn direct_error(waiting:Option<Destination>,callee:usize,operands:usize,len:usize) -> bool {
     match waiting {
-        Some(Destination::Results(start,_))=>start==callee && operands!=1 && start+1<len,
+        Some(Destination::Results(start,_) | Destination::NativeTail(start))=>start==callee && operands!=1 && start+1<len,
         _=>false,
     }
 }
@@ -438,10 +449,11 @@ spec fn call_site(w:u32) -> Destination {
 fn resume_call(node:&Node,start:usize,r:&mut Frame,values:Values)
     requires
         body_ok(node), start<node.code.len(), old(r).code@==node.code@,
-        tag(node.code@[start as int])==68 || (tag(node.code@[start as int])==69 &&
-            open_return(node.code@,start+1,base(node.code@[start as int]))),
+        tag(node.code@[start as int])==68 || (tag(node.code@[start as int])==69 && start+1<node.code.len()),
         old(r).pc==start+1,
-        old(r).suspension.waiting==Some(call_site(node.code@[start as int])),
+        old(r).suspension.waiting==Some(if tag(node.code@[start as int])==69 {
+                Destination::NativeTail(base(node.code@[start as int]) as usize)
+            } else { call_site(node.code@[start as int]) }),
         fits(*old(r),call_site(node.code@[start as int]),values@),
     ensures
         final(r).pc==start+1, final(r).pc<node.code.len(),
@@ -467,6 +479,8 @@ fn resume_call(node:&Node,start:usize,r:&mut Frame,values:Values)
     assert(sequential(c,i));
     assert(paired(c,i+1));
     assert(linked(c,i+1));
+    resume_native_tail(&mut r.suspension.waiting);
+    assert(r.suspension.waiting==Some(call_site(c[i])));
     assert(can_accept(*r,values@));
     accept_return(r, values).unwrap();
     if let Some(end)=r.top {

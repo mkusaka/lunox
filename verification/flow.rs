@@ -697,17 +697,14 @@ spec fn edge(code:Seq<u32>,i:int,j:int) -> bool {
     let op=tag(code[i]);
     let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
     (can_continue && j==i+(if wide(code[i]) { 2int } else { 1int }))
-        || (op==69 && j==i+1 && open_return(code,j,base(code[i])))
+        || (op==69 && j==i+1 && j<code.len() && input(code[j]).is_some() && linked(code,j))
         || transfers(code,i,j)
 }
 
 fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
     requires body_ok(node), start<node.code.len(), !suffix(node.code@[start as int]),
     ensures
-        dest.is_none()=={
-            let w=node.code@[start as int];
-            70<=tag(w)<=72 || (tag(w)==69 && !(take && open_return(node.code@,start+1,base(w))))
-        },
+        dest.is_none()==(69<=tag(node.code@[start as int])<=72),
         dest.is_some() ==> edge(node.code@,start as int,dest.unwrap() as int),
         dest.is_some() ==> dest.unwrap()<node.code.len()
             && !suffix(node.code@[dest.unwrap() as int]),
@@ -722,14 +719,8 @@ fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
     let ins=fetch_word(code,&mut pc).unwrap();
     let op=ins.0&127;
     match op {
-        70..=72 => return None,
-        69 => {
-            // For TAILCALL the decision denotes a native callee.
-            if !take { return None; }
-            if pc<code.len() { assert(linked(c,i+1)); }
-            if !native_tail_return(code,pc,ins.a()).unwrap() { return None; }
-            assert(open_return(c,i+1,base(ins.0)));
-        }
+        // Only resume_call follows an interrupted native TAILCALL.
+        69..=72 => return None,
         6 => {
             assert(transfers(c,i,i+2));
             jump_pc(&mut pc,code.len(),1).unwrap();
@@ -881,10 +872,9 @@ fn spilled_return(node:&Node,start:usize,regs:&mut Vec<open_results::Slot>,
             &&& final(regs)@.skip(a)==old(values)@.take(old(regs).len()-a)
         }),
 {
-    let next=dispatch_pc(node,start,true).unwrap();
-    assert(next==start+1);
-    let w=Instruction(node.code[start]);
-    let ret=Instruction(node.code[next]);
+    let mut pc=start;
+    let w=fetch_word(&node.code,&mut pc).unwrap();
+    let ret=fetch_word(&node.code,&mut pc).unwrap();
     let a=w.a();
     let mut top=Some(open_top(a,values.len()).unwrap());
     let end=result_end(&mut top,ret.a(),ret.b()).unwrap();

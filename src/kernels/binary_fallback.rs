@@ -76,7 +76,11 @@ pub(crate) fn binary_fallback(vm: &Lua, op: &str, mut a: Value, mut b: Value) ->
         std::mem::swap(&mut a, &mut b);
     }
     let (field, event) = if op == "==" || op == "~=" {
-        if a == b
+        let same = a == b;
+        if same && matches!(a, Value::Userdata(_)) {
+            return Ok(Operation::Ready(Value::Bool(op == "==")));
+        }
+        if same
             || !matches!(
                 (&a, &b),
                 (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_))
@@ -123,6 +127,11 @@ pub(crate) fn binary_fallback(vm: &Lua, op: &str, mut a: Value, mut b: Value) ->
         None => vm.metamethod(&b, field),
     };
     let Some(f) = method else {
+        // Only distinct tables or distinct userdata reach the equality
+        // probes. A miss keeps their raw identity comparison.
+        if event == "eq" {
+            return Ok(Operation::Ready(Value::Bool(op == "~=")));
+        }
         if event == "lt" || event == "le" {
             return Err(vm.ordered_comparison_error(&a, &b));
         }

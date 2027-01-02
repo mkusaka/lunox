@@ -11,6 +11,24 @@ enum Receiver {
     Other(usize, OtherReceiver),
 }
 
+pub(crate) closed spec fn resumed_receiver(entry: Receiver) -> Receiver {
+    match entry {
+        Receiver::Lua(r) => match r.suspension.waiting {
+            Some(Destination::NativeTail(a)) => Receiver::Lua(Frame {
+                suspension: Suspension { waiting: Some(Destination::Results(a, 0)), ..r.suspension }, ..r
+            }),
+            _ => entry,
+        },
+        _ => entry,
+    }
+}
+
+pub(crate) closed spec fn rebased_tails(before: Seq<Receiver>, after: Seq<Receiver>, catch: int) -> bool {
+    &&& before.len() == after.len()
+    &&& forall |i: int| 0 <= i < after.len() ==> #[trigger] after[i] ==
+        if i < catch { resumed_receiver(before[i]) } else { before[i] }
+}
+
 struct Live { frames: Vec<Receiver>, vm: Lua, slots: CloseStack }
 struct LiveView { frames: Seq<Receiver>, vm: Lua, slots: CloseStack }
 
@@ -56,7 +74,7 @@ struct GuestScript { stops: Vec<Exchange>, end: GuestEnd }
 struct CallId { target: Value, args: Seq<Value>, label: CallName, depth: usize, charged: bool }
 struct ParkedCall { id: Ghost<CallId>, held: Ghost<LiveView>, yielded: Values }
 struct CallEdge {
-    id: CallId, input: Option<Seq<Value>>, before: LiveView, held: LiveView,
+    id: CallId, input: Option<Seq<Value>>, before: LiveView, held: LiveView, taken: LiveView,
     yielded: Seq<Value>, resume: Seq<Value>,
 }
 
@@ -73,6 +91,7 @@ enum LiveEnd {
     Local,
     Parked(ParkedCall),
     Accepted,
+    DirectTail(Values),
     Forward(Values),
     Fault(Error, Option<Receiver>),
 }
@@ -86,9 +105,11 @@ spec fn live_fault(before: LiveView, after: LiveView, mode: Recovery, error: Err
 
 spec fn live_return(before: LiveView, after: LiveView, mode: Recovery, values: Values, end: LiveEnd) -> bool {
     if lua_top(before) {
-        if end is Accepted {
+        if end is Accepted || end is DirectTail {
+            let direct = active(before).suspension.waiting matches Some(Destination::NativeTail(_));
+            &&& end == if direct { LiveEnd::DirectTail(values) } else { LiveEnd::Accepted }
             &&& after.frames =~= before.frames.drop_last().push(Receiver::Lua(active(after)))
-            &&& delivered(active(before), active(after), values@, Ok(()))
+            &&& call_delivered(active(before), active(after), values, Ok(if direct { Some(values) } else { None }))
             &&& after.vm == before.vm && after.slots == before.slots
         } else {
             exists |used: LiveView, e: Error| #[trigger] live_fault(used, after, mode, e, end)
@@ -102,11 +123,26 @@ spec fn live_return(before: LiveView, after: LiveView, mode: Recovery, values: V
 struct GuestTrace { yields: Seq<CallEdge>, before_end: LiveView, last_input: Option<Seq<Value>> }
 type GuestRun = (LiveEnd, Ghost<GuestTrace>);
 
-spec fn preceding(initial: LiveView, input: Option<Seq<Value>>, history: Seq<CallEdge>, i: int)
-    -> (LiveView, Option<Seq<Value>>) {
-    if i == 0 { (initial, input) } else { (history[i - 1].held, Some(history[i - 1].resume)) }
+#[verifier::opaque]
+spec fn resumed_view(s: LiveView) -> LiveView {
+    if !lua_top(s) { s } else {
+        let r = active(s);
+        match r.suspension.waiting {
+            Some(Destination::NativeTail(a)) => {
+                let frame = Frame { suspension: Suspension { waiting: Some(Destination::Results(a, 0)), ..r.suspension }, ..r };
+                LiveView { frames: s.frames.drop_last().push(Receiver::Lua(frame)), ..s }
+            },
+            _ => s,
+        }
+    }
 }
 
+spec fn preceding(initial: LiveView, input: Option<Seq<Value>>, history: Seq<CallEdge>, i: int)
+    -> (LiveView, Option<Seq<Value>>) {
+    if i == 0 { (initial, input) } else { (history[i - 1].taken, Some(history[i - 1].resume)) }
+}
+
+#[verifier::opaque]
 spec fn exchanges(initial: LiveView, id: CallId, input: Option<Seq<Value>>, offers: Seq<Exchange>,
     h: Seq<CallEdge>) -> bool {
     &&& h.len() <= offers.len()
@@ -116,6 +152,7 @@ spec fn exchanges(initial: LiveView, id: CallId, input: Option<Seq<Value>>, offe
         &&& (edge.before, edge.input) == preceding(initial, input, h, i)
         &&& edge.id == id && edge.yielded == provided.yielded@ && edge.resume == provided.resume@
         &&& observed(edge.before, edge.held, provided.state)
+        &&& edge.taken == resumed_view(edge.held)
     }
 }
 
@@ -266,15 +303,19 @@ fn route_live_return(s: &mut Live, mode: Recovery, values: Values) -> (out: Live
     if let Some(Receiver::Lua(r)) = s.frames.last_mut() {
         let ghost before = view(*old(s));
         let ghost v = values@;
-        let out = deliver_lua_return(r, values);
+        let out = accept_call(r, values);
         assert(s.frames@.drop_last() =~= before.frames.drop_last());
-        if let Err(e) = out {
-            let ghost used = view(*s);
-            let out = route_live_fault(s, mode, e);
-            assert(live_fault(used, view(*s), mode, e, out));
-            assert(delivered(active(before), active(used), v, Err(e)));
-            out
-        } else { LiveEnd::Accepted }
+        match out {
+            Ok(Some(values)) => LiveEnd::DirectTail(values),
+            Ok(None) => LiveEnd::Accepted,
+            Err(e) => {
+                let ghost used = view(*s);
+                let out = route_live_fault(s, mode, e);
+                assert(live_fault(used, view(*s), mode, e, out));
+                assert(delivered(active(before), active(used), v, Err(e)));
+                out
+            },
+        }
     } else {
         assert(s.frames@ =~= old(s).frames@);
         LiveEnd::Forward(values)
@@ -285,10 +326,25 @@ fn park_live_call(s: &Live, id: Ghost<CallId>, yielded: Values) -> (out: ParkedC
     ensures out.id@ == id@ && out.held@ == view(*s) && out.yielded == yielded,
 { ParkedCall { id, held: Ghost(view(*s)), yielded } }
 
-fn take_live_call(s: &Live, parked: ParkedCall, args: Values) -> (out: (Ghost<CallId>, Values))
-    requires view(*s) == parked.held@,
-    ensures out.0@ == parked.id@ && out.1 == args,
-{ (parked.id, args) }
+fn take_live_call(s: &mut Live, parked: ParkedCall, args: Values) -> (out: (Ghost<CallId>, Values))
+    requires view(*old(s)) == parked.held@,
+    ensures out.0@ == parked.id@ && out.1 == args, view(*final(s)) == resumed_view(parked.held@),
+{
+    reveal(resumed_view);
+    if let Some(Receiver::Lua(r)) = s.frames.last_mut() {
+        let ghost before = *r;
+        assert(before == active(parked.held@));
+        resume_native_tail(&mut r.suspension.waiting);
+        assert(*r == Frame { suspension: Suspension { waiting: r.suspension.waiting, ..before.suspension }, ..before });
+        assert(s.frames@.drop_last() =~= parked.held@.frames.drop_last());
+        assert(s.frames@ =~= parked.held@.frames.drop_last().push(Receiver::Lua(active(view(*s)))));
+        assert(!(active(parked.held@).suspension.waiting matches Some(Destination::NativeTail(_)))
+            ==> s.frames@ =~= parked.held@.frames);
+    } else {
+        assert(s.frames@ =~= parked.held@.frames);
+    }
+    (parked.id, args)
+}
 
 #[verifier::spinoff_prover]
 proof fn push_exchange(initial: LiveView, id: CallId, input: Option<Seq<Value>>, offers: Seq<Exchange>,
@@ -297,19 +353,37 @@ proof fn push_exchange(initial: LiveView, id: CallId, input: Option<Seq<Value>>,
         ({ let e = offers[offers.len() - 1 - h.len()];
             (edge.before, edge.input) == preceding(initial, input, h, h.len() as int)
                 && edge.id == id && edge.yielded == e.yielded@ && edge.resume == e.resume@
-                && observed(edge.before, edge.held, e.state) }),
+                && observed(edge.before, edge.held, e.state) && edge.taken == resumed_view(edge.held) }),
     ensures exchanges(initial, id, input, offers, h.push(edge)),
 {
+    reveal(exchanges);
     assert forall |i: int| 0 <= i < h.push(edge).len() implies {
         let v = #[trigger] h.push(edge)[i];
         let e = offers[offers.len() - 1 - i];
         &&& (v.before, v.input) == preceding(initial, input, h.push(edge), i)
         &&& v.id == id && v.yielded == e.yielded@ && v.resume == e.resume@
         &&& observed(v.before, v.held, e.state)
+        &&& v.taken == resumed_view(v.held)
     } by {
         if i < h.len() { assert(h.push(edge)[i] == h[i]); }
         else { assert(h.push(edge)[i] == edge); }
     }
+}
+
+#[verifier::spinoff_prover]
+fn run_exchange(s: &mut Live, id: Ghost<CallId>, input: Ghost<Option<Seq<Value>>>, turn: Exchange)
+    -> (out: Ghost<CallEdge>)
+    ensures out@.before == view(*old(s)), out@.taken == view(*final(s)),
+        out@.id == id@ && out@.input == input@ && out@.yielded == turn.yielded@ && out@.resume == turn.resume@,
+        observed(out@.before, out@.held, turn.state), out@.taken == resumed_view(out@.held),
+{
+    let ghost before = view(*s);
+    observe_live_reply(s, turn.state);
+    let parked = park_live_call(s, id, turn.yielded);
+    let ghost held = view(*s);
+    let ghost yielded = parked.yielded@;
+    let (taken, args) = take_live_call(s, parked, turn.resume);
+    Ghost(CallEdge { id: taken@, input: input@, before, held, taken: view(*s), yielded, resume: args@ })
 }
 
 #[verifier::spinoff_prover]
@@ -323,6 +397,7 @@ fn drive_live_guest(s: &mut Live, id: Ghost<CallId>, input: Ghost<Option<Seq<Val
     let mut h: Ghost<Seq<CallEdge>> = Ghost(Seq::empty());
     let mut current = input;
     assert(stops@.take(stops.len() as int) =~= stops@);
+    assert(exchanges(initial, id@, input@, offered.stops@, h@)) by { reveal(exchanges); }
     while !stops.is_empty()
         invariant initial == view(*old(s)), offered == script,
             stops@ == offered.stops@.take(stops.len() as int), stops.len() + h@.len() == offered.stops.len(),
@@ -331,23 +406,17 @@ fn drive_live_guest(s: &mut Live, id: Ghost<CallId>, input: Ghost<Option<Seq<Val
         decreases stops.len(),
     {
         let ghost left = stops@;
-        let ghost before = view(*s);
         let offered_turn = stops.pop().unwrap();
-        let ghost turn = offered_turn;
-        observe_live_reply(s, offered_turn.state);
-        let parked = park_live_call(s, id, offered_turn.yielded);
-        let ghost held = view(*s);
-        let ghost yielded = parked.yielded@;
-        let (taken, args) = take_live_call(s, parked, offered_turn.resume);
-        let ghost edge = CallEdge { id: taken@, input: current@, before, held, yielded, resume: args@ };
+        let edge = run_exchange(s, id, current, offered_turn);
         proof {
             assert(left.last() == offered.stops@[offered.stops.len() - 1 - h@.len()]);
-            push_exchange(initial, id@, input@, offered.stops@, h@, edge);
+            push_exchange(initial, id@, input@, offered.stops@, h@, edge@);
             assert(stops@ =~= offered.stops@.take(stops.len() as int));
         }
-        h = Ghost(h@.push(edge));
-        current = Ghost(Some(args@));
-        assert(h@.last() == edge);
+        h = Ghost(h@.push(edge@));
+        current = Ghost(Some(edge@.resume));
+        assert(h@.last() == edge@);
+        assert((view(*s), current@) == preceding(initial, input@, h@, h@.len() as int));
     }
     let ghost before_end = view(*s);
     let trace: Ghost<GuestTrace> = Ghost(GuestTrace { yields: h@, before_end, last_input: current@ });
@@ -378,7 +447,7 @@ fn drive_live_guest(s: &mut Live, id: Ghost<CallId>, input: Ghost<Option<Seq<Val
 fn resume_live_call(s: &mut Live, parked: ParkedCall, args: Values, script: GuestScript,
     recovery: Recovery) -> (run: GuestRun)
     requires view(*old(s)) == parked.held@,
-    ensures guest_run(parked.held@, view(*final(s)), parked.id@, Some(args@), script, recovery, run),
+    ensures guest_run(resumed_view(parked.held@), view(*final(s)), parked.id@, Some(args@), script, recovery, run),
 {
     let (id, args) = take_live_call(s, parked, args);
     drive_live_guest(s, id, Ghost(Some(args@)), script, recovery)

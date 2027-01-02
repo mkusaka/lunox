@@ -198,7 +198,7 @@ fn fail<T>() -> (out: Result<T>) ensures out == Err::<T,Error>(raw()) {
 }
 
 #[derive(Clone,Copy)]
-enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize) }
+enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize), NativeTail(usize) }
 enum Operation { Ready(Value), Call(Value, Vec<Value>, &'static str) }
 type Values = Vec<Value>;
 type Slot = Value;
@@ -258,7 +258,7 @@ struct Frame {
     // Prototype flags, fixed parameters, pending closers and the answers
     // about them.
     is_variadic: bool, is_vatab: bool, params: usize, no_closers: bool,
-    captured: Result<()>, tail_return: Result<bool>, dropped: Ghost<bool>,
+    captured: Result<()>, dropped: Ghost<bool>,
     varargs: Values,
 }
 
@@ -527,7 +527,6 @@ impl Frame {
     fn detach_captured(&mut self) -> (out: Result<()>)
         ensures out == old(self).captured, *final(self) == *old(self),
     { self.captured }
-    fn tail_returns(&self, a: usize) -> (out: Result<bool>) ensures out == self.tail_return { self.tail_return }
     fn variadic(&self) -> (out: bool) ensures out == self.is_variadic { self.is_variadic }
     fn vatab(&self) -> (out: bool) ensures out == self.is_vatab { self.is_vatab }
     fn fixed(&self) -> (out: usize) ensures out == self.params { self.params }
@@ -1479,6 +1478,8 @@ spec fn ordered_types(left: Value, right: Value) -> Error {
 spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
     let (left, right) = if op@ == ">"@ || op@ == ">="@ { (b, a) } else { (a, b) };
     match binary_event(op, a, b) {
+        None if (op@ == "=="@ || op@ == "~="@) && a == b && a is Userdata =>
+            out == Ok::<Operation, Error>(Operation::Ready(Value::Bool(op@ == "=="@))),
         None => ready_result(vm.made, out),
         Some((field, event)) => {
             let f = match probe(vm.methods, left, field) {
@@ -1486,6 +1487,8 @@ spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, ou
                 None => probe(vm.methods, right, field),
             };
             match f {
+                None if event@ == "eq"@ =>
+                    out == Ok::<Operation, Error>(Operation::Ready(Value::Bool(op@ == "~="@))),
                 None if event@ == "lt"@ || event@ == "le"@ =>
                     out == Err::<Operation, Error>(ordered_types(left, right)),
                 None => ready_result(vm.miss, out),
@@ -1736,6 +1739,8 @@ spec fn completed(r0: Frame, r1: Frame, dest: Destination, v: Value, ok: bool) -
         Destination::Discard => ok && r1 == r0,
         Destination::Results(start, count) => exists |vals: Seq<Value>|
             #[trigger] store_allowed(r0, r1, start, count, vals, ok) && vals =~= seq![v],
+        Destination::NativeTail(start) => exists |vals: Seq<Value>|
+            #[trigger] store_allowed(r0, r1, start, 0, vals, ok) && vals =~= seq![v],
     }
 }
 
@@ -1751,6 +1756,7 @@ spec fn delivered(r0: Frame, r1: Frame, results: Seq<Value>, out: Result<()>) ->
     &&& r1.suspension == ready.suspension
     &&& match r0.suspension.waiting {
         None => out == Err(raw()) && r1 == r0,
+        Some(Destination::NativeTail(_)) => out is Ok && r1 == ready,
         Some(Destination::Results(start, count)) =>
             store_allowed(ready, r1, start, count, results, out is Ok),
         Some(dest) => completed(ready, r1, dest,
@@ -1759,11 +1765,21 @@ spec fn delivered(r0: Frame, r1: Frame, results: Seq<Value>, out: Result<()>) ->
     &&& (out is Ok ==> kept(r0, r1))
 }
 
+spec fn call_delivered(r0: Frame, r1: Frame, results: Values, out: Result<Option<Values>>) -> bool {
+    &&& delivered(r0, r1, results@, if out is Ok { Ok(()) } else { Err(out->Err_0) })
+    &&& (out is Ok ==> out->Ok_0 == if r0.suspension.waiting matches Some(Destination::NativeTail(_)) {
+        Some(results)
+    } else { None })
+}
+
 // No use of error_argument in this unit. Its contract is checked by the
 // continuation fragment that models the host's direct error slot.
 spec fn direct_error(waiting: Option<Destination>, callee: usize, operands: usize, len: usize) -> bool {
     &&& waiting is Some
-    &&& waiting->0 matches Destination::Results(a, _) && a == callee
+    &&& match waiting->0 {
+        Destination::Results(a, _) | Destination::NativeTail(a) => a == callee,
+        _ => false,
+    }
     &&& operands != 1
     &&& callee+1 < len
 }
@@ -2230,7 +2246,8 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
     let rt = consumed(r0, b);
     let end = if b == 0 { r0.top->0 } else { (a + b) as usize };
     let exposed = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, a));
-    if b == 0 && r0.top is None {
+    &&& v1 == (Lua { log: v1.log, ..v0 })
+    &&& if b == 0 && r0.top is None {
         out is Err && r1 == r0 && v1.log@ == exposed
     } else if !(a < r0.regs@.len()) {
         out is Err && r1 == rt && v1.log@ == exposed
@@ -2259,16 +2276,16 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
             &&& r1.regs@ == regs
             &&& r1.spill@ == cut(r0.spill@, end - w)
             &&& r1.pc == r0.pc && r1.top == rt.top && r1.concat == r0.concat
+            &&& r1.no_closers == r0.no_closers
             &&& if name == Opcode::Tailcall && !r0.no_closers {
                     out is Err && r1.suspension == r0.suspension
-                } else if name == Opcode::Tailcall && v0.keeps_caller && r0.tail_return is Err {
-                    out is Err && r1.suspension == r0.suspension
-                } else if name == Opcode::Tailcall && !(v0.keeps_caller && r0.tail_return->Ok_0) {
+                } else if name == Opcode::Tailcall && !v0.keeps_caller {
                     &&& r1.suspension == r0.suspension
                     &&& out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
                 } else {
-                    &&& r1.suspension == (Suspension { waiting: Some(Destination::Results(a,
-                            if name == Opcode::Tailcall { 0 } else { c })), ..r0.suspension })
+                    &&& r1.suspension == (Suspension { waiting: Some(if name == Opcode::Call {
+                        Destination::Results(a, c)
+                    } else { Destination::NativeTail(a) }), ..r0.suspension })
                     &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
                 }
         }
@@ -2282,7 +2299,8 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
     let rt = consumed(r0, b);
     let end = if b == 0 { r0.top->0 } else { (a + b - 1) as usize };
     let silent = v1.log@ == v0.log@;
-    if b == 0 && r0.top is None {
+    &&& v1 == (Lua { log: v1.log, ..v0 })
+    &&& if b == 0 && r0.top is None {
         out is Err && r1 == r0 && silent
     } else if !in_stack(r0, a as int, end as int) {
         out is Err && silent && r1.regs == r0.regs
@@ -2296,7 +2314,6 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
             } else {
                 &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
-                &&& v1 == (Lua { log: v1.log, ..v0 })
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
             }
@@ -3031,6 +3048,86 @@ fn resume_parked_geti(stack: Stack, original: Ghost<Frame>, ins: Instruction,
     (resumed, published.ok().unwrap(), state, delivery)
 }
 
+
+// A missed raw __eq lookup on distinct tables resolves the branch
+// without entering a call or parking a test.
+#[verifier::spinoff_prover]
+fn raw_eq_on_method_miss(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                         depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: Option<Follow<Error>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            &&& left is Table && right is Table && left != right
+            &&& (old(vm).meta@.contains(left) || old(vm).meta@.contains(right))
+            &&& probe(old(vm).methods@, left, "__eq") is None
+            &&& probe(old(vm).methods@, right, "__eq") is None
+        }),
+        old(r).suspension.waiting is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        &&& out is None && final(vm).log@ == old(vm).log@
+        &&& *final(depth) == *old(depth) && *final(charged) == *old(charged)
+        &&& *final(r) == if ins.flag { moved(before, before.pc + 1) } else { paired(before) }
+    }),
+{
+    let ghost before = fetched(*old(r));
+    let (out, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(false))));
+    out
+}
+
+// Even with an installed __eq handler, aliasing userdata compare by
+// identity and complete the register test without entering a call.
+#[verifier::spinoff_prover]
+fn eq_on_identical_userdata(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                            depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: Option<Follow<Error>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let operand = old(r).regs@[ins.ra as int];
+            &&& operand is Userdata && operand == old(r).regs@[ins.rb as int]
+            &&& old(vm).meta@.contains(operand)
+            &&& probe(old(vm).methods@, operand, "__eq") is Some
+        }),
+        old(r).suspension.waiting is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        &&& out is None && final(vm).log@ == old(vm).log@
+        &&& *final(depth) == *old(depth) && *final(charged) == *old(charged)
+        &&& *final(r) == if ins.flag { paired(before) } else { moved(before, before.pc + 1) }
+    }),
+{
+    let ghost before = fetched(*old(r));
+    let (out, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step));
+    let ghost operand = before.regs@[ins.ra as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", operand, operand, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", operand, operand) == BinaryRoute::Fallback);
+    assert(binary_event("==", operand, operand) is None);
+    assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(true))));
+    out
+}
+
 spec fn immediate_order(name: Opcode) -> bool {
     matches!(name, Opcode::Lti | Opcode::Lei | Opcode::Gti | Opcode::Gei)
 }
@@ -3205,6 +3302,62 @@ fn right_eq_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction,
     (Ghost(entered), result)
 }
 
+// EQ selects the left Lua method when both tables supply handlers.
+// The Lua callee's completed values and its edit are adapter inputs.
+#[verifier::spinoff_prover]
+fn left_eq_lua_return(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                      depth: usize, pending: usize, edit: Option<(usize, Value)>,
+                      values: Values)
+    -> (out: (Ghost<Option<Follow<Error>>>, Result<()>))
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            &&& left is Table && right is Table && left != right
+            &&& old(vm).meta@.contains(left) && old(vm).meta@.contains(right)
+            &&& (probe(old(vm).methods@, left, "__eq") matches Some(f) && f is Function)
+            &&& (probe(old(vm).methods@, right, "__eq") matches Some(f) && f is Native)
+        }),
+        old(vm).unit is Ok, old(r).suspension.waiting is None,
+        native_call_error_at(depth as int + pending + 1) is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let before = fetched(*old(r));
+        let left = before.regs@[ins.ra as int];
+        let right = before.regs@[ins.rb as int];
+        let ready = Frame { regs: final(r).regs, ..before };
+        let first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+        &&& out.0@ matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
+            && callee == probe(old(vm).methods@, left, "__eq")->0
+            && args@ == seq![left, right] && label == ("eq", "metamethod")
+        &&& final(vm).log@ == old(vm).log@.push(site(before, None))
+        &&& final(r).regs@ == callback_regs(before, edit)
+        &&& out.1 is Ok
+        &&& *final(r) == if truthy(first) == ins.flag { paired(ready) }
+            else { moved(ready, ready.pc + 1) }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let ghost before = fetched(*old(r));
+    let (action, step) = register_follow(vm, r, &mut depth, pending, &mut charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step@));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step@);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    apply_callback_edit(r, edit);
+    let result = deliver_lua_return(r, values);
+    (Ghost(action), result)
+}
+
 // RETURN A=slot B=2 selects a local in the frame's register vector. C
 // describes the prototype's adjustment, not an offset into this vector.
 fn return_local(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Option<Step>>)
@@ -3226,15 +3379,14 @@ fn tail_window(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Op
         old(r).regs@[ins.ra as int] is Function || old(r).regs@[ins.ra as int] is Native || old(vm).unit is Ok,
         ins.rb == 0 ==> old(r).top is Some,
         in_stack(*old(r), ins.ra + 1, if ins.rb == 0 { old(r).top->0 as int } else { ins.ra + ins.rb }),
-        old(vm).keeps_caller ==> old(r).tail_return is Ok,
     ensures ({
         let base = ins.ra;
         let callee = old(r).regs@[base as int];
         let end = if ins.rb == 0 { old(r).top->0 as int } else { base + ins.rb };
         let args = stack(*old(r)).subrange(base + 1, end);
-        if old(vm).keeps_caller && old(r).tail_return->Ok_0 {
+        if old(vm).keeps_caller {
             &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
-            &&& final(r).suspension.waiting == Some(Destination::Results(base, 0))
+            &&& final(r).suspension.waiting == Some(Destination::NativeTail(base))
             &&& final(r).pc == old(r).pc
         } else {
             out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
@@ -3390,7 +3542,7 @@ fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
 // before the call and the result destination belongs to that window.
 fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Values, event: &'static str,
                     dest: Destination, values: Values) -> (ok: bool)
-    requires old(r).suspension.waiting is None, !(dest is Results),
+    requires old(r).suspension.waiting is None, !(dest is Results), !(dest is NativeTail),
     ensures completed(*old(r), *final(r), dest,
         if values.len() == 0 { Value::Nil } else { values@[0] }, ok),
 {
@@ -3561,7 +3713,11 @@ include!("fragments/dispatch_close.rs");
 include!("fragments/dispatch_concat.rs");
 include!("fragments/dispatch_witnesses.rs");
 include!("fragments/dispatch_live.rs");
+#[path = "../src/kernels/tail_rebase.rs"]
+mod tail_rebase;
+use tail_rebase::rebase_native_tails;
 include!("fragments/dispatch_live_tail.rs");
+include!("fragments/dispatch_live_unwind.rs");
 include!("fragments/dispatch_live_concat.rs");
 include!("fragments/dispatch_live_close.rs");
 include!("fragments/dispatch_live_witnesses.rs");

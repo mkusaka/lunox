@@ -817,12 +817,11 @@ returned value and the K bit. Empty results count as nil. The proof
 applies the source-checked delivery path with no destination assumption.
 
 For CALL, `resume_call` derives the result destination from A and C.
-A native TAILCALL with a matching open RETURN uses a zero result count
-regardless of the encoded frame adjustment. The source-checked
-`native_tail_return` tests that condition at the post-fetch PC. This is
-the one case where the projection continues past a tail call. The proof
-preserves the fixed prefix and all received values of an open result
-list and connects the logical top to the next consumer.
+A synchronous native TAILCALL does not fetch the next word. An
+interrupted native TAILCALL delivers an open list at A, regardless of
+its trailer or encoded frame adjustment. The
+proof preserves the fixed prefix and all received values, and connects
+logical top to the validated next consumer.
 
 The result model assumes an in-window store and the correct saved
 destination. Result vectors, callee resolution, hook writes, debug stack
@@ -834,8 +833,8 @@ runtime's `dispatch_word` match. With no pending closers, RETURN B=2
 reads exactly local A for every encoded C. A resolved TAILCALL uses its
 fixed or open B window for arguments; it either transfers that window
 out or keeps the caller waiting at A with an open result count, never C.
-The latter uses the VM's answer about native retention and the matching
-successor. [`retained_tail_return`](fragments/tail_delivery.rs) uses
+Native tail calls retain their caller until the outcome is known.
+Only an interruption converts the destination to an open result store. [`retained_tail_return`](fragments/tail_delivery.rs) uses
 `deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
 its destination with the shared stack kernel over the model `Cells`, and fetches
 the matching open RETURN at the retained PC. The returned sequence is
@@ -1297,14 +1296,16 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   vectors. `resume_live_call` takes an outstanding park token and uses the
   same transcript driver. Reply state can replace projected live cell
   contents and world answers, not the saved destination, registration
-  indices, prototype or stack shape. The final destination sees the live
-  caller and is consumed once. A local or downstream refusal leaves the
+  indices, prototype or stack shape. The resume adapter alone converts a
+  pending native tail into an open result destination. The destination
+  sees the live caller and is consumed once. A local or downstream refusal leaves the
   whole offered transcript unused; recovery distinguishes a retained
   caller from the exact completed pop. Guest execution, alias-consistent
   adapter replies and selection of the recovery boundary are inputs.
-- `departing_tail_receiver` runs fetched TAILCALL through `follow` and
-  the shared pop before admitting the live reply. Normal results use the
-  actual next activation and `return_to`. On a downstream refusal, guest
+- `departing_tail_receiver` runs fetched TAILCALL through `follow`. A Lua
+  target drops its caller before entering; a synchronous native target
+  returns directly from the retained caller without fetching the trailer. Normal results use the actual next
+  activation and `return_to`. On a downstream refusal, guest
   error, or destination-acceptance error, recovery receives the original
   fault and the live stack before unwinding. It uses the supplied
   innermost boundary, not the immediate activation. The shared
@@ -1315,9 +1316,28 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   Search, handler execution and unwinding stay external. The witnesses
   cover `tail-self.lua`'s immediate `xpcall` bypass, a deeper pending
   catcher, downstream refusal and destination-acceptance failure.
-  A native target departs too when the next RETURN does not start at the
-  called slot, which only an edited chunk contains;
-  [native-tail-departure.lua](../tests/lua/native-tail-departure.lua) runs it.
+- `interrupted_native_tail` drives one or more yield/resume exchanges with
+  an edited `TAILCALL A; RETURN J 0` (`J < A`). The reply is stored open
+  at A, and the fetched RETURN commits the live prefix `[J, A)` followed
+  by that reply. Witnesses check `[5, 7, nil, 9]` at root and under a
+  protected receiver, and check the synchronous path does not prepend
+  `[5]`. [native-tail-departure.lua](../tests/lua/native-tail-departure.lua)
+  compares patched RETURN, CALL and SETLIST trailers with pinned Lua.
+  The proof models reply delivery and departure, not native execution,
+  detection of yields, hooks or physical frame lifetimes.
+- `unwind_native_tail` uses the supplied catcher and recovery outcome.
+  The shared `rebase_native_tails` kernel converts every pending native
+  tail below the catcher to open delivery at its own A and changes no
+  other frame state. A pending recovery preserves the exact error, next
+  action and refusal without committing a reply; an uncaught error
+  leaves the stack unchanged. Completed recovery passes `[false, final_error]`
+  to the actual rebased caller and fetches its saved word. The witnesses
+  compose three rebased RETURNs and their intervening protected receivers
+  at root, under protection and into Lua; another witness feeds an open
+  CALL. Catcher search, handler and closer execution, and physical frames
+  are outside this proof. The three-tail fixture does not yield.
+  [native-tail-count.lua](../tests/lua/native-tail-count.lua) checks that
+  synchronous native completion also skips a matching trailer with hooks.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil
@@ -1547,7 +1567,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
-| 69 TAILCALL | `register_step`, `departing_tail_receiver` | R, T; actual receiver and fault handoff | `transfer_post` + E (preflight), `protected_recovery_enabled` | Cells, admission/refusal, caller retention, recovery search and outcome, blame |
+| 69 TAILCALL | `register_step`, `departing_tail_receiver`, `interrupted_native_tail`, `unwind_native_tail` | R, T; synchronous departure, yield and protected unwind | `transfer_post` + E (preflight), `resume_native_tail`, `rebase_native_tails`, `accept_call` | Cells, suspension/unwind detection and frame lifetimes, supplied recovery search and outcome, blame |
 | 70 RETURN | `register_step`, `normal_close_step`, `live_return_with_closers` | D; edited fixed, in-bank open and spilled open intervals | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
 | 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
 | 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |
@@ -1730,6 +1750,14 @@ on failure. It also distinguishes integer and float immediates, checks
 left-before-right method selection on both operand orders, and checks
 rejected and absent handlers. The compatibility corpus runs source and
 generated chunks.
+
+`eq_on_identical_userdata` composes a fetched EQ on two registers
+holding the same userdata, with an __eq field present. The shared
+fallback resolves identity before calling a handler. The register step
+takes or skips the paired jump without changing the waiting destination,
+publishing a call site, or charging native depth. The Lua fixture
+installs a counting handler on userdata and exercises both comparison
+polarities.
 
 `immediate_order_reply` starts with a fetched LTI, LEI, GTI or GEI and
 runs the comparison's shared binary routing and fallback kernels, the

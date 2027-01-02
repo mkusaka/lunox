@@ -64,6 +64,7 @@ pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result
         Destination::Test(_) => r.next_jump(),
         Destination::Discard => Ok(()),
         Destination::Results(start, count) => r.store_results(start, count, &[value]),
+        Destination::NativeTail(start) => r.store_results(start, 0, &[value]),
     }
 }
 
@@ -704,11 +705,9 @@ pub(crate) fn call(
         if !r.closers_empty() {
             return Err(vm.pending_tail_close());
         }
-        // A native tail callee returns through the trailing open RETURN.
-        // Its caller stays inspectable across a yield and receives a
-        // normal return hook.
-        if vm.tail_keeps_caller(&callee) && r.tail_returns(a)? {
-            r.suspension.waiting = Some(Destination::Results(a, 0));
+        if vm.tail_keeps_caller(&callee) {
+            // Only an interrupted native call executes the saved word.
+            r.suspension.waiting = Some(Destination::NativeTail(a));
             return Ok(Some(Step::Call(callee, argv, None)));
         }
         // Drop this frame before the shared dispatcher enters its
