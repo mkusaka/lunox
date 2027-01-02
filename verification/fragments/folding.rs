@@ -10,9 +10,12 @@ verus! {
 // adapters pinned by check_proof_bodies.py. Only those leaves are abstract.
 pub(super) fn folded_number(expr: &Expr) -> (out: Option<Constant>)
     ensures number_option(out)==unfolded_number(*expr),
-        out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var),
+        out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var)
+            && !(bare(*expr) is Call || bare(*expr) is Method || bare(*expr) is Index),
 {
-    kernels::fold_number(expr, &fold_native_unary, &fold_native_binary)
+    let out=kernels::fold_number(expr, &fold_native_unary, &fold_native_binary);
+    proof! { if out.is_some() { unfolded_not_lookup(*expr); } }
+    out
 }
 
 // Numbers premise: abstract just the native calls in src/compiler.rs.
@@ -270,6 +273,14 @@ proof fn computed_zero_is_not_a_foldable_literal()
         ==Some(Value::FloatImmediate(0)),
     ensures literal_binary(7,Value::FloatImmediate(1),Value::FloatImmediate(1)).is_none(),
 {}
+
+pub(super) proof fn unfolded_not_lookup(e:Expr)
+    requires unfolded_number(e).is_some(),
+    ensures !(bare(e) is Call || bare(e) is Method || bare(e) is Index || bare(e) is Var),
+    decreases e,
+{
+    if let Expr::Paren(inner)=e { unfolded_not_lookup(*inner); }
+}
 
 pub(super) proof fn unfolded_atom(e:Expr)
     ensures match e {

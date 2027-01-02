@@ -425,7 +425,7 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
             proof! {
                 callee = g@;
                 equivalent_operand(start, callee, *target, **func, base as int);
-                raised::equivalent_fault(start,callee,*target,**func,base as int);
+                raised::equivalent_fault(start,callee,*target,**func,base as int,base as int);
                 let es = seq![**func];
                 no_values(start, start, es, base as int);
                 next_value(start, start, start, callee, es, 0, base as int);
@@ -453,6 +453,8 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
                 proof! {
                     self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
                         true, named, named, named);
+                    raised::method_lookup_fault(start, found, named, g@, *expr, receiver as int, base as int, next as int,
+                        k as int, true, named, named, named);
                 }
             } else {
                 // Keep the receiver intact if evaluating it used the call base.
@@ -470,10 +472,10 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
                 proof! {
                     self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
                         false, sized, loaded, copied);
+                    raised::method_lookup_fault(start, found, named, g@, *expr, receiver as int, base as int, next as int,
+                        k as int, false, sized, loaded, copied);
                 }
             }
-            #[cfg(verus_keep_ghost)]
-            proof! { raised::method_receiver_fault(start,found,g@,**obj,receiver as int,base as int); }
             (args, 2)
         }
         _ => return failure("function call expected"),

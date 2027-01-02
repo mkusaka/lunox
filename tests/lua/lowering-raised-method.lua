@@ -16,7 +16,14 @@ local function check(stage, wide)
       assert(self == object and a == 7 and b == 8 and n == 10)
       fail(13)
     end
-    object.short, object[long] = hit, hit
+    if stage == "lookup" then
+      setmetatable(object, {__index = function(self, key)
+        assert(self == object and key == (wide and long or "short") and n == 10)
+        fail(14)
+      end})
+    else
+      object.short, object[long] = hit, hit
+    end
     local function receiver()
       if stage == "receiver" then fail(11) end
       n = 10
@@ -37,10 +44,10 @@ local function check(stage, wide)
   end
   local ok, result = pcall(run)
   assert(not ok and result == err and later == 0)
-  assert(observed == (stage == "receiver" and 11 or stage == "arguments" and 12 or 13))
+  assert(observed == ({receiver = 11, arguments = 12, method = 13, lookup = 14})[stage])
   print(stage, wide, observed, later)
 end
-for _, stage in ipairs{"receiver", "arguments", "method"} do
+for _, stage in ipairs{"receiver", "lookup", "arguments", "method"} do
   check(stage, false)
   check(stage, true)
 end

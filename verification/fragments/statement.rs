@@ -1627,6 +1627,17 @@ proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<
     }
 }
 
+proof fn method_window_join(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,e:Snapshot,head:Seq<Value>,vs:Seq<Value>,base:int,
+    cut:int,end:int)
+    requires head.len()==2, 0<=base, x.l.regs.len()<=d.0.len(),
+        super::super::super::capture::open_below(e.1,base),
+        holds(x,code,c,d,head,base,cut), holds(x,code,d,e,vs,base+2,end),
+    ensures holds(x,code,c,e,head+vs,base,end),
+{
+    moved_twice(x,code,c,d,e,cut,end,base,base+2);
+    assert(e.0[base]==d.0[base] && e.0[base+1]==d.0[base+1]);
+}
+
 // The arguments follow the method and the receiver.
 #[verifier::spinoff_prover]
 proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
@@ -1653,10 +1664,9 @@ proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, a
         let (vs, w) = evals(args, a.scope, x, u).unwrap();
         let e = choose|e: Snapshot| #[trigger] holds(x, code, d, e, vs, base + 2, b.code.len() as int)
             && reflects(b,x,e, w);
-        moved_twice(x, code, c, d, e, ready.code.len() as int, b.code.len() as int, base, base + 2);
-        assert(e.0[base] == d.0[base] && e.0[base + 1] == d.0[base + 1]);
-        assert(head =~= seq![head[0], head[1]]);
-        assert(holds(x, code, c, e, head + vs, base, b.code.len() as int));
+        assert(head.len()==2);
+        assert(super::super::super::capture::open_below(e.1,base));
+        method_window_join(x,code,c,d,e,head,vs,base,ready.code.len() as int,b.code.len() as int);
         assert(head + vs =~= method_values(obj, name, args, a.scope, x, s).unwrap().0);
         assert(reflects(b,x,e, w));
     }

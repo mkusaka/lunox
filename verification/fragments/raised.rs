@@ -36,6 +36,24 @@ pub(crate) closed spec fn raised_count(e:Expr,g:Scope,x:Ctx,s:Store,count:int) -
             raised_request(call_request(count),args,ready)
         } else { raised_window(e,g,x,s) },
         Expr::Paren(inner) => raised_count(*inner,g,x,s,2),
+        Expr::Var(..) => load_reply_fault(e,g,x,s),
+        Expr::Index(table,key) if hidden(*table,g) => if hidden_args(g,x.l) { raised_count(*key,g,x,s,2) } else { None },
+        Expr::Index(..) => if place_of(e,g,x,s).is_some() { load_reply_fault(e,g,x,s) } else { raised_target(e,g,x,s) },
+        _=>None,
+    }
+}
+
+pub(crate) closed spec fn raised_target(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+    decreases e, 1int,
+{
+    match e {
+        Expr::Index(table,key) if !hidden(*table,g) => if let Some(id)=captured_receiver(*table,g,x) {
+            if 0<=id<x.l.up.len() { raised_count(*key,g,x,s,2) } else { None }
+        } else {
+            match eval(*table,g,x,s) {
+                Some((_,t))=>raised_count(*key,g,x,t,2), None=>raised_count(*table,g,x,s,2),
+            }
+        },
         _=>None,
     }
 }
@@ -51,7 +69,7 @@ pub(crate) closed spec fn raised_window(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<
         Expr::Method(obj,name,args,_) => match eval(*obj,g,x,s) {
             Some((recv,t)) => match field(recv,text(x.l,vstd::utf8::encode_utf8(name@))) {
                 Some(r) => match read_ref(x,r,t) {
-                    Some((_,u))=>raised_list(args@,g,x,u,true), None=>None,
+                    Some((_,u))=>raised_list(args@,g,x,u,true), None=>raised_read(r,t),
                 },
                 None=>None,
             },
@@ -80,6 +98,55 @@ pub(super) proof fn raised_conservative(e:Expr,g:Scope,x:Ctx,s:Store)
     decreases e,
 {
     if let Expr::Paren(inner)=e { raised_conservative(*inner,g,x,s); }
+    if let Expr::Index(table,key)=e {
+        if hidden(*table,g) { raised_conservative(*key,g,x,s); }
+    }
+    if (e is Var || e is Index && !hidden(*e->Index_0,g)) && load_reply_fault(e,g,x,s).is_some() {
+        raised_read_conservative(x,place_of(e,g,x,s).unwrap().0,place_of(e,g,x,s).unwrap().1);
+    }
+}
+
+pub(crate) closed spec fn raised_read(r:Ref,s:Store) -> Option<(Value,Store)> {
+    if r is Index || (r is Field && needs_field(Request::Index,r->Field_0,store_heap(s))) {
+        raised_request(Request::Index,seq![receiver(r),ref_key(r)],s)
+    } else { None }
+}
+
+pub(crate) closed spec fn load_reply_fault(e:Expr,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)> {
+    match place_of(e,g,x,s) { Some((r,t))=>raised_read(r,t), None=>None }
+}
+
+proof fn local_var_no_fault(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Var, slot(e->Var_0@,g).is_some(),
+    ensures load_reply_fault(e,g,x,s).is_none(),
+{}
+
+proof fn raised_read_conservative(x:Ctx,r:Ref,s:Store)
+    ensures raised_read(r,s).is_some() ==> read_ref(x,r,s).is_none(),
+{
+    reveal(request_value);
+}
+
+pub(crate) closed spec fn index_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
+    &&& 0<=d.3<code.len() && x.l.regs.len()<=d.0.len()
+    &&& req==Request::Index
+    &&& ({
+        let w=code[d.3];
+        &&& (11<=tag(w)<=14 || tag(w)==20)
+        &&& needs_index_reply(x.l,d,w)
+        &&& match bind::decode_spec(w) {
+            bind::Action::Load(a,base,key,copy)=> lindex_within(x.l,a as int)
+                && (!copy || lindex_within(x.l,a as int+1))
+                && bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key)
+                && args==seq![bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key)],
+            _=>false,
+        }
+    })
+    &&& raising_reply(req,args,heap(x.l,d))==Some(r)
+}
+
+pub(crate) closed spec fn fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
+    call_fault_word(x,code,d,top,req,args,r) || (top.is_none() && index_fault_word(x,code,d,req,args,r))
 }
 
 pub(crate) closed spec fn call_fault_word(x:Ctx,code:Seq<u32>,d:Snapshot,top:Option<OpenTop>,req:Request,args:Seq<Value>,r:(Value,Heap)) -> bool {
@@ -96,9 +163,9 @@ pub(crate) closed spec fn fault_bank(l:Layout,d:Snapshot,h:Heap) -> Snapshot {
 // Open windows carry the spill from the same prefix, not a guessed top.
 pub(crate) closed spec fn faulted(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store),lo:int,r:int,direct:bool) -> bool {
     exists |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-        #![trigger open_run(x.l,first,code,None,n), call_fault_word(x,code,d,top,req,args,(out.0,h))]
+        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,req,args,(out.0,h))]
         reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
-        && a.code.len()<=d.3<b.code.len() && call_fault_word(x,code,d,top,req,args,(out.0,h))
+        && a.code.len()<=d.3<b.code.len() && fault_word(x,code,d,top,req,args,(out.0,h))
         && reflects(b,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
         && frame(x,c,fault_bank(x.l,d,h),lo,r,direct)
 }
@@ -129,7 +196,7 @@ pub(crate) open spec fn list_faults(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool)
 }
 
 pub(crate) proof fn no_expression_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
-    requires !(e is Call || e is Method || e is Paren),
+    requires !(e is Call || e is Method || e is Paren || e is Var || e is Index),
     ensures faults(a,b,e,r,lo,direct),
 {}
 
@@ -146,29 +213,51 @@ pub(crate) proof fn bare_fault(e:Expr,g:Scope,x:Ctx,s:Store)
 }
 
 pub(crate) proof fn no_retained_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int)
-    requires !(bare(e) is Call || bare(e) is Method),
+    requires !(bare(e) is Call || bare(e) is Method || bare(e) is Index),
+        bare(e) is Var ==> slot(bare(e)->Var_0@,a.scope).is_some(),
     ensures faults(a,b,e,r,lo,false),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
         implies raised(e,a.scope,x,store(b,x,c)).is_none() by {
         bare_fault(e,a.scope,x,store(b,x,c));
         not_paren_bare(e);
+        if bare(e) is Var { local_var_no_fault(bare(e),a.scope,x,store(b,x,c)); }
     }
 }
 
-pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,dest:int)
-    requires faults(a,b,target,dest,dest,false), !(bare(e) is Call || bare(e) is Method) || target==bare(e),
-    ensures faults(a,b,e,dest,dest,false),
+pub(crate) proof fn equivalent_fault(a:Gen,b:Gen,target:Expr,e:Expr,r:int,lo:int)
+    requires faults(a,b,target,r,lo,false), !(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index)
+        || target==bare(e),
+    ensures faults(a,b,e,r,lo,false),
 {
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
         && raised(e,a.scope,x,store(b,x,c)).is_some()
-        implies faulted(a,b,x,code,c,raised(e,a.scope,x,store(b,x,c)).unwrap(),dest,0,false) by {
+        implies faulted(a,b,x,code,c,raised(e,a.scope,x,store(b,x,c)).unwrap(),lo,0,false) by {
         let s=store(b,x,c);
         bare_fault(e,a.scope,x,s);
         not_paren_bare(e);
-        assert(bare(e) is Call || bare(e) is Method);
+        assert(bare(e) is Call || bare(e) is Method || bare(e) is Var || bare(e) is Index);
         assert(raised(e,a.scope,x,s)==fault_meaning(target,a.scope,2)(x,s));
     }
+}
+
+pub(crate) proof fn no_folded_fault(a:Gen,b:Gen,e:Expr,r:int,lo:int,direct:bool)
+    requires folding::unfolded_number(e).is_some(),
+    ensures faults(a,b,e,r,lo,direct),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        implies raised(e,a.scope,x,store(b,x,c)).is_none() by {
+        folded_cannot_raise(e,a.scope,x,store(b,x,c));
+    }
+}
+
+proof fn folded_cannot_raise(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires folding::unfolded_number(e).is_some(),
+    ensures raised(e,g,x,s).is_none(),
+{
+    folding::unfolded_not_lookup(e);
+    bare_fault(e,g,x,s);
+    not_paren_bare(e);
 }
 
 pub(crate) proof fn no_list_fault(a:Gen,b:Gen,es:Seq<Expr>,base:int,tail:bool)
@@ -188,9 +277,9 @@ proof fn prepend_fault(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapsh
     ensures faulted(a,b,x,code,c,out,lo,0,false),
 {
     let (first,f,top,n,req,args,h)=choose |first:Snapshot,f:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-        #![trigger open_run(x.l,first,code,None,n), call_fault_word(x,code,f,top,req,args,(out.0,h))]
+        #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,f,top,req,args,(out.0,h))]
         reaches(x.l,code,d,first) && open_run(x.l,first,code,None,n)==Some((f,top))
-        && m.code.len()<=f.3<b.code.len() && call_fault_word(x,code,f,top,req,args,(out.0,h))
+        && m.code.len()<=f.3<b.code.len() && fault_word(x,code,f,top,req,args,(out.0,h))
         && reflects(b,x,fault_bank(x.l,f,h),out.1) && heap(x.l,fault_bank(x.l,f,h))==h
         && frame(x,d,fault_bank(x.l,f,h),hi,0,false);
     join(x.l,code,c,d,first);
@@ -255,13 +344,23 @@ pub(crate) proof fn paren_fault(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
     rebase_fault(a,m,b,fault_meaning(*e->Paren_0,m.scope,2),dest,dest,false);
 }
 
+pub(crate) closed spec fn method_head_fault(obj:Expr,name:Seq<char>,g:Scope) -> M {
+    |x:Ctx,s:Store| match eval(obj,g,x,s) {
+        Some((v,t))=> match field(v,text(x.l,vstd::utf8::encode_utf8(name))) {
+            Some(r)=>raised_read(r,t), None=>None,
+        },
+        None=>raised(obj,g,x,s),
+    }
+}
+
 pub(crate) proof fn call_window_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int)
     requires grows(a,m), grows(m,b), a.top<=base,
         if e is Call {
             computed(a,m,seq![*e->Call_0],base) && faults(a,m,*e->Call_0,base,base,false)
                 && list_faults(m,b,e->Call_1@,base+1,true)
         } else { e is Method && looked_up(a,m,*e->Method_0,e->Method_1@,base)
-            && faults(a,m,*e->Method_0,base,base,false) && list_faults(m,b,e->Method_2@,base+2,true) },
+            && faulting(a,m,method_head_fault(*e->Method_0,e->Method_1@,a.scope),0,base,false)
+            && list_faults(m,b,e->Method_2@,base+2,true) },
     ensures window_faults(a,b,e,base),
 {
     if e is Call {
@@ -283,30 +382,174 @@ pub(crate) proof fn call_window_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int)
         let name=e->Method_1@;
         let args=e->Method_2@;
         let normal=|x:Ctx,s:Store| method_values(obj,name,Seq::empty(),a.scope,x,s);
-        let first=fault_meaning(obj,a.scope,2);
+        let first=method_head_fault(obj,name,a.scope);
         let second=|x:Ctx,s:Store| raised_list(args,m.scope,x,s,true);
         let out=|x:Ctx,s:Store| raised_window(e,a.scope,x,s);
         assert(closed_values(a.code.len() as int,m,normal,base));
         assert forall |x:Ctx,s:Store| #[trigger] out(x,s)==match normal(x,s) {
             Some((_,t))=>second(x,t), None=>first(x,s),
-        } by {
-            reveal_with_fuel(evals,1);
-            if eval(obj,a.scope,x,s).is_some() { raised_conservative(obj,a.scope,x,s); }
-        }
+        } by { reveal_with_fuel(evals,1); }
         sequence_fault(a,m,b,normal,base,base+2,first,second,out);
     }
 }
 
-pub(crate) proof fn method_receiver_fault(a:Gen,m:Gen,b:Gen,obj:Expr,r:int,base:int)
-    requires grows(a,m), grows(m,b), faults(a,m,obj,r,base,false),
-    ensures faults(a,b,obj,base,base,false),
+pub(crate) open spec fn target_faults(a:Gen,b:Gen,e:Expr,lo:int) -> bool {
+    faulting(a,b,|x:Ctx,s:Store| raised_target(e,a.scope,x,s),0,lo,false)
+}
+
+pub(crate) proof fn no_target_fault(a:Gen,b:Gen,e:Expr,lo:int)
+    requires !(e is Index),
+    ensures target_faults(a,b,e,lo),
+{}
+
+proof fn constant_key_cannot_raise(source:Expr,key:Expr,g:Scope,x:Ctx,s:Store)
+    requires key==bare(source) || bare(source) is Binary || bare(source) is Chain,
+        key is Bytes || folding::unfolded_number(key).is_some(),
+    ensures raised(source,g,x,s).is_none(),
+{
+    bare_fault(source,g,x,s);
+    if key==bare(source) && !(key is Bytes) { folded_cannot_raise(key,g,x,s); }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn constant_target_fault(a:Gen,begin:Gen,read:Gen,b:Gen,e:Expr,key:Expr,r:int,lo:int,id:Option<int>)
+    requires extended(a,begin), grows(begin,read), grows(read,b), e is Index,
+        key==bare(*e->Index_1) || bare(*e->Index_1) is Binary || bare(*e->Index_1) is Chain,
+        key is Bytes || folding::unfolded_number(key).is_some(),
+        match id {
+            Some(i)=> *e->Index_0 is Var && slot((*e->Index_0)->Var_0@,a.scope).is_none()
+                && captures(begin,(*e->Index_0)->Var_0@,i),
+            None=>faults(begin,read,*e->Index_0,r,lo,false),
+        },
+    ensures target_faults(a,b,e,lo),
+{
+    grown(a,begin,read);
+    grown(begin,read,b);
+    grown(a,read,b);
+    if let Some(i)=id { captures_later(begin,b,(*e->Index_0)->Var_0@,i); }
+    let start=a.code.len() as int;
+    let f=|x:Ctx,s:Store| raised_target(e,a.scope,x,s);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),lo,0,false) by {
+        let s=store(b,x,c);
+        let k=*e->Index_1;
+        let obj=*e->Index_0;
+        constant_key_cannot_raise(k,key,a.scope,x,s);
+        if let Some(i)=id { super::super::served(x,b,obj->Var_0@,i); }
+        else {
+            assert(captured_receiver(obj,a.scope,x).is_none());
+            if let Some((_,t))=eval(obj,a.scope,x,s) {
+                constant_key_cannot_raise(k,key,a.scope,x,t);
+            }
+            earlier(start,read,b,x,code,c);
+            assert(f(x,s)==raised(obj,a.scope,x,s));
+            widen_fault(a,read,b,x,code,c,f(x,s).unwrap(),lo,0,false);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn paired_target_fault(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,r:int,k:int,lo:int,hi:int)
+    requires e is Index, extended(a,begin), grows(begin,m), grows(m,b), a.top<=lo<=hi,
+        placed(begin,m,*e->Index_0,r,lo,hi), faults(begin,m,*e->Index_0,r,lo,false), faults(m,b,*e->Index_1,k,hi,false),
+        *e->Index_0 is Var && slot((*e->Index_0)->Var_0@,a.scope).is_none() ==> !visible(b.outer,(*e->Index_0)->Var_0@),
+    ensures target_faults(a,b,e,lo),
+{
+    grown(a,begin,m);
+    grown(a,m,b);
+    let start=a.code.len() as int;
+    let f=|x:Ctx,s:Store| raised_target(e,a.scope,x,s);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),lo,0,false) by {
+        earlier(start,m,b,x,code,c);
+        let s=store(b,x,c);
+        let obj=*e->Index_0;
+        if obj is Var && slot(obj->Var_0@,a.scope).is_none() { unserved(x,b,obj->Var_0@); }
+        assert(captured_receiver(obj,a.scope,x).is_none());
+        if let Some((v,t))=eval(obj,a.scope,x,s) {
+            let upper=if hi==lo {255int} else {lo};
+            let d=run(start,m,meaning(obj,a.scope),r,upper,false,x,code,c);
+            moved_down(x,code,c,d,m.code.len() as int,upper,lo);
+            carried_on(start,m,b,x,code,c,d,t,lo);
+            prepend_fault(a,m,b,x,code,c,d,f(x,s).unwrap(),lo,hi);
+        } else { widen_fault(a,m,b,x,code,c,f(x,s).unwrap(),lo,0,false); }
+    }
+}
+
+pub(crate) proof fn captured_target_fault(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,id:int,r:int,lo:int,hi:int)
+    requires e is Index, *e->Index_0 is Var, slot((*e->Index_0)->Var_0@,a.scope).is_none(),
+        extended(a,begin), grows(begin,m), grows(m,b), lo<=hi, captures(begin,(*e->Index_0)->Var_0@,id),
+        faults(begin,m,*e->Index_1,r,hi,false),
+    ensures target_faults(a,b,e,lo),
+{
+    grown(a,begin,m);
+    grown(begin,m,b);
+    grown(a,m,b);
+    captures_later(begin,b,(*e->Index_0)->Var_0@,id);
+    let start=a.code.len() as int;
+    let f=|x:Ctx,s:Store| raised_target(e,a.scope,x,s);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),lo,0,false) by {
+        super::super::served(x,b,(*e->Index_0)->Var_0@,id);
+        earlier(start,m,b,x,code,c);
+        let out=f(x,store(b,x,c)).unwrap();
+        widen_fault(a,m,b,x,code,c,out,hi,0,false);
+        lower_fault_frame(a,b,x,code,c,out,hi,lo);
+    }
+}
+
+pub(crate) proof fn captured_pure_target(a:Gen,b:Gen,e:Expr,id:int,lo:int)
+    requires e is Index, *e->Index_0 is Var, slot((*e->Index_0)->Var_0@,a.scope).is_none(),
+        captures(b,(*e->Index_0)->Var_0@,id),
+        !(bare(*e->Index_1) is Call || bare(*e->Index_1) is Method || bare(*e->Index_1) is Var || bare(*e->Index_1) is Index),
+    ensures target_faults(a,b,e,lo),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+        implies raised_target(e,a.scope,x,store(b,x,c)).is_none() by {
+        super::super::served(x,b,(*e->Index_0)->Var_0@,id);
+        bare_fault(*e->Index_1,a.scope,x,store(b,x,c));
+        not_paren_bare(*e->Index_1);
+    }
+}
+
+pub(crate) proof fn index_read_fault(a:Gen,begin:Gen,m:Gen,b:Gen,e:Expr,p:Place,lo:int)
+    requires e is Var || e is Index && !hidden(*e->Index_0,a.scope), grows(a,begin), a.code==begin.code,
+        grows(begin,m), a.top<=lo<b.stack,
+        locates(begin.code.len() as int,m,target(e,a.scope),p,lo), target_faults(begin,m,e,lo),
+        pushed(m,b,b.code.last()), loads(b.code.last(),p,lo),
+    ensures faults(a,b,e,lo,lo,false),
+{
+    grown(a,begin,m);
+    grown(a,m,b);
+    located_read_fault(a,m,b,e,p,lo);
+    if e is Index {
+        let start=a.code.len() as int;
+        let f=fault_meaning(e,a.scope,2);
+        assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+            && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),lo,0,false) by {
+            if place_of(e,a.scope,x,store(b,x,c)).is_none() {
+                earlier(start,m,b,x,code,c);
+                widen_fault(a,m,b,x,code,c,f(x,store(b,x,c)).unwrap(),lo,0,false);
+            }
+        }
+    }
+}
+
+proof fn lower_fault_frame(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,out:(Value,Store),hi:int,lo:int)
+    requires faulted(a,b,x,code,c,out,hi,0,false), lo<=hi,
+    ensures faulted(a,b,x,code,c,out,lo,0,false),
+{}
+
+pub(crate) proof fn hidden_index_fault(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
+    requires e is Index, hidden(*e->Index_0,a.scope), grows(a,m), grows(m,b), faults(a,m,*e->Index_1,dest,dest,false),
+    ensures faults(a,b,e,dest,dest,false),
 {
     let start=a.code.len() as int;
+    let f=fault_meaning(e,a.scope,2);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
-        && raised(obj,a.scope,x,store(b,x,c)).is_some()
-        implies faulted(a,b,x,code,c,raised(obj,a.scope,x,store(b,x,c)).unwrap(),base,0,false) by {
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),dest,0,false) by {
         earlier(start,m,b,x,code,c);
-        widen_fault(a,m,b,x,code,c,raised(obj,a.scope,x,store(b,x,c)).unwrap(),base,0,false);
+        widen_fault(a,m,b,x,code,c,f(x,store(b,x,c)).unwrap(),dest,0,false);
     }
 }
 
@@ -323,6 +566,170 @@ proof fn publish_fault(g:Gen,x:Ctx,d:Snapshot,s:Store,h:Heap)
     assert(p.0 =~= regs+h.outside);
     place_reply_current(g,x,d,s,n,0,n,Seq::empty(),h);
     assert(fault_bank(x.l,d,h)==(p.0,p.1,p.2,d.3));
+}
+
+#[verifier::spinoff_prover]
+proof fn index_leaf_fault(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,r:Ref,s:Store,lo:int)
+    requires a.code.len()<=d.3<b.code.len()<=code.len(),
+        reaches(x.l,code,c,d), frame(x,c,d,lo,0,false), reflects(b,x,d,s), lo<=x.l.regs.len(),
+        raised_read(r,s).is_some(),
+        11<=tag(code[d.3])<=14 || tag(code[d.3])==20,
+        match bind::decode_spec(code[d.3]) {
+            bind::Action::Load(dest,base,key,copy)=> lindex_within(x.l,dest as int)
+                && (!copy || lindex_within(x.l,dest as int+1))
+                && bind::readable(&x.l,d.0,base) && bind::readable(&x.l,d.0,key)
+                && field(bind::read(&x.l,d.0,base),bind::read(&x.l,d.0,key))==Some(r),
+            _=>false,
+        },
+    ensures faulted(a,b,x,code,c,raised_read(r,s).unwrap(),lo,0,false),
+{
+    let args=seq![receiver(r),ref_key(r)];
+    let req=Request::Index;
+    let (err,h)=raising_reply(req,args,store_heap(s)).unwrap();
+    let out=(err,reply_store(s,h));
+    reflected_heap(b,x,d,s);
+    assert(index_fault_word(x,code,d,req,args,(err,h))) by { reveal(field); }
+    publish_fault(b,x,d,s,h);
+    compose_frame(x,c,d,fault_bank(x.l,d,h),lo,x.l.regs.len() as int,lo);
+    assert(fault_word(x,code,d,None,req,args,(out.0,h)));
+    assert(open_run(x.l,d,code,None,0)==Some((d,None)));
+    assert(faulted(a,b,x,code,c,out,lo,0,false));
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn retarget_fault(a:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,f:M,from:int,to:int,at:int)
+    requires grows(a,read), grows(read,ready), read.code==ready.code, grows(edit,b),
+        a.code.len()<=at, result_suffix(read,from,at), retargeted(ready,edit,a.code.len() as int,from,to),
+        a.top<=from<to<b.stack,
+        faulting(a,read,f,from,from,false),
+    ensures faulting(a,b,f,from,from,false),
+{
+    let start=a.code.len() as int;
+    let cut=read.code.len()-1;
+    grown(a,read,ready);
+    moved_result(a,ready,edit,from,to);
+    grown(a,edit,b);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),from,0,false) by {
+        let original=retarget::fault_probe_entry(a,read,ready,edit,b,from,to,at,x,code,c);
+        let probe=retarget::tail_probe(original,cut);
+        let out=f(x,store(b,x,c)).unwrap();
+        assert(faulted(a,read,x,probe,c,out,from,0,false));
+        let (first,d,top,n,req,args,h)=choose |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
+            #![trigger open_run(x.l,first,probe,None,n), fault_word(x,probe,d,top,req,args,(out.0,h))]
+            reaches(x.l,probe,c,first) && open_run(x.l,first,probe,None,n)==Some((d,top))
+            && a.code.len()<=d.3<read.code.len() && fault_word(x,probe,d,top,req,args,(out.0,h))
+            && reflects(read,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
+            && frame(x,c,fault_bank(x.l,d,h),from,0,false);
+        assert(d.3<=at);
+        retarget::probe_fault_open(x.l,original,code,first,d,None,top,at,cut,n);
+        let fuel=choose |fuel:nat| #[trigger] world_trace(x.l,c,probe,fuel)==Some(first);
+        retarget::probe_fault_trace(x.l,original,code,c,first,at,cut,fuel);
+        if d.3==at {
+            assert(!call_fault_word(x,probe,d,top,req,args,(out.0,h)));
+            assert(index_fault_word(x,probe,d,req,args,(out.0,h)));
+            assert(11<=tag(probe[at])<=14);
+            assert(lindex_within(x.l,to));
+            let old=bind::decode_spec(probe[at]);
+            assert(bind::decode_spec(code[at])==bind::Action::Load(to as usize,old->Load_1,old->Load_2,false));
+            assert(index_fault_word(x,code,d,req,args,(out.0,h)));
+        } else { assert(probe[d.3]==code[d.3]); }
+        assert(fault_word(x,code,d,top,req,args,(out.0,h)));
+        assert(faulted(a,b,x,code,c,out,from,0,false));
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn located_read_fault(a:Gen,m:Gen,b:Gen,e:Expr,p:Place,lo:int)
+    requires grows(a,m), a.top<=lo<b.stack,
+        locates(a.code.len() as int,m,target(e,a.scope),p,lo),
+        pushed(m,b,b.code.last()), loads(b.code.last(),p,lo),
+    ensures faulting(a,b,|x:Ctx,s:Store| load_reply_fault(e,a.scope,x,s),0,lo,false),
+        e is Var ==> faults(a,b,e,lo,lo,false),
+{
+    let start=a.code.len() as int;
+    let f=|x:Ctx,s:Store| load_reply_fault(e,a.scope,x,s);
+    grown(a,m,b);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),lo,0,false) by {
+        earlier(start,m,b,x,code,c);
+        let (r,u)=target(e,a.scope)(x,store(b,x,c)).unwrap();
+        let d=choose |d:Snapshot| #[trigger] moved(x,code,c,d,m.code.len() as int,lo) && denotes(x,d.0,p,r) && reflects(m,x,d,u);
+        assert(code[d.3]==b.code.last());
+        assert(!(p is Local || p is Upvalue));
+        let w=code[d.3];
+        assert(((w>>7)&255u32) as usize==lo && ((w>>16)&255u32) as usize==b_of(w)
+            && ((w>>24)&255u32) as usize==c_of(w));
+        match p {
+            Place::Index(t,k)=>{assert(x.l.regs@[t as int]==t && x.l.regs@[k as int]==k);},
+            Place::Integer(t,_) | Place::Field(t,_)=>{assert(x.l.regs@[t as int]==t);},
+            _=>{},
+        }
+        index_leaf_fault(a,b,x,code,c,d,r,u,lo);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn method_lookup_fault(a:Gen,m:Gen,named:Gen,b:Gen,e:Expr,r:int,base:int,next:int,k:int,
+    direct:bool,sized:Gen,loaded:Gen,copied:Gen)
+    requires e is Method, a.top<=base, grows(a,m), grows(m,b), grows(a,b), extended(m,named),
+        placed(a,m,*e->Method_0,r,base,next), faults(a,m,*e->Method_0,r,base,false),
+        0<=k<named.constants.len(), named.constants[k] is Bytes,
+        named.constants[k]->Bytes_0@==vstd::utf8::encode_utf8(e->Method_1@),
+        0<=base, base+1<named.stack,
+        direct ==> emitted(named,b,20,base,r,k,false),
+        !direct ==> extended(named,sized) && base+2<sized.stack && index_load(sized,loaded,base+2,k)
+            && emitted(loaded,copied,0,base+1,r,0,false) && emitted(copied,b,12,base,r,base+2,false),
+    ensures faulting(a,b,method_head_fault(*e->Method_0,e->Method_1@,a.scope),0,base,false),
+{
+    let obj=*e->Method_0;
+    let name=e->Method_1@;
+    let f=method_head_fault(obj,name,a.scope);
+    let start=a.code.len() as int;
+    if !direct { grown(loaded,copied,b); grown(sized,loaded,b); grown(named,sized,b); }
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && f(x,store(b,x,c)).is_some() implies faulted(a,b,x,code,c,f(x,store(b,x,c)).unwrap(),base,0,false) by {
+        earlier(start,m,b,x,code,c);
+        let s=store(b,x,c);
+        if let Some((rec,u))=eval(obj,a.scope,x,s) {
+            let key=text(x.l,vstd::utf8::encode_utf8(name));
+            let rf=field(rec,key).unwrap();
+            let d=run(start,m,meaning(obj,a.scope),r,if next==base {255int} else {base},false,x,code,c);
+            let n=x.l.regs.len() as int;
+            assert(base+1<n && 0<=r<=base && d.0[r]==rec);
+            assert(frame(x,c,d,base,0,false));
+            assert(x.l.regs@[base]==base && x.l.regs@[r]==r);
+            let at=if direct {
+                assert(word(code[d.3],20,base,r,k,false));
+                pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Key,k,named.constants[k]);
+                d
+            } else {
+                served(x,loaded,b);
+                assert forall |i:int| sized.code.len()<=i<loaded.code.len() implies #[trigger] code[i]==loaded.code[i] by {
+                    assert(b.code[i]==copied.code[i] && copied.code[i]==loaded.code[i]);
+                }
+                assert(starts(sized.code.len() as int,loaded,x,code,d));
+                load_step(sized,loaded,x,code,d,base+2,k);
+                let h:Snapshot=(d.0.update(base+2,key),d.1,d.2,loaded.code.len() as int);
+                assert(word(code[h.3],0,base+1,r,0,false));
+                write_value(x,code,h,base+1,rec,h.3+1);
+                let p:Snapshot=(h.0.update(base+1,rec),h.1,h.2,h.3+1);
+                assert(p.0.take(b.top) =~= u.locals && p.0.skip(n) =~= u.outside);
+                join(x.l,code,d,h,p);
+                assert(frame(x,d,p,base,0,false));
+                join(x.l,code,c,d,p);
+                compose_frame(x,c,d,p,base,base,base);
+                assert(word(code[p.3],12,base,r,base+2,false));
+                assert(x.l.regs@[base+2]==base+2);
+                p
+            };
+            let w=code[at.3];
+            assert(((w>>7)&255u32) as usize==base && ((w>>16)&255u32) as usize==r
+                && ((w>>24)&255u32) as usize==if direct {k} else {base+2});
+            assert(x.l.regs@[base+1]==base+1);
+            index_leaf_fault(a,b,x,code,c,at,rf,u,base);
+        } else { widen_fault(a,m,b,x,code,c,f(x,s).unwrap(),base,0,false); }
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -345,7 +752,7 @@ proof fn call_leaf_fault(a:Gen,m:Gen,b:Gen,e:Expr,base:int,argc:int,count:int,ta
     compose_frame(x,c,d,fault_bank(x.l,d,h),base,x.l.regs.len() as int,base);
     let req=call_request(if tail {0} else {count});
     let out=(err,reply_store(t,h));
-    assert(call_fault_word(x,code,d,top,req,args,(out.0,h)));
+    assert(fault_word(x,code,d,top,req,args,(out.0,h)));
     assert(reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top)));
     assert(reflects(b,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h);
     assert(frame(x,c,fault_bank(x.l,d,h),base,0,false));
@@ -403,7 +810,7 @@ pub(crate) proof fn tail_return_fault(a:Gen,m:Gen,b:Gen,es:Seq<Expr>)
 }
 
 pub(crate) proof fn local_return_no_fault(a:Gen,b:Gen,es:Seq<Expr>)
-    requires es.len()==1, bare(es[0]) is Var,
+    requires es.len()==1, bare(es[0]) is Var, slot(bare(es[0])->Var_0@,a.scope).is_some(),
     ensures list_faults(a,b,es,a.top,true),
 {
     assert(es.drop_last() =~= Seq::<Expr>::empty() && es.last()==es[0]);
@@ -411,6 +818,7 @@ pub(crate) proof fn local_return_no_fault(a:Gen,b:Gen,es:Seq<Expr>)
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c) implies
         raised_list(es,a.scope,x,store(b,x,c),true).is_none() by {
         bare_fault(es[0],a.scope,x,store(b,x,c));
+        local_var_no_fault(bare(es[0]),a.scope,x,store(b,x,c));
     }
 }
 

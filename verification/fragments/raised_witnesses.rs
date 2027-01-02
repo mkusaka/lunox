@@ -93,6 +93,36 @@ proof fn variable_value(e:Expr,g:Scope,x:Ctx,s:Store,i:int)
     assert(place_of(e,g,x,s)==Some((Ref::Slot(i),s)));
 }
 
+proof fn index_receiver_stops(e:Expr,g:Scope,x:Ctx,s:Store,err:Value,t:Store,k:Value,u:Store)
+    requires e is Index, !hidden(*e->Index_0,g), captured_receiver(*e->Index_0,g,x).is_none(),
+        eval(*e->Index_0,g,x,s).is_none(), raised(*e->Index_0,g,x,s)==Some((err,t)),
+        eval(*e->Index_1,g,x,t)==Some((k,u)), u!=t,
+    ensures raised(e,g,x,s)==Some((err,t)),
+{
+    assert(place_of(e,g,x,s).is_none());
+    assert(raised_target(e,g,x,s)==Some((err,t)));
+}
+
+proof fn method_lookup_stops(e:Expr,g:Scope,x:Ctx,s:Store,v:Value,t:Store,r:Ref,err:Value,u:Store)
+    requires e is Method, eval(*e->Method_0,g,x,s)==Some((v,t)),
+        field(v,text(x.l,vstd::utf8::encode_utf8(e->Method_1@)))==Some(r),
+        raised_read(r,t)==Some((err,u)),
+    ensures raised(e,g,x,s)==Some((err,u)), raised_count(e,g,x,s,0)==Some((err,u)),
+{
+    if r is Field { assert(needs_field(Request::Index,r->Field_0,store_heap(t))); }
+    assert(read_ref(x,r,t).is_none()) by { reveal(raised_read); reveal(raised_request); reveal(request_value); }
+    assert(call_window(e,g,x,s).is_none());
+    assert(raised_window(e,g,x,s)==Some((err,u)));
+}
+
+proof fn lookup_stops_before_argument(e:Expr,g:Scope,x:Ctx,s:Store,v:Value,t:Store,r:Ref,err:Value,u:Store,w:Store)
+    requires e is Method, eval(*e->Method_0,g,x,s)==Some((v,t)),
+        field(v,text(x.l,vstd::utf8::encode_utf8(e->Method_1@)))==Some(r),
+        read_ref(x,r,t).is_none(), raised_read(r,t)==Some((err,u)),
+        argument_values(e->Method_2@,g,x,u).is_some(), argument_values(e->Method_2@,g,x,u).unwrap().1==w, w!=u,
+    ensures raised_window(e,g,x,s)==Some((err,u)),
+{}
+
 proof fn method_receiver_stops(e:Expr,g:Scope,x:Ctx,s:Store,err:Value,t:Store)
     requires e is Method, eval(*e->Method_0,g,x,s).is_none(), raised(*e->Method_0,g,x,s)==Some((err,t)),
     ensures raised(e,g,x,s)==Some((err,t)), raised_count(e,g,x,s,0)==Some((err,t)),
@@ -276,9 +306,9 @@ fn return_certificate_without_call(Ghost(err):Ghost<Value>)
                 let out=raised_list(vals,g,x,s,true).unwrap();
                 assert(faulted(a,b,x,code,c,out,4,0,false));
                 let (first,d,top,n,req,args,h)=choose |first:Snapshot,d:Snapshot,top:Option<OpenTop>,n:nat,req:Request,args:Seq<Value>,h:Heap|
-                    #![trigger open_run(x.l,first,code,None,n), call_fault_word(x,code,d,top,req,args,(out.0,h))]
+                    #![trigger open_run(x.l,first,code,None,n), fault_word(x,code,d,top,req,args,(out.0,h))]
                     reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
-                    && a.code.len()<=d.3<b.code.len() && call_fault_word(x,code,d,top,req,args,(out.0,h))
+                    && a.code.len()<=d.3<b.code.len() && fault_word(x,code,d,top,req,args,(out.0,h))
                     && reflects(b,x,fault_bank(x.l,d,h),out.1) && heap(x.l,fault_bank(x.l,d,h))==h
                     && frame(x,c,fault_bank(x.l,d,h),4,0,false);
                 assert(d.3==0 && code[d.3]==w);
