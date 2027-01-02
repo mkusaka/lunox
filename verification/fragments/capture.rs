@@ -73,7 +73,7 @@ spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<super::Entry>,id:usize) -> bool
         super::Entry::Write { at, value } => (value is Closure ==> value->Closure_0<id)
             && (at.key is Closure ==> at.key->Closure_0<id),
         super::Entry::CloseError(v) => v is Closure ==> v->Closure_0<id,
-        super::Entry::Closers(_) => true,
+        _ => true,
     }
     &&& forall |i:int| 0<=i<l.bodies.len() ==> prior(#[trigger] l.bodies@[i].constants@,id)
 }

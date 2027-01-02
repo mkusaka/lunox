@@ -1945,10 +1945,17 @@ impl Lua {
                 let suffix = (current && api_frame == 2 && op == "call")
                     .then(|| self.nested_api_suffix(id, stack, count(a).ok()?))
                     .flatten();
+                let existing_string = op == "tostring" && matches!(stack.get(a), Bytes(_));
+                let plain_field = base_row
+                    && matches!(op.as_str(), "get" | "setfield")
+                    && matches!(stack.get(-1), Bytes(_))
+                    && matches!(if a == 0 { self.host_globals() } else { stack.get(a) },
+                        table @ Table(_) if self.raw_metatable(&table).is_none());
                 let windows = &mut self.peer.as_mut().unwrap().windows;
                 if let Some((absolute, local, count)) = suffix {
                     windows.inherit_api_suffix(id, api_frame, absolute, local, count);
                 } else if api_frame > 0
+                    && !existing_string
                     && !matches!(
                         op.as_str(),
                         "top" | "type" | "dbhook" | "callhandler" | "framebytes" | "stackbytes"
@@ -1994,6 +2001,23 @@ impl Lua {
                     "rawgeti" => {
                         windows.overwrite_api(id, api_frame, stack.values.len(), 1);
                     }
+                    "closure" if base_row && b == 0 => {
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
+                    "cstring" | "createtable" | "tablelayout" if base_row => {
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
+                    "get" if plain_field => {
+                        // A plain lookup replaces the field name with its result.
+                        windows.overwrite_api(id, api_frame, stack.values.len() - 1, 1);
+                    }
+                    "setfield" if plain_field => {
+                        // The wire already holds the name above the value.
+                        // A slow plain-table write can also anchor the table.
+                        windows.overwrite_api(id, api_frame, stack.values.len(), 1);
+                    }
+                    "allocationgc" | "tablecommit" if base_row => {}
+                    "tostring" if existing_string => {}
                     "open" => {}
                     // These edits write only slots below the current top.
                     "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"

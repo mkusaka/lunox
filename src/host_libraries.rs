@@ -513,6 +513,8 @@ impl Lua {
         let footprint = self.cached_open_footprint(mask);
         let fresh = self.fresh_library_open(mask);
         let fresh_standard = frame == 0 && self.fresh_standard_open(mask);
+        let stopped = fresh_standard && self.host_gc_stopped_between_cycles();
+        let automatic = fresh_standard && self.host_gc_running_incrementally();
         let thread = self.threads.current;
         if footprint.is_none() && fresh.is_none() {
             self.peer
@@ -521,9 +523,25 @@ impl Lua {
                 .windows
                 .discard_api(thread, frame);
         }
-        let result = self.host_open(mask);
+        let result = if automatic {
+            self.host_open_libraries(mask, |vm, name| {
+                if name == b"string"
+                    && let Some(values) = vm.standard_open_string_suffix()
+                {
+                    // The later openers use the lower scratch slots.
+                    // Atomic GC may still clear these two before return.
+                    vm.peer
+                        .as_mut()
+                        .unwrap()
+                        .windows
+                        .save_api(thread, frame, top + 6, &values);
+                }
+            })
+        } else {
+            self.host_open(mask)
+        };
         let fresh_footprint = result.as_ref().ok().and_then(|_| {
-            if fresh_standard {
+            if stopped {
                 self.fresh_standard_open_footprint()
                     .map(|values| (values, 8))
             } else {
@@ -537,7 +555,7 @@ impl Lua {
                 windows.save_api(thread, frame, top, &values[..count]);
             }
             (false, _, _) => windows.discard_api(thread, frame),
-            (true, None, None) if fresh.is_some() || fresh_standard => {
+            (true, None, None) if fresh.is_some() || stopped => {
                 windows.discard_api(thread, frame);
             }
             (true, None, None) => {}
@@ -548,7 +566,6 @@ impl Lua {
     #[cfg(target_os = "linux")]
     fn fresh_standard_open(&self, mask: i64) -> bool {
         mask == (1 << LIBRARIES.len()) - 1
-            && self.host_gc_stopped_between_cycles()
             && self.debug_state.hook_mask == 0
             && self.raw_metatable(&Table(self.registry)).is_none()
             && self.get(self.registry, bytes("_PRELOAD")) == Nil
@@ -569,10 +586,7 @@ impl Lua {
         let utf8 @ Table(utf8_id) = self.get(loaded, bytes("utf8")) else {
             return None;
         };
-        let string @ Table(_) = self.get(loaded, bytes("string")) else {
-            return None;
-        };
-        let string_metatable = Table(self.raw_metatable(&bytes(""))?);
+        let [string, string_metatable] = self.standard_open_string_suffix()?;
         // The final UTF-8 opener overwrites the lower scratch slots and
         // leaves its last field above the copies made by requiref. The
         // string opener's two deeper slots remain below the physical top
@@ -587,6 +601,17 @@ impl Lua {
             string,
             string_metatable,
         ])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn standard_open_string_suffix(&self) -> Option<[Value; 2]> {
+        let Table(loaded) = self.get(self.registry, bytes("_LOADED")) else {
+            return None;
+        };
+        let string @ Table(_) = self.get(loaded, bytes("string")) else {
+            return None;
+        };
+        Some([string, Table(self.raw_metatable(&bytes(""))?)])
     }
 
     #[cfg(target_os = "linux")]
@@ -732,6 +757,14 @@ impl Lua {
     }
 
     pub(super) fn host_open(&mut self, mask: i64) -> Result<()> {
+        self.host_open_libraries(mask, |_, _| {})
+    }
+
+    fn host_open_libraries(
+        &mut self,
+        mask: i64,
+        mut after_open: impl FnMut(&mut Self, &[u8]),
+    ) -> Result<()> {
         // Even an empty selection creates PRELOAD. LOADED appears only
         // when the first module is required. Use the registry's current
         // tables so a C host may populate them before opening libraries.
@@ -748,6 +781,7 @@ impl Lua {
                 self.assign(loaded, Key::literal(name), value.clone())?;
             }
             self.assign_value(self.host_globals(), Key::literal(name), value)?;
+            after_open(self, name);
         }
         Ok(())
     }

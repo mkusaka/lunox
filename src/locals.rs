@@ -350,7 +350,11 @@ impl Locals {
             || !proto.code.get(..view.pc)?.iter().all(|&word| {
                 matches!(
                     Instruction(word).opcode(),
-                    Ok(Opcode::Move | Opcode::Loadi | Opcode::Loadk | Opcode::Getupval)
+                    Ok(Opcode::Move
+                        | Opcode::Loadi
+                        | Opcode::Loadk
+                        | Opcode::Getupval
+                        | Opcode::Gettabup)
                 )
             })
         {

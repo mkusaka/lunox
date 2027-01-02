@@ -104,7 +104,7 @@ pub(crate) closed spec fn published_main(proto:Proto, body:Block) -> bool {
     &&& proto.flags==1 && proto.num_params==0
     &&& proto.upvalues@.len()==1 && proto.upvalues@[0].in_stack
     &&& proto.upvalues@[0].index==0 && proto.upvalues@[0].kind==0
-    &&& exists |a:Gen,b:Gen| #[trigger] main_words(a,b,body) && main_seed(a) && proto.code@==b.code
+    &&& exists |a:Gen,b:Gen| #[trigger] main_words(a,b,body) && main_seed(a) && pool_consumers::pool_image(proto,b)
 }
 
 proof fn main_word_fields(a:Gen,b:Gen,body:Block)
@@ -126,7 +126,7 @@ proof fn main_word_fields(a:Gen,b:Gen,body:Block)
 }
 
 proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
-    requires main_seed(a), main_words(a,b,body), p.code@==b.code,
+    requires main_seed(a), main_words(a,b,body), p.code@==b.code, p.constants@==b.constants,
         p.flags==b.scope.flags, p.num_params==b.scope.fixed, p.upvalues@.len()==1,
         p.upvalues@[0].in_stack, p.upvalues@[0].index==0, p.upvalues@[0].kind==0,
         same_executable(p,out),
@@ -134,6 +134,7 @@ proof fn publish_main(a:Gen,b:Gen,p:Proto,out:Proto,body:Block)
 {
     main_word_fields(a,b,body);
     published_header(p,out);
+    pool_consumers::publish_pool(p,out,b);
     reveal(published_main);
 }
 

@@ -1176,6 +1176,18 @@ raw paths, native and Lua handlers, live edits and error identity. It
 distinguishes the redirected receiver by returning its metatable or
 raising the receiver as the error payload.
 
+`resume_parked_geti` starts with a protected caller below the Lua frame
+whose native `__index` yielded directly. It uses the shared thread
+publication and resume kernels to recover the same two frames and their
+saved destination. The resume arguments go through the ordinary Lua
+return route. It consumes the destination, writes the first argument or
+nil, and retains the protected caller and its handler identity. The
+proof takes the stopped stack and yield values as inputs. It ends at
+register delivery, before protected completion or error handling.
+The GETI fixture resumes the protected read with no values and with
+an extra value. It also checks that the protected caller catches the
+same object when the resumed code later raises it.
+
 ### Register simulation closing matrix
 
 The rows are in [wire order](../src/opcode.rs). The step column names a
@@ -3261,6 +3273,18 @@ installs shared scanner owners for long literals, independently of debug
 names. That step preserves constant bytes, not pointer identity when
 compared to an unbound prototype. The trace model omits debug observers.
 
+[Constant-pool consumers](fragments/pool_consumers.rs) relate the emitted
+slot, the published key, and its runtime value. The roles are LOADK and
+LOADKX, field and method keys, constant stores, EQK, arithmetic K operands,
+and the MMBINK helper. A store can read two different slots. Publication
+retains the pool image in the main and child certificates.
+`published_pool_composes` composes a source-certified operand with the
+ordinary function return theorem, and `all_pool_reads` covers successful
+reads of all roles without a source-term hypothesis. `loadk_example` and
+`tests/lua/lowering-pool.lua` provide witnesses. The certificate concerns
+executed operand reads; it does not establish frame bounds or debug
+observer equivalence.
+
 A loop passes the store after its test to the body or exit. For `while`,
 `looped_out` closes a break at the patched destination, not at a lexical
 CLOSE the jump bypassed. `body_without_tbc` shows that omitting the
@@ -4278,6 +4302,7 @@ closer execution to the runtime.
 | The innermost protection catches. A completed synchronous catch preserves the exact prefix, repays only the affected charges, and leaves the depth between the floor and the levels held by remaining frames. An interrupted close leaves the not-yet-run suffix in order. | `raise` (used by `any_sequence` and `heap_sequence`) composes `catching_boundary`, `repay_region`, `rebase_pairs`, `recover_frames`, `recover_closer`, `leave_boundary`, `repay_boundary`, `close_each` and `reset_frames`. `pending_handler` skips a handler if the returning closer already carries the transformed error. |
 | Yield and failure park the same stack, with its handler frames. A later resume delivers the supplied arguments; reset takes the stopped frames with the saved error except during shutdown. A parked API continuation precedes its peer's frames, and native unwind records rejoin in reverse recording order. | `park_activation`, `rejoin_unwound`, `publish`, `begin_resume`, `begin_close`. |
 | A directly yielding `__pairs` keeps its binding identity while suspended. Its continuation leaves at the new resume floor and adjusts the resume reply to four results. | `directly_yielding_pairs` composes `rebase_pairs`, `publish`, `begin_resume`, `enter_resume_level`, `return_to`, `leave_frame` and `pairs_results`. |
+| A protected call to a directly yielding native target retains its caller while suspended. After resume the protected row leaves once at the resume floor and forwards `true` followed by all resume arguments to the Lua return route. | `directly_yielding_protected_call` composes `publish`, `begin_resume`, `enter_resume_level`, `return_to`, `leave_frame` and `return_success`. The theorem stops at the Lua acceptance route. `geti-metamethod-reply.lua` also exercises fixed result delivery with nil padding and truncation. |
 | A diagnostic spare retains no activations. One protected reentry using the temporary overflow spare adds no entry charges, restores the caller's native depth and guards, and restores the ordinary spare. Reset can still take the separately parked failure's exact frames and error. | `spare_reentry_before_reset` composes `SpareStack::take`, `SpareStack::store`, `exchange`, `enter_protected_run`, `leave_protected_run`, `publish` and `begin_close`. `vm::coroutine::tests::overflow_reentry_restores_the_ordinary_spare_stack` checks capacity reuse across two native calls in the temporary scope and restoration of the ordinary capacity. |
 | In a finite, explicitly drained child schedule, no active child is listed twice. Entries leave in reverse order and restore the caller and its depth, dispatch, close-floor and yield state. A later start takes the stack that its earlier yield published. | `heap_sequence` uses `drive_children`, `park_child`, `resume_thread_state`, `begin_thread_close`, `store_state`, `enter_dispatch_depth`, `leave_dispatch_depth`, `enter_resume_level`, `rebase_pairs`, `exchange` and `publish`. The frame ledger follows the same stack across starts; the ledger itself is proof state. |
 | Nested resumes restore each saved guard count; nested handler or hook scopes restore the caller's slot despite callback writes. A finalizer cannot overwrite the enclosing handler's saved failure state. | `enter_resume_guards`, `exchange`, `scoped`, `end_hook`, `take_failure` and `restore_failure`. |

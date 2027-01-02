@@ -662,14 +662,37 @@ pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
 // error: nothing is stated about such a run.
 pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
 
-// A reply may not change frame-local registrations or the extent of the outside cells.
-pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
-    match world(r, operands, h) {
-        Some(out) => if out.1.outside.len() == h.outside.len() && bind::close_slots(out.1.log) == bind::close_slots(h.log) {
-            Some(out)
-        } else { None },
-        None => None,
+pub(crate) enum Reply { Raw, Call(Option<(Seq<Value>,Heap)>) }
+
+// A table miss asks for both the handler decision and its reply. An
+// assignment supplies its new value only after selecting __newindex.
+pub(crate) enum TableAction { Raw, Handler(spec_fn(Option<Value>)->Option<(Seq<Value>,Heap)>) }
+pub(crate) uninterp spec fn table_world(r:Request,at:Address,h:Heap) -> TableAction;
+
+closed spec fn table_action(r:Request,at:Address,h:Heap) -> TableAction {
+    if raw(h.log,at)!=Value::Nil || bind::no_metatable(h.log,at.table) { TableAction::Raw }
+    else { table_world(r,at,h) }
+}
+
+pub(crate) closed spec fn response(r:Request,operands:Seq<Value>,h:Heap) -> Reply {
+    let reply=if (r is Index && operands.len()==2 || r is NewIndex && operands.len()==3)
+        && operands[0] is Table {
+        let at=Address {table:operands[0]->Table_0,key:operands[1]};
+        match table_action(r,at,h) {
+            TableAction::Raw => Reply::Raw,
+            TableAction::Handler(call) => Reply::Call(call(if r is NewIndex {Some(operands[2])} else {None})),
+        }
+    } else {Reply::Call(world(r,operands,h))};
+    // Replies preserve registration ownership and the extent of outside cells.
+    match reply {
+        Reply::Call(Some(out)) if out.1.outside.len()!=h.outside.len()
+            || bind::close_slots(out.1.log)!=bind::close_slots(h.log) => Reply::Call(None),
+        _ => reply,
     }
+}
+
+pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
+    match response(r,operands,h) {Reply::Raw=>None,Reply::Call(answer)=>answer}
 }
 
 // These are adapters for the selected string-library handler and the
@@ -732,12 +755,8 @@ pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, 
     } else { None }
 }
 
-// Whether a missing raw field has a handler. An installed handler with no
-// answer is outside the source domain; that is not a raw nil result.
-pub(crate) uninterp spec fn field_handler(req: Request, at: Address, h: Heap) -> bool;
-
 pub(crate) closed spec fn needs_field(req: Request, at: Address, h: Heap) -> bool {
-    raw(h.log, at) == Value::Nil && field_handler(req, at, h)
+    table_action(req,at,h) is Handler
 }
 
 pub(crate) closed spec fn store_heap(s: Store) -> Heap { Heap { outside: s.outside, log: s.log, id: s.id } }
@@ -2595,7 +2614,8 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
             if b.code.len() == start + 2 { assert(code[c.3 + 1] == b.code[c.3 + 1]); }
             let v = constant_value(value, x.l);
             assert(b.constants[index] == mid.constants[index]);
-            assert(x.l.constants@[index] == v);
+            pool_consumers::load_index(mid,b,code,dest,index);
+            pool_consumers::read_pool(b,x,code,c.3,pool_consumers::PoolUse::Load,index,value);
             write_value(x, code, c, dest, v, b.code.len() as int);
             landed(b, x, code, c, start, dest, v);
             assert(lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(),
@@ -2643,6 +2663,23 @@ proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
             (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
     }
     settle(a, b, e, dest, 255, true);
+}
+
+proof fn indexed_primitive_load(a:Gen,b:Gen,k:Constant,dest:int)
+    requires sane(a), dest<a.stack,
+        k is Nil || k is Bool,
+        emitted(a,b,if k is Nil {8} else if k==Constant::Bool(true) {7} else {5},dest,0,0,false),
+    ensures grows(a,b), yields(a.code.len() as int,b,constant(k),dest,255,true),
+{
+    let e=if k is Nil {Expr::Nil} else {Expr::Bool(k->Bool_0)};
+    same(a);
+    simple_load(a,a,b,e,dest);
+    let source=meaning(e,a.scope);
+    assert forall |x:Ctx,s:Store| #[trigger] constant(k)(x,s).is_some()
+        implies source(x,s)==constant(k)(x,s) by {
+        assert(eval(e,a.scope,x,s)==source(x,s));
+    }
+    weaken(a.code.len() as int,b,source,constant(k),dest,255,true);
 }
 
 proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
@@ -3978,7 +4015,8 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
             assert(b.constants[index] == read.constants[index]);
             let operand=constant_value(value,x.l);
-            assert(x.l.constants@[index] == operand);
+            pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Arithmetic,index,value);
+            pool_consumers::read_pool(b,x,code,d.3+1,pool_consumers::PoolUse::Helper,index,value);
             let s = store(b, x, d);
             let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
             if let Some(v) = folding::numeric_binary(event_id,left,right) {
@@ -4399,8 +4437,7 @@ proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant
 {
     words();
     if tag(w)==60 {
-        assert(x.l.constants@[b_of(w)]==constant_value(g.constants[b_of(w)],x.l));
-        assert(constant_value(g.constants[b_of(w)],x.l)==constant_value(k,x.l));
+        pool_consumers::read_pool(g,x,seq![w],0,pool_consumers::PoolUse::Compare,b_of(w),k);
     } else { branch::small_tags(op); }
     decoded_vote(x,d,w,op,d.0[r],constant_value(k,x.l),jump,s,out);
 }
@@ -4454,10 +4491,10 @@ proof fn rebase_read(a:Gen,ready:Gen,first:Gen,read:Gen,e:Expr,r:int,lo:int,next
 }
 
 #[verifier::spinoff_prover]
-proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,r:int,l:int,scratch:int,jump:bool,w:u32)
+proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,swap:bool,r:int,l:int,scratch:int,jump:bool,w:u32)
     requires e is Binary, e->Binary_0@=="=="@ || e->Binary_0@=="~="@,
-        stands_constant(*e->Binary_1,k), grows(a,first), grows(first,read), pushed(read,b,w),
-        placed(a,first,*e->Binary_2,r,scratch,l), a.top<=scratch, 0<=l<read.stack,
+        stands_constant(if swap {*e->Binary_1} else {*e->Binary_2},k), grows(a,first), grows(first,read), pushed(read,b,w),
+        placed(a,first,if swap {*e->Binary_2} else {*e->Binary_1},r,scratch,l), a.top<=scratch, 0<=l<read.stack,
         yields(first.code.len() as int,read,constant(k),l,255,true),
         0<=r<=255, 0<=l<=255, w==branch::relation_word(e->Binary_0@,r as u8,l as u8,jump),
     ensures grows(a,b), tests(a.code.len() as int,b,meaning(e,a.scope),scratch,jump),
@@ -4465,19 +4502,23 @@ proof fn late_equality_test(a:Gen,first:Gen,read:Gen,b:Gen,e:Expr,k:Constant,r:i
     let start=a.code.len() as int;
     let op=e->Binary_0@;
     let m=meaning(e,a.scope);
-    let rhs=meaning(*e->Binary_2,a.scope);
+    let input=if swap {*e->Binary_2} else {*e->Binary_1};
+    let literal=if swap {*e->Binary_1} else {*e->Binary_2};
+    let rhs=meaning(input,a.scope);
     let lhs=constant(k);
     grown(a,first,read);
     grown(a,read,b);
     relax(first.code.len() as int,read,lhs,l,255,true,l);
     pair(start,first,read,rhs,lhs,r,l,if l==scratch {255} else {scratch},l,scratch);
     words();
-    assert(reorders(op,op,true)) by {
-        assert forall |x:i64,y:i64| #[trigger] branch::holds(op,x,y)==branch::holds(op,y,x) by {
-            reveal(branch::holds);
+    if swap {
+        assert(reorders(op,op,true)) by {
+            assert forall |x:i64,y:i64| #[trigger] branch::holds(op,x,y)==branch::holds(op,y,x) by {
+                reveal(branch::holds);
+            }
         }
     }
-    ordered_meaning(e,a.scope,op,*e->Binary_2,*e->Binary_1,true,k);
+    ordered_meaning(e,a.scope,op,input,literal,swap,k);
     branch::relation_word_fields(op,r as u8,l as u8,jump);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && m(x,store(b,x,c)).is_some() implies
@@ -4927,7 +4968,8 @@ proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: in
 {
     assert(code[d.3] == b.code[d.3]);
     if b.code.len() == a.code.len() + 2 { assert(code[d.3 + 1] == b.code[d.3 + 1]); }
-    assert(x.l.constants@[k] == constant_value(b.constants[k], x.l));
+    pool_consumers::load_index(a,b,code,dest,k);
+    pool_consumers::read_pool(b,x,code,d.3,pool_consumers::PoolUse::Load,k,a.constants[k]);
     write_value(x, code, d, dest, constant_value(a.constants[k], x.l), b.code.len() as int);
 }
 
@@ -5110,6 +5152,10 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
                 Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
                 Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
                 _ => {},
+            }
+            if p is Field || p is Upfield {
+                assert(pool_consumers::pool_index(code,d.3,pool_consumers::PoolUse::Key)==Some(c_of(w)));
+                assert(ref_key(r)==x.l.constants@[c_of(w)]);
             }
             let f=read_binding(x,code,d,dest as usize,receiver(r),ref_key(r),false,s,out);
             let n = x.l.regs.len() as int;
@@ -5523,6 +5569,25 @@ proof fn literal_constant(e: Expr, k: Constant)
 {
 }
 
+proof fn indexed_literal_constant(e:Expr,k:Constant)
+    requires folds_to(e,k) || match bare(e) {
+        Expr::Nil => k is Nil,
+        Expr::Bool(value) => k==Constant::Bool(value),
+        Expr::Bytes(bytes) => k is Bytes && k->Bytes_0@==bytes@,
+        _ => false,
+    },
+    ensures stands_constant(e,k),
+{
+    if !folds_to(e,k) {
+        literal_constant(bare(e),k);
+        bare_value(e);
+        assert forall |g:Scope,x:Ctx,s:Store| #[trigger] eval(e,g,x,s).is_some()
+            implies eval(e,g,x,s)==Some((constant_value(k,x.l),s)) by {
+            assert(eval(e,g,x,s)==eval(bare(e),g,x,s));
+        }
+    }
+}
+
 proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
     requires grows(a,begin), a.code==begin.code, child_prototype::appended_closure(begin,b,dest),
         e is Function, 0<=dest<begin.stack,
@@ -5722,5 +5787,7 @@ mod primitive_witnesses;
 
 #[path = "source_arithmetic.rs"]
 mod source_arithmetic;
+#[path = "pool_consumers.rs"]
+mod pool_consumers;
 #[path = "comparison.rs"]
 mod comparison;

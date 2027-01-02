@@ -113,6 +113,9 @@ use unary_fallback_kernel::register_unary;
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, pop_frame, return_to};
+#[path = "../src/kernels/thread_state.rs"]
+mod thread_state;
+use thread_state::{State, begin_resume, publish};
 
 pub(crate) use continuation_kernel::*;
 
@@ -258,6 +261,10 @@ struct Frame {
     captured: Result<()>, tail_return: Result<bool>, dropped: Ghost<bool>,
     varargs: Values,
 }
+
+// Only the protected prefix and the Lua register frame participate here.
+enum ParkedActivation { Protected(Option<Value>), Lua(Frame) }
+type Stack = Vec<ParkedActivation>;
 spec fn stored_as(r: Frame, start: usize, count: usize, vals: Seq<Value>) -> bool {
     r.stored@ is Some && (r.stored@->0).0 == start && (r.stored@->0).1 == count && (r.stored@->0).2 =~= vals
 }
@@ -2986,6 +2993,41 @@ fn redirected_geti_native_reply(vm: &mut Lua, frames: &mut Vec<Frame>, ins: Inst
     (action, finish_native_register_reply(frames, ins.ra, edit, reply))
 }
 
+// The native __index yields without adding a frame of its own. The
+// projected stack holds one protected caller and the parked GETI frame.
+#[verifier::spinoff_prover]
+fn resume_parked_geti(stack: Stack, original: Ghost<Frame>, ins: Instruction,
+                      handler: Ghost<Option<Value>>, yielded: Values, args: Values)
+    -> (out: (Stack, Values, State, Result<()>))
+    requires original@.suspension.waiting is None, ins.ra < original@.regs.len(),
+        original@.pc < original@.code.len(),
+        original@.code@[original@.pc as int] == (Opcode::Geti, ins),
+        stack@ == seq![ParkedActivation::Protected(handler@),
+                       ParkedActivation::Lua(index_call_frame(original@, ins))],
+    ensures ({
+        let first = if args@.len() == 0 { Value::Nil } else { args@[0] };
+        &&& out.1 == yielded && out.2 is Active && out.3 is Ok
+        &&& out.0@.len() == 2 && out.0@[0] == ParkedActivation::Protected(handler@)
+        &&& out.0@[1] matches ParkedActivation::Lua(frame)
+            && written(fetched(original@), frame, ins.ra as int, first, true)
+    }),
+{
+    let (mut state, published) = publish(stack, Ok((yielded, true)));
+    let (mut resumed, action) = begin_resume(&mut state, args).unwrap();
+    let ByteExit::Return(values) = action else {
+        assert(false);
+        return (resumed, Vec::new(), state, fail());
+    };
+    let ParkedActivation::Lua(frame) = &mut resumed[1] else {
+        assert(false);
+        return (resumed, Vec::new(), state, fail());
+    };
+    let ghost first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+    let delivery = deliver_lua_return(frame, values);
+    assert(written(fetched(original@), *frame, ins.ra as int, first, delivery is Ok));
+    (resumed, published.ok().unwrap(), state, delivery)
+}
+
 spec fn immediate_order(name: Opcode) -> bool {
     matches!(name, Opcode::Lti | Opcode::Lei | Opcode::Gti | Opcode::Gei)
 }
@@ -3084,6 +3126,80 @@ fn immediate_order_reply(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruc
         },
         _ => { assert(false); fail() },
     }
+}
+
+// Register EQ can fall back to the right table's native handler. The
+// call arguments are read before the callback can edit the caller.
+// The reply and edit are adapter inputs; error propagation ends before
+// protected recovery removes the parked test.
+#[verifier::spinoff_prover]
+fn right_eq_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                         depth: usize, pending: usize, edit: Option<(usize, Value)>,
+                         reply: Result<Values>)
+    -> (out: (Ghost<Option<Follow<Error>>>, Result<()>))
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            let method = probe(old(vm).methods@, right, "__eq");
+            &&& left is Table && right is Table && left != right
+            &&& old(vm).meta@.contains(right)
+            &&& probe(old(vm).methods@, left, "__eq") is None
+            &&& method matches Some(f) && f is Native
+        }),
+        old(vm).unit is Ok, old(r).suspension.waiting is None,
+        native_call_error_at(depth as int + pending + 1) is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let before = fetched(*old(r));
+        let left = before.regs@[ins.ra as int];
+        let right = before.regs@[ins.rb as int];
+        let ready = Frame { regs: final(r).regs, ..before };
+        &&& out.0@ matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
+            && callee == probe(old(vm).methods@, right, "__eq")->0
+            && args@ == seq![left, right] && label == ("eq", "metamethod")
+        &&& final(vm).log@ == old(vm).log@.push(site(before, None))
+        &&& final(r).regs@ == callback_regs(before, edit)
+        &&& match reply {
+            Ok(items) => {
+                let first = if items@.len() == 0 { Value::Nil } else { items@[0] };
+                out.1 is Ok && *final(r) == if truthy(first) == ins.flag { paired(ready) }
+                    else { moved(ready, ready.pc + 1) }
+            },
+            Err(error) => out.1 == Err::<(), Error>(error)
+                && *final(r) == (Frame {
+                    suspension: Suspension { waiting: Some(Destination::Test(ins.flag)),
+                        ..ready.suspension },
+                    ..ready
+                }),
+        }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let ghost before = fetched(*old(r));
+    let (action, step) = register_follow(vm, r, &mut depth, pending, &mut charged);
+    let ghost entered = action;
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step@));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step@);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    apply_callback_edit(r, edit);
+    assert(r.regs@ == callback_regs(before, edit));
+    let result = match native_reply(reply) {
+        Ok(ByteExit::Return(values)) => deliver_lua_return(r, values),
+        Err(error) => Err(error),
+        _ => { assert(false); fail() },
+    };
+    (Ghost(entered), result)
 }
 
 // RETURN A=slot B=2 selects a local in the frame's register vector. C
