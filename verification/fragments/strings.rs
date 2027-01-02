@@ -186,6 +186,40 @@ pub(super) closed spec fn result(l:&Layout, parts:Seq<Value>) -> Option<Value> {
     if ready(l,parts,0,parts.len() as int) { Some(item(l,parts,0,parts.len() as int)) } else { None }
 }
 
+proof fn same_suffix(a:&Layout,b:&Layout,vs:Seq<Value>,i:int)
+    requires a.strings@==b.strings@, 0<=i<=vs.len(),
+    ensures suffix(a,vs,i,vs.len() as int)==suffix(b,vs,i,vs.len() as int),
+    decreases vs.len()-i,
+{
+    reveal(suffix);
+    if i+1<vs.len() { same_suffix(a,b,vs,i+1); }
+}
+
+pub(super) proof fn same_result(a:&Layout,b:&Layout,vs:Seq<Value>)
+    requires a.strings@==b.strings@,
+    ensures result(a,vs)==result(b,vs), result(a,vs).is_some() ==> result(a,vs).unwrap() is Text,
+{
+    let end=vs.len() as int;
+    assert forall |i:int| 0<=i<end implies present(a,#[trigger] vs[i])==present(b,vs[i]) by {};
+    assert forall |i:int| #![trigger name(a,suffix(a,vs,i,end))] #![trigger name(b,suffix(b,vs,i,end))]
+        0<=i<end-1 implies name(a,suffix(a,vs,i,end))==name(b,suffix(b,vs,i,end)) by {
+        same_suffix(a,b,vs,i);
+        same_name(a,b,suffix(a,vs,i,end));
+    }
+    assert(ready(a,vs,0,end)==ready(b,vs,0,end));
+    if ready(a,vs,0,end) {
+        same_suffix(a,b,vs,0);
+        same_name(a,b,suffix(a,vs,0,end));
+    }
+}
+
+pub(super) proof fn same_joined(a:&Layout,b:&Layout,l:Value,r:Value)
+    requires a.strings@==b.strings@,
+    ensures joined(a,l,r)==joined(b,l,r), joined(a,l,r).is_some() ==> joined(a,l,r).unwrap() is Text,
+{
+    if let (Some(x),Some(y))=(bytes(a,l),bytes(a,r)) { same_name(a,b,x+y); }
+}
+
 pub(super) proof fn reject_nontext(l:&Layout, parts:Seq<Value>, at:int)
     requires 0<=at<parts.len(), !(parts[at] is Text),
     ensures result(l,parts).is_none(),

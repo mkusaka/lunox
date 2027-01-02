@@ -8,6 +8,8 @@ mod values;
 mod indices;
 #[path = "packed_calls.rs"]
 mod calls;
+#[path = "packed_operators.rs"]
+mod operators;
 
 verus! {
 

@@ -152,6 +152,43 @@ pub(super) proof fn public_outside(id:usize,h:Heap)
     ensures public_heap(id,h).outside==h.outside, !h.outside.contains(Value::Table(id)),
 { reveal(public_heap); reveal(inaccessible); }
 
+pub(super) proof fn framed_length_decision(id:usize,table:usize,h:Heap)
+    requires ({let v=Value::Table(table); let args=seq![v,v]; let req=Request::Unary(52);
+        framed_replies(id,args,h,response(req,args,h),response(req,args,public_heap(id,h)))}),
+    ensures length_handler(table,h)==length_handler(table,public_heap(id,h)),
+{
+    reveal(length_handler);
+    reveal(response);
+    reveal(framed_replies);
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn framed_raw_length(id:usize,table:usize,h:Heap)
+    requires table!=id,
+        ({let args=seq![Value::Table(table)]; let req=Request::RawLength;
+            framed_replies(id,args,h,response(req,args,h),response(req,args,public_heap(id,h)))}),
+    ensures raw_length_answer(table,h)==raw_length_answer(table,public_heap(id,h)),
+        raw_length_answer(table,h).is_some() ==> raw_length_answer(table,h).unwrap() is Int,
+{
+    let args=seq![Value::Table(table)];
+    let req=Request::RawLength;
+    let p=public_heap(id,h);
+    framed_answer(id,req,args,h);
+    reveal(raw_length_answer);
+    reveal(ask);
+    reveal(response);
+    if let Some((vs,next))=ask(req,args,h) {
+        assert(next==h);
+        assert(ask(req,args,p)==Some((vs,p)));
+        if vs.len()==1 && vs[0] is Int {
+            let n=vs[0]->Int_0;
+            public_lookup(id,h,Address{table,key:Value::Int(n)});
+            if n<i64::MAX { public_lookup(id,h,Address{table,key:Value::Int((n+1) as i64)}); }
+            reveal(table_border);
+        }
+    }
+}
+
 pub(super) proof fn public_raw_is_public(id:usize,at:Address,h:Heap)
     requires at.table!=id, inaccessible(id,Seq::empty(),h),
     ensures raw(h.log,at)!=Value::Table(id),

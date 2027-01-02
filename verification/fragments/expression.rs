@@ -682,10 +682,15 @@ pub(crate) closed spec fn response(r:Request,operands:Seq<Value>,h:Heap) -> Repl
             TableAction::Raw => Reply::Raw,
             TableAction::Handler(call) => Reply::Call(call(if r is NewIndex {Some(operands[2])} else {None})),
         }
+    } else if r==Request::Unary(52) && operands.len()==2 && operands[0] is Table && operands[1]==operands[0] {
+        match length_action(operands[0]->Table_0,h) {
+            TableAction::Raw=>Reply::Raw,
+            TableAction::Handler(call)=>Reply::Call(call(None)),
+        }
     } else {Reply::Call(world(r,operands,h))};
-    // Replies preserve registration ownership and the extent of outside cells.
+    // A raw length observer may choose a border but cannot change the store.
     match reply {
-        Reply::Call(Some(out)) if out.1.outside.len()!=h.outside.len()
+        Reply::Call(Some(out)) if r is RawLength && out.1!=h || out.1.outside.len()!=h.outside.len()
             || bind::close_slots(out.1.log)!=bind::close_slots(h.log) => Reply::Call(None),
         _ => reply,
     }
@@ -723,7 +728,12 @@ closed spec fn binary_reply(l:Layout,event:usize,args:Seq<Value>,h:Heap) -> Opti
 
 // Storage may choose any border for a holey table. The observer supplies
 // that choice, while the model checks both neighboring raw entries.
-pub(crate) uninterp spec fn length_handler(table:usize,h:Heap) -> bool;
+closed spec fn length_action(table:usize,h:Heap) -> TableAction {
+    if bind::no_metatable(h.log,table) {TableAction::Raw}
+    else {table_world(Request::Unary(52),Address{table,key:Value::Nil},h)}
+}
+
+pub(crate) closed spec fn length_handler(table:usize,h:Heap) -> bool { length_action(table,h) is Handler }
 
 pub(crate) closed spec fn table_border(table:usize,n:i64,h:Heap) -> bool {
     0<=n && (n==0 || raw(h.log,Address { table,key:Value::Int(n) })!=Value::Nil)
