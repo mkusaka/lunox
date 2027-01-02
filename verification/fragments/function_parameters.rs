@@ -74,7 +74,8 @@ proof fn parameterized_child(a:Gen,b:Gen,x:Ctx,c:Snapshot,body:Block,params:Seq<
             && a.scope.locals[i].0@==params[i]@,
         c.0.take(params.len() as int)==parameter_cells(args,params.len()),
         !x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
+        linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures forall |i:int| 0<=i<params.len() ==> #[trigger] store(a,x,c).locals[a.scope.locals[i].1 as int]==padded_arg(args,i),
         body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
