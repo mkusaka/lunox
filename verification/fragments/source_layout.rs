@@ -230,6 +230,7 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     &&& goto_lowering::layout_targets(b@,l.sites,l.labels)
     &&& goto_lowering::layout_levels(b@,l.labels,m.repeat,m.entry.top)
     &&& l.closed.is_some() ==> widened(m.entry,l.closed.unwrap()) && scope_departures(m.entry,l.closed.unwrap(),b)
+        && scope_ending(m.entry,l.right,l.closed.unwrap())
         && (!declares_label(b@) ==> scope_raw_entry(m.entry,layout_image(l,m.entry),l.closed.unwrap()))
 }
 
@@ -860,6 +861,7 @@ pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
 #[verifier::spinoff_prover]
 pub(super) proof fn layout_left_scope(body:Block,l:LayoutBlock,done:Gen)
     requires layout_block(body,l), widened(l.image.unwrap().entry,done), scope_departures(l.image.unwrap().entry,done,body),
+        scope_ending(l.image.unwrap().entry,l.right,done),
         !declares_label(body@) ==> scope_raw_entry(l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry),done),
     ensures layout_block(body,LayoutBlock {closed:Some(done),..l}),
 {

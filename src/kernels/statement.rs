@@ -1695,6 +1695,16 @@ pub(crate) fn scope(
         label_stack_extends(stack@,inner.code.len() as int,g@.code.len() as int);
         assert(first_child == old(g).proto.protos.len() && children == g.proto.protos@);
         assert(scope_boundary(start,inner,g@,first_child,children));
+        assert(scope_ending(start,layout@.right,g@)) by {
+            assert(layout@.right==inner.code.len());
+            if closed!=inner {
+                assert(word(g@.code.last(),54,start.top,0,0,false));
+                assert(!stopped(start,g@,inner.code.len() as int)) by {
+                    assert forall |j:int| start.exits.len()<=j<g@.exits.len() implies
+                        (#[trigger] g@.exits[j])<inner.code.len() by { assert(g@.exits[j]==inner.exits[j]); }
+                }
+            }
+        }
         layout_left_scope(*body,layout@,g@);
     }
     #[cfg(verus_keep_ghost)]

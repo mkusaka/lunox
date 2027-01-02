@@ -5582,6 +5582,46 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
     }
 }
 
+pub(crate) open spec fn scope_ending(a:Gen,end:int,b:Gen) -> bool {
+    b.code.len()==end || (b.code.len()==end+1 && word(b.code[end],54,a.top,0,0,false) && !stopped(a,b,end))
+}
+
+// The epilogue runs only after ordinary fallthrough. In particular an
+// outward goto keeps its park for the declaring scope to dispatch.
+#[verifier::spinoff_prover]
+proof fn scope_fallthrough(a:Gen,b:Gen,at:int,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store,to:int)
+    -> (e:Snapshot)
+    requires halts(a,b,x,code,c,to), scope_ending(a,at,b), a.code.len()<=d.3==at,
+        0<=a.top<=t.locals.len()<=x.l.regs.len()<=d.0.len(),
+        d.0.take(t.locals.len() as int)==t.locals, heap(x.l,d)==store_heap(t),
+        leave_store(a.top as usize,t).is_some(), b.code.len()==at ==> !close_pending(t.log,a.top),
+    ensures ({let (o,u)=leave_store(a.top as usize,t).unwrap();
+        &&& reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len()
+        &&& store(a,x,e)==u && u.locals.len()==a.top
+        &&& o is Normal || o is Raised
+        &&& e.3==if o is Normal {b.code.len() as int} else {-1int}
+        &&& o is Raised ==> e.1.len()>0 && e.1.last()==Entry::CloseError(o->Raised_0)
+    }),
+{
+    stay(x.l,code,d);
+    if b.code.len()==at {
+        reveal(leave_store);
+        reveal(drain_scope);
+        reveal(store);
+        assert(t.locals.take(a.top) =~= d.0.take(a.top));
+        d
+    } else {
+        assert(0<=at<code.len() && code[at]==b.code[at]) by {
+            reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+        }
+        let e=lexical_close(a,x,code,d,d,t);
+        assert(store(a,x,e).locals.len()==a.top) by { reveal(store); }
+        assert(leave_store(a.top as usize,t).unwrap().0 is Normal
+            || leave_store(a.top as usize,t).unwrap().0 is Raised) by { reveal(leave_store); }
+        e
+    }
+}
+
 pub(super) struct RegisterCells {
     pub ids: Seq<int>,
     pub values: Map<int,Value>,
