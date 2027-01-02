@@ -335,9 +335,12 @@ proof fn error_dispatch(l:Layout,d:Snapshot,code:Seq<u32>)
     reveal(world_step);
     if tag(w)==54 {
         if !close_pending(d.1,a_of(w)) {
-            assert(heap(l,d).log==d.1) by { reveal(heap); }
-            assert(drain_scope(a_of(w) as usize,d.0.take(l.regs.len() as int),heap(l,d),None)
-                ==Some((None,heap(l,d)))) by { reveal(drain_scope); }
+            let level=a_of(w) as usize;
+            let h=heap(l,d);
+            assert(h.log==d.1) by { reveal(heap); }
+            detached_heap_view(level,h);
+            assert(drain_scope(level,d.0.take(l.regs.len() as int),h,None)
+                ==Some((None,detached_heap(level,h)))) by { reveal(drain_scope); }
             assert(world_step(l,d,code).3==d.3+1);
         }
     } else if let Some(out)=indexed_answer(l,d,code) {
