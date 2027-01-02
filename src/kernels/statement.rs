@@ -2001,6 +2001,14 @@ pub(crate) fn repeat_loop(
     // The condition is inside the iteration's lexical scope and can
     // itself create the first closure over a loop-local register.
     let cleanup = direct_close || g.inside_closing_scope || g.captures_since(first_child);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if !cleanup {
+            extension_range(start,read);
+            unmarked_scope_words(start,read,first_child as int,read.children,Seq::new(start.top as nat,|_:int| true));
+            assert(repeat_capture_cut(start,read));
+        }
+    }
     if test {
         // Test while the locals are live. A close handler may call
         // back into Lua or mutate an upvalue used in the condition.
@@ -2052,14 +2060,14 @@ pub(crate) fn repeat_loop(
             closure_extensions_join(start,patched,g@);
             assert(words.exits.take(outer as int) =~= start.exits);
             repeat_left(start, outside(start, words), outside(start, patched), outside(start, g@),
-                *until, *body);
+                *until, *body, repeat_capture_cut(start,read));
         }
     } else {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(words.exits =~= start.exits);
             repeat_left(start, outside(start, words), outside(start, words), outside(start, words),
-                *until, *body);
+                *until, *body, repeat_capture_cut(start,read));
         }
     }
     #[cfg(verus_keep_ghost)]
