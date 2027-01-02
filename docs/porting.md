@@ -125,6 +125,12 @@ callback, and checks that the replacement survives through later lookups
 and becomes collectible after return. Alternating substitution with
 `table.sort`, `table.concat` or `math.min` can still reach the interpreter
 limit before consuming the Lua native budget.
+
+In `table.insert`, the length callback can overwrite a temporary table
+argument and collect the original. The value installed by the shifting
+write stays live through a protected error handler. The main thread and a
+resumed coroutine recover the prior native depth after the error.
+
 A yieldable `xpcall` in a resumed coroutine runs its message handler
 while a synchronous library callback's failing frames are live. Pending
 close targets then return to the coroutine recovery loop. The resumed

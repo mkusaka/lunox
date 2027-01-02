@@ -539,7 +539,7 @@ impl Frame {
             Value::Function(_)
             | Value::Native(
                 "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux"
-                | "math.min" | "math.max" | "table.concat",
+                | "math.min" | "math.max" | "table.concat" | "table.insert",
             ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
@@ -588,7 +588,8 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max" | "table.concat",
+                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max" | "table.concat"
+                | "table.insert",
             ) => true,
             _ => false,
         };
