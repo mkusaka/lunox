@@ -36,6 +36,7 @@ spec fn pending_frame<R:crate::aliasing::Detach>(p:PendingGoto<R>,x:Ctx) -> bool
     &&& p.site.level<=p.site.top && p.site.scope<p.site.depth
     &&& 0<=p.visible<=p.site.top<=x.l.regs.len()<=p.frame.0.len()
     &&& p.live.locals.len()==p.site.top && p.live.locals==p.frame.0.take(p.site.top as int)
+    &&& super::super::super::capture::open_below(p.frame.1,p.site.top as int)
     &&& store_heap(p.live)==heap(x.l,p.frame) && p.cells.ids().len()==x.l.regs.len()
     &&& p.frame.3==if p.site.level<p.site.top {p.site.pc as int-1} else {p.site.pc as int}
 }
@@ -465,6 +466,7 @@ proof fn start_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,before:Seq<kernels
     name:Seq<char>,x:Ctx,c:Snapshot,cells:R) -> (p:PendingGoto<R>)
     requires emitted_site(a,b,before,after,name), before.len()<=usize::MAX,
         c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), cells.ids().len()==x.l.regs.len(),
+        super::super::super::capture::open_below(c.1,a.top),
     ensures pending_frame(p,x), p.frame==c && p.live==store(a,x,c) && p.cells==cells,
         p.site.top==a.top && p.visible==a.top && p.site.name==name,
         goto_words(a,b,p.site.level as int,p.site.pc as int),
@@ -482,6 +484,7 @@ proof fn start_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,before:Seq<kernels
     assert(resolved_site(before,name,Some((site.scope,index,site.level))));
     assert(exists |k:usize| resolved_site(before,name,Some((site.scope,k,site.level)))
         && #[trigger] recorded_site(before[site.scope as int].entries@,after[site.scope as int].entries@,k as int,site));
+    reflected_heap(a,x,c,store(a,x,c));
     PendingGoto {site,frame:c,cells,live:store(a,x,c),visible:a.top}
 }
 
@@ -875,6 +878,17 @@ pub(crate) closed spec fn scope_sites(pairs:Set<(String,kernels::Label)>,code:Se
             !q.1.jumps@.contains(k)
 }
 
+proof fn site_origin_at(pairs:Set<(String,kernels::Label)>,code:Seq<u32>,start:usize,p:(String,kernels::Label),i:int)
+    requires scope_sites(pairs,code,start), pairs.contains(p), 0<=i<p.1.origins@.len(),
+    ensures ({let o=p.1.origins@[i];
+        &&& p.1.jumps@[i]==o.pc && o.name==p.0@ && o.level==p.1.level
+        &&& start<=o.pc<code.len()
+    }),
+{
+    reveal(scope_sites);
+    assert(p.1.origins@.len()==p.1.jumps.len());
+}
+
 pub(super) proof fn finished_scope(a:LabelEntries,owner:usize,code:Seq<u32>,start:usize)
     requires pending_scope(a,owner,code.len() as int),
         forall |j:int| 0<=j<a.len() ==> (#[trigger] a[j]).1.marked@.is_some(),
@@ -1089,7 +1103,7 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
         forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
         0<=target<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
         level<a.top ==> detached(&x.l,level) && super::super::super::capture::detached(&x.l,level)
-            && !close_pending(c.1,level),
+            && !close_pending(c.1,level) && super::super::super::capture::open_below(c.1,level),
         named_exit(jump,label,level,target,store(a,x,c)).is_some(),
     ensures reaches(x.l,code,c,(c.0,c.1,c.2,target)),
         named_exit(jump,label,level,target,store(a,x,c))==Some((Store {
@@ -1172,7 +1186,7 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
         prefix(b.code,original), sites.contains(pc as usize),
         forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
         0<=target<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
-        goto_after_close(name,level,store(a,x,c)).is_some(),
+        super::super::super::capture::open_below(c.1,a.top), goto_after_close(name,level,store(a,x,c)).is_some(),
     ensures ({
         let (o,s)=goto_after_close(name,level,store(a,x,c)).unwrap();
         &&& reaches(x.l,code,c,d) && d.0.take(level as int)==s.locals && heap(x.l,d)==store_heap(s)
@@ -1182,19 +1196,15 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
     let s=store(a,x,c);
     let (out,post)=goto_after_close(name,level,s).unwrap();
     super::statement::leave_jump_view(level,s);
+    let cut=Gen {top:level as int,..a};
+    stay(x.l,code,c);
+    reflected_heap(a,x,c,s);
     let at=if level<a.top {
         goto_close_word(a,b,level,pc,target,sites,original,code);
-        let reply=drain_scope(level,s.locals,store_heap(s),None).unwrap();
-        let regs=c.0.take(x.l.regs.len() as int);
-        assert(regs.take(a.top) =~= s.locals);
-        drain_prefix(level,regs,s.locals,store_heap(s),None,reply);
-        drained_step(x.l,code,c,level as int,reply)
-    } else {
-        stay(x.l,code,c);
-        c
-    };
-    assert(at.0.take(level as int) =~= post.locals);
-    assert(heap(x.l,at)==store_heap(post));
+        super::statement::lexical_close(cut,x,code,c,c,s)
+    } else { c };
+    assert(reflects(cut,x,at,post));
+    reflected_heap(cut,x,at,post);
     if out is Raised { at } else {
         assert(at.3==pc);
         transfer_after_closing(original,code,sites,pc,target,x.l,at);
@@ -1374,6 +1384,7 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
         layout_targets(ast@,l.sites,l.labels), layout_levels(ast@,l.labels,repeat,first.top), prefix(patched,code),
         ({ let s=l.sites[at]; let a=s.jump_words.unwrap().0; let o=s.jump.unwrap();
             &&& c.3==s.left && a.top<=x.l.regs.len()<=c.0.len() && before.ids().len()==x.l.regs.len()
+            &&& super::super::super::capture::open_below(c.1,a.top)
             &&& leave_jump(o.level as int,store(a,x,c)).is_some()
             &&& if o.level<a.top {crate::aliasing::released(before,detached,o.level as int,before.ids().len() as int)}
                 else {detached==before}
@@ -1403,6 +1414,7 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
     label_index_view(ast@,o.name);
     let p=choose |p:(String,kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
     let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
+    site_origin_at(l.labels,raw,first.code.len() as usize,p,i);
     assert(p.1.jumps@[i]==o.pc && p.0@==o.name && p.1.level==o.level);
     let q=choose |q:(String,kernels::Label)| #[trigger] l.labels.contains(q) && q.0@==o.name
         && q.1.pc==l.sites[to].left && q.1.marked@==Some(q.1.pc);
@@ -1415,6 +1427,7 @@ proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first
     goto_group_image(ast@,l,first,at);
     goto_word_view(a,b,o.level as int,pc);
     let live=store(a,x,c);
+    reflected_heap(a,x,c,live);
     source_goto(ast,first.scope,first.top,repeat,at,a.scope,x,live,fuel,o.name,to);
     leave_jump_view(o.level,live);
     if o.level<a.top {
@@ -1466,6 +1479,7 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
     let origin=label.1.origins@[i];
     assert(origin.pc==pc && origin.level==level && origin.name==label.0@ && origin.scope<origin.depth);
     let p=PendingGoto{site:origin,frame:c,cells:before,live:s,visible:a.top};
+    reflected_heap(a,x,c,s);
     resolve_pending(a,b,p,Seq::empty(),label,all,raw,code,x,detached,held)
 }
 
@@ -1499,7 +1513,7 @@ proof fn recorded_goto_reaches(a:Gen,b:Gen,name:String,pc:usize,
         patched_label(original,code,label.jumps@,label.pc as int),
         forall |i:int| 0<=i<label.jumps.len() ==> tag(#[trigger] original[label.jumps@[i] as int])==56,
         label.pc<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
-        goto_after_close(name@,label.level,store(a,x,c)).is_some(),
+        super::super::super::capture::open_below(c.1,a.top), goto_after_close(name@,label.level,store(a,x,c)).is_some(),
     ensures ({
         let (o,s)=goto_after_close(name@,label.level,store(a,x,c)).unwrap();
         &&& reaches(x.l,code,c,d) && d.0.take(label.level as int)==s.locals && heap(x.l,d)==store_heap(s)
@@ -1527,7 +1541,7 @@ proof fn source_goto_edge(a:Gen,b:Gen,ast:Block,base:int,entry:Scope,repeat:bool
         patched_label(raw,code,label.jumps@,label.pc as int), label.pc<code.len(),
         forall |i:int| 0<=i<label.jumps.len() ==> tag(#[trigger] raw[label.jumps@[i] as int])==56,
         c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
-        leave_jump(label.level as int,store(a,x,c)).is_some(),
+        super::super::super::capture::open_below(c.1,a.top), leave_jump(label.level as int,store(a,x,c)).is_some(),
     ensures ({
         let (o,s)=leave_jump(label.level as int,store(a,x,c)).unwrap();
         let k=label_frontier(ast@,to,repeat);

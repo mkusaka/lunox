@@ -6308,7 +6308,7 @@ pub(crate) closed spec fn repeat_parts(a: Gen, h: Gen, r: Gen, w: Gen, test: Exp
 
 // Drain at the reached CLOSE; an error has no successor instruction.
 #[verifier::spinoff_prover]
-proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: Store) -> (f: Snapshot)
+pub(super) proof fn lexical_close(a: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,d: Snapshot,t: Store) -> (f: Snapshot)
     requires reaches(x.l,code,c,d), d.0.len() == c.0.len(),
         0 <= d.3 < code.len(), tag(code[d.3]) == 54, a_of(code[d.3]) == a.top,
         a.top <= t.locals.len() <= x.l.regs.len() <= c.0.len(),
