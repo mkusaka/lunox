@@ -2595,22 +2595,28 @@ fn redirected_geti_error(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &
     action
 }
 
+spec fn redirected_geti_native_ready(v: Lua, r: Frame, ins: Instruction,
+                                    target: Value, method: Value) -> bool {
+    let answers = index_answers(v);
+    let base = geti_base(r, ins);
+    let key = geti_key(ins);
+    &&& inv(r) && r.pc < r.code.len() && r.code@[r.pc as int] == (Opcode::Geti, ins)
+    &&& ins.ra < r.regs.len() && ins.rb < r.regs.len() && r.suspension.waiting is None
+    &&& index_value(answers, base, key) is None
+    &&& probe(answers.methods, base, "__index") == Some(target)
+    &&& !(target is Function || target is Native)
+    &&& index_value(answers, target, key) is None
+    &&& probe(answers.methods, target, "__index") == Some(method)
+    &&& method is Native
+}
+
 // At a redirected native __index call, the terminal operand is the receiver.
 fn redirected_geti_native_entry(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &mut usize,
                                 pending: usize, charged: &mut bool, target: Ghost<Value>,
                                 method: Ghost<Value>) -> (out: Option<Follow<Error>>)
     requires
-        inv(*old(r)), old(r).pc < old(r).code.len(),
-        old(r).code@[old(r).pc as int] == (Opcode::Geti, ins),
-        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
-        old(r).suspension.waiting is None, !*old(charged),
-        native_call_error_at(*old(depth) as int + pending + 1) is None,
-        index_value(index_answers(*old(vm)), geti_base(*old(r), ins), geti_key(ins)) is None,
-        probe(index_answers(*old(vm)).methods, geti_base(*old(r), ins), "__index") == Some(target@),
-        !(target@ is Function || target@ is Native),
-        index_value(index_answers(*old(vm)), target@, geti_key(ins)) is None,
-        probe(index_answers(*old(vm)).methods, target@, "__index") == Some(method@),
-        method@ is Native,
+        redirected_geti_native_ready(*old(vm), *old(r), ins, target@, method@),
+        !*old(charged), native_call_error_at(*old(depth) as int + pending + 1) is None,
     ensures
         out matches Some(Follow::Enter(ByteExit::TailCall(callee, args), Some(label)))
             && callee == method@ && args@ == seq![target@, geti_key(ins)] && label == ("index", "metamethod"),
@@ -2751,6 +2757,47 @@ spec fn callback_regs(parked: Frame, edit: Option<(usize,Value)>) -> Seq<Value> 
     }
 }
 
+// A native result reaches the ordinary Lua destination consumer. The
+// callback's register edit and reply are inputs to the adapter.
+fn finish_native_register_reply(r: &mut Frame, dest: usize, edit: Option<(usize,Value)>,
+                                reply: Result<Values>) -> (out: Result<()>)
+    requires old(r).suspension.waiting == Some(Destination::Register(dest)),
+        dest < old(r).regs.len(),
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let edited = callback_regs(*old(r), edit);
+        match reply {
+            Ok(values) => out is Ok
+                && framed(Frame { suspension: Suspension { waiting: None, ..old(r).suspension },
+                    ..*old(r) }, *final(r))
+                && final(r).regs@ == edited.update(dest as int,
+                    if values@.len() == 0 { Value::Nil } else { values@[0] }),
+            Err(error) => out == Err::<(),Error>(error)
+                && framed(*old(r), *final(r)) && final(r).regs@ == edited,
+        }
+    }),
+{
+    if let Some((index, value)) = edit {
+        let written = r.write(index, value);
+        assert(written is Ok);
+    }
+    assert(framed(*old(r), *r) && r.regs@ == callback_regs(*old(r), edit));
+    match native_reply(reply) {
+        Ok(ByteExit::Return(values)) => {
+            let ghost edited = *r;
+            let ghost before = Frame {
+                suspension: Suspension { waiting: None, ..edited.suspension }, ..edited
+            };
+            let ghost first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+            let out = deliver_lua_return(r, values);
+            assert(written(before, *r, dest as int, first, out is Ok));
+            out
+        },
+        Err(error) => Err(error),
+        _ => { assert(false); fail() },
+    }
+}
+
 // The callback adapter supplies the reply and an optional edit to a live
 // caller register. The issuing instruction and return route use the kernels.
 fn geti_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: usize, pending: usize,
@@ -2798,35 +2845,41 @@ fn geti_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: usize
         },
         Some(Follow::Enter(..)) => {
             assert(immediate is None);
-            let ghost parked = *r;
-            if let Some((index, value)) = edit {
-                let written = r.write(index, value);
-                assert(written is Ok);
-            }
-            assert(framed(parked, *r) && r.regs@ == callback_regs(parked, edit));
-            match native_reply(reply) {
-                Ok(ByteExit::Return(values)) => {
-                    assert(reply == Ok::<Values,Error>(values));
-                    let ghost edited = *r;
-                    let ghost before = fetched(*old(r));
-                    let ghost first = if values@.len() == 0 { Value::Nil } else { values@[0] };
-                    let out = deliver_lua_return(r, values);
-                    assert(edited.suspension.waiting == Some(Destination::Register(ins.ra)));
-                    assert(ins.ra < edited.regs.len());
-                    assert(written(Frame { regs: edited.regs, ..before },
-                        *r, ins.ra as int, first, out is Ok));
-                    assert(framed(before, *r));
-                    assert(out is Ok);
-                    assert(r.regs@ == callback_regs(parked, edit).update(ins.ra as int, first));
-                    out
-                },
-                Err(error) => {
-                    assert(reply == Err::<Values,Error>(error));
-                    Err(error)
-                },
-                _ => { assert(false); fail() },
-            }
+            finish_native_register_reply(r, ins.ra, edit, reply)
         },
+        _ => { assert(false); fail() },
+    }
+}
+
+// Compose one redirected lookup through native entry and Lua delivery.
+fn redirected_geti_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: usize,
+                                pending: usize, target: Ghost<Value>, method: Ghost<Value>,
+                                edit: Option<(usize,Value)>, reply: Result<Values>)
+    -> (out: Result<()>)
+    requires
+        redirected_geti_native_ready(*old(vm), *old(r), ins, target@, method@),
+        native_call_error_at(depth as int + pending + 1) is None,
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let parked = index_call_frame(*old(r), ins);
+        let edited = callback_regs(parked, edit);
+        &&& final(vm).log@ == old(vm).log@.push(Ev::Lookup(geti_base(*old(r), ins), geti_key(ins)))
+                                          .push(Ev::Expose(old(r).pc, old(r).max_stack))
+        &&& match reply {
+            Ok(values) => out is Ok && framed(fetched(*old(r)), *final(r))
+                && final(r).regs@ == edited.update(ins.ra as int,
+                    if values@.len() == 0 { Value::Nil } else { values@[0] }),
+            Err(error) => out == Err::<(),Error>(error) && framed(parked, *final(r))
+                && final(r).regs@ == edited,
+        }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let action = redirected_geti_native_entry(vm, r, ins, &mut depth, pending, &mut charged,
+        target, method);
+    match action {
+        Some(Follow::Enter(..)) => finish_native_register_reply(r, ins.ra, edit, reply),
         _ => { assert(false); fail() },
     }
 }
