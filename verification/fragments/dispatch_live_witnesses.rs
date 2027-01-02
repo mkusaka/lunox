@@ -200,7 +200,7 @@ proof fn edited_tail_result(from: LiveView, after: LiveView, values: Values,
 #[verifier::spinoff_prover]
 fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool, matching: bool) {
     vm.keeps_caller = true;
-    let j = if matching && !interrupted { 1 } else { 0 };
+    let j = if matching { 1 } else { 0 };
     let frame = example_frame(vec![Value::Int(5), Value::Native(7)],
         vec![example_word(Opcode::Tailcall, 1, 1, 0), example_word(Opcode::Return, j, 0, 0)]);
     let top = Receiver::Lua(frame);
@@ -227,7 +227,7 @@ fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool, m
             assert(active(exchange.held).regs@[0] == Value::Int(5));
             assert(active(t.receipt).regs@[0] == Value::Int(5));
             assert(stack(active(t.receipt)).subrange(0, 1) =~= seq![Value::Int(5)]);
-            assert(t.returned@ =~= seq![Value::Int(5), Value::Int(7), Value::Nil, Value::Int(9)]);
+            assert(t.returned@ =~= if matching { reply@ } else { seq![Value::Int(5)] + reply@ });
             edited_tail_result(t.exit, view(s), t.returned, recovery, out, protected);
         }
     } else {
@@ -235,7 +235,10 @@ fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool, m
         let (out, Ghost(t)) = departing_tail_receiver(&mut s, offer, recovery);
         proof {
             assert(t.run.end == LiveEnd::DirectTail(reply));
-            assert(active(t.completion).pc == 1);
+            reveal(result_contents);
+            let departed = active(t.completion);
+            assert(departed.pc == 1 && departed.top == Some(4) && departed.suspension.waiting is None);
+            assert(stack(departed).subrange(1, 4) == reply@);
             assert(t.completion.frames =~= if protected {
                 seq![receiver, Receiver::Lua(active(t.completion))]
             } else { seq![Receiver::Lua(active(t.completion))] });
@@ -563,7 +566,7 @@ fn witness_three_unwound_tails(mut vm: Lua, placement: u8) {
     let recovery = TailRecovery { closing_self: false,
         found: Some((caught, TailRecoveryStep::Complete(Value::Int(99)))) };
     let fault = Error { blame: Blame::Raw, cause: 37, pc: 1 };
-    let (err, step, Ghost(t)) = unwind_native_tail(&mut s, fault, recovery);
+    let (Ghost(err), step, Ghost(t)) = unwind_native_tail(&mut s, fault, recovery);
     proof {
         reveal(rebased_tails); reveal(resumed_receiver);
         assert(err matches TailEnd::ProtectedError(original, index, reply) && original == fault
@@ -622,7 +625,7 @@ fn witness_unwind_stops(mut vm: Lua, pending: bool) {
     let recovery = TailRecovery { closing_self: false, found: if pending {
         Some((1, TailRecoveryStep::Pending(next, Some(refusal))))
     } else { None } };
-    let (end, step, Ghost(t)) = unwind_native_tail(&mut s, original, recovery);
+    let (Ghost(end), step, Ghost(t)) = unwind_native_tail(&mut s, original, recovery);
     proof {
         assert(step is None && view(s) == t.rebased);
         if pending {
@@ -635,6 +638,41 @@ fn witness_unwind_stops(mut vm: Lua, pending: bool) {
             assert(s.frames@[0]->Lua_0.suspension.waiting == Some(Destination::NativeTail(1)));
         }
     }
+}
+
+// A normal CALL receives the recovery reply first. Its return still reaches
+// the older native tail with the open destination installed by this unwind.
+#[verifier::spinoff_prover]
+fn witness_unwind_through_call(mut vm: Lua) {
+    vm.keeps_caller = true;
+    let outer = Receiver::Lua(pending_unwind_frame(&mut vm, Value::Int(5)));
+    let protected = Receiver::Protected(0, None);
+    let mut direct = example_frame(vec![Value::Int(4), Value::Native(7), Value::Nil],
+        vec![example_word(Opcode::Call, 1, 1, 3), example_word(Opcode::Return, 1, 3, 0)]);
+    let admission = register_step(&mut vm, &mut direct);
+    assert(admission matches Ok(Some(Step::Call(Value::Native(7), _, None))));
+    let frames = vec![outer, protected, Receiver::Lua(direct), Receiver::Protected(1, None)];
+    let mut s = Live { frames, vm, slots: no_live_slots() };
+    let error = Error { blame: Blame::Raw, cause: 7, pc: 1 };
+    let (Ghost(end), step, Ghost(t)) = unwind_native_tail(&mut s, error, TailRecovery {
+        closing_self: false, found: Some((3, TailRecoveryStep::Complete(Value::Int(99)))),
+    });
+    proof {
+        reveal(rebased_tails); reveal(resumed_receiver); reveal(result_contents);
+        assert(end matches TailEnd::ProtectedError(original, 3, values) && original == error
+            && values@ =~= seq![Value::Bool(false), Value::Int(99)]);
+        assert(step is None && t.delivery == Some(LiveEnd::Accepted));
+        assert(t.receiver.frames[2] == Receiver::Lua(direct));
+        assert(s.frames@[0]->Lua_0.suspension.waiting == Some(Destination::Results(1, 0)));
+        assert(active(view(s)).regs@.subrange(1, 3) =~= seq![Value::Bool(false), Value::Int(99)]);
+    }
+    let step = selected_live_step(&mut s, CallSource::Word);
+    let Ok(Some(Step::End(ByteExit::Return(values)))) = step else { unreachable!() };
+    let TailEnd::ProtectedReturn(reply) = route_tail_exit(&mut s, LiveEnd::DirectTail(values), TailRecovery {
+        closing_self: false, found: Some((1, TailRecoveryStep::Complete(Value::Nil))),
+    }) else { unreachable!() };
+    let (step, _) = continue_rebased_tail(&mut s, reply, Ghost(1));
+    assert(returns(step, seq![Value::Int(5), Value::Bool(true), Value::Bool(false), Value::Int(99)]));
 }
 
 // The other accepted shape consumes the open window as CALL's arguments.
@@ -651,7 +689,7 @@ fn witness_unwind_open_call(mut vm: Lua) {
     let ghost saved = f;
     let mut s = Live { frames: vec![Receiver::Lua(f), Receiver::Protected(0, None)], vm, slots: no_live_slots() };
     let error = Error { blame: Blame::Raw, cause: 7, pc: 1 };
-    let (end, step, Ghost(t)) = unwind_native_tail(&mut s, error, TailRecovery {
+    let (Ghost(end), step, Ghost(t)) = unwind_native_tail(&mut s, error, TailRecovery {
         closing_self: false, found: Some((1, TailRecoveryStep::Complete(Value::Int(99)))),
     });
     proof {

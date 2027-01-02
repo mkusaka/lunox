@@ -258,6 +258,37 @@ reachable through the caller's registers until it returns, even after it
 removes them from its stack. Lua can collect them during the call.
 Tracebacks now render `(...tail calls...)` for a live or directly captured
 frame with the tail flag. Reconstructed failed frames do not retain that flag.
+
+The standalone CLI exposes a failed frame's register bank, not Lua's
+reused physical call window or the temporary strings pushed while
+constructing the error. For example, this reproduces the difference
+without a native tail call:
+
+```lua
+local function guard(n)
+  local g = setmetatable({n = n}, {__close = function() end})
+  return g
+end
+local function dive(n)
+  local g <close> = guard(n, 37)
+  if n == 0 then local x = {}; return x + 1 end
+  local x = dive(n - 1)
+  return x
+end
+local co = coroutine.create(dive)
+assert(not coroutine.resume(co, 1))
+local _, guard_at_error = debug.getlocal(co, 0, 2)
+for slot = 4, 6 do
+  local _, value = debug.getlocal(co, 0, slot)
+  print(slot, type(value), rawequal(value, guard_at_error))
+end
+```
+
+Lua 5.5.1 shows the same guard table in slot 4 and strings in slots 5
+and 6. Lunox leaves the old argument `37` in slot 4 and exposes no slots
+5 or 6. The named guard and the arithmetic error agree. This is separate
+from storing a successful native tail reply at its actual destination.
+
 The plain Cargo binary reports a write to a closed pipe and exits with
 status 1, where `lua.c` ends by SIGPIPE. The binary from
 `scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the
