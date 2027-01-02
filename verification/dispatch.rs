@@ -977,6 +977,20 @@ impl Lua {
         self.record(Ghost(Ev::Assign(base, key, value)));
         assign_chain(self, base, key, value)
     }
+    fn assignment_replace_live(&mut self, id: usize, key: &AssignmentKey, value: &mut Value) -> (out: bool)
+        ensures if out {
+            index_raw(index_answers(*old(self)), id, *key) is Some
+                && *final(value) == Value::Nil
+                && logged(*old(self), *final(self), Ev::IndexWrite(id, *key, *old(value), WriteEffect::Overwrite))
+        } else { *final(self) == *old(self) && *final(value) == *old(value) },
+    {
+        if *value == Value::Nil || !self.assignment_existing(id, key) {
+            return false;
+        }
+        let _ = self.assignment_overwrite(id, *key, *value);
+        *value = Value::Nil;
+        true
+    }
     fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> (out: bool)
         ensures out == (index_raw(index_answers(*self), id, *key) is Some),
     { self.index_probe(id, *key).is_some() }

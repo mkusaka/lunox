@@ -1233,15 +1233,13 @@ verus! {
     }
     // BEGIN SPARSE SLOT
     // fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
-    //     // A lone entry needs one equality check even in an indexed
-    //     // table. Deleted entries still serve as iteration cursors.
-    //     match self.sparse.as_slice() {
-    //         [] => return None,
-    //         [(stored, _)] => {
+    //     // A small sparse vector is cheaper to scan than hash. Deleted
+    //     // entries still serve as iteration cursors.
+    //     if self.sparse.len() <= 4 {
+    //         return self.sparse.iter().position(|(stored, _)| {
     //             let stored: &KeyRef<'a> = stored;
-    //             return (stored == key).then_some(0);
-    //         }
-    //         _ => {}
+    //             stored == key
+    //         });
     //     }
     //     if let Some(map) = self.index.get().filter(|map| !map.is_empty()) {
     //         let index: &HashMap<KeyRef<'a>, usize> = map;
@@ -1622,6 +1620,12 @@ verus! {
     }
     // BEGIN LOOKUP
     // pub(crate) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+    //     if let (Value::Table(id), Value::Int(i)) = (&base, &key)
+    //         && let Some(table) = super::TableSlot::get(&self.tables[*id])
+    //         && let Some(value) = table.get_array(*i)
+    //     {
+    //         return Ok(Operation::Ready(value));
+    //     }
     //     if let Value::Bytes(text) = &key {
     //         return self.lookup_text(base, text);
     //     }
@@ -1814,6 +1818,32 @@ verus! {
     //     value: Value,
     // ) -> Result<Operation> {
     //     assign_chain(self, base, (slot, number), value)
+    // }
+    //
+    // #[inline]
+    // pub(crate) fn assignment_replace_live(
+    //     &mut self,
+    //     id: usize,
+    //     key: &AssignmentKey,
+    //     value: &mut Value,
+    // ) -> bool {
+    //     #[cfg(feature = "c-host")]
+    //     if self.peer.is_some() {
+    //         return false;
+    //     }
+    //     let Ok(key) = &key.0 else { return false };
+    //     if matches!(value, Value::Nil) {
+    //         return false;
+    //     }
+    //     let Some(table) = super::TableSlot::get_mut(&mut self.tables[id]) else {
+    //         return false;
+    //     };
+    //     let Some(slot) = table.live_overwrite_slot(key) else {
+    //         return false;
+    //     };
+    //     self.collector.store(id, key, value);
+    //     *slot = std::mem::replace(value, Value::Nil);
+    //     true
     // }
     //
     // pub(crate) fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> bool {
