@@ -1485,6 +1485,8 @@ spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, ou
                 None => probe(vm.methods, right, field),
             };
             match f {
+                None if event@ == "eq"@ =>
+                    out == Ok::<Operation, Error>(Operation::Ready(Value::Bool(op@ == "~="@))),
                 None if event@ == "lt"@ || event@ == "le"@ =>
                     out == Err::<Operation, Error>(ordered_types(left, right)),
                 None => ready_result(vm.miss, out),
@@ -3026,6 +3028,48 @@ fn resume_parked_geti(stack: Stack, original: Ghost<Frame>, ins: Instruction,
     let delivery = deliver_lua_return(frame, values);
     assert(written(fetched(original@), *frame, ins.ra as int, first, delivery is Ok));
     (resumed, published.ok().unwrap(), state, delivery)
+}
+
+
+// A missed raw __eq lookup on distinct tables resolves the branch
+// without entering a call or parking a test.
+#[verifier::spinoff_prover]
+fn raw_eq_on_method_miss(vm: &mut Lua, r: &mut Frame, ins: Instruction,
+                         depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: Option<Follow<Error>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int] == (Opcode::Eq, ins),
+        ins.ra < old(r).regs.len(), ins.rb < old(r).regs.len(),
+        ({
+            let left = old(r).regs@[ins.ra as int];
+            let right = old(r).regs@[ins.rb as int];
+            &&& left is Table && right is Table && left != right
+            &&& (old(vm).meta@.contains(left) || old(vm).meta@.contains(right))
+            &&& probe(old(vm).methods@, left, "__eq") is None
+            &&& probe(old(vm).methods@, right, "__eq") is None
+        }),
+        old(r).suspension.waiting is None,
+        pairs(fetched(*old(r))), target(fetched(*old(r)), 1),
+    ensures ({
+        let before = fetched(*old(r));
+        &&& out is None && final(vm).log@ == old(vm).log@
+        &&& *final(depth) == *old(depth) && *final(charged) == *old(charged)
+        &&& *final(r) == if ins.flag { moved(before, before.pc + 1) } else { paired(before) }
+    }),
+{
+    let ghost before = fetched(*old(r));
+    let (out, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    reveal(prepared_binary);
+    assert(compare_post(*old(vm), *vm, before, *r, Opcode::Eq, ins, step));
+    let ghost left = before.regs@[ins.ra as int];
+    let ghost right = before.regs@[ins.rb as int];
+    let ghost ans = choose |ans: Result<Operation>|
+        #[trigger] prepared_binary(binary_answers(*old(vm)), "==", left, right, ans)
+        && selected(old(vm).log@, ans, *vm, before, *r, Destination::Test(ins.flag), None, None, step);
+    assert(binary_route_spec(binary_answers(*old(vm)), "==", left, right) == BinaryRoute::Fallback);
+    assert(binary_event("==", left, right) == Some(("__eq", "eq")));
+    assert(ans == Ok::<Operation, Error>(Operation::Ready(Value::Bool(false))));
+    out
 }
 
 spec fn immediate_order(name: Opcode) -> bool {

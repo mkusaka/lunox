@@ -159,4 +159,23 @@ local function left_eq()
     assert(left == right and calls == 3)
 end
 left_eq()
+local function raw_miss()
+    local probes = 0
+    local meta = setmetatable({}, {
+        __index = function()
+            probes = probes + 1
+            return assert
+        end,
+    })
+    local left = setmetatable({}, meta)
+    local right = setmetatable({}, meta)
+    local function branch(a, b)
+        if a == b then return "equal" end
+        return "different"
+    end
+    assert(branch(left, right) == "different" and left ~= right)
+    assert(branch(left, left) == "equal" and not (left ~= left))
+    assert(probes == 0)
+end
+raw_miss()
 print("yielding comparisons OK")
