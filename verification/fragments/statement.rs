@@ -27,6 +27,8 @@ use source_layout::*;
 #[path = "statement_runs.rs"]
 pub(super) mod statement_runs;
 use statement_runs::*;
+#[path = "flat_returns.rs"]
+pub(super) mod flat_returns;
 use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope,label_stack,label_stack_extends,
     label_stack_kept,label_stack_same,kept_label_stack,marks_match,marks_append,marks_complete};
 use super::goto_lowering::kernels::Labels;

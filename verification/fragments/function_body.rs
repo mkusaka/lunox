@@ -279,6 +279,20 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
     }
 }
 
+// No successful linear execution or source trace is an input for this fragment.
+pub(super) proof fn compiled_flat_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
+    requires function_body_words(a,b,body,adj,main), statement::flat_returns::flat_body(body),
+        begins(a.code.len() as int,b,x,b.code,c),
+        0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        !close_pending(store(a,x,c).log,a.top),
+        block_run(body,a.scope,x,store(a,x,c)).is_some(),
+    ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
+{
+    statement::flat_returns::flat_ordinary_linear(body,a.scope,x,store(a,x,c));
+    compiled_block_returns(a,b,body,adj,main,x,c);
+}
+
 proof fn main_entry_words(a:Gen,b:Gen,body:Block) -> (e:Gen)
     requires main_seed(a), main_words(a,b,body),
     ensures function_body_words(e,b,body,1,true),
