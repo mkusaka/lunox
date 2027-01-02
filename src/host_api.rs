@@ -1350,12 +1350,20 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_code(&mut self, closure: usize, lineinfo: bool) -> Result<()> {
-        let wire = *self
-            .peer
-            .as_ref()
-            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
-            .ok_or("missing parser closure")?;
+    pub(super) fn host_parser_code(
+        &mut self,
+        closure: Option<usize>,
+        lineinfo: bool,
+    ) -> Result<()> {
+        let wire = if let Some(id) = closure {
+            *self
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.identities.get(&super::gc::Object::Function(id)))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // An unpublished C load uses the active reader's prototype.
+        };
         if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
             return Ok(());
         }
@@ -2214,7 +2222,9 @@ impl Lua {
             crate::lexer::ParseEvent::Refill => 0,
             crate::lexer::ParseEvent::ChildPrototype => 1,
             crate::lexer::ParseEvent::CloseChild => 2,
-            crate::lexer::ParseEvent::GrowLexer(_) => unreachable!(),
+            crate::lexer::ParseEvent::ChildVarargPrep | crate::lexer::ParseEvent::GrowLexer(_) => {
+                unreachable!()
+            }
         };
         let mut response = FileReply {
             #[cfg(target_os = "linux")]

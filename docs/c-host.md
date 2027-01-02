@@ -101,7 +101,11 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The parser attaches
   these reservations to their parent prototypes. Guest retries use the
-  constructor acknowledgment path. C and guest text loads resize the lexer
+  constructor acknowledgment path. A variadic child reserves its initial
+  16-byte instruction vector and 4-byte line-info vector for `VARARGPREP`.
+  The quota matrix covers C and guest loads with contiguous and split
+  input. A second refusal prevents a reader refill for the function body.
+  C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes
   and normalize newlines. Long comments count scanned delimiters and reset the buffer

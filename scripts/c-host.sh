@@ -56,6 +56,7 @@ for name in compare extra threads streams loader_matrix boundaries; do
             timeout 15 "$out/$exe" parser-cells >"$out/parser-cells.$exe"
             timeout 15 "$out/$exe" runtime-cells >"$out/runtime-cells.$exe"
             timeout 15 "$out/$exe" guest-finish-vectors >"$out/guest-finish-vectors.$exe"
+            timeout 15 "$out/$exe" child-code
         done
         diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
         diff -u "$out/parser-cells.reference" "$out/parser-cells.candidate"

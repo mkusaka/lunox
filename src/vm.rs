@@ -2281,8 +2281,8 @@ impl Lua {
                         vm.host_add_parser_cache(anchor, &mut hash_bytes)?;
                         parser_anchor = Some((anchor, hash_bytes));
                         // The main function emits VARARGPREP before creating _ENV.
-                        vm.host_parser_code(id, false)?;
-                        vm.host_parser_code(id, true)?;
+                        vm.host_parser_code(Some(id), false)?;
+                        vm.host_parser_code(Some(id), true)?;
                     }
                     vm.host_parser_upvalues(id, false)?;
                 }
@@ -2459,7 +2459,9 @@ impl Lua {
         _anchor: Option<ParserAnchor>,
         _c_load: bool,
     ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
-        use crate::lexer::ParseEvent::{ChildPrototype, CloseChild, GrowLexer, Refill};
+        use crate::lexer::ParseEvent::{
+            ChildPrototype, ChildVarargPrep, CloseChild, GrowLexer, Refill,
+        };
         let depth = self.native_depth + self.sync_dispatches;
         let allow_deep = self.depth < 10;
         let reserve_global = self.test_heap.is_some();
@@ -2479,6 +2481,24 @@ impl Lua {
         let mut fill = |source: &mut Vec<u8>, level: usize, event| {
             if failure.is_some() {
                 return false;
+            }
+            if matches!(event, ChildVarargPrep) {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if anchor.is_some() {
+                    let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                    let reserve = self
+                        .host_parser_code(_parser_closure, false)
+                        .and_then(|()| self.host_parser_code(_parser_closure, true));
+                    if let Err(error) = reserve {
+                        failure = Some(if _c_load {
+                            Err(error)
+                        } else {
+                            self.reader_error(error, saved)
+                        });
+                        return false;
+                    }
+                }
+                return true;
             }
             if let GrowLexer(_capacity) = event {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -2718,6 +2738,7 @@ impl Lua {
                             vm.read_load_piece(reader, slots, levels)
                         }
                         crate::lexer::ParseEvent::ChildPrototype
+                        | crate::lexer::ParseEvent::ChildVarargPrep
                         | crate::lexer::ParseEvent::CloseChild
                         | crate::lexer::ParseEvent::GrowLexer(_) => {
                             Ok(ControlFlow::Continue(Rc::default()))

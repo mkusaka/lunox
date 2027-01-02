@@ -400,13 +400,11 @@ static ObjectAddress *register_table_header(lua_State *L,int64_t id,int retry) {
     return address;
 }
 
-static int reserve_parser_code(lua_State *L,int64_t id,unsigned char lineinfo) {
-    Identity *node=*identity_slot(L,id);
-    if (!node || node->id>=0) abort();
-    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+static int reserve_parser_code(lua_State *L,PrototypeAddress *main,unsigned char lineinfo) {
     if (!main) return 1;
-    Capacity *block=lineinfo ? &main->lineinfo : &main->code;
-    if (block->data || (lineinfo && !main->code.data)) abort();
+    PrototypeAddress *prototype=main->active_child ? main->active_child : main;
+    Capacity *block=lineinfo ? &prototype->lineinfo : &prototype->code;
+    if (block->data || (lineinfo && !prototype->code.data)) abort();
     size_t bytes=lineinfo ? INITIAL_LINEINFO_BYTES : INITIAL_CODE_BYTES;
     void *data=constructor_alloc_once(L,0,bytes);
     if (!data) return 0;
@@ -1650,7 +1648,16 @@ retry_request:
             } else if (status == LX_PARSER_CODE) {
                 unsigned char lineinfo;
                 if (n!=1 || !transfer(L->fd,&lineinfo,1,0) || lineinfo>1) abort();
-                accepted=reserve_parser_code(L,value,lineinfo);
+                PrototypeAddress *main;
+                if (value==1) {
+                    main=reader && reader->pending ? reader->pending->prototype : NULL;
+                    if (!main || !main->active_child) abort();
+                } else {
+                    Identity *node=*identity_slot(L,value);
+                    if (!node || node->id>=0) abort();
+                    main=((FunctionAddress *)node)->prototype;
+                }
+                accepted=reserve_parser_code(L,main,lineinfo);
             } else if (status == LX_UPVALUE_CELL) {
                 Identity *cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
                 if (cell) {
