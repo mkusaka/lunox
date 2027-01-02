@@ -1608,6 +1608,25 @@ impl Lua {
         Ok(std::mem::take(&mut self.debug_state.hook_yield))
     }
 
+    #[inline(always)]
+    pub(crate) fn compare_numbers(&self, op: Opcode, lhs: &Value, rhs: &Value) -> Option<bool> {
+        #[inline(always)]
+        fn compare<T: PartialOrd>(op: Opcode, a: &T, b: &T) -> bool {
+            match op {
+                Opcode::Lt | Opcode::Lti => a < b,
+                Opcode::Le | Opcode::Lei => a <= b,
+                Opcode::Gti => a > b,
+                Opcode::Gei => a >= b,
+                _ => a == b,
+            }
+        }
+        match (lhs, rhs) {
+            (Value::Int(a), Value::Int(b)) => Some(compare(op, a, b)),
+            (Value::Float(a), Value::Float(b)) => Some(compare(op, a, b)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn lookup_constant(&self, r: &Frame, base: Value, n: usize) -> Result<Operation> {
         match r.function.proto.constants.get(n) {
             Some(Constant::Bytes(key)) => self.lookup_text(base, key),
@@ -2416,6 +2435,41 @@ assert(ok==false and line==origin and calls==2)
 
     fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(op, a, b, c, false)?.0)
+    }
+
+    #[test]
+    fn same_tag_comparisons_match_generic_ordering() -> Result<()> {
+        let vm = Lua::new();
+        let pairs = [
+            (Value::Int(i64::MIN), Value::Int(i64::MAX)),
+            (Value::Int(i64::MAX), Value::Int(i64::MAX)),
+            (Value::Float(f64::NAN), Value::Float(f64::NAN)),
+            (Value::Float(-0.0), Value::Float(0.0)),
+            (Value::Float(f64::INFINITY), Value::Float(f64::NEG_INFINITY)),
+        ];
+        for (name, op) in [
+            (Opcode::Eq, "=="),
+            (Opcode::Lt, "<"),
+            (Opcode::Le, "<="),
+            (Opcode::Gti, ">"),
+            (Opcode::Gei, ">="),
+        ] {
+            for (a, b) in &pairs {
+                let actual = vm.compare_numbers(name, a, b).map(Value::Bool);
+                assert_eq!(actual, Some(crate::ops::binary(op, a.clone(), b.clone())?));
+                let actual = vm.compare_numbers(name, b, a).map(Value::Bool);
+                assert_eq!(actual, Some(crate::ops::binary(op, b.clone(), a.clone())?));
+            }
+        }
+        assert!(
+            vm.compare_numbers(
+                Opcode::Eq,
+                &Value::Int(i64::MAX),
+                &Value::Float(i64::MAX as f64)
+            )
+            .is_none()
+        );
+        Ok(())
     }
 
     #[test]

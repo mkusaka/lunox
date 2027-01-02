@@ -1162,6 +1162,28 @@ impl Lua {
     fn binary_primitive(&self, op: &str, a: Value, b: Value) -> (out: Result<Value>)
         ensures out == self.made,
     { self.made }
+    fn compare_numbers(&self, name: Opcode, lhs: &Value, rhs: &Value, op: &str) -> (out: Option<bool>)
+        requires op == compare_name(name),
+        ensures out is Some ==> prepared_binary(binary_answers(*self), op, *lhs, *rhs,
+            Ok(Operation::Ready(Value::Bool(out->0)))),
+    {
+        if !matches!((*lhs, *rhs), (Value::Int(_), Value::Int(_)) | (Value::Float(_), Value::Float(_))) {
+            return None;
+        }
+        if let Ok(Value::Bool(value)) = self.made {
+            proof {
+                reveal(prepared_binary);
+                reveal_strlit("..");
+                reveal_strlit("<"); reveal_strlit("<="); reveal_strlit(">");
+                reveal_strlit(">="); reveal_strlit("==");
+                reveal_strlit("&"); reveal_strlit("|"); reveal_strlit("~");
+                reveal_strlit("<<"); reveal_strlit(">>");
+            }
+            Some(value)
+        } else {
+            None
+        }
+    }
     fn ordered_comparison_error(&self, left: &Value, right: &Value) -> (out: Error)
         ensures out == ordered_types(*left, *right),
     { Error { blame: Blame::OrderedTypes(*left, *right), cause: 0, pc: 0 } }

@@ -57,6 +57,7 @@ pub(crate) use dispatch_word;
     ensures completed(*old(r), *final(r), dest, value, out is Ok),
         out is Ok ==> kept(*old(r), *final(r)),
 ))]
+#[inline(always)]
 pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {
     match dest {
         Destination::Register(reg) => r.write(reg, value),
@@ -224,12 +225,22 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
         _ => Value::Int(ins.sb()),
     };
     let lhs = r.read(ins.a())?;
-    let operation = match binary_route(vm, op, &lhs, &rhs) {
-        BinaryRoute::Primitive | BinaryRoute::Join => match vm.binary_primitive(op, lhs, rhs) {
-            Ok(value) => Ok(Operation::Ready(value)),
-            Err(error) => Err(error),
-        },
-        BinaryRoute::Fallback => binary_fallback(vm, op, lhs, rhs),
+    let operation = if let Some(value) = vm.compare_numbers(
+        name,
+        &lhs,
+        &rhs,
+        #[cfg(verus_keep_ghost)]
+        op,
+    ) {
+        Ok(Operation::Ready(Value::Bool(value)))
+    } else {
+        match binary_route(vm, op, &lhs, &rhs) {
+            BinaryRoute::Primitive | BinaryRoute::Join => match vm.binary_primitive(op, lhs, rhs) {
+                Ok(value) => Ok(Operation::Ready(value)),
+                Err(error) => Err(error),
+            },
+            BinaryRoute::Fallback => binary_fallback(vm, op, lhs, rhs),
+        }
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! {
