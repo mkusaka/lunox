@@ -93,8 +93,6 @@ pub(crate) fn emit_child(
         line: info.first,
         previous_line: info.first,
         last_line: info.first,
-        #[cfg(not(verus_keep_ghost))]
-        labels: Vec::new(),
         last_label_pc: 0,
         proto: Proto {
             source: child_source(parent, info),

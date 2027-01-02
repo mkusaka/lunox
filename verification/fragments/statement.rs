@@ -21,6 +21,12 @@ mod label_witnesses;
 #[path = "source_layout.rs"]
 pub(crate) mod source_layout;
 use source_layout::*;
+#[path = "statement_runs.rs"]
+pub(super) mod statement_runs;
+use statement_runs::*;
+use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope,label_stack,label_stack_extends,
+    label_stack_kept,label_stack_same,kept_label_stack,marks_match,marks_append,marks_complete};
+use super::goto_lowering::kernels::Labels;
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -2626,6 +2632,10 @@ pub(crate) closed spec fn declares_label(ss: Seq<Stmt>) -> bool {
     exists|i: int| 0 <= i < ss.len() && #[trigger] ss[i] is Label
 }
 
+pub(crate) proof fn label_declared_view(ss: Seq<Stmt>)
+    ensures declares_label(ss) == (exists |i:int| 0<=i<ss.len() && #[trigger] ss[i] is Label),
+{}
+
 pub(crate) open spec fn declares_closer(ss: Seq<Stmt>, end: int) -> bool {
     exists|i: int| 0 <= i < end && #[trigger] ss[i] is CloseLocal
 }
@@ -2717,7 +2727,7 @@ pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<
     }
 }
 
-closed spec fn step_in(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool) -> Step
+pub(super) closed spec fn step_in(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool) -> Step
     decreases st, 0int, if resolve {1nat} else {0nat},
 {
     // Reuse a completed linear step. That path never enters a block
@@ -2943,7 +2953,7 @@ pub(crate) closed spec fn label_walk(b:Block,entry:Scope,base:int,repeat:bool,pc
     }
 }
 
-proof fn walk_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,
+pub(super) proof fn walk_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,
     h:Scope,name:Seq<char>,live:Store,t:Store,i:int)
     requires 0<=pc<b.len(), fuel>0, step_in(b@[pc],g,x,s,true)==Some((h,Outcome::Goto(name,live),t)),
         label_index(b@,name)==Some(i),
@@ -3157,6 +3167,19 @@ proof fn ordinary_exit(b:Block,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store)
 {
     reveal(block_run);
     reveal(run_block);
+}
+
+// An escaping goto bypasses the block's fallthrough CLOSE. Only the
+// visible view is clipped here: the eventual jump-site CLOSE still sees
+// the whole frame and the original registration list in Outcome::Goto.
+pub(super) proof fn escaping_goto(b:Block,g:Scope,x:Ctx,s:Store,h:Scope,name:Seq<char>,live:Store,visible:int)
+    requires b.len()>0, !close_pending(s.log,s.locals.len() as int),
+        0<=s.locals.len()<=visible<=live.locals.len(),
+        block_steps(b,g,x,s,false)==Some((h,Outcome::Goto(name,live),clip(live,visible))),
+    ensures block_run(b,g,x,s)==Some((Outcome::Goto(name,live),clip(live,s.locals.len() as int))),
+{
+    ordinary_exit(b,g,x,s,h,Outcome::Goto(name,live),clip(live,visible));
+    assert(clip(clip(live,visible),s.locals.len() as int).locals =~= live.locals.take(s.locals.len() as int));
 }
 
 #[verifier::spinoff_prover]
@@ -3465,7 +3488,9 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Raised(err) => reaches(x.l, code, c, d) && d.3 == -1
             && d.1.len() > 0 && d.1.last() == Entry::CloseError(err)
             && d.0.len() == c.0.len() && store(a, x, d) == clip(t, a.top),
-        Outcome::Goto(..) => false,
+        Outcome::Goto(_,live) => a.code.len() <= d.3 < b.code.len()
+            && (tag(code[d.3])==56 || (tag(code[d.3])==54 && d.3+1<b.code.len() && tag(code[d.3+1])==56))
+            && reached_with_locals(a,x,code,c,d,t,live.locals) && heap(x.l,d)==store_heap(live),
     }
 }
 
@@ -3595,7 +3620,7 @@ proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> S
                     assert(store(m, x, e).locals[i] == u.locals.take(m.top)[i]);
                 }
                 assert(store(a, x, e).locals =~= clip(u, a.top).locals);
-                if o2 is Broke { assert(store(a, x, e) == clip(u, a.top)); }
+                if o2 is Broke || o2 is Goto { assert(store(a, x, e) == clip(u, a.top)); }
             }
             assert(arrived(a, b, x, code, c, e, o2, u, to));
         }
@@ -3634,6 +3659,44 @@ proof fn no_statements(a: Gen, ss: Seq<Stmt>)
         assert(arrived(a, a, x, code, c, c, Outcome::Normal, s, to));
         witness(a, a, x, code, c, c, Outcome::Normal, s, to);
         assert(stepped(a, a, x, code, c, to, (a.scope, Outcome::Normal, s)));
+    }
+}
+
+proof fn marked_statement(a:Gen,st:Stmt)
+    requires sane(a), st is Label,
+    ensures entered(a,a), housed(a,a), steps(a,a,one(st,a.scope)),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,a,x,code,c,to) implies
+        stepped(a,a,x,code,c,to,one(st,a.scope)(x,store(a,x,c)).unwrap()) by {
+        let s=store(a,x,c);
+        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        assert(one(st,a.scope)(x,s)==Some((a.scope,Outcome::Normal,s)));
+        stay(x.l,code,c);
+        assert(arrived(a,a,x,code,c,c,Outcome::Normal,s,to));
+        witness(a,a,x,code,c,c,Outcome::Normal,s,to);
+    }
+}
+
+// The linear certificate stops before the goto's CLOSE or JMP. The
+// enclosing layout resolves the recorded site with its full jumping store.
+proof fn goto_statement(a:Gen,b:Gen,st:Stmt,site:goto_lowering::SiteOrigin)
+    requires sane(a), st is Goto, st->Goto_0@==site.name,
+        goto_lowering::goto_words(a,b,site.level as int,site.pc as int),
+    ensures entered(a,b), housed(a,b), steps(a,b,one(st,a.scope)),
+{
+    goto_lowering::goto_word_view(a,b,site.level as int,site.pc as int);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,b,x,code,c,to) implies
+        stepped(a,b,x,code,c,to,one(st,a.scope)(x,store(a,x,c)).unwrap()) by {
+        let s=store(a,x,c);
+        let o=Outcome::Goto(site.name,s);
+        assert(one(st,a.scope)(x,s)==Some((a.scope,o,s)));
+        assert(aim(a,b,code)==b);
+        assert(code[site.pc as int]==b.code[site.pc as int]);
+        if site.level<a.top { assert(code[c.3]==b.code[c.3]); }
+        stay(x.l,code,c);
+        assert(clip(s,a.top).locals =~= s.locals);
+        assert(arrived(a,b,x,code,c,c,o,s,to));
+        witness(a,b,x,code,c,c,o,s,to);
     }
 }
 
@@ -4827,7 +4890,8 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
 pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         act(x, store(a, x, c)).is_some(),
-        !(act(x, store(a, x, c)).unwrap().0 is Returned || act(x, store(a, x, c)).unwrap().0 is Raised),
+        !(act(x, store(a, x, c)).unwrap().0 is Returned || act(x, store(a, x, c)).unwrap().0 is Raised
+          || act(x, store(a, x, c)).unwrap().0 is Goto),
     ensures ({
         let out = act(x, store(a, x, c)).unwrap();
         out.0 is Normal && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.1)
@@ -4839,7 +4903,8 @@ pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq
 proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires steps(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         act(x, store(a, x, c)).is_some(),
-        !(act(x, store(a, x, c)).unwrap().1 is Returned || act(x, store(a, x, c)).unwrap().1 is Raised),
+        !(act(x, store(a, x, c)).unwrap().1 is Returned || act(x, store(a, x, c)).unwrap().1 is Raised
+          || act(x, store(a, x, c)).unwrap().1 is Goto),
     ensures ({
         let out = act(x, store(a, x, c)).unwrap();
         out.1 is Normal && out.0 == b.scope && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.2)
@@ -4987,24 +5052,12 @@ impl Generator<'_> {
         self.end_locals_encoded(top, |_:String| Vec::<u8>::new());
     }
 
-    // The label stack and line records do not change the trace.
-    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> (out: Result<bool>)
-        ensures final(self)@ == old(self)@, out.is_ok() ==> out.unwrap() == declares_label(body@),
-    { failure("not modeled") }
-    // Assumed: gotos are patched only in the block that is closing.
-    pub(crate) fn close_labels(&mut self, start: usize) -> (out: Result<()>)
-        ensures
-            final(self)@ == (Gen { code: final(self)@.code, ..old(self)@ }),
-            final(self)@.code.len() == old(self)@.code.len(),
-            forall |i: int| 0 <= i < start && i < old(self)@.code.len() ==> #[trigger] final(self)@.code[i] == old(self)@.code[i],
-    { Ok(()) }
-
     // Assumed, not proved: the lowering of the other statements performs
     // other_step, whatever that is.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> (out: Result<()>)
         requires sane(old(self)@),
             !(*stmt is Local || *stmt is CloseLocal || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
-                || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return),
+                || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return || *stmt is Label || *stmt is Goto),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
@@ -5109,10 +5162,12 @@ pub(super) proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: 
         &&& reaches(x.l,code,c,f) && f.0.len()==c.0.len()
         &&& f.3==if out is Raised {-1int} else {b.code.len() as int}
         &&& (f.0.take(a.top),heap(x.l,f),held_cells(detached,held)) == (s.locals,store_heap(s),held_cells(before,held))
+        &&& detached.ids().take(a.top) == before.ids().take(a.top)
         &&& forall |i: int| a.top <= i < detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
     }),
 {
     let f = scope_word(a,inner,b,x,code,c,d,t,to);
+    assert(detached.ids().take(a.top) =~= before.ids().take(a.top));
     assert(held_cells(detached,held) =~= held_cells(before,held)) by {
         assert forall |j: int| 0 <= j < held.len() implies #[trigger] held_cells(detached,held)[j] == held_cells(before,held)[j] by {
             let id = held[j];
@@ -5586,7 +5641,7 @@ pub(crate) closed spec fn opened(ends: Seq<usize>, i: int) -> bool {
 pub(crate) closed spec fn passed(a: Gen, b: Gen, bs: Seq<(Expr, Block)>, fallback: Block, i: int, x: Ctx,
                 code: Seq<u32>, c: Snapshot, to: int, bt: int, d: Snapshot, o: Outcome, t: Store) -> bool {
     let s = store(a, x, c);
-    ||| (o is Returned || o is Raised) && arrived(a, b, x, code, c, d, o, t, bt)
+    ||| (o is Returned || o is Raised || o is Goto) && arrived(a, b, x, code, c, d, o, t, bt)
     ||| reaches(x.l, code, c, d) && d.0.len() == c.0.len() && {
         ||| o is Normal && d.3 == to && store(a, x, d) == t
         ||| o is Broke && a.exits.len() < b.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0)
@@ -5705,7 +5760,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
         let d = choose |d: Snapshot| #[trigger] passed(a, g0, bs, fallback, i, x, code, c, to, bt, d, o, t);
         if (o is Normal && d.3 == to && store(a, x, d) == t)
             || (o is Broke && a.exits.len() < g0.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0))
-            || ((o is Returned || o is Raised) && arrived(a, g0, x, code, c, d, o, t, bt)) {
+            || ((o is Returned || o is Raised || o is Goto) && arrived(a, g0, x, code, c, d, o, t, bt)) {
             assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, d, o, t));
         } else {
             assert(d.3 == g0.code.len());
@@ -5841,7 +5896,7 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
         if o is Normal && d.3 == to && store(a, x, d) == t {
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         } else if (o is Broke && a.exits.len() < g.exits.len() && d.3 == bt && reached_with_locals(a,x,code,c,d,t,o->Broke_0))
-            || ((o is Returned || o is Raised) && arrived(a, g, x, code, c, d, o, t, bt)) {
+            || ((o is Returned || o is Raised || o is Goto) && arrived(a, g, x, code, c, d, o, t, bt)) {
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         } else if d.3 == g.code.len()
             && chosen(bs, fallback, a.scope, x, s)
@@ -5919,7 +5974,7 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body
             }
             assert(halts(a,w,x,code,c,end));
             let d = choose |d: Snapshot| #[trigger] arrived(a,w,x,code,c,d,o,t,end);
-            if o is Returned || o is Raised {
+            if o is Returned || o is Raised || o is Goto {
                 assert(arrived(a,b,x,code,c,d,o,t,to));
             } else {
                 let live = if o is Broke { o->Broke_0 } else { t.locals };

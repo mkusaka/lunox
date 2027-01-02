@@ -9,9 +9,6 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::environment::child_environment;
 use crate::kernels::function_body::lower_main_prototype;
 use crate::kernels::global_declaration::global_declaration;
-use crate::kernels::goto_lowering::{
-    Labels, collect_labels, goto_site, mark_named_label, patch_labels, record_scoped_goto,
-};
 #[cfg(test)]
 use crate::kernels::main_lowering::main_generator;
 #[cfg(any(test, kani))]
@@ -275,7 +272,6 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    pub(crate) labels: Vec<Labels>,
     pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
@@ -334,31 +330,14 @@ impl Generator<'_> {
         self.children.push(Origin::source(info, children));
     }
 
-    // Labels of a block are declared only when it has some, which keeps the
-    // label stack unallocated in most functions.
-    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
-        // Empty label scopes never shadow an outer target.
-        let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
-        if declared {
-            self.labels.push(collect_labels(body, self.top, repeat)?);
-        }
-        Ok(declared)
-    }
-
-    #[cold]
-    pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
-        let labels = self.labels.pop().ok_or("missing label scope")?;
-        patch_labels(&labels.entries, &mut self.proto.code, start)
-    }
-
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
-            Stmt::Label(name) => self.mark_label(name),
-            Stmt::Goto(name) => self.jump_to(name),
-            Stmt::Local(..)
+            Stmt::Label(..)
+            | Stmt::Goto(..)
+            | Stmt::Local(..)
             | Stmt::LocalFunction(..)
             | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
@@ -372,20 +351,6 @@ impl Generator<'_> {
             | Stmt::Call(_)
             | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
-    }
-
-    #[cold]
-    fn mark_label(&mut self, name: &str) -> Result<()> {
-        let labels = self.labels.last_mut().ok_or("missing label")?;
-        mark_named_label(labels, name, &self.proto.code, &mut self.last_label_pc)
-    }
-
-    #[cold]
-    fn jump_to(&mut self, name: &str) -> Result<()> {
-        let (scope, index, level) = goto_site(&self.labels, name).ok_or("unresolved goto")?;
-        let pc = self.reserve_goto(level)?;
-        record_scoped_goto(&mut self.labels, scope, index, pc);
-        Ok(())
     }
 }
 
@@ -1795,8 +1760,9 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
         let block = compile(b"do local x=1 if x then print(x) end end")?;
         let (mut generator, _) = main_generator(None, None);
-        statements(&mut generator, &block, false)?;
-        assert_eq!(generator.labels.capacity(), 0);
+        let mut labels = Vec::new();
+        statements(&mut generator, &mut labels, &block, false)?;
+        assert_eq!(labels.capacity(), 0);
         Ok(())
     }
 
@@ -1805,9 +1771,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         use crate::kernels::statement::merge_nil;
 
         let (mut g, _) = main_generator(None, None);
-        g.declare_labels(&compile(b"::entry::")?, false)?;
+        let mut labels = Vec::new();
+        g.declare_labels(&mut labels, &compile(b"::entry::")?, false)?;
         g.emit(Op::Loadnil, 0, 0, 0)?;
-        g.mark_label("entry")?;
+        g.mark_label(&mut labels, "entry")?;
         g.emit(Op::Loadnil, 1, 0, 0)?;
         let marked = g.proto.code.clone();
         merge_nil(&mut g, 1)?;

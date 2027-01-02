@@ -16,6 +16,7 @@ use crate::{
             compare, expression, fallthrough_operand, literal_truth, load, local_math, operand,
             place, read, unparen,
         },
+        goto_lowering::Labels,
         local_function::local_function,
         loop_words::loop_words,
         operands::short_constant,
@@ -1117,16 +1118,30 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
 
 // One statement. Those without a theorem are lowered by other_statement.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
-        && layout_site(*stmt, final(layout)@) && final(layout)@.left == old(g)@.code.len()
+        && layout_site(*stmt, final(layout)@) && site_recorded(final(layout)@,final(stack)@)
+        && final(layout)@.left == old(g)@.code.len()
         && final(layout)@.right == final(g)@.code.len()
-        && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
+        && (*stmt is Label ==> final(g)@==old(g)@
+            && marked_active(old(stack)@,final(stack)@,stmt->Label_0@,old(g).proto.code.len())
+            && final(layout)@.mark==Some(active_mark(final(stack)@))
+            && (forall |j:usize| j<old(stack).len()
+                && pending_scope(old(stack)@[j as int].entries@,j,old(g).proto.code.len() as int)
+                ==> #[trigger] pending_scope(final(stack)@[j as int].entries@,j,final(g).proto.code.len() as int)))
+        && (*stmt is Goto ==> final(layout)@.jump_words==Some((old(g)@,final(g)@))
+            && goto_lowering::goto_words(old(g)@,final(g)@,
+            final(layout)@.jump.unwrap().level as int,final(layout)@.jump.unwrap().pc as int)
+            && goto_lowering::emitted_site(old(g)@,final(g)@,old(stack)@,final(stack)@,stmt->Goto_0@))
+        && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==>
+            final(g)@.exits == old(g)@.exits && final(stack)@==old(stack)@),
     decreases stmt, 5int,
 ))]
 pub(crate) fn statement(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     stmt: &Stmt,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutSite>,
 ) -> Result<()> {
@@ -1136,9 +1151,11 @@ pub(crate) fn statement(
         return failure("local without a register");
     }
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; }
+    proof_decl! { let ghost start = g@; let ghost before_labels=stack@; }
     #[cfg(verus_keep_ghost)]
     let mut blocks = verus_exec_expr!(Ghost(Seq::<LayoutBlock>::empty()));
+    #[cfg(verus_keep_ghost)]
+    let mut jump: Ghost<Option<goto_lowering::SiteOrigin>> = verus_exec_expr!(Ghost(None));
     let out = match stmt {
         Stmt::LocalFunction(name, rhs) => local_function(g, name, rhs),
         Stmt::Local(names, exprs) => {
@@ -1164,6 +1181,7 @@ pub(crate) fn statement(
             let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
             scope(
                 g,
+                stack,
                 body,
                 #[cfg(verus_keep_ghost)]
                 &mut child,
@@ -1179,6 +1197,7 @@ pub(crate) fn statement(
         Stmt::If(branches, fallback) => {
             conditional(
                 g,
+                stack,
                 branches,
                 fallback,
                 #[cfg(verus_keep_ghost)]
@@ -1193,6 +1212,7 @@ pub(crate) fn statement(
             let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
             repeat_loop(
                 g,
+                stack,
                 body,
                 until,
                 #[cfg(verus_keep_ghost)]
@@ -1211,6 +1231,7 @@ pub(crate) fn statement(
             let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
             numeric_loop(
                 g,
+                stack,
                 name,
                 first,
                 last,
@@ -1232,6 +1253,7 @@ pub(crate) fn statement(
             let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
             generic_loop(
                 g,
+                stack,
                 names,
                 values,
                 body,
@@ -1251,6 +1273,7 @@ pub(crate) fn statement(
             let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
             while_loop(
                 g,
+                stack,
                 condition,
                 body,
                 #[cfg(verus_keep_ghost)]
@@ -1288,21 +1311,73 @@ pub(crate) fn statement(
             proof! { break_step(start, g@, *stmt); }
             Ok(())
         }
+        Stmt::Label(name) => {
+            g.mark_label(stack, name)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                marked_statement(start,*stmt);
+                active_mark_name(before_labels,stack@,name@,g.proto.code.len());
+            }
+            Ok(())
+        }
+        Stmt::Goto(name) => {
+            #[cfg(verus_keep_ghost)]
+            let mut site = verus_exec_expr!(Ghost(goto_lowering::SiteOrigin {
+                name:name@,pc:0,scope:0,depth:0,top:0,level:0,
+            }));
+            g.jump_to(
+                stack,
+                name,
+                #[cfg(verus_keep_ghost)]
+                &mut site,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                proof! {
+                    goto_statement(start,g@,*stmt,site@);
+                    goto_lowering::goto_word_view(start,g@,site@.level as int,site@.pc as int);
+                }
+                jump = verus_exec_expr!(Ghost(Some(site@)));
+            }
+            Ok(())
+        }
         _ => g.other_statement(stmt),
     };
     #[cfg(verus_keep_ghost)]
     {
-        *layout = verus_exec_expr!(Ghost(LayoutSite {left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@}));
+        proof! {
+            if out.is_ok() && !(*stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat || *stmt is For
+                || *stmt is ForIn || *stmt is Label || *stmt is Goto) {
+                label_stack_same(before_labels);
+                label_stack_extends(before_labels,start.code.len() as int,g@.code.len() as int);
+            }
+        }
+        *layout = verus_exec_expr!(Ghost(LayoutSite {
+            left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@,
+            mark:if *stmt is Label {Some(active_mark(stack@))} else {None}, jump:jump@,
+            jump_words:if *stmt is Goto {Some((start,g@))} else {None},
+        }));
+        proof! { if out.is_ok() { record_site(layout@,stack@); } }
     }
     out
 }
 
 // The statements of a block, whose locals stay declared.
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(70))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
         && out.unwrap() == declares_closer(body@, body@.len() as int)
+        && grouped_runs(body@,final(layout)@.sites,final(layout)@.runs,old(g)@,layout_image(final(layout)@,old(g)@))
+        && layout_image(final(layout)@,old(g)@).code.len()==final(g)@.code.len()
+        && goto_lowering::patched_scope(layout_image(final(layout)@,old(g)@).code,final(g)@.code,final(layout)@.labels)
+        && goto_lowering::keeps_goto_closes(layout_image(final(layout)@,old(g)@).code,final(g)@.code,final(layout)@.labels)
+        && goto_lowering::scope_sites(final(layout)@.labels,layout_image(final(layout)@,old(g)@).code,old(g).proto.code.len())
+        && goto_lowering::layout_targets(body@,final(layout)@.sites,final(layout)@.labels)
+        && goto_lowering::layout_levels(body@,final(layout)@.labels,repeat,old(g)@.top)
+        && pending_recorded(final(layout)@,final(stack)@)
         && layout_block(*body, final(layout)@) && final(layout)@.left == old(g)@.code.len()
         && final(layout)@.right == final(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
@@ -1312,13 +1387,16 @@ pub(crate) fn statement(
 ))]
 pub(crate) fn statements(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     body: &Block,
     repeat: bool,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost first = g@; }
-    let declared = g.declare_labels(body, repeat)?;
+    proof_decl! { let ghost first = g@; let ghost outer_stack=stack@; }
+    let declared = g.declare_labels(stack, body, repeat)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost declared_stack=stack@; }
     let start = g.position();
     let outer_line = g.current_line();
     let mut close_local = false;
@@ -1328,15 +1406,29 @@ pub(crate) fn statements(
     proof_decl! {
         let ghost mut m = first;
         let ghost mut sites = Seq::<LayoutSite>::empty();
+        let ghost mut groups = Seq::<RunGroup>::empty();
         let ghost mut before = upto(body@, first.scope, 0);
         let ghost mut last: spec_fn(Scope) -> Steps = |h: Scope| one(body@[0], h);
     }
     #[cfg(verus_keep_ghost)]
-    proof! { no_statements(first, body@); }
+    proof! {
+        no_statements(first,body@); no_groups(body@,first); label_stack_same(declared_stack); empty_recorded(declared_stack);
+        if declared { goto_lowering::no_marks(body@,declared_stack.last()); }
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
             steps(first, g@, upto(body@, first.scope, i as int)),
-            sites.len() == i, ordered_sites(sites),
+            sites.len() == i, ordered_sites(sites), tiled_sites(sites,first.code.len() as int,g@.code.len() as int),
+            grouped_runs(body@,sites,groups,first,g@), block_recorded(sites,stack@),
+            label_stack(stack@,g@.code.len() as int), kept_label_stack(declared_stack,stack@),
+            declared==declares_label(body@), start==first.code.len(),
+            if declared {
+                declared_stack==outer_stack.push(declared_stack.last())
+                    && goto_lowering::label_plan(declared_stack.last().entries@,body@,repeat,first.top)
+                    && declared_stack.last().opened@==start && marks_match(body@,sites,stack@.last())
+            } else { declared_stack==outer_stack },
+            previous_nil ==> groups.len()>0 && groups.last().pre==m
+                && last(m.scope)==span(body@,groups.last().from,i as int,m.scope),
             forall |j:int| 0<=j<i ==> ({
                 let p=#[trigger] sites[j]; first.code.len()<=p.left<=p.right<=g@.code.len() && layout_site(body@[j],p)
             }),
@@ -1351,15 +1443,19 @@ pub(crate) fn statements(
         g.statement_line()?;
         let pc = g.position();
         #[cfg(verus_keep_ghost)]
-        proof_decl! { let ghost old_gen = g@; }
+        proof_decl! { let ghost old_gen = g@; let ghost before_stmt=stack@; }
         #[cfg(verus_keep_ghost)]
         let mut site = verus_exec_expr!(Ghost(LayoutSite {
             left: 0,
             right: 0,
-            blocks: Seq::empty()
+            blocks: Seq::empty(),
+            mark: None,
+            jump: None,
+            jump_words: None,
         }));
         statement(
             g,
+            stack,
             &body[i],
             #[cfg(verus_keep_ghost)]
             &mut site,
@@ -1381,9 +1477,10 @@ pub(crate) fn statements(
                 let next: spec_fn(Scope) -> Steps = |h: Scope| one(body@[i as int], h);
                 assert(new_gen.code =~= old_gen.code.push(new_gen.code.last()));
                 if fuse && g@ != new_gen {
-                    let all = chain(last(m.scope), next);
                     let joined: spec_fn(Scope) -> Steps = |h: Scope| chain(last(h), next);
                     fused_step(first, m, old_gen, new_gen, g@, before, last, next, body@, i as int);
+                    group_image(body@,sites,groups,first,old_gen);
+                    span_more(body@,groups.last().from,i as int,m.scope);
                     last = joined;
                 } else {
                     m = old_gen;
@@ -1403,7 +1500,29 @@ pub(crate) fn statements(
             assert(old_gen.code.len()<=g@.code.len());
             if i>0 { assert(sites.last()==sites[i as int-1]); }
             if current_nil { assert(p.left+1==p.right && p.right==g@.code.len()); }
-            let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p)};
+            assert(p.right==g@.code.len());
+            if fuse { label_stack_extends(stack@,old_gen.code.len() as int,g@.code.len() as int); }
+            label_stack_kept(declared_stack,before_stmt,stack@);
+            if declared {
+                if body@[i as int] is Label { goto_lowering::marked_layout_entry(before_stmt,stack@,body@[i as int]->Label_0@,pc,p); }
+                marks_append(body@,sites,p,before_stmt.last(),stack@.last());
+            }
+            tile_append(sites,p,first.code.len() as int,old_gen.code.len() as int);
+            if fuse && g@ != new_gen {
+                let r=groups.last();
+                assert(r.post==old_gen && group_site(r,p));
+                assert(last(m.scope)==span(body@,r.from,i as int+1,m.scope));
+                fuse_group(body@,sites,groups,first,old_gen,g@,p);
+                groups=groups.update(groups.len()-1,RunGroup {to:i as int+1,post:g@,..r});
+            } else {
+                append_group(body@,sites,groups,first,old_gen,g@,p);
+                groups=groups.push(RunGroup {from:i as int,to:i as int+1,pre:old_gen,post:g@});
+                if current_nil { span_one(body@,i as int,m.scope); }
+            }
+            if fuse && g@!=new_gen { record_site(p,stack@); }
+            record_append(sites,p,before_stmt,stack@);
+            let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p),runs:groups,
+                labels:Set::empty(),owner:None,pending:ISet::empty()};
             layout_append(*body,sites,next,p);
             sites = next.sites;
         }
@@ -1413,31 +1532,55 @@ pub(crate) fn statements(
     }
     g.end_statement_lines(outer_line);
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost ran = g@; }
+    proof_decl! { let ghost ran = g@; let ghost ran_stack=stack@; let ghost ran_depth=stack.len(); }
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(body@.take(body@.len() as int) =~= body@);
         finished(first, ran, *body);
     }
     if declared {
-        g.close_labels(start)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            goto_lowering::ready_labels(body,sites,declared_stack,stack@,repeat,first.top,start,ran.code.len() as int);
+            goto_lowering::output_targets(*body,sites,repeat,first.top,declared_stack.last(),stack@.last());
+        }
+        g.close_labels(stack, start)?;
         #[cfg(verus_keep_ghost)]
         proof! { relabelled(first, ran, g@, *body); }
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            goto_lowering::empty_patch(body@,sites,ran.code,start);
+            goto_lowering::empty_levels(body@,repeat,first.top);
+        }
     }
     #[cfg(verus_keep_ghost)]
+    proof! { goto_lowering::scoped_stack_done(outer_stack,declared_stack,ran_stack,stack@,declared,g@.code.len() as int); }
+    #[cfg(verus_keep_ghost)]
     {
-        *layout = verus_exec_expr!(Ghost(LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites}));
-        proof! { layout_finish(*body,layout@); }
+        *layout = verus_exec_expr!(Ghost(LayoutBlock {
+            left:first.code.len() as int,right:g@.code.len() as int,sites,runs:groups,
+            labels:if declared {ran_stack.last().entries@.to_set()} else {Set::empty()},
+            owner:if declared {Some((ran_stack.len()-1) as usize)} else {None},
+            pending:pending_at(sites,if declared {Some((ran_stack.len()-1) as usize)} else {None}),
+        }));
+        proof! {
+            assert(ran_stack.len()==ran_depth);
+            record_close(*body,layout@,ran_stack,stack@,ran.code.len() as int);
+            group_image(body@,sites,groups,first,ran);
+            layout_finish(*body,layout@);
+        }
     }
     Ok(close_local)
 }
 
 // A block. Its locals leave scope again and captured slots are closed.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, block_meaning(*body, old(g)@.scope))
-        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && pending_recorded(final(layout)@,final(stack)@) && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && final(layout)@.left == old(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (exists |inner: Gen| #[trigger] scope_boundary(old(g)@,inner,final(g)@,old(g).proto.protos.len(),final(g).proto.protos@)),
@@ -1445,6 +1588,7 @@ pub(crate) fn statements(
 ))]
 pub(crate) fn scope(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     body: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<()> {
@@ -1457,6 +1601,7 @@ pub(crate) fn scope(
     let previous = g.inside_closing_scope;
     let direct_close = statements(
         g,
+        stack,
         body,
         false,
         #[cfg(verus_keep_ghost)]
@@ -1497,6 +1642,7 @@ pub(crate) fn scope(
         }
         assert(g@.scope.locals =~= start.scope.locals);
         left_block(start, inner, closed, g@, *body);
+        label_stack_extends(stack@,inner.code.len() as int,g@.code.len() as int);
         assert(first_child == old(g).proto.protos.len() && children == g.proto.protos@);
         assert(scope_boundary(start,inner,g@,first_child,children));
     }
@@ -1541,15 +1687,18 @@ use super::sequence as close_scan;
 // A while loop. Its breaks land behind it, before the CLOSE for what an
 // iteration may have left open.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && pending_recorded(final(layout)@,final(stack)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left_loop(*test, *body, old(g)@.scope, n)),
     decreases Stmt::While(*test,*body),4int,
 ))]
 #[inline(never)]
 pub(crate) fn while_loop(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     test: &Expr,
     body: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
@@ -1560,6 +1709,7 @@ pub(crate) fn while_loop(
     let outer = g.exits.len();
     let (first_child, body_start) = while_words(
         g,
+        stack,
         test,
         body,
         #[cfg(verus_keep_ghost)]
@@ -1596,6 +1746,8 @@ pub(crate) fn while_loop(
             looped_out(start, words, words, words, body_start as int, *test, *body);
         }
     }
+    #[cfg(verus_keep_ghost)]
+    proof! { label_stack_extends(stack@,words.code.len() as int,g@.code.len() as int); }
     Ok(())
 }
 
@@ -1642,16 +1794,18 @@ impl Generator<'_> {
 // The words of a while loop up to the exits of its breaks, which the
 // caller patches. Returns what the caller needs to decide on their CLOSE.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
-        && out.unwrap().1 <= final(g)@.code.len()
+        && out.unwrap().1 <= final(g)@.code.len() && pending_recorded(final(layout)@,final(stack)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n))
             && no_tbc_exit(old(g)@,final(g)@,out.unwrap().1 as int,looped(*test,*body,old(g)@.scope,n)),
     decreases Stmt::While(*test,*body),3int,
 ))]
 pub(crate) fn while_words(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     test: &Expr,
     body: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
@@ -1673,8 +1827,11 @@ pub(crate) fn while_words(
     proof_decl! { let ghost tested = g@; }
     let first_child = g.child_count();
     let body_start = g.position();
+    #[cfg(verus_keep_ghost)]
+    proof! { label_stack_extends(stack@,start.code.len() as int,g@.code.len() as int); }
     scope(
         g,
+        stack,
         body,
         #[cfg(verus_keep_ghost)]
         layout,
@@ -1694,22 +1851,28 @@ pub(crate) fn while_words(
         g.patch(skip)?;
     }
     #[cfg(verus_keep_ghost)]
-    proof! { loop_runs(start, tested, ran, closed, g@, *test, *body); }
+    proof! {
+        loop_runs(start, tested, ran, closed, g@, *test, *body);
+        label_stack_extends(stack@,ran.code.len() as int,g@.code.len() as int);
+    }
     Ok((first_child, body_start))
 }
 
 // A repeat loop. The condition sees the locals of the body, and what an
 // iteration may have left open is closed before the next one and on exit.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && pending_recorded(final(layout)@,final(stack)@)
         && forall |n: nat| runs(old(g)@,final(g)@,#[trigger] repeat_finished(*body,*until,old(g)@.scope,n)),
     decreases Stmt::Repeat(*body,*until),3int,
 ))]
 #[inline(never)]
 pub(crate) fn repeat_loop(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     body: &Block,
     until: &Expr,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
@@ -1729,6 +1892,7 @@ pub(crate) fn repeat_loop(
     let first_child = g.child_count();
     let direct_close = statements(
         g,
+        stack,
         body,
         true,
         #[cfg(verus_keep_ghost)]
@@ -1818,6 +1982,7 @@ pub(crate) fn repeat_loop(
         same_prefix(start.scope.locals, closed.scope.locals, named, base);
         assert(g@.scope.locals =~= start.scope.locals);
         assert(g@ == outside(start, closed));
+        label_stack_extends(stack@,inner.code.len() as int,g@.code.len() as int);
     }
     Ok(())
 }
@@ -1825,9 +1990,11 @@ pub(crate) fn repeat_loop(
 // A numeric for: init, limit and step in the three registers from base, the
 // last of which is the loop variable. The breaks land behind FORLOOP.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= 255,
+    requires sane(old(g)@), old(g)@.top <= 255, label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && pending_recorded(final(layout)@,final(stack)@)
         && runs(old(g)@, final(g)@, left(counted(*name, *first, *last, **step, *body, old(g)@.scope))),
     decreases Stmt::For(*name,*first,*last,*step,*body),3int,
 ))]
@@ -1835,6 +2002,7 @@ pub(crate) fn repeat_loop(
 #[allow(clippy::ptr_arg, clippy::borrowed_box)] // Measure the original loop node.
 pub(crate) fn numeric_loop(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     name: &String,
     first: &Expr,
     last: &Expr,
@@ -1869,8 +2037,11 @@ pub(crate) fn numeric_loop(
     let first_child = g.child_count();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { label_stack_extends(stack@,start.code.len() as int,prepared.code.len() as int); }
     scope(
         g,
+        stack,
         body,
         #[cfg(verus_keep_ghost)]
         layout,
@@ -1945,6 +2116,7 @@ pub(crate) fn numeric_loop(
         same_prefix(start.scope.locals, ended.scope.locals, named, base);
         assert(g@.scope.locals =~= start.scope.locals);
         assert(g@.scope == start.scope);
+        label_stack_extends(stack@,ran.code.len() as int,g@.code.len() as int);
     }
     Ok(())
 }
@@ -1952,9 +2124,11 @@ pub(crate) fn numeric_loop(
 // A generic for: iterator, state, control and closing value in the four
 // registers from base, the loop variables above them.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= 255,
+    requires sane(old(g)@), old(g)@.top <= 255, label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && pending_recorded(final(layout)@,final(stack)@)
         && runs(old(g)@, final(g)@, generic_meaning(names@, values@, *body, old(g)@.scope)),
     decreases Stmt::ForIn(*names,*values,*body),3int,
 ))]
@@ -1962,6 +2136,7 @@ pub(crate) fn numeric_loop(
 #[allow(clippy::ptr_arg)] // Measure the original iterator loop node.
 pub(crate) fn generic_loop(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     names: &Vec<String>,
     values: &Vec<Expr>,
     body: &Block,
@@ -2032,8 +2207,11 @@ pub(crate) fn generic_loop(
     let first_child = g.child_count();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { label_stack_extends(stack@,start.code.len() as int,prepared.code.len() as int); }
     scope(
         g,
+        stack,
         body,
         #[cfg(verus_keep_ghost)]
         layout,
@@ -2135,6 +2313,7 @@ pub(crate) fn generic_loop(
         assert(words.exits.take(outer as int) =~= start.exits);
         generic_exited(start, args, prepared, ran, outside(start, words), outside(start, patched), g@,
             names@, values@, *body);
+        label_stack_extends(stack@,ran.code.len() as int,g@.code.len() as int);
     }
     Ok(())
 }
@@ -2142,10 +2321,12 @@ pub(crate) fn generic_loop(
 // If, its elseif branches and else. Each test jumps to the next one and
 // each taken branch jumps past the rest.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@),
+    requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
+        && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope))
         && final(layout)@.len()==branches@.len()+1
+        && (forall |j:int| 0<=j<final(layout)@.len() ==> pending_recorded(#[trigger] final(layout)@[j],final(stack)@))
         && layout_block(*fallback,final(layout)@[branches@.len() as int])
         && child_at(final(layout)@[branches@.len() as int],old(g)@.code.len() as int,final(g)@.code.len() as int)
         && forall |j:int| 0<=j<branches@.len() ==> layout_block(branches@[j].1,#[trigger] final(layout)@[j])
@@ -2156,30 +2337,31 @@ pub(crate) fn generic_loop(
 #[allow(clippy::ptr_arg)] // Verus measures the recursion by the vector.
 pub(crate) fn conditional(
     g: &mut Generator<'_>,
+    stack: &mut Vec<Labels>,
     branches: &Vec<(Expr, Block)>,
     fallback: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<Seq<LayoutBlock>>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; let ghost mut blocks=Seq::<LayoutBlock>::empty(); }
+    proof_decl! { let ghost start = g@; let ghost initial=stack@; let ghost mut blocks=Seq::<LayoutBlock>::empty(); }
     #[cfg(verus_keep_ghost)]
-    proof! { no_branches(start, branches@, *fallback); }
+    proof! { no_branches(start, branches@, *fallback); label_stack_same(initial); }
     let mut ends: Vec<usize> = Vec::new();
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= branches.len(), start == old(g)@, sane(start), widened(start, g@),
             branched(start, g@, branches@, *fallback, i as int, ends@),
-            blocks.len()==i,
+            label_stack(stack@,g@.code.len() as int), kept_label_stack(initial,stack@), blocks.len()==i,
             forall |j:int| 0<=j<i ==> layout_block(branches@[j].1,#[trigger] blocks[j])
-                && child_at(blocks[j],start.code.len() as int,g@.code.len() as int),
+                && child_at(blocks[j],start.code.len() as int,g@.code.len() as int) && pending_recorded(blocks[j],stack@),
             forall |j: int| 0 <= j < ends@.len() ==> start.code.len() <= #[trigger] ends@[j] < g@.code.len()
                 && !stopped(start, g@, ends@[j] as int),
         decreases branches.len() - i,
     ))]
     while i < branches.len() {
         #[cfg(verus_keep_ghost)]
-        proof_decl! { let ghost (g0, before) = (g@, ends@); }
+        proof_decl! { let ghost (g0, before) = (g@, ends@); let ghost before_branch=stack@; }
         let test = &branches[i].0;
         let body = &branches[i].1;
         #[cfg(verus_keep_ghost)]
@@ -2195,9 +2377,12 @@ pub(crate) fn conditional(
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost g1 = g@; }
         #[cfg(verus_keep_ghost)]
+        proof! { label_stack_extends(stack@,g0.code.len() as int,g1.code.len() as int); }
+        #[cfg(verus_keep_ghost)]
         let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
         scope(
             g,
+            stack,
             body,
             #[cfg(verus_keep_ghost)]
             &mut child,
@@ -2216,12 +2401,15 @@ pub(crate) fn conditional(
         #[cfg(verus_keep_ghost)]
         proof! {
             next_branch(start, g0, g1, g2, g3, g@, branches@, *fallback, i as int, before, ends@);
+            label_stack_extends(stack@,g2.code.len() as int,g@.code.len() as int);
+            label_stack_kept(initial,before_branch,stack@);
+            carry_blocks(blocks,before_branch,stack@);
             blocks=blocks.push(child@);
         }
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost tested = g@; }
+    proof_decl! { let ghost tested = g@; let ghost before_tail=stack@; }
     #[cfg(verus_keep_ghost)]
     proof! {
         let whole = Stmt::If(*branches, *fallback);
@@ -2231,12 +2419,14 @@ pub(crate) fn conditional(
     let mut tail = verus_exec_expr!(Ghost(empty_layout(0)));
     scope(
         g,
+        stack,
         fallback,
         #[cfg(verus_keep_ghost)]
         &mut tail,
     )?;
     #[cfg(verus_keep_ghost)]
     {
+        proof! { carry_blocks(blocks,before_tail,stack@); }
         *layout = verus_exec_expr!(Ghost(blocks.push(tail@)));
     }
     #[cfg(verus_keep_ghost)]
@@ -2260,6 +2450,9 @@ pub(crate) fn conditional(
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
-    proof! { last_branch(start, tested, last, g@, branches@, *fallback, ends@); }
+    proof! {
+        last_branch(start,tested,last,g@,branches@,*fallback,ends@);
+        label_stack_kept(initial,before_tail,stack@);
+    }
     Ok(())
 }

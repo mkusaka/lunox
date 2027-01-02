@@ -37,6 +37,7 @@ pub(crate) fn lower_function_body(
     let mut layout = verus_exec_expr!(Ghost(empty_layout(g@.code.len() as int)));
     statements(
         g,
+        &mut Vec::new(),
         body,
         false,
         #[cfg(verus_keep_ghost)]

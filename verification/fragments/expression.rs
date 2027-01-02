@@ -3835,11 +3835,13 @@ proof fn immediate_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, fli
         lowering::encodable(event_id, flip, i), lowering::correct(w, event_id, flip, i), grows(read, b),
         0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
     ensures stepped(read, b, against(op, flip, i), dest, reg),
+        b.code.len()==read.code.len()+2, result_suffix(b,dest,read.code.len() as int),
 {
     let f = against(op, flip, i);
     words();
     lowering::emitted_words(read.code, w, dest as u8, reg as u8);
     lowering::immediate_primary(w,event_id,flip,i);
+    lowering::immediate_fields(w,event_id,flip,i,dest as u8,reg as u8);
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
         && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
         completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
@@ -3900,8 +3902,10 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
         tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
         (helper & (1u32 << 15) != 0) == flip,
     ensures stepped(read,b,against_constant(op,flip,value),dest,reg),
+        result_suffix(b,dest,read.code.len() as int),
 {
     words();
+    assert(b.code[read.code.len() as int]==w && b.code[read.code.len() as int+1]==helper);
     {
         let f = against_constant(op, flip, value);
         assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
@@ -4049,7 +4053,9 @@ proof fn chain_literal(a: Gen, left: Gen, b: Gen, first: Expr, steps: Seq<(&'sta
         yields(a.code.len() as int,left,folded(first,steps.take(i),a.scope),dest,dest,false),
         value is Int || value is Float, folding::unfolded_number(steps[i].1)==Some(folding::number_constant(value)),
         folds_to(steps[i].1,value), stepped(left,b,against_constant(steps[i].0@,false,value),dest,dest),
+        b.code.len()==left.code.len()+2, result_suffix(b,dest,left.code.len() as int),
     ensures grows(a,b), yields(a.code.len() as int,b,folded(first,steps.take(i+1),a.scope),dest,dest,false),
+        tail_for(a.code.len() as int,b,folded(first,steps.take(i+1),a.scope),dest,b.code.len()-2),
 {
     let start=a.code.len() as int;
     let f=against_constant(steps[i].0@,false,value);
@@ -4064,6 +4070,8 @@ proof fn chain_literal(a: Gen, left: Gen, b: Gen, first: Expr, steps: Seq<(&'sta
     }
     weaken(start,b,acted(prefix,f),m,dest,dest,true);
     relax(start,b,m,dest,dest,true,dest);
+    assert forall |x:Ctx,s:Store| (#[trigger] m(x,s)).is_some() implies prefix(x,s).is_some() by { reveal(acted); }
+    tail_after_value(a,left,b,m,dest,prefix,dest,dest);
 }
 
 proof fn chain_end(a: Gen, b: Gen, e: Expr, dest: int)
@@ -4447,6 +4455,7 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
 
 // Calls can change the heap but cannot write this frame's locals.
 #[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
 proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
     ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals
         && registrations(eval(e,g,x,s).unwrap().1) == registrations(s),

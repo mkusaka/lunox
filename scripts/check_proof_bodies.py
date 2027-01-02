@@ -4141,16 +4141,7 @@ impl Sweeping for Lua {
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
     if model == "fragments/registration" and name == "needs_close":
-        compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        levels = "self.labels.push(collect_labels(body, self.top, repeat)?);"
-        jump = """let (scope, index, level) = goto_site(&self.labels, name).ok_or("unresolved goto")?;
-        let pc = self.reserve_goto(level)?;"""
-        kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
-        close = """if level < self.top {
-            self.emit(Op::Close, level, 0, 0)?;
-        }"""
-        if compiler.count(levels) != 1 or compiler.count(jump) != 1 or kernel.count(close) != 1:
-            raise ValueError("review nonterminal label level and CLOSE emission")
+        # The label level, lookup, and CLOSE reservation now use checked shared kernels.
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         if bytevm.count('return Err("out of order to-be-closed register".into());') != 1:
             raise ValueError("review close registration diagnostic for register order")

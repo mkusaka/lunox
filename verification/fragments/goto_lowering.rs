@@ -3,10 +3,10 @@ use super::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_set_inv};
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
-use super::statement::source_layout::{LayoutBlock,layout_block,layout_map,source_at};
+use super::statement::source_layout::{LayoutBlock,enclosing_blocks,label_resume_pc,layout_block,layout_lookup,layout_map,layout_mark,source_at,source_at_root};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 verus! {
 
@@ -19,6 +19,85 @@ pub(crate) struct SiteOrigin {
     pub depth: usize,
     pub scope: usize,
     pub level: usize,
+}
+
+// The site, parked machine frame and cells belong to the original goto.
+// `visible` changes as enclosing source blocks return; CLOSE is deferred
+// to the single word at the jump site, never a block's fallthrough word.
+struct PendingGoto<R> {
+    site:SiteOrigin,
+    frame:Snapshot,
+    cells:R,
+    live:Store,
+    visible:int,
+}
+
+spec fn pending_frame<R:crate::aliasing::Detach>(p:PendingGoto<R>,x:Ctx) -> bool {
+    &&& p.site.level<=p.site.top && p.site.scope<p.site.depth
+    &&& 0<=p.visible<=p.site.top<=x.l.regs.len()<=p.frame.0.len()
+    &&& p.live.locals.len()==p.site.top && p.live.locals==p.frame.0.take(p.site.top as int)
+    &&& store_heap(p.live)==heap(x.l,p.frame) && p.cells.ids().len()==x.l.regs.len()
+    &&& p.frame.3==if p.site.level<p.site.top {p.site.pc as int-1} else {p.site.pc as int}
+}
+
+struct GotoBoundary {
+    body:Block,
+    scope:Scope,
+    entry:Store,
+    last:Scope,
+}
+
+spec fn escapes_pending<R>(p:PendingGoto<R>,b:GotoBoundary,x:Ctx) -> bool {
+    &&& b.body.len()>0 && !close_pending(b.entry.log,b.entry.locals.len() as int)
+    &&& b.entry.locals.len()<=p.visible
+    &&& super::statement::block_steps(b.body,b.scope,x,b.entry,false)
+        == Some((b.last,Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,p.visible)))
+}
+
+spec fn through_boundary<R>(p:PendingGoto<R>,b:GotoBoundary) -> PendingGoto<R> {
+    PendingGoto {visible:b.entry.locals.len() as int,..p}
+}
+
+proof fn pending_scope_exit<R:crate::aliasing::Detach>(p:PendingGoto<R>,b:GotoBoundary,x:Ctx)
+    requires pending_frame(p,x), escapes_pending(p,b,x),
+    ensures pending_frame(through_boundary(p,b),x),
+        super::statement::block_run(b.body,b.scope,x,b.entry)
+            == Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,through_boundary(p,b).visible))),
+{
+    super::statement::escaping_goto(b.body,b.scope,x,b.entry,b.last,p.site.name,p.live,p.visible);
+}
+
+// Innermost exit first. The frames are reached source evaluations; this
+// relation does not assume that any of the emitted edges already run.
+closed spec fn escape_chain<R>(p:PendingGoto<R>,bs:Seq<GotoBoundary>,x:Ctx) -> bool
+    decreases bs.len(),
+{
+    bs.len()==0 || (escapes_pending(p,bs[0],x) && escape_chain(through_boundary(p,bs[0]),bs.skip(1),x))
+}
+
+proof fn pending_scope_exits<R:crate::aliasing::Detach>(p:PendingGoto<R>,bs:Seq<GotoBoundary>,x:Ctx)
+    -> (q:PendingGoto<R>)
+    requires pending_frame(p,x), escape_chain(p,bs,x),
+    ensures pending_frame(q,x), q.site==p.site && q.frame==p.frame && q.cells==p.cells && q.live==p.live,
+        q.visible==if bs.len()==0 {p.visible} else {bs.last().entry.locals.len() as int},
+        forall |i:int| 0<=i<bs.len() ==> ({let b=#[trigger] bs[i];
+            super::statement::block_run(b.body,b.scope,x,b.entry)
+                ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,b.entry.locals.len() as int)))
+        }),
+    decreases bs.len(),
+{
+    if bs.len()==0 { p } else {
+        let b=bs[0];
+        pending_scope_exit(p,b,x);
+        let rest=bs.skip(1);
+        let q=pending_scope_exits(through_boundary(p,b),rest,x);
+        assert forall |i:int| 0<=i<bs.len() implies ({let u=#[trigger] bs[i];
+            super::statement::block_run(u.body,u.scope,x,u.entry)
+                ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,u.entry.locals.len() as int)))
+        }) by { if i>0 { assert(bs[i]==rest[i-1]); } }
+        if bs.len()>1 { assert(rest.last()==bs.last()); } else { assert(bs.last()==b); }
+        q
+    }
 }
 
 pub(crate) struct LabelPosition {
@@ -177,12 +256,256 @@ pub(crate) closed spec fn marked_name(a:LabelEntries,b:LabelEntries,name:Seq<cha
         && b[i].1.origins@==a[i].1.origins@ && b[i].1.jumps@==a[i].1.jumps@ && b[i].1.level==a[i].1.level
 }
 
+pub(crate) open spec fn marked_active(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize) -> bool {
+    let i=a.len() as int-1;
+    &&& 0<=i && b==a.update(i,b[i])
+    &&& marked_name(a[i].entries@,b[i].entries@,name,pc,b[i].next_mark as int-1)
+}
+
+pub(crate) open spec fn active_mark(b:Seq<kernels::Labels>) -> (String,kernels::Label) {
+    b.last().entries@[b.last().next_mark as int-1]
+}
+
+pub(crate) proof fn active_mark_name(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize)
+    requires marked_active(a,b,name,pc),
+    ensures active_mark(b).0@==name, active_mark(b).1.marked@==Some(pc), active_mark(b).1.pc==pc,
+{
+    assert(b.last()==b[a.len()-1]);
+}
+
+pub(crate) proof fn marked_layout(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize,p:LabelPosition)
+    requires marked_active(a,b,name,pc), names_position(p,name,pc as int),
+    ensures b.last().entries@[b.last().next_mark as int-1].1.pc as int==layout_map(p.layout)[p.path],
+{
+    assert(b.last()==b[a.len()-1]);
+}
+
+pub(crate) closed spec fn marks_match(ss:Seq<Stmt>,sites:Seq<super::statement::source_layout::LayoutSite>,row:kernels::Labels) -> bool {
+    forall |j:int| 0<=j<sites.len() && (#[trigger] ss[j]) is Label ==> ({
+        let name=ss[j]->Label_0@;
+        let pc=sites[j].left;
+        exists |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).0@==name
+            && row.entries@[k].1.marked@==Some(pc as usize) && row.entries@[k].1.pc==pc
+    })
+}
+
+pub(crate) closed spec fn layout_targets(ss:Seq<Stmt>,sites:Seq<super::statement::source_layout::LayoutSite>,pairs:Set<(String,kernels::Label)>) -> bool {
+    &&& forall |p:(String,kernels::Label)| #[trigger] pairs.contains(p) ==> label_index(ss,p.0@).is_some()
+    &&& forall |j:int| 0<=j<sites.len() && (#[trigger] ss[j]) is Label ==> {
+        exists |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.0@==ss[j]->Label_0@
+            && p.1.pc==sites[j].left && p.1.marked@==Some(p.1.pc)
+    }
+}
+
+pub(crate) closed spec fn layout_levels(ss:Seq<Stmt>,pairs:Set<(String,kernels::Label)>,repeat:bool,base:int) -> bool {
+    forall |p:(String,kernels::Label)| #[trigger] pairs.contains(p) ==> ({
+        let i=label_index(ss,p.0@);
+        i.is_some() && p.1.level==base+declared_slots(ss,label_frontier(ss,i.unwrap(),repeat))
+    })
+}
+
+pub(crate) proof fn output_targets(body:Block,sites:Seq<super::statement::source_layout::LayoutSite>,
+    repeat:bool,top:int,plan:kernels::Labels,row:kernels::Labels)
+    requires marks_match(body@,sites,row), kept_label_row(plan,row), label_plan(plan.entries@,body@,repeat,top),
+    ensures layout_targets(body@,sites,row.entries@.to_set()), layout_levels(body@,row.entries@.to_set(),repeat,top),
+{
+    let ss=body@;
+    assert forall |p:(String,kernels::Label)| #[trigger] row.entries@.to_set().contains(p) implies ({
+        let i=label_index(ss,p.0@);
+        i.is_some() && p.1.level==top+declared_slots(ss,label_frontier(ss,i.unwrap(),repeat))
+    }) by {
+        let k=choose |k:int| 0<=k<row.entries.len() && #[trigger] row.entries@[k]==p;
+        assert(row.entries@[k]==p && plan.entries@[k].0==p.0 && plan.entries@[k].1.level==p.1.level);
+        planned_target(plan.entries@,ss,repeat,top,p.0@,k);
+    }
+    assert forall |j:int| 0<=j<sites.len() && (#[trigger] ss[j]) is Label implies ({
+        exists |p:(String,kernels::Label)| #[trigger] row.entries@.to_set().contains(p) && p.0@==ss[j]->Label_0@
+            && p.1.pc==sites[j].left && p.1.marked@==Some(p.1.pc)
+    }) by {
+        let k=choose |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).0@==ss[j]->Label_0@
+            && row.entries@[k].1.marked@==Some(sites[j].left as usize) && row.entries@[k].1.pc==sites[j].left;
+        assert(row.entries@.to_set().contains(row.entries@[k]));
+    }
+}
+
+pub(crate) proof fn target_row(ss:Seq<Stmt>,sites:Seq<super::statement::source_layout::LayoutSite>,row:kernels::Labels,name:Seq<char>)
+    requires layout_targets(ss,sites,row.entries@.to_set()), sites.len()==ss.len(),
+    ensures has_label(row.entries@,name)==label_index(ss,name).is_some(),
+{
+    super::statement::label_index_view(ss,name);
+    if let Some(i)=label_index(ss,name) {
+        let p=choose |p:(String,kernels::Label)| #[trigger] row.entries@.to_set().contains(p) && p.0@==name
+            && p.1.pc==sites[i].left && p.1.marked@==Some(p.1.pc);
+        let j=choose |j:int| 0<=j<row.entries.len() && #[trigger] row.entries@[j]==p;
+        assert(row.entries@[j].0@==name);
+        assert(has_label(row.entries@,name));
+    } else if has_label(row.entries@,name) {
+        let j=choose |j:int| 0<=j<row.entries.len() && (#[trigger] row.entries@[j]).0@==name;
+        assert(row.entries@.to_set().contains(row.entries@[j]));
+    }
+}
+
+pub(crate) proof fn empty_patch(ss:Seq<Stmt>,sites:Seq<super::statement::source_layout::LayoutSite>,code:Seq<u32>,start:usize)
+    requires !super::statement::declares_label(ss), sites.len()<=ss.len(),
+    ensures patched_scope(code,code,Set::empty()), scope_sites(Set::empty(),code,start),
+        keeps_goto_closes(code,code,Set::empty()), layout_targets(ss,sites,Set::empty()),
+{ super::statement::label_declared_view(ss); }
+
+pub(crate) proof fn empty_levels(ss:Seq<Stmt>,repeat:bool,base:int)
+    ensures layout_levels(ss,Set::empty(),repeat,base),
+{}
+
+pub(crate) proof fn no_marks(ss:Seq<Stmt>,row:kernels::Labels)
+    ensures marks_match(ss,Seq::empty(),row),
+{}
+
+pub(crate) proof fn marked_layout_entry(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize,
+    site:super::statement::source_layout::LayoutSite)
+    requires marked_active(a,b,name,pc), site.mark==Some(active_mark(b)), site.left==pc,
+    ensures ({ let k=b.last().next_mark as int-1;
+        0<=k<b.last().entries.len() && b.last().entries@[k].0@==name && b.last().entries@[k].1.marked@==Some(pc)
+            && b.last().entries@[k].1.pc==pc }),
+{
+    active_mark_name(a,b,name,pc);
+}
+
+pub(crate) proof fn marks_append(ss:Seq<Stmt>,sites:Seq<super::statement::source_layout::LayoutSite>,
+    p:super::statement::source_layout::LayoutSite,a:kernels::Labels,b:kernels::Labels)
+    requires sites.len()<ss.len(), marks_match(ss,sites,a), kept_label_row(a,b),
+        ss[sites.len() as int] is Label ==> ({
+            let k=b.next_mark as int-1;
+            &&& 0<=k<b.entries.len() && b.entries@[k].0@==ss[sites.len() as int]->Label_0@
+            &&& b.entries@[k].1.marked@==Some(p.left as usize) && b.entries@[k].1.pc==p.left
+        }),
+    ensures marks_match(ss,sites.push(p),b),
+{
+    let next=sites.push(p);
+    assert forall |j:int| 0<=j<next.len() && (#[trigger] ss[j]) is Label implies ({
+        let name=ss[j]->Label_0@;
+        let pc=next[j].left;
+        exists |k:int| 0<=k<b.entries.len() && (#[trigger] b.entries@[k]).0@==name
+            && b.entries@[k].1.marked@==Some(pc as usize) && b.entries@[k].1.pc==pc
+    }) by {
+        if j==sites.len() { assert(next[j]==p); }
+        else {
+            assert(next[j]==sites[j]);
+            let k=choose |k:int| 0<=k<a.entries.len() && (#[trigger] a.entries@[k]).0@==ss[j]->Label_0@
+                && a.entries@[k].1.marked@==Some(sites[j].left as usize) && a.entries@[k].1.pc==sites[j].left;
+            assert(b.entries@[k].1.marked@==a.entries@[k].1.marked@ && b.entries@[k].1.pc==a.entries@[k].1.pc);
+        }
+    }
+}
+
+pub(crate) proof fn marks_complete(body:Block,repeat:bool,top:int,sites:Seq<super::statement::source_layout::LayoutSite>,
+    plan:kernels::Labels,row:kernels::Labels)
+    requires label_plan(plan.entries@,body@,repeat,top), sites.len()==body.len(),
+        kept_label_row(plan,row), marks_match(body@,sites,row), unique_labels(row.entries@),
+    ensures forall |k:int| 0<=k<row.entries.len() ==> (#[trigger] row.entries@[k]).1.marked@.is_some(),
+{
+    let limit=choose |l:int| limits_labels(body@,repeat,l)
+        && #[trigger] predeclared(plan.entries@,body@,body.len() as int,top,l);
+    assert forall |k:int| 0<=k<row.entries.len() implies (#[trigger] row.entries@[k]).1.marked@.is_some() by {
+        let p=plan.entries@[k];
+        let j=choose |j:int| 0<=j<body.len() && #[trigger] body@[j] is Label && body@[j]->Label_0@==p.0@;
+        let l=choose |l:int| 0<=l<row.entries.len() && (#[trigger] row.entries@[l]).0@==body@[j]->Label_0@
+            && row.entries@[l].1.marked@==Some(sites[j].left as usize) && row.entries@[l].1.pc==sites[j].left;
+        assert(row.entries@[k].0@==p.0@ && l==k);
+    }
+}
+
+pub(crate) proof fn ready_labels(body:&Block,sites:Seq<super::statement::source_layout::LayoutSite>,
+    declared:Seq<kernels::Labels>,stack:Seq<kernels::Labels>,repeat:bool,top:int,start:usize,end:int)
+    requires declared.len()>0, kept_label_stack(declared,stack), label_stack(stack,end),
+        label_plan(declared.last().entries@,body@,repeat,top), declared.last().opened@==start,
+        sites.len()==body.len(), marks_match(body@,sites,stack.last()),
+    ensures stack.len()>0, stack.last().opened@==start,
+        forall |j:int| 0<=j<stack.last().entries.len() ==> (#[trigger] stack.last().entries@[j]).1.marked@.is_some(),
+{
+    assert(stack.last()==stack[stack.len()-1]);
+    assert(declared.last()==declared[declared.len()-1]);
+    marks_complete(*body,repeat,top,sites,declared.last(),stack.last());
+}
+
+pub(crate) proof fn scoped_stack_done(a:Seq<kernels::Labels>,opened:Seq<kernels::Labels>,ran:Seq<kernels::Labels>,
+    b:Seq<kernels::Labels>,declared:bool,end:int)
+    requires label_stack(ran,end), kept_label_stack(opened,ran),
+        if declared { opened==a.push(opened.last()) && b==ran.drop_last() } else { opened==a && b==ran },
+    ensures label_stack(b,end), kept_label_stack(a,b),
+{
+    if declared {
+        assert forall |j:int| 0<=j<b.len() implies label_row(#[trigger] b[j],j as usize,end)
+            && kept_label_row(a[j],b[j]) by { assert(b[j]==ran[j] && a[j]==opened[j]); }
+    }
+}
+
 pub(crate) closed spec fn recorded_site(a:LabelEntries,b:LabelEntries,k:int,o:SiteOrigin) -> bool {
     &&& 0<=k<a.len() && a[k].0@==o.name && a[k].1.level==o.level
     &&& b==a.update(k,(a[k].0,b[k].1))
     &&& b[k].1.level==a[k].1.level && b[k].1.pc==a[k].1.pc && b[k].1.marked@==a[k].1.marked@
     &&& b[k].1.declaration@==a[k].1.declaration@
     &&& b[k].1.jumps@==a[k].1.jumps@.push(o.pc) && b[k].1.origins@==a[k].1.origins@.push(o)
+}
+
+pub(crate) closed spec fn emitted_site(a:Gen,b:Gen,old:Seq<kernels::Labels>,new:Seq<kernels::Labels>,name:Seq<char>) -> bool {
+    exists |scope:usize,index:usize,level:usize,pc:usize|
+        #[trigger] resolved_site(old,name,Some((scope,index,level)))
+        && #[trigger] goto_words(a,b,level as int,pc as int)
+        && new.len()==old.len()
+        && (forall |j:int| 0<=j<old.len() && j!=scope ==> #[trigger] new[j]==old[j])
+        && new[scope as int].next_mark==old[scope as int].next_mark
+        && recorded_site(old[scope as int].entries@,new[scope as int].entries@,index as int,
+            SiteOrigin { name,pc,scope,level,top:a.top as usize,depth:old.len() as usize })
+        && (forall |j:usize| j<old.len() && pending_scope(old[j as int].entries@,j,a.code.len() as int)
+            ==> #[trigger] pending_scope(new[j as int].entries@,j,b.code.len() as int))
+}
+
+// The parked snapshot comes from reaching the emitted statement entry,
+// not from executing the unpatched JMP (which has no source destination).
+proof fn start_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,
+    name:Seq<char>,x:Ctx,c:Snapshot,cells:R) -> (p:PendingGoto<R>)
+    requires emitted_site(a,b,before,after,name), before.len()<=usize::MAX,
+        c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), cells.ids().len()==x.l.regs.len(),
+    ensures pending_frame(p,x), p.frame==c && p.live==store(a,x,c) && p.cells==cells,
+        p.site.top==a.top && p.visible==a.top && p.site.name==name,
+        goto_words(a,b,p.site.level as int,p.site.pc as int),
+        exists |index:usize| resolved_site(before,name,Some((p.site.scope,index,p.site.level)))
+            && #[trigger] recorded_site(before[p.site.scope as int].entries@,after[p.site.scope as int].entries@,index as int,p.site),
+{
+    let (scope,index,level,pc)=choose |scope:usize,index:usize,level:usize,pc:usize|
+        #[trigger] resolved_site(before,name,Some((scope,index,level)))
+        && #[trigger] goto_words(a,b,level as int,pc as int)
+        && recorded_site(before[scope as int].entries@,after[scope as int].entries@,index as int,
+            SiteOrigin {name,pc,scope,level,top:a.top as usize,depth:before.len() as usize});
+    let site=SiteOrigin {name,pc,scope,level,top:a.top as usize,depth:before.len() as usize};
+    assert(scope<before.len() && level<=a.top && site.top==a.top);
+    assert(recorded_site(before[scope as int].entries@,after[scope as int].entries@,index as int,site));
+    assert(resolved_site(before,name,Some((site.scope,index,site.level))));
+    assert(exists |k:usize| resolved_site(before,name,Some((site.scope,k,site.level)))
+        && #[trigger] recorded_site(before[site.scope as int].entries@,after[site.scope as int].entries@,k as int,site));
+    PendingGoto {site,frame:c,cells,live:store(a,x,c),visible:a.top}
+}
+
+proof fn selected_site(a:Gen,b:Gen,before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,name:Seq<char>,
+    scope:usize,index:usize,level:usize,pc:usize)
+    requires resolved_site(before,name,Some((scope,index,level))), goto_words(a,b,level as int,pc as int),
+        before.len()==after.len(), forall |j:int| 0<=j<before.len() && j!=scope ==> #[trigger] after[j]==before[j],
+        after[scope as int].next_mark==before[scope as int].next_mark,
+        recorded_site(before[scope as int].entries@,after[scope as int].entries@,index as int,
+            SiteOrigin {name,pc,scope,level,top:a.top as usize,depth:before.len() as usize}),
+        pending_scope(before[scope as int].entries@,scope,pc as int) ==>
+            pending_scope(after[scope as int].entries@,scope,pc+1),
+    ensures emitted_site(a,b,before,after,name),
+{
+    assert forall |j:usize| j<before.len() && pending_scope(before[j as int].entries@,j,a.code.len() as int)
+        implies #[trigger] pending_scope(after[j as int].entries@,j,b.code.len() as int) by {
+        if j==scope {
+            pending_extends(before[j as int].entries@,j,a.code.len() as int,pc as int);
+            pending_extends(after[j as int].entries@,j,pc+1,b.code.len() as int);
+        } else {
+            assert(after[j as int]==before[j as int]);
+            pending_extends(after[j as int].entries@,j,a.code.len() as int,b.code.len() as int);
+        }
+    }
 }
 
 pub(crate) closed spec fn pending_scope(a:LabelEntries,owner:usize,end:int) -> bool {
@@ -200,6 +523,269 @@ pub(crate) closed spec fn pending_scope(a:LabelEntries,owner:usize,end:int) -> b
     }
     &&& forall |p:int,q:int,pc:usize| 0<=p<a.len() && 0<=q<a.len() && p!=q
         && #[trigger] a[p].1.jumps@.contains(pc) ==> !(#[trigger] a[q].1.jumps@.contains(pc))
+}
+
+pub(crate) open spec fn goto_entry(o:SiteOrigin) -> int {
+    if o.level<o.top {o.pc as int-1} else {o.pc as int}
+}
+
+pub(crate) open spec fn clear_closers(a:LabelEntries) -> bool {
+    &&& forall |k:int,i:int| 0<=k<a.len() && 0<=i<a[k].1.origins@.len()
+        ==> 0<=goto_entry(#[trigger] a[k].1.origins@[i])
+    &&& forall |k:int,i:int,j:int| 0<=k<a.len() && 0<=i<a[k].1.origins@.len() && 0<=j<a.len()
+        && (#[trigger] a[k].1.origins@[i]).level<a[k].1.origins@[i].top
+        ==> !(#[trigger] a[j]).1.jumps@.contains(goto_entry(a[k].1.origins@[i]) as usize)
+}
+
+pub(crate) open spec fn label_row(row:kernels::Labels,owner:usize,end:int) -> bool {
+    &&& pending_scope(row.entries@,owner,end) && clear_closers(row.entries@)
+    &&& row.opened@<=end && row.next_mark<=row.entries.len()
+    &&& forall |j:int| 0<=j<row.entries.len() && (#[trigger] row.entries@[j]).1.marked@.is_some() ==> j<row.next_mark
+    &&& forall |j:int,i:int| 0<=j<row.entries.len() && 0<=i<row.entries@[j].1.jumps.len() ==>
+        row.opened@<=#[trigger] row.entries@[j].1.jumps@[i]
+}
+
+pub(crate) open spec fn label_stack(stack:Seq<kernels::Labels>,end:int) -> bool {
+    forall |i:int| 0<=i<stack.len() ==> label_row(#[trigger] stack[i],i as usize,end)
+}
+
+pub(crate) closed spec fn row_holds(row:kernels::Labels,o:SiteOrigin) -> bool {
+    exists |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).1.origins@.contains(o)
+}
+
+pub(crate) open spec fn stack_holds(stack:Seq<kernels::Labels>,o:SiteOrigin) -> bool {
+    &&& o.scope<stack.len() && row_holds(stack[o.scope as int],o)
+    &&& forall |i:int| o.scope<i<stack.len() ==> !has_label((#[trigger] stack[i]).entries@,o.name)
+}
+
+pub(crate) proof fn retain_site(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,o:SiteOrigin)
+    requires stack_holds(a,o), kept_label_stack(a,b),
+    ensures stack_holds(b,o),
+{
+    let p=a[o.scope as int]; let q=b[o.scope as int];
+    let k=choose |k:int| 0<=k<p.entries.len() && (#[trigger] p.entries@[k]).1.origins@.contains(o);
+    let before=p.entries@[k].1.origins@;
+    let after=q.entries@[k].1.origins@;
+    let j=choose |j:int| 0<=j<before.len() && #[trigger] before[j]==o;
+    assert(prefix(before,after) && after[j]==o && after.contains(o));
+    assert forall |i:int| o.scope<i<b.len() implies !has_label((#[trigger] b[i]).entries@,o.name) by {
+        let u=a[i].entries@; let v=b[i].entries@;
+        assert(same_declarations(u,v));
+        if has_label(v,o.name) {
+            let j=choose |j:int| 0<=j<v.len() && (#[trigger] v[j]).0@==o.name;
+            assert(u[j].0==v[j].0);
+            assert(has_label(u,o.name));
+        }
+    }
+}
+
+pub(crate) proof fn held_name(row:kernels::Labels,o:SiteOrigin,end:int)
+    requires row_holds(row,o), label_row(row,o.scope,end),
+    ensures has_label(row.entries@,o.name),
+{
+    let k=choose |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).1.origins@.contains(o);
+    let e=row.entries@[k];
+    let j=choose |j:int| 0<=j<e.1.origins@.len() && #[trigger] e.1.origins@[j]==o;
+    assert(e.1.origins@.len()==e.1.jumps.len());
+    assert(row.entries@[k].1.origins@[j].name==e.0@ && e.0@==o.name);
+}
+
+pub(crate) proof fn bind_recorded(row:kernels::Labels,o:SiteOrigin)
+    requires row_holds(row,o),
+    ensures super::statement::source_layout::bound_goto(row.entries@.to_set(),o),
+{
+    let k=choose |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).1.origins@.contains(o);
+    assert(row.entries@.to_set().contains(row.entries@[k]));
+}
+
+proof fn holds_recorded(before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,k:usize,o:SiteOrigin)
+    requires resolved_site(before,o.name,Some((o.scope,k,o.level))), after.len()==before.len(),
+        forall |j:int| 0<=j<before.len() && j!=o.scope ==> #[trigger] after[j]==before[j],
+        recorded_site(before[o.scope as int].entries@,after[o.scope as int].entries@,k as int,o),
+    ensures stack_holds(after,o),
+{
+    let row=after[o.scope as int];
+    assert(row.entries@[k as int].1.origins@.last()==o);
+    assert(row.entries@[k as int].1.origins@.contains(o));
+    assert forall |j:int| o.scope<j<after.len() implies !has_label((#[trigger] after[j]).entries@,o.name) by {
+        assert(after[j]==before[j]);
+    }
+}
+
+pub(crate) open spec fn same_declarations(a:LabelEntries,b:LabelEntries) -> bool {
+    a.len()==b.len() && forall |k:int| 0<=k<a.len() ==>
+        (#[trigger] b[k]).0==a[k].0 && b[k].1.level==a[k].1.level
+}
+
+pub(crate) open spec fn kept_label_row(a:kernels::Labels,b:kernels::Labels) -> bool {
+    &&& a.opened@==b.opened@ && a.next_mark<=b.next_mark
+    &&& same_declarations(a.entries@,b.entries@)
+    &&& forall |k:int| 0<=k<a.entries.len() ==> ({
+        let p=#[trigger] a.entries@[k].1; let q=#[trigger] b.entries@[k].1;
+        &&& prefix(p.jumps@,q.jumps@) && prefix(p.origins@,q.origins@)
+        &&& p.marked@.is_some() ==> q.marked@==p.marked@ && q.pc==p.pc
+    })
+}
+
+pub(crate) open spec fn kept_label_stack(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>) -> bool {
+    a.len()==b.len() && forall |k:int| 0<=k<a.len() ==> kept_label_row(#[trigger] a[k],#[trigger] b[k])
+}
+
+pub(crate) proof fn label_stack_same(s:Seq<kernels::Labels>)
+    ensures kept_label_stack(s,s),
+{
+    assert forall |i:int| 0<=i<s.len() implies kept_label_row(#[trigger] s[i],s[i]) by {
+        let r=s[i].entries@;
+        assert forall |j:int| 0<=j<r.len() implies prefix((#[trigger] r[j]).1.jumps@,r[j].1.jumps@)
+            && prefix(r[j].1.origins@,r[j].1.origins@) by {};
+    }
+}
+
+pub(crate) proof fn label_row_extends(row:kernels::Labels,owner:usize,lo:int,hi:int)
+    requires label_row(row,owner,lo), lo<=hi,
+    ensures label_row(row,owner,hi),
+{ pending_extends(row.entries@,owner,lo,hi); }
+
+pub(crate) proof fn label_stack_extends(s:Seq<kernels::Labels>,lo:int,hi:int)
+    requires label_stack(s,lo), lo<=hi,
+    ensures label_stack(s,hi),
+{
+    assert forall |k:int| 0<=k<s.len() implies label_row(#[trigger] s[k],k as usize,hi) by {
+        label_row_extends(s[k],k as usize,lo,hi);
+    }
+}
+
+pub(crate) proof fn label_stack_update(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,k:usize,lo:int,hi:int)
+    requires label_stack(a,lo), lo<=hi, k<a.len(), b==a.update(k as int,b[k as int]),
+        label_row(b[k as int],k,hi), kept_label_row(a[k as int],b[k as int]),
+    ensures label_stack(b,hi), kept_label_stack(a,b),
+{
+    assert forall |j:int| 0<=j<b.len() implies label_row(#[trigger] b[j],j as usize,hi)
+        && kept_label_row(a[j],b[j]) by {
+        if j!=k {
+            assert(b[j]==a[j]);
+            label_row_extends(a[j],j as usize,lo,hi);
+        }
+    }
+}
+
+pub(crate) proof fn label_row_kept(a:kernels::Labels,b:kernels::Labels,c:kernels::Labels)
+    requires kept_label_row(a,b), kept_label_row(b,c),
+    ensures kept_label_row(a,c),
+{
+    assert forall |k:int| 0<=k<a.entries.len() implies ({
+        let p=#[trigger] a.entries@[k].1; let q=#[trigger] c.entries@[k].1;
+        &&& prefix(p.jumps@,q.jumps@) && prefix(p.origins@,q.origins@)
+        &&& p.marked@.is_some() ==> q.marked@==p.marked@ && q.pc==p.pc
+    }) by {
+        let p=a.entries@[k].1; let m=b.entries@[k].1; let q=c.entries@[k].1;
+        assert(prefix(p.jumps@,m.jumps@) && prefix(m.jumps@,q.jumps@));
+        assert(prefix(p.origins@,m.origins@) && prefix(m.origins@,q.origins@));
+        assert forall |j:int| 0<=j<p.jumps.len() implies #[trigger] q.jumps@[j]==p.jumps@[j] by { assert(m.jumps@[j]==p.jumps@[j]); }
+        assert forall |j:int| 0<=j<p.origins@.len() implies #[trigger] q.origins@[j]==p.origins@[j] by { assert(m.origins@[j]==p.origins@[j]); }
+    }
+}
+
+pub(crate) proof fn label_stack_kept(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,c:Seq<kernels::Labels>)
+    requires kept_label_stack(a,b), kept_label_stack(b,c),
+    ensures kept_label_stack(a,c),
+{
+    assert forall |k:int| 0<=k<a.len() implies kept_label_row(#[trigger] a[k],#[trigger] c[k]) by {
+        label_row_kept(a[k],b[k],c[k]);
+    }
+}
+
+proof fn pending_extends(a:LabelEntries,owner:usize,lo:int,hi:int)
+    requires pending_scope(a,owner,lo), lo<=hi,
+    ensures pending_scope(a,owner,hi),
+{}
+
+proof fn marked_preserves_scope(a:LabelEntries,b:LabelEntries,owner:usize,name:Seq<char>,pc:usize,k:int)
+    requires pending_scope(a,owner,pc as int), marked_name(a,b,name,pc,k),
+    ensures pending_scope(b,owner,pc as int),
+{
+    assert forall |i:int| 0<=i<a.len() implies ({
+        let u=#[trigger] a[i]; let v=#[trigger] b[i];
+        &&& v.0==u.0 && v.1.declaration@==u.1.declaration@ && v.1.level==u.1.level
+        &&& v.1.jumps@==u.1.jumps@ && v.1.origins@==u.1.origins@
+        &&& v.1.marked@.is_some() ==> v.1.marked@==Some(v.1.pc) && v.1.pc<=pc
+    }) by { if i!=k { assert(a[i]==b[i]); } }
+    assert forall |p:int,q:int| 0<=p<q<b.len() implies (#[trigger] b[p]).0@!=(#[trigger] b[q]).0@ by {
+        assert(b[p].0==a[p].0 && b[q].0==a[q].0);
+    }
+    assert forall |j:int,i:int| 0<=j<b.len() && 0<=i<b[j].1.jumps.len() implies ({
+        let p=b[j]; let o=#[trigger] b[j].1.origins@[i];
+        &&& o.pc==p.1.jumps@[i] && o.pc<pc && o.name==p.0@ && o.scope==owner && owner<o.depth
+        &&& o.level==p.1.level<=o.top
+    }) by { assert(b[j].1.origins@[i]==a[j].1.origins@[i]); }
+}
+
+proof fn mark_keeps_row(a:kernels::Labels,b:kernels::Labels,owner:usize,name:Seq<char>,pc:usize,k:int)
+    requires label_row(a,owner,pc as int), marked_name(a.entries@,b.entries@,name,pc,k),
+        a.next_mark<=k, b.next_mark==k+1, b.opened@==a.opened@,
+    ensures label_row(b,owner,pc as int), kept_label_row(a,b),
+{
+    let x=a.entries@;
+    let y=b.entries@;
+    marked_preserves_scope(x,y,owner,name,pc,k);
+    assert forall |j:int| 0<=j<x.len() implies ({
+        let u=#[trigger] x[j]; let v=#[trigger] y[j];
+        &&& v.0==u.0 && v.1.level==u.1.level && v.1.jumps@==u.1.jumps@ && v.1.origins@==u.1.origins@
+        &&& u.1.marked@.is_some() ==> v.1.marked@==u.1.marked@ && v.1.pc==u.1.pc
+    }) by { if j!=k { assert(x[j]==y[j]); } }
+    assert forall |j:int| 0<=j<y.len() && (#[trigger] y[j]).1.marked@.is_some() implies j<b.next_mark by {
+        if j!=k { assert(y[j]==x[j]); }
+    }
+}
+
+proof fn record_keeps_row(a:kernels::Labels,b:kernels::Labels,k:int,o:SiteOrigin)
+    requires label_row(a,o.scope,goto_entry(o)), recorded_site(a.entries@,b.entries@,k,o),
+        o.scope<o.depth, o.level<=o.top, a.next_mark==b.next_mark && a.opened@==b.opened@,
+    ensures label_row(b,o.scope,o.pc+1), kept_label_row(a,b),
+{
+    let x=a.entries@;
+    let y=b.entries@;
+    label_row_extends(a,o.scope,goto_entry(o),o.pc as int);
+    recorded_preserves_scope(x,y,k,o);
+    assert forall |j:int| 0<=j<x.len() implies ({
+        let u=#[trigger] x[j]; let v=#[trigger] y[j];
+        &&& v.0==u.0 && v.1.level==u.1.level && prefix(u.1.jumps@,v.1.jumps@) && prefix(u.1.origins@,v.1.origins@)
+        &&& v.1.marked@==u.1.marked@ && v.1.pc==u.1.pc
+    }) by {
+        if j!=k { assert(x[j]==y[j]); }
+        else {
+            let u=x[j]; let v=y[j];
+            assert forall |i:int| 0<=i<u.1.jumps.len() implies #[trigger] v.1.jumps@[i]==u.1.jumps@[i] by {};
+            assert forall |i:int| 0<=i<u.1.origins@.len() implies #[trigger] v.1.origins@[i]==u.1.origins@[i] by {};
+        }
+    }
+    assert forall |j:int,i:int| 0<=j<y.len() && 0<=i<y[j].1.jumps.len() implies
+        b.opened@<=#[trigger] y[j].1.jumps@[i] by {
+        if j==k && i==x[k].1.jumps.len() { assert(y[j].1.jumps@[i]==o.pc); }
+        else { assert(y[j].1.jumps@[i]==x[j].1.jumps@[i]); }
+    }
+    assert forall |j:int,i:int| 0<=j<y.len() && 0<=i<y[j].1.origins@.len()
+        implies 0<=goto_entry(#[trigger] y[j].1.origins@[i]) by {
+        if j==k && i==x[k].1.origins@.len() { assert(y[j].1.origins@[i]==o); }
+        else { assert(y[j].1.origins@[i]==x[j].1.origins@[i]); }
+    }
+    assert forall |j:int,i:int,l:int| 0<=j<y.len() && 0<=i<y[j].1.origins@.len() && 0<=l<y.len()
+        && (#[trigger] y[j].1.origins@[i]).level<y[j].1.origins@[i].top
+        implies !(#[trigger] y[l]).1.jumps@.contains(goto_entry(y[j].1.origins@[i]) as usize) by {
+        let q=y[j].1.origins@[i];
+        let pc=goto_entry(q) as usize;
+        if j==k && i==x[k].1.origins@.len() {
+            assert(q==o && pc<o.pc);
+            if y[l].1.jumps@.contains(pc) {
+                assert(x[l].1.jumps@.contains(pc));
+                let m=choose |m:int| 0<=m<x[l].1.jumps.len() && #[trigger] x[l].1.jumps@[m]==pc;
+                assert(x[l].1.origins@[m].pc==pc && x[l].1.origins@[m].pc<goto_entry(o));
+            }
+        } else {
+            assert(q==x[j].1.origins@[i] && q.pc<goto_entry(o) && pc<o.pc);
+            if y[l].1.jumps@.contains(pc) { assert(x[l].1.jumps@.contains(pc)); }
+        }
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -282,6 +868,8 @@ pub(crate) closed spec fn scope_sites(pairs:Set<(String,kernels::Label)>,code:Se
         &&& start<=pc<code.len()
         &&& o.pc==pc && o.name==p.0@ && o.scope<o.depth && o.level==p.1.level<=o.top
     }
+    &&& forall |p:(String,kernels::Label),q:(String,kernels::Label)|
+        #[trigger] pairs.contains(p) && #[trigger] pairs.contains(q) && p.0@==q.0@ ==> p==q
     &&& forall |p:(String,kernels::Label),q:(String,kernels::Label),k:usize|
         #[trigger] pairs.contains(p) && #[trigger] pairs.contains(q) && p!=q && #[trigger] p.1.jumps@.contains(k) ==>
             !q.1.jumps@.contains(k)
@@ -305,6 +893,13 @@ pub(super) proof fn finished_scope(a:LabelEntries,owner:usize,code:Seq<u32>,star
         &&& start<=pc<code.len()
         &&& o.pc==pc && o.name==p.0@ && o.scope<o.depth && o.level==p.1.level<=o.top
     }) by { let j=choose |j:int| 0<=j<a.len() && #[trigger] a[j]==p; assert(a[j].1.origins@[i]==p.1.origins@[i]); }
+    assert forall |p:(String,kernels::Label),q:(String,kernels::Label)|
+        #[trigger] a.to_set().contains(p) && #[trigger] a.to_set().contains(q) && p.0@==q.0@
+        implies p==q by {
+        let j=choose |j:int| 0<=j<a.len() && #[trigger] a[j]==p;
+        let k=choose |k:int| 0<=k<a.len() && #[trigger] a[k]==q;
+        assert(j==k);
+    }
     assert forall |p:(String,kernels::Label),q:(String,kernels::Label),pc:usize|
         #[trigger] a.to_set().contains(p) && #[trigger] a.to_set().contains(q) && p!=q && #[trigger] p.1.jumps@.contains(pc)
         implies !q.1.jumps@.contains(pc) by {
@@ -320,6 +915,46 @@ pub(super) proof fn finished_scope(a:LabelEntries,owner:usize,code:Seq<u32>,star
 
 closed spec fn owns_site(pairs:Set<(String,kernels::Label)>,pc:usize) -> bool {
     exists |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.1.jumps@.contains(pc)
+}
+
+proof fn patch_prefix(labels:LabelEntries,a:Seq<u32>,b:Seq<u32>,start:usize)
+    requires patched_scope(a,b,labels.to_set()),
+        forall |j:int,i:int| 0<=j<labels.len() && 0<=i<labels[j].1.jumps.len() ==> start<=#[trigger] labels[j].1.jumps@[i],
+    ensures a.len()==b.len(), forall |i:int| 0<=i<start && i<a.len() ==> #[trigger] b[i]==a[i],
+{
+    assert forall |i:int| 0<=i<start && i<a.len() implies #[trigger] b[i]==a[i] by {
+        if owns_site(labels.to_set(),i as usize) {
+            let p=choose |p:(String,kernels::Label)| #[trigger] labels.to_set().contains(p) && p.1.jumps@.contains(i as usize);
+            let j=choose |j:int| 0<=j<labels.len() && #[trigger] labels[j]==p;
+            let n=choose |n:int| 0<=n<p.1.jumps.len() && #[trigger] p.1.jumps@[n]==i;
+            assert(labels[j].1.jumps@[n]==i);
+        }
+    }
+}
+
+pub(crate) closed spec fn keeps_goto_closes(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>) -> bool {
+    forall |p:(String,kernels::Label),o:SiteOrigin| #[trigger] pairs.contains(p) && #[trigger] p.1.origins@.contains(o)
+        && o.level<o.top ==> code[goto_entry(o)]==raw[goto_entry(o)]
+}
+
+proof fn patch_keeps_goto_closes(entries:LabelEntries,raw:Seq<u32>,code:Seq<u32>,start:usize)
+    requires clear_closers(entries), patched_scope(raw,code,entries.to_set()),
+        scope_sites(entries.to_set(),raw,start),
+    ensures keeps_goto_closes(raw,code,entries.to_set()),
+{
+    let pairs=entries.to_set();
+    assert forall |p:(String,kernels::Label),o:SiteOrigin| #[trigger] pairs.contains(p) && #[trigger] p.1.origins@.contains(o)
+        && o.level<o.top implies code[goto_entry(o)]==raw[goto_entry(o)] by {
+        let k=choose |k:int| 0<=k<entries.len() && #[trigger] entries[k]==p;
+        let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
+        let at=goto_entry(o);
+        assert(0<=at<raw.len()) by { assert(p.1.jumps@[i]==o.pc && o.pc<raw.len()); }
+        if owns_site(pairs,at as usize) {
+            let q=choose |q:(String,kernels::Label)| #[trigger] pairs.contains(q) && q.1.jumps@.contains(at as usize);
+            let j=choose |j:int| 0<=j<entries.len() && #[trigger] entries[j]==q;
+            assert(!entries[j].1.jumps@.contains(at as usize));
+        }
+    }
 }
 
 pub(crate) closed spec fn patched_scope(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(String,kernels::Label)>) -> bool {
@@ -390,6 +1025,13 @@ pub(crate) closed spec fn goto_words(a:Gen,b:Gen,level:int,pc:int) -> bool {
         pc==a.code.len() && b.code.len()==pc+2 && word(b.code[pc+1],54,0,1,0,false)
     }
 }
+
+pub(super) proof fn goto_word_view(a:Gen,b:Gen,level:int,pc:int)
+    requires goto_words(a,b,level,pc),
+    ensures grows(a,b), 0<=level<=a.top, 0<=pc<b.code.len(), tag(b.code[pc])==56,
+        if level<a.top {pc==a.code.len()+1 && b.code.len()==pc+1 && word(b.code[pc-1],54,level,0,0,false)}
+            else {pc==a.code.len() && b.code.len()==pc+2},
+{}
 
 pub(super) proof fn emitted_goto(a:Gen,mid:Gen,j:Gen,b:Gen,level:int,pc:int)
     requires 0<=level<=a.top,
@@ -553,6 +1195,7 @@ proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>
         &&& reaches(x.l,code,c,d) && d.3==if o is Raised {-1int} else {target}
         &&& (d.0.take(level as int),heap(x.l,d),super::statement::held_cells(detached,held))
             ==(s.locals,store_heap(s),super::statement::held_cells(before,held))
+        &&& detached.ids().take(level as int)==before.ids().take(level as int)
         &&& forall |i:int| level<=i<detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
     }),
 {
@@ -594,6 +1237,170 @@ proof fn scoped_goto_words(a:Gen,b:Gen,pc:usize,label:(String,kernels::Label),
     }
 }
 
+// The declaring scope resolves the pending edge. Keep the entire jump-site
+// bank for CLOSE, even when the source outcome has crossed several blocks.
+#[verifier::spinoff_prover]
+proof fn resolve_pending<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>,bs:Seq<GotoBoundary>,
+    label:(String,kernels::Label),all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>,x:Ctx,detached:R,held:Seq<int>)
+    -> (d:Snapshot)
+    requires pending_frame(p,x), escape_chain(p,bs,x), p.site.top==a.top,
+        all.contains(label), label.0@==p.site.name, label.1.level==p.site.level,
+        label.1.jumps@.contains(p.site.pc), label.1.pc<code.len(), patched_scope(raw,code,all),
+        goto_words(a,b,p.site.level as int,p.site.pc as int), prefix(b.code,raw),
+        forall |q:(String,kernels::Label),k:usize| #[trigger] all.contains(q) && #[trigger] q.1.jumps@.contains(k)
+            ==> tag(raw[k as int])==56,
+        leave_jump(p.site.level as int,p.live).is_some(),
+        if p.site.level<a.top {crate::aliasing::released(p.cells,detached,p.site.level as int,p.cells.ids().len() as int)}
+            else {detached==p.cells},
+        forall |j:int| 0<=j<held.len() ==> p.cells.heap().dom().contains(#[trigger] held[j]),
+    ensures ({
+        let (o,s)=leave_jump(p.site.level as int,p.live).unwrap();
+        &&& reaches(x.l,code,p.frame,d) && d.3==if o is Raised {-1int} else {label.1.pc as int}
+        &&& (d.0.take(p.site.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
+            ==(s.locals,store_heap(s),super::statement::held_cells(p.cells,held))
+        &&& detached.ids().take(p.site.level as int)==p.cells.ids().take(p.site.level as int)
+        &&& forall |i:int| 0<=i<bs.len() ==> ({let u=#[trigger] bs[i];
+            super::statement::block_run(u.body,u.scope,x,u.entry)
+                ==Some((Outcome::Goto(p.site.name,p.live),super::statement::clip(p.live,u.entry.locals.len() as int)))
+        })
+    }),
+{
+    let q=pending_scope_exits(p,bs,x);
+    let pc=q.site.pc;
+    let level=q.site.level;
+    let c=q.frame;
+    let target=label.1.pc as int;
+    scoped_goto_words(a,b,pc,label,all,raw,code);
+    assert(c.3==a.code.len());
+    assert(store(a,x,c)==q.live);
+    super::statement::leave_jump_view(level,q.live);
+    if level<a.top {
+        goto_leaves_scope(a,b,q.site.name,level,pc as int,target,code,x,c,q.cells,detached,held)
+    } else {
+        jump_at(x.l,code,c,target);
+        (c.0,c.1,c.2,target)
+    }
+}
+
+// Goto arm of walk_edges. An inner statement may leave a pending goto;
+// only its declaring block binds it to a successor in the source layout.
+#[verifier::spinoff_prover]
+proof fn pending_goto_edge<R:crate::aliasing::Detach>(a:Gen,b:Gen,p:PendingGoto<R>,bs:Seq<GotoBoundary>,
+    ast:Block,layout:LayoutBlock,path:Seq<int>,entry:Scope,base:int,repeat:bool,at:int,to:int,g:Scope,s:Store,h:Scope,t:Store,fuel:nat,
+    label:(String,kernels::Label),all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>,
+    x:Ctx,from:Snapshot,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires pending_frame(p,x), escape_chain(p,bs,x), p.site.top==a.top,
+        reaches(x.l,code,from,p.frame),
+        0<=at<ast.len(), fuel>0,
+        super::statement::step_in(ast@[at],g,x,s,true)==Some((h,Outcome::Goto(p.site.name,p.live),t)),
+        layout_block(ast,layout), path.len()>0 && path[0]==at,
+        source_at(ast,path).is_some(), source_at(ast,path).unwrap() is Goto,
+        source_at(ast,path).unwrap()->Goto_0@==p.site.name,
+        layout_map(layout)[path]==p.frame.3,
+        bs.len()==enclosing_blocks(ast,path).len(),
+        forall |i:int| 0<=i<bs.len() ==> (#[trigger] bs[i]).body==enclosing_blocks(ast,path)[i],
+        label_index(ast@,p.site.name)==Some(to), 0<=to<ast.len(), ast@[to] is Label,
+        all.contains(label), label.0@==p.site.name, label.1.level==p.site.level,
+        label.1.level==base+declared_slots(ast@,label_frontier(ast@,to,repeat)),
+        layout.sites[to].mark.is_some(), label.1.pc==layout.sites[to].mark.unwrap().1.pc,
+        label.1.jumps@.contains(p.site.pc), label.1.pc<code.len(), patched_scope(raw,code,all),
+        goto_words(a,b,p.site.level as int,p.site.pc as int), prefix(b.code,raw),
+        forall |q:(String,kernels::Label),k:usize| #[trigger] all.contains(q) && #[trigger] q.1.jumps@.contains(k)
+            ==> tag(raw[k as int])==56,
+        leave_jump(p.site.level as int,p.live).is_some(),
+        if p.site.level<a.top {crate::aliasing::released(p.cells,detached,p.site.level as int,p.cells.ids().len() as int)}
+            else {detached==p.cells},
+        forall |j:int| 0<=j<held.len() ==> p.cells.heap().dom().contains(#[trigger] held[j]),
+    ensures ({
+        let (o,u)=leave_jump(p.site.level as int,p.live).unwrap();
+        let target=super::statement::lexical_prefix(ast@,label_frontier(ast@,to,repeat),entry,base);
+        &&& reaches(x.l,code,from,d)
+        &&& d.3==if o is Raised {-1int} else if to+1==ast.len() {layout.right} else {layout.sites[to+1].left}
+        &&& (d.0.take(p.site.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
+            ==(u.locals,store_heap(u),super::statement::held_cells(p.cells,held))
+        &&& detached.ids().take(p.site.level as int)==p.cells.ids().take(p.site.level as int)
+        &&& super::statement::label_walk(ast,entry,base,repeat,at,g,x,s,fuel)==
+            if o is Normal {super::statement::label_walk(ast,entry,base,repeat,to+1,target,x,u,(fuel-1) as nat)}
+            else {Some((target,o,u))}
+    }),
+{
+    layout_lookup(ast,layout,path);
+    source_at_root(ast,to);
+    let mark=layout_mark(ast,layout,seq![to]);
+    label_resume_pc(ast,layout,to);
+    assert(mark.1.pc==label.1.pc);
+    super::statement::walk_jump(ast,entry,base,repeat,at,g,x,s,fuel,h,p.site.name,p.live,t,to);
+    let d=resolve_pending(a,b,p,bs,label,all,raw,code,x,detached,held);
+    join(x.l,code,from,p.frame,d);
+    d
+}
+
+// A direct goto needs no prefix trace: its mapped entry is the parked
+// frame. Both its site and the target selected here come from statements.
+#[verifier::spinoff_prover]
+proof fn laid_goto_edge<R:crate::aliasing::Detach>(ast:Block,l:LayoutBlock,first:Gen,repeat:bool,at:int,to:int,fuel:nat,
+    patched:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires layout_block(ast,l), 0<=at<ast.len(), ast@[at] is Goto, fuel>0,
+        label_index(ast@,ast@[at]->Goto_0@)==Some(to), 0<=to<ast.len(), l.right<code.len(),
+        super::statement::statement_runs::grouped_runs(ast@,l.sites,l.runs,first,super::statement::statement_runs::layout_image(l,first)),
+        patched_scope(super::statement::statement_runs::layout_image(l,first).code,patched,l.labels),
+        keeps_goto_closes(super::statement::statement_runs::layout_image(l,first).code,patched,l.labels),
+        scope_sites(l.labels,super::statement::statement_runs::layout_image(l,first).code,first.code.len() as usize),
+        layout_targets(ast@,l.sites,l.labels), layout_levels(ast@,l.labels,repeat,first.top), prefix(patched,code),
+        ({ let s=l.sites[at]; let a=s.jump_words.unwrap().0; let o=s.jump.unwrap();
+            &&& c.3==s.left && a.top<=x.l.regs.len()<=c.0.len() && before.ids().len()==x.l.regs.len()
+            &&& leave_jump(o.level as int,store(a,x,c)).is_some()
+            &&& if o.level<a.top {crate::aliasing::released(before,detached,o.level as int,before.ids().len() as int)}
+                else {detached==before}
+        }),
+        forall |j:int| 0<=j<held.len() ==> before.heap().dom().contains(#[trigger] held[j]),
+    ensures ({
+        let p=l.sites[at]; let a=p.jump_words.unwrap().0; let o=p.jump.unwrap();
+        let (exit,t)=leave_jump(o.level as int,store(a,x,c)).unwrap();
+        let g=super::statement::lexical_prefix(ast@,label_frontier(ast@,to,repeat),first.scope,first.top);
+        &&& reaches(x.l,code,c,d)
+        &&& d.3==if exit is Raised {-1int} else if to+1==ast.len() {l.right} else {l.sites[to+1].left}
+        &&& (d.0.take(o.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
+            ==(t.locals,store_heap(t),super::statement::held_cells(before,held))
+        &&& detached.ids().take(o.level as int)==before.ids().take(o.level as int)
+        &&& super::statement::label_walk(ast,first.scope,first.top,repeat,at,a.scope,x,store(a,x,c),fuel)==
+            if exit is Normal {super::statement::label_walk(ast,first.scope,first.top,repeat,to+1,g,x,t,(fuel-1) as nat)}
+            else {Some((g,exit,t))}
+    }),
+{
+    use super::statement::{leave_jump_view,source_goto,label_index_view};
+    use super::statement::source_layout::root_goto_bound;
+    use super::statement::statement_runs::{goto_group_image,layout_image};
+    let raw=layout_image(l,first).code;
+    let s=l.sites[at]; let (a,b)=s.jump_words.unwrap(); let o=s.jump.unwrap();
+    let pc=o.pc as int;
+    root_goto_bound(ast,l,at,o);
+    label_index_view(ast@,o.name);
+    let p=choose |p:(String,kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
+    let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
+    assert(p.1.jumps@[i]==o.pc && p.0@==o.name && p.1.level==o.level);
+    let q=choose |q:(String,kernels::Label)| #[trigger] l.labels.contains(q) && q.0@==o.name
+        && q.1.pc==l.sites[to].left && q.1.marked@==Some(q.1.pc);
+    assert(p==q);
+    label_resume_pc(ast,l,to);
+    let target=p.1.pc as int;
+    assert(target==if to+1==ast.len() {l.right} else {l.sites[to+1].left});
+    assert(p.1.jumps@.contains(o.pc));
+    assert(tag(code[pc])==56 && pc+1+delta(code[pc])==target);
+    goto_group_image(ast@,l,first,at);
+    goto_word_view(a,b,o.level as int,pc);
+    let live=store(a,x,c);
+    source_goto(ast,first.scope,first.top,repeat,at,a.scope,x,live,fuel,o.name,to);
+    leave_jump_view(o.level,live);
+    if o.level<a.top {
+        assert(code[pc-1]==raw[pc-1] && raw[pc-1]==b.code[pc-1]);
+        goto_leaves_scope(a,b,o.name,o.level,pc,target,code,x,c,before,detached,held)
+    } else {
+        jump_at(x.l,code,c,target);
+        (c.0,c.1,c.2,target)
+    }
+}
+
 // A reached source goto uses the whole scope patch, including unrelated
 // names. Only its own JMP and the immediately preceding CLOSE are read.
 #[verifier::spinoff_prover]
@@ -619,6 +1426,7 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
         &&& reaches(x.l,code,c,d) && d.3==if o is Raised {-1int} else {label.1.pc as int}
         &&& (d.0.take(label.1.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
             ==(s.locals,store_heap(s),super::statement::held_cells(before,held))
+        &&& detached.ids().take(label.1.level as int)==before.ids().take(label.1.level as int)
         &&& super::statement::label_walk(ast,entry,base,repeat,at,a.scope,x,store(a,x,c),fuel)==
             if o is Normal {super::statement::label_walk(ast,entry,base,repeat,to+1,h,x,s,(fuel-1) as nat)}
             else {Some((h,o,s))}
@@ -626,33 +1434,31 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
 {
     let pc=label.1.jumps@[i];
     let level=label.1.level;
-    let target=label.1.pc as int;
     let s=store(a,x,c);
     assert(label.1.jumps@.contains(pc));
-    scoped_goto_words(a,b,pc,label,all,raw,code);
     planned_target(plan,ast@,repeat,base,label.0@,key);
     super::statement::source_goto(ast,entry,base,repeat,at,a.scope,x,s,fuel,label.0@,to);
-    super::statement::leave_jump_view(level,s);
-    if level<a.top {
-        goto_leaves_scope(a,b,label.0@,level,pc as int,target,code,x,c,before,detached,held)
-    } else {
-        assert(c.3==pc && s.locals.len()==level);
-        jump_at(x.l,code,c,target);
-        (c.0,c.1,c.2,target)
-    }
+    let origin=label.1.origins@[i];
+    assert(origin.pc==pc && origin.level==level && origin.name==label.0@ && origin.scope<origin.depth);
+    let p=PendingGoto{site:origin,frame:c,cells:before,live:s,visible:a.top};
+    resolve_pending(a,b,p,Seq::empty(),label,all,raw,code,x,detached,held)
 }
 
 // A same-name mark is an entry point, not an executable word.
 proof fn source_label_entry(a:Gen,ast:Block,entry:Scope,base:int,repeat:bool,i:int,fuel:nat,
-    label:(String,kernels::Label),x:Ctx,code:Seq<u32>,c:Snapshot)
-    requires 0<=i<ast.len(), ast@[i] is Label, ast@[i]->Label_0==label.0, fuel>0,
-        label.1.marked@==Some(label.1.pc), c.3==label.1.pc,
-    ensures reaches(x.l,code,c,c), ({
+    layout:LayoutBlock,x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires 0<=i<ast.len(), ast@[i] is Label, fuel>0,
+        layout_block(ast,layout), c.3==layout_map(layout)[seq![i]],
+    ensures reaches(x.l,code,c,c), c.3==if i+1==ast.len() {layout.right} else {layout.sites[i+1].left}, ({
         let s=store(a,x,c);
         super::statement::label_walk(ast,entry,base,repeat,i,a.scope,x,s,fuel)==
             super::statement::label_walk(ast,entry,base,repeat,i+1,a.scope,x,s,(fuel-1) as nat)
     }),
 {
+    source_at_root(ast,i);
+    let mark=layout_mark(ast,layout,seq![i]);
+    label_resume_pc(ast,layout,i);
+    assert(mark.1.pc==c.3 && mark.1.marked@==Some(mark.1.pc));
     super::statement::source_label(ast,entry,base,repeat,i,a.scope,x,store(a,x,c),fuel);
     stay(x.l,code,c);
 }
@@ -758,7 +1564,7 @@ fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize
     }),
 {
     let mut last_label_pc=0;
-    label.mark_pc(&code[..at],&mut last_label_pc);
+    label.mark(&code[..at],&mut last_label_pc);
     assert(last_label_pc==at);
     label.patch(code,start)?;
     proof {

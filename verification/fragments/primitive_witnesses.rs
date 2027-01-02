@@ -232,7 +232,7 @@ fn immediate_signed_zero_word(Ghost(x): Ghost<Ctx>)
         let positive=Value::FloatImmediate(0);
         let d:Snapshot=(seq![negative,Value::Nil],Seq::empty(),0usize,0int);
         let s=Store { locals:seq![negative],outside:Seq::empty(),log:Seq::empty(),id:0 };
-        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
         assert(d.0.skip(2) =~= s.outside);
         reveal_strlit("x"); reveal_strlit("-"); words();
         assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)));
@@ -269,7 +269,7 @@ fn native_division_examples(Ghost(x):Ghost<Ctx>)
     let local=Expr::Binary("/",Box::new(left),Box::new(Expr::Int(2)),None);
     proof {
         words(); reveal_strlit("/"); reveal_strlit("x"); reveal_strlit("y");
-        let g=Scope { locals:seq![(name,0usize),(other,1usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let g=Scope { locals:seq![(name,0usize),(other,1usize)],vararg:None,fixed:0,flags:0 };
         let s=Store { locals:seq![Value::Int(7),Value::Int(2)],outside:Seq::empty(),log:Seq::empty(),id:0 };
         let t=Store { locals:seq![Value::Int(2),Value::Int(2)],..s };
         assert("x"@[0]!="y"@[0]);
@@ -319,7 +319,7 @@ fn default_string_subtraction(Ghost(x):Ghost<Ctx>)
     let e=Expr::Binary("-",Box::new(left),Box::new(right),None);
     proof {
         words(); reveal_strlit("-"); reveal_strlit("x");
-        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
         let s=Store { locals:seq![Value::Text(0,4)],outside:Seq::empty(),log:Seq::empty(),id:0 };
         let negative=Value::FloatBits(0x8000_0000_0000_0000u64);
         strings::token_bytes(&x.l,0);
@@ -344,7 +344,7 @@ fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
     let ghost a=left;
     let ghost b=right;
     let e=Expr::Binary("-",Box::new(left),Box::new(right),None);
-    let ghost g=Scope { locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None };
+    let ghost g=Scope { locals:Seq::empty(),vararg:None,fixed:0,flags:0 };
     let ghost s=Store { locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0 };
     proof {
         words();
@@ -374,7 +374,7 @@ fn raw_table_length(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
     let e=Expr::Unary("#",Box::new(v));
     proof {
         words(); reveal_strlit("t"); reveal_strlit("#");
-        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0 };
         let s=Store { locals:seq![Value::Table(1)],outside:h.outside,log:h.log,id:h.id };
         assert(variable("t"@,g.locals,x,s)==Some(Ref::Slot(0)));
         assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
@@ -405,7 +405,7 @@ fn comparison_examples() {
     proof {
         words(); reveal_strlit("<"); reveal_strlit("=="); reveal_strlit("x"); reveal_strlit("y");
         let x=Ctx { l,cap:Seq::empty(),child_at:Map::empty(),table_widths:Map::empty() };
-        let g=Scope { locals:seq![(xn,0usize),(yn,1usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let g=Scope { locals:seq![(xn,0usize),(yn,1usize)],vararg:None,fixed:0,flags:0 };
         let s=Store { locals:seq![Value::Text(1,1),Value::Text(0,1)],outside:Seq::empty(),log:Seq::empty(),id:0 };
         let t=Store { locals:seq![Value::FloatImmediate(3),Value::Nil],..s };
         assert("x"@[0]!="y"@[0]);

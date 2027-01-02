@@ -51,3 +51,27 @@ repeat
     ::continue::
 until done
 assert(trips == 7)
+
+local round, order, saved_outer, saved_inner = 0, ""
+::back::
+do
+    local outer_value = round
+    local outer <close> = close_with(function()
+        order = order .. "o"
+        outer_value = outer_value + 10
+    end)
+    do
+        local inner_value = round
+        local inner <close> = close_with(function()
+            order = order .. "i"
+            inner_value = inner_value + 20
+        end)
+        if round == 0 then
+            saved_outer = function() return outer_value end
+            saved_inner = function() return inner_value end
+            round = 1
+            goto back
+        end
+    end
+end
+assert(order == "ioio" and saved_outer() == 10 and saved_inner() == 20)

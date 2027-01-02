@@ -49,8 +49,6 @@ pub(crate) fn main_generator(
         line: if lines.is_some() { 1 } else { 0 },
         previous_line: 0,
         last_line: 0,
-        #[cfg(not(verus_keep_ghost))]
-        labels: Vec::new(),
         last_label_pc: 0,
         proto: Proto {
             source,

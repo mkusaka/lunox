@@ -660,9 +660,11 @@ pub(crate) fn binary(
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@,final(g)@),
         out==Ok(false) ==> extended(old(g)@,final(g)@) && plain_binary(op@,*rhs),
-        out==Ok(true) ==> event(op@).is_some() && exists |k:Constant| #[trigger] folds_to(*rhs,k)
-            && (k is Int || k is Float) && folding::unfolded_number(*rhs)==Some(folding::number_constant(k))
-            && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int),
+        out==Ok(true) ==> final(g)@.code.len()==old(g)@.code.len()+2
+            && result_suffix(final(g)@,dest as int,old(g)@.code.len() as int)
+            && event(op@).is_some() && exists |k:Constant| #[trigger] folds_to(*rhs,k)
+                && (k is Int || k is Float) && folding::unfolded_number(*rhs)==Some(folding::number_constant(k))
+                && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int),
 ))]
 fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) -> Result<bool> {
     #[cfg(verus_keep_ghost)]

@@ -22,8 +22,8 @@ iterate('empty')
 iterate('break')
 print(pcall(iterate, 'fail'))
 
-local function reject()
+local reject = assert(load([[
   local outer <close> = setmetatable({}, { __close = function(_, why) print('bad admission', why ~= nil) end })
   for _ in error, nil, nil, {} do error('unreachable body') end
-end
+]], '=iterator-admission'))
 print(pcall(reject))
