@@ -42,6 +42,13 @@ pub(crate) fn pop_frame<T>(stack: &mut Vec<T>) -> Option<T> {
     stack.pop()
 }
 
+// Self-close bypasses every protected boundary, even the next activation.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !closing_self))]
+pub(crate) fn protected_recovery_enabled(closing_self: bool) -> bool {
+    !closing_self
+}
+
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
