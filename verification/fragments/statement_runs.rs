@@ -669,6 +669,52 @@ proof fn raw_block_pending_goto(ast:Block,l:LayoutBlock,x:Ctx,code:Seq<u32>,c:Sn
     result
 }
 
+// A reached direct goto stops at its first word, even if an enclosing
+// scope has already patched the displacement at that site.
+#[verifier::spinoff_prover]
+pub(super) proof fn reached_direct_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,d:Snapshot,g:Scope,s:Store)
+    -> (result:(goto_lowering::SiteOrigin,Seq<int>))
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Goto,
+        l.sites[i].left==d.3 && l.right<=code.len(),
+        ({let r=l.runs[group_index(l.runs,i)];
+            0<=r.pre.top<=x.l.regs.len()<=d.0.len() &&
+            span(ast@,r.from,i,r.pre.scope)(x,store(r.pre,x,d))==Some((g,Outcome::Normal,s))
+        }),
+    ensures ({let (o,path)=result;
+        &&& step_in(ast@[i],g,x,s,true)==Some((g,Outcome::Goto(o.name,s),s))
+        &&& site_goto(l.sites[i],o) && o.level<=o.top==s.locals.len() && 0<=d.3==goto_lowering::goto_entry(o)<code.len()
+        &&& o.top<=x.l.regs.len()<=d.0.len() && d.0.take(o.top as int)==s.locals && heap(x.l,d)==store_heap(s)
+        &&& world_trace(x.l,d,code,0)==Some(d)
+        &&& path==l.routes[o] && path==seq![i] && layout_at(l,path)==Some(l.sites[i])
+        &&& l.sites[i].jump==Some(o) && (l.pending.contains(o) || bound_goto(l.labels,o))
+    }),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    root_layout_site(ast,l,i);
+    let a=l.image.unwrap().entry;
+    let j=group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),i);
+    let r=l.runs[j];
+    let o=l.sites[i].jump.unwrap();
+    let input=store(r.pre,x,d);
+    goto_in_site(l.sites[i],o,0);
+    goto_group_entry(ast,l,i,o,x,input);
+    assert(s==input && g==r.pre.scope);
+    assert(s.locals.len()==o.top && d.0.take(o.top as int)==s.locals && heap(x.l,d)==store_heap(s)) by {
+        reveal(store); reveal(heap); reveal(store_heap);
+        assert(l.sites[i].jump_words==Some((r.pre,r.post)));
+    }
+    park_in_image(ast,l,i,o);
+    let path=route_from_site(ast,l,i,o);
+    if path.len()>1 {
+        selected_layout_child(ast,l,path);
+        assert(l.sites[i].blocks.len()==0);
+    }
+    assert(path =~= seq![i]);
+    direct_goto(ast@[i],g,x,s);
+    (o,path)
+}
+
 #[verifier::spinoff_prover]
 proof fn raw_prefix_direct_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store)
     -> (d:Snapshot)
