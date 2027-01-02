@@ -98,6 +98,8 @@ pub(super) struct Metatables {
     number:Option<usize>,
     string:Option<usize>,
     function:Option<usize>,
+    thread:Option<usize>,
+    light_userdata:Option<usize>,
     events:Vec<Value>,
 }
 
@@ -109,6 +111,8 @@ spec fn owner(m:&Metatables, v:Value) -> Option<usize> {
         Value::Int(_) | Value::FloatImmediate(_) | Value::FloatBits(_) => m.number,
         Value::Text(_,_) => m.string,
         Value::Opaque(_) | Value::Closure(_,_) => m.function,
+        Value::Thread(_) => m.thread,
+        Value::UpvalueId(_) => m.light_userdata,
     }
 }
 
@@ -129,6 +133,8 @@ fn method(m:&Metatables, log:&Vec<Entry>, v:Value, key:Value) -> (out:Value)
         Value::Text(_,_) => m.string,
         Value::Int(_) | Value::FloatImmediate(_) | Value::FloatBits(_) => m.number,
         Value::Opaque(_) | Value::Closure(_,_) => m.function,
+        Value::Thread(_) => m.thread,
+        Value::UpvalueId(_) => m.light_userdata,
     };
     match mt {
         None => Value::Nil,
