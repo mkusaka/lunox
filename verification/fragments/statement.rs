@@ -3745,6 +3745,21 @@ pub(super) proof fn no_break_in_span(a:Gen,b:Gen,lo:int,hi:int)
     ensures !stopped(a,b,lo), !stopped(a,b,hi),
 {}
 
+#[verifier::spinoff_prover]
+pub(super) proof fn finish_loop_parks(body:Block,l:LayoutBlock,a:Gen,raw:Gen,done:Gen)
+    requires layout_block(body,l), pending_parks(l,raw.code), l.right<=raw.code.len()<=done.code.len(),
+        a.exits==l.image.unwrap().entry.exits && raw.exits==layout_image(l,l.image.unwrap().entry).exits,
+        forall |i:int| l.left<=i<l.right && !stopped(a,raw,i) ==> #[trigger] done.code[i]==raw.code[i],
+    ensures pending_parks(l,done.code),
+{
+    let p=l.image.unwrap().entry;
+    let q=layout_image(l,p);
+    assert forall |i:int| l.left<=i<l.right && !stopped(p,q,i) implies #[trigger] done.code[i]==raw.code[i] by {
+        assert(stopped(p,q,i)==stopped(a,raw,i));
+    }
+    pending_parks_after_breaks(body,l,raw.code,done.code);
+}
+
 // b with the pending jumps as `code` has them.
 pub(crate) closed spec fn aim(a: Gen, b: Gen, code: Seq<u32>) -> Gen {
     if b.exits.len() <= a.exits.len() { b } else {
@@ -5802,6 +5817,35 @@ proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c
         assert(aimed.code[i]==b.code[i]) by { reveal(aim); }
         assert(b.code[i]==patched[i]);
     }
+}
+
+// The owner patch supplies the JMP, and no break fixup can replace it
+// or the adjacent CLOSE on the way to the executing image.
+#[verifier::spinoff_prover]
+pub(super) proof fn executing_park_words(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,
+    i:int,o:goto_lowering::SiteOrigin,path:Seq<int>)
+    requires layout_block(body,l), l.closed==Some(b), halts(l.image.unwrap().entry,b,x,code,c,to),
+        prefix(l.image.unwrap().patched,b.code),
+        0<=i<body.len(), site_goto(l.sites[i],o), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+    ensures park_in(code,l.left,l.right,o), code[o.pc as int]==l.image.unwrap().patched[o.pc as int],
+        code[goto_lowering::goto_entry(o)]==l.image.unwrap().patched[goto_lowering::goto_entry(o)],
+{
+    hide(layout_block);
+    layout_emitted(body,l);
+    let a=l.image.unwrap().entry;
+    let patched=l.image.unwrap().patched;
+    let aimed=aim(a,b,code);
+    park_in_image(body,l,i,o);
+    layout_named_not_break(body,l,path,o);
+    let at=goto_lowering::goto_entry(o);
+    assert(a.code.len()==l.left && l.left<=at<=o.pc<l.right);
+    assert(l.right==patched.len()<=b.code.len()) by { reveal(prefix); }
+    assert(aimed.code.len()==b.code.len() && b.code.len()<code.len()
+        && code[at]==aimed.code[at] && code[o.pc as int]==aimed.code[o.pc as int]) by {
+        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+    }
+    assert(aimed.code[at]==b.code[at] && aimed.code[o.pc as int]==b.code[o.pc as int]) by { reveal(aim); }
+    assert(b.code[at]==patched[at] && b.code[o.pc as int]==patched[o.pc as int]);
 }
 
 // The entry is either the first physical run group or an empty scope's end.

@@ -113,3 +113,16 @@ end
 assert(select('#', skip_to_return()) == 0)
 local main = assert(load('goto last; local skipped = error("ran skipped initializer"); ::last::'))
 assert(select('#', main()) == 0)
+
+local function separate_edges(named)
+    local closed = 0
+    while true do
+        local resource <close> = close_with(function() closed = closed + 1 end)
+        if named then goto outside_loop end
+        break
+    end
+    assert(not named)
+    ::outside_loop::
+    return closed
+end
+assert(separate_edges(true) == 1 and separate_edges(false) == 1)

@@ -144,6 +144,133 @@ pub(super) proof fn goto_site_index(sites:Seq<LayoutSite>,o:goto_lowering::SiteO
     ensures 0<=i<sites.len(), site_goto(sites[i],o),
 { choose |i:int| 0<=i<sites.len() && #[trigger] site_goto(sites[i],o) }
 
+pub(in super::super) open spec fn park_in(code:Seq<u32>,lo:int,hi:int,o:goto_lowering::SiteOrigin) -> bool {
+    let at=goto_lowering::goto_entry(o);
+    &&& 0<=lo<=at<=o.pc<hi<=code.len()
+    &&& o.level<o.top ==> word(code[at],54,o.level as int,0,0,false)
+    &&& tag(code[o.pc as int])==56
+}
+
+pub(crate) closed spec fn site_parks(p:LayoutSite,code:Seq<u32>) -> bool {
+    forall |o:goto_lowering::SiteOrigin| #[trigger] site_goto(p,o) ==> park_in(code,p.left,p.right,o)
+}
+
+pub(crate) closed spec fn pending_parks(l:LayoutBlock,code:Seq<u32>) -> bool {
+    forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) ==> park_in(code,l.left,l.right,o)
+}
+
+pub(super) proof fn stmt_park_words(p:LayoutSite,code:Seq<u32>)
+    requires 0<=p.left<=p.right<=code.len(),
+        if p.jump.is_some() { park_in(code,p.left,p.right,p.jump.unwrap()) } else {
+            forall |j:int| 0<=j<p.blocks.len() ==> child_at(#[trigger] p.blocks[j],p.left,p.right)
+                && pending_parks(p.blocks[j],code)
+        },
+        p.jump.is_some() ==> p.blocks.len()==0,
+    ensures site_parks(p,code),
+{
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] site_goto(p,o) implies park_in(code,p.left,p.right,o) by {
+        if p.jump!=Some(o) {
+            let j=choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o);
+            assert(park_in(code,p.blocks[j].left,p.blocks[j].right,o));
+        }
+    }
+}
+
+pub(super) proof fn rebase_pending_parks(l:LayoutBlock,raw:Seq<u32>,code:Seq<u32>)
+    requires pending_parks(l,raw), l.right<=code.len(),
+        forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) ==> ({
+            &&& code[o.pc as int]==raw[o.pc as int]
+            &&& code[goto_lowering::goto_entry(o)]==raw[goto_lowering::goto_entry(o)]
+        }),
+    ensures pending_parks(l,code),
+{}
+
+pub(super) proof fn pending_parks_slice(l:LayoutBlock,raw:Seq<u32>,code:Seq<u32>)
+    requires pending_parks(l,raw), l.right<=code.len(),
+        forall |i:int| l.left<=i<l.right ==> #[trigger] code[i]==raw[i],
+    ensures pending_parks(l,code),
+{
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) implies ({
+        &&& code[o.pc as int]==raw[o.pc as int]
+        &&& code[goto_lowering::goto_entry(o)]==raw[goto_lowering::goto_entry(o)]
+    }) by { assert(park_in(raw,l.left,l.right,o)); }
+    rebase_pending_parks(l,raw,code);
+}
+
+pub(crate) open spec fn recorded_parks(sites:Seq<LayoutSite>,code:Seq<u32>) -> bool {
+    forall |j:int| 0<=j<sites.len() ==> site_parks(#[trigger] sites[j],code)
+}
+
+pub(super) proof fn append_parks(sites:Seq<LayoutSite>,p:LayoutSite,old:Seq<u32>,code:Seq<u32>)
+    requires recorded_parks(sites,old), site_parks(p,code), old.len()<=code.len(),
+        forall |j:int| 0<=j<sites.len() ==> (#[trigger] sites[j]).right<=old.len(),
+        forall |i:int| 0<=i<old.len() && (tag(old[i])==54 || tag(old[i])==56) ==> #[trigger] code[i]==old[i],
+    ensures recorded_parks(sites.push(p),code),
+{
+    let next=sites.push(p);
+    assert forall |j:int| 0<=j<next.len() implies site_parks(#[trigger] next[j],code) by {
+        if j<sites.len() {
+            let s=sites[j];
+            assert(next[j]==s && site_parks(s,old));
+            assert forall |o:goto_lowering::SiteOrigin| #[trigger] site_goto(s,o) implies park_in(code,s.left,s.right,o) by {
+                assert(park_in(old,s.left,s.right,o));
+                let at=goto_lowering::goto_entry(o);
+                assert(code[at]==old[at] && code[o.pc as int]==old[o.pc as int]);
+            }
+        } else { assert(next[j]==p); }
+    }
+}
+
+pub(super) proof fn patched_parks(l:LayoutBlock,raw:Seq<u32>,stack:Seq<goto_lowering::kernels::Labels>)
+    requires recorded_parks(l.sites,raw), pending_recorded(l,stack), l.pending==pending_at(l.sites,l.owner),
+        goto_lowering::patched_scope(raw,l.image.unwrap().patched,l.labels),
+        goto_lowering::scope_sites(l.labels,raw,l.left as usize),
+        goto_lowering::keeps_goto_closes(raw,l.image.unwrap().patched,l.labels),
+        forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(l.sites,o) && l.owner==Some(o.scope) ==> bound_goto(l.labels,o),
+        forall |o:goto_lowering::SiteOrigin| #[trigger] goto_lowering::stack_holds(stack,o) ==> ({
+            let code=l.image.unwrap().patched;
+            &&& code[o.pc as int]==raw[o.pc as int]
+            &&& code[goto_lowering::goto_entry(o)]==raw[goto_lowering::goto_entry(o)]
+        }),
+    ensures recorded_parks(l.sites,l.image.unwrap().patched),
+{
+    let code=l.image.unwrap().patched;
+    goto_lowering::label_patch_width(raw,code,l.labels);
+    assert forall |j:int| 0<=j<l.sites.len() implies site_parks(#[trigger] l.sites[j],code) by {
+        let p=l.sites[j];
+        assert forall |o:goto_lowering::SiteOrigin| #[trigger] site_goto(p,o) implies park_in(code,p.left,p.right,o) by {
+            assert(park_in(raw,p.left,p.right,o) && block_goto(l.sites,o));
+            if l.owner==Some(o.scope) { goto_lowering::patched_named_words(raw,code,l.labels,l.left as usize,o); }
+            else {
+                assert(pending_at(l.sites,l.owner).contains(o));
+                assert(l.pending.contains(o));
+                assert(goto_lowering::stack_holds(stack,o));
+                let at=goto_lowering::goto_entry(o);
+                assert(code[o.pc as int]==raw[o.pc as int] && code[at]==raw[at]);
+            }
+        }
+    }
+}
+
+pub(in super::super) proof fn park_in_image(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), site_goto(l.sites[i],o),
+    ensures park_in(l.image.unwrap().patched,l.left,l.right,o),
+{
+    let s=l.sites[i];
+    assert(park_in(l.image.unwrap().patched,s.left,s.right,o));
+}
+
+pub(super) proof fn pending_in_image(b:Block,l:LayoutBlock)
+    requires layout_block(b,l),
+    ensures pending_parks(l,l.image.unwrap().patched),
+{
+    let code=l.image.unwrap().patched;
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) implies park_in(code,l.left,l.right,o) by {
+        let j=goto_site_index(l.sites,o);
+        assert(park_in(code,l.sites[j].left,l.sites[j].right,o));
+    }
+}
+
 pub(crate) open spec fn bound_goto(labels:Set<(String,goto_lowering::kernels::Label)>,o:goto_lowering::SiteOrigin) -> bool {
     exists |p:(String,goto_lowering::kernels::Label)| #[trigger] labels.contains(p) && p.1.origins@.contains(o)
 }
@@ -259,6 +386,7 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     &&& l.image.is_some() && l.left==m.entry.code.len() && l.right==m.patched.len()
     &&& grouped_runs(b@,l.sites,l.runs,m.entry,ran)
     &&& goto_lowering::jump_ownership(m.entry,ran)
+    &&& recorded_parks(l.sites,m.patched)
     &&& goto_lowering::patched_scope(raw,m.patched,l.labels)
     &&& goto_lowering::scope_sites(l.labels,raw,l.left as usize)
     &&& goto_lowering::keeps_goto_closes(raw,m.patched,l.labels)
@@ -797,7 +925,7 @@ pub(crate) proof fn layout_goto_owner(b:Block,l:LayoutBlock,path:Seq<int>,o:goto
     requires layout_block(b,l), layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
         forall |k:int| 0<=k<scope_path(b,l,path).len() ==>
             label_index((#[trigger] scope_path(b,l,path)[k]).body@,o.name).is_none(),
-    ensures block_goto(l.sites,o),
+    ensures block_goto(l.sites,o), path.len()>0 && 0<=path[0]<b.len() && site_goto(l.sites[path[0]],o),
         if label_index(b@,o.name).is_some() {bound_goto(l.labels,o)} else {l.pending.contains(o)},
     decreases path.len(),
 {
@@ -858,6 +986,31 @@ pub(super) proof fn layout_named_not_break(b:Block,l:LayoutBlock,path:Seq<int>,o
     child_origin_delta(l,a,done,o);
     let j=choose |j:int| a.goto_sites.len()<=j<done.goto_sites.len() && #[trigger] done.goto_sites[j]==o;
     goto_lowering::named_owner_words(a,done,j);
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn pending_parks_after_breaks(b:Block,l:LayoutBlock,raw:Seq<u32>,code:Seq<u32>)
+    requires layout_block(b,l), pending_parks(l,raw), l.right<=code.len(),
+        ({let a=l.image.unwrap().entry; let ran=layout_image(l,a);
+          forall |i:int| l.left<=i<l.right && !stopped(a,ran,i) ==> #[trigger] code[i]==raw[i]}),
+    ensures pending_parks(l,code),
+{
+    hide(layout_block);
+    layout_emitted(b,l);
+    let a=l.image.unwrap().entry;
+    let ran=layout_image(l,a);
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] l.pending.contains(o) implies ({
+        &&& code[o.pc as int]==raw[o.pc as int]
+        &&& code[goto_lowering::goto_entry(o)]==raw[goto_lowering::goto_entry(o)]
+    }) by {
+        pending_route(b,l,o);
+        layout_route_history(b,l,l.routes[o],o);
+        child_origin_delta(l,a,ran,o);
+        let j=choose |j:int| a.goto_sites.len()<=j<ran.goto_sites.len() && #[trigger] ran.goto_sites[j]==o;
+        goto_lowering::named_owner_words(a,ran,j);
+        assert(park_in(raw,l.left,l.right,o));
+    }
+    rebase_pending_parks(l,raw,code);
 }
 
 pub(crate) proof fn layout_end(b:Block,l:LayoutBlock)
@@ -975,8 +1128,10 @@ pub(super) proof fn layout_left_scope(body:Block,l:LayoutBlock,done:Gen)
     requires layout_block(body,l), widened(l.image.unwrap().entry,done), scope_departures(l.image.unwrap().entry,done,body),
         scope_ending(l.image.unwrap().entry,l.right,done), goto_lowering::jump_ownership(l.image.unwrap().entry,done),
         ({let raw=layout_image(l,l.image.unwrap().entry); done.goto_sites==raw.goto_sites && done.exits==raw.exits}),
+        pending_parks(l,done.code),
         !declares_label(body@) ==> scope_raw_entry(l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry),done),
     ensures layout_block(body,LayoutBlock {closed:Some(done),..l}),
+        pending_parks(LayoutBlock {closed:Some(done),..l},done.code),
 {
     let out=LayoutBlock {closed:Some(done),..l};
     assert(emitted_block(body,out));

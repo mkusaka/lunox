@@ -436,6 +436,9 @@ impl Generator<'_> {
                 assert(pending_scope(labels.entries@,stack.len(),0));
                 pending_extends(labels.entries@,stack.len(),0,self.proto.code.len() as int);
                 assert(label_row(labels,stack.len(),self.proto.code.len() as int));
+                if label_stack(stack@,self.proto.code.len() as int) {
+                    open_label_row(stack@,labels,self.proto.code.len() as int);
+                }
             }
             stack.push(labels);
         }
@@ -502,7 +505,10 @@ impl Generator<'_> {
             && (forall |j:int| 0<=j<start && j<old(self)@.code.len() ==> #[trigger] final(self)@.code[j]==old(self)@.code[j])
             && patched_scope(old(self)@.code,final(self)@.code,old(stack)@.last().entries@.to_set())
             && scope_sites(old(stack)@.last().entries@.to_set(),old(self)@.code,start)
-            && keeps_goto_closes(old(self)@.code,final(self)@.code,old(stack)@.last().entries@.to_set()),
+            && keeps_goto_closes(old(self)@.code,final(self)@.code,old(stack)@.last().entries@.to_set())
+            && (forall |o:SiteOrigin| #[trigger] stack_holds(final(stack)@,o) ==>
+                final(self)@.code[o.pc as int]==old(self)@.code[o.pc as int]
+                && final(self)@.code[goto_entry(o)]==old(self)@.code[goto_entry(o)]),
     ))]
     pub(crate) fn close_labels(&mut self, stack: &mut Vec<Labels>, start: usize) -> Result<()> {
         let Some(labels) = stack.pop() else {
@@ -521,6 +527,7 @@ impl Generator<'_> {
         proof! {
             patch_prefix(labels.entries@,old(self).proto.code@,self.proto.code@,start);
             patch_keeps_goto_closes(labels.entries@,old(self).proto.code@,self.proto.code@,start);
+            outer_words_unchanged(old(stack)@,old(self).proto.code@,self.proto.code@);
         }
         Ok(())
     }
