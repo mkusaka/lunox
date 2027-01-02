@@ -17,6 +17,8 @@ spec fn close_visit_live(v: LiveVisit, offer: GuestOffer, count: usize) -> bool 
     &&& live_call(v.before, v.after, CallSource::Close(count), offer, v.run)
     &&& v.after.slots.registers@ == v.before.slots.registers@.drop_last()
     &&& v.after.slots.values.len() == v.after.slots.registers.len()
+    &&& (v.run.action matches Some(Follow::Enter(ByteExit::TailCall(..), _))
+        && offer.budget.refusal is None && offer.reply.end is Return ==> v.run.end is Accepted)
     &&& v.run.end is Accepted ==> {
         &&& lua_top(v.after) && a.regs.len() == stack(r).len() && a.spill.len() == 0
         &&& a.closing == r.closing && a.pc == r.pc && a.code == r.code
@@ -71,6 +73,31 @@ proof fn guest_scope_indices(initial: LiveView, after: LiveView, id: CallId, scr
     }
 }
 
+// Resuming a closer preserves the caller's discard destination.
+#[verifier::spinoff_prover]
+proof fn close_discarded_return(initial: LiveView, after: LiveView, id: CallId,
+    script: GuestScript, recovery: Recovery, run: GuestRun)
+    requires lua_top(initial), active(initial).suspension.waiting == Some(Destination::Discard),
+        script.end is Return, guest_run(initial, after, id, None, script, recovery, run),
+    ensures run.0 is Accepted, lua_top(after),
+        active(after).regs@ == bank_after(active(run.1@.before_end).regs@, script.end->Return_1.regs@),
+{
+    let trace = run.1@;
+    frame_before_exchange(initial, id, None, script.stops@, trace.yields, trace.yields.len() as int);
+    let (values, reply) = (script.end->Return_0, script.end->Return_1);
+    let live = choose |v: LiveView| observed(trace.before_end, v, reply)
+        && #[trigger] live_return(v, after, recovery, values, run.0);
+    assert(active(live).suspension.waiting == Some(Destination::Discard));
+    if !(run.0 is Accepted) {
+        let (used, e) = choose |used: LiveView, e: Error|
+            #[trigger] live_fault(used, after, recovery, e, run.0)
+                && used.frames =~= live.frames.drop_last().push(Receiver::Lua(active(used)))
+                && delivered(active(live), active(used), values@, Err(e))
+                && used.vm == live.vm && used.slots == live.slots;
+        assert(false);
+    }
+}
+
 #[verifier::spinoff_prover]
 fn live_close_one(s: &mut Live, offer: GuestOffer, count: usize) -> (run: LiveRun)
     requires source_ready(view(*old(s)), CallSource::Close(count)), close_candidate(view(*old(s))),
@@ -89,8 +116,11 @@ fn live_close_one(s: &mut Live, offer: GuestOffer, count: usize) -> (run: LiveRu
                 let id = call_id(f, args, label, a);
                 let result = (run.end, Ghost(run.trace@.guest->0));
                 guest_scope_indices(a.selected, view(*s), id, offer.reply, offer.budget.recovery, result);
+                assert(p.suspension.waiting == Some(Destination::Discard));
+                if offer.reply.end is Return {
+                    close_discarded_return(a.selected, view(*s), id, offer.reply, offer.budget.recovery, result);
+                }
                 if run.end is Accepted {
-                    assert(p.suspension.waiting == Some(Destination::Discard));
                     live_acceptance(a.selected, view(*s), id, offer.reply, offer.budget.recovery, result);
                     let (live, vals) = choose |v: LiveView, vs: Values| same_live_frame(a.selected, v)
                         && #[trigger] delivered(active(v), active(view(*s)), vs@, Ok(()));
