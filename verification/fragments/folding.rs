@@ -239,7 +239,7 @@ pub(super) proof fn unfolded_atom(e:Expr)
         Expr::Int(i)=>unfolded_number(e)==Some(Value::Int(i)),
         Expr::Float(f)=>unfolded_number(e)==Some(float_result(f.to_bits_spec())),
         Expr::Paren(inner)=>unfolded_number(e)==unfolded_number(*inner),
-        Expr::Call(..)=>unfolded_number(e).is_none(),
+        Expr::Call(..)|Expr::Table(..)=>unfolded_number(e).is_none(),
         _=>true,
     },
 {}

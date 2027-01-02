@@ -47,7 +47,7 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
     ensures stands_for(*out, *expr), within(*out, *expr), !(*out is Paren),
         !(bare(*expr) is Binary || bare(*expr) is Chain) ==> *out == bare(*expr),
         negation_tail(*out) ==> negation_tail(*expr),
-        bare(*expr) is Binary && known(bare(*expr)->Binary_0@) ==> *out==bare(*expr),
+        statement::source_layout::simple_operand(*expr) ==> *out==bare(*expr),
     decreases expr, 1int,
 ))]
 pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
@@ -225,8 +225,11 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
     requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int)
+        && (statement::source_layout::simple_operand(*expr) ==>
+            *final(next) as int==statement::source_layout::after_operand(old(g)@.scope,*expr,*old(next) as int))
         && (table_lowering::table_expr(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
             && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int))
+        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,*old(next) as int))
         && (*expr is Index || *expr is Vararg ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
             && tail_reached(old(g)@,final(g)@,*expr,*old(next) as int,final(g)@.code.len()-1)),
     decreases expr, 4int,
@@ -352,6 +355,7 @@ fn local_operand(g: &Generator<'_>, expr: &Expr) -> Option<usize> {
         &&& reads_local(*expr->Binary_1, old(g)@.scope) || reads_local(*expr->Binary_2, old(g)@.scope) ==>
             emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
     } else { final(g)@.code == old(g)@.code && plain_binary(expr->Binary_0@,*expr->Binary_2) },
+    out.is_ok() && statement::source_layout::arithmetic_table_rhs(*expr) ==> !out.unwrap(),
     decreases expr, 0int,
 ))]
 fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> Result<bool> {
@@ -360,6 +364,8 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     let Expr::Binary(_, left, right, span) = expr else {
         return failure("binary operator expected");
     };
+    #[cfg(verus_keep_ghost)]
+    proof! { folding::unfolded_atom(**right); }
     let (input, value, flip): (&Expr, Constant, bool) = if let Some(n) = folded_number(right) {
         (&**left, n, false)
     } else if op == 6 || op == 8 || (13..=16).contains(&op) {
@@ -435,6 +441,7 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
         emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
             && tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
     } else { final(g)@.code == old(g)@.code },
+    out.is_ok() && statement::source_layout::arithmetic_table_rhs(*expr) ==> !out.unwrap(),
     decreases expr, 1int,
 ))]
 pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
@@ -874,6 +881,8 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
             tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
         out.is_ok() && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
             emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false),
+        out.is_ok() && statement::source_layout::arithmetic_table_rhs(*expr) ==>
+            statement::source_layout::rhs_table_width(old(g)@,final(g)@,*expr,dest as int),
     decreases expr, 2int,
 ))]
 fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -953,6 +962,10 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
         proof! {
             math_operated(second, g@, op@, event, dest as int, lhs as int, rhs as int);
             operand_pair(start, begin, first, second, g@, *expr, lhs as int, rhs as int, dest as int, low as int, next as int);
+            if statement::source_layout::arithmetic_table_rhs(*expr) {
+                grown(start, begin, first);
+                statement::source_layout::record_rhs_table_width(start,first,second,g@,*expr,dest as int);
+            }
             binary_span_erasure(start,g@,*expr,dest as int);
         }
         return Ok(());
@@ -1350,7 +1363,8 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
-    ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int),
+    ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
+        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int)),
     decreases expr, 3int, 1int,
 ))]
 pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -1360,6 +1374,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
     ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
+        && (*expr is Table ==> table_lowering::header_slot(old(g)@,final(g)@,dest as int))
         && (!fold && relocation_shape(*expr) ==>
             tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int))),
     decreases expr, 3int, 0int,
