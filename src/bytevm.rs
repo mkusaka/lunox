@@ -124,6 +124,7 @@ fn slot(v: Value) -> Slot {
 
 pub(crate) enum Destination {
     Results(usize, usize),
+    NativeTail(usize),
     Register(usize),
     Test(bool),
     Discard,
@@ -546,7 +547,8 @@ impl Frame {
             }
             _ => return false,
         }
-        let (Some(mark), Some(Destination::Results(a, _))) = (self.mark, &self.suspension.waiting)
+        let (Some(mark), Some(Destination::Results(a, _) | Destination::NativeTail(a))) =
+            (self.mark, &self.suspension.waiting)
         else {
             return false;
         };
@@ -649,6 +651,7 @@ impl Frame {
         self.suspension.paused_hook.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
         crate::kernels::continuation::accept_return(self, results)
     }
@@ -729,7 +732,7 @@ impl Frame {
     pub(super) fn call_slot(&self) -> usize {
         self.register_base()
             + match self.suspension.waiting {
-                Some(Destination::Results(a, _)) => a,
+                Some(Destination::Results(a, _) | Destination::NativeTail(a)) => a,
                 _ => self.size(),
             }
     }
@@ -1262,7 +1265,10 @@ impl Lua {
                         result?
                     };
                     self.collector.charge_result(&values);
-                    frame.accept(values)?
+                    if let Some(values) = crate::kernels::continuation::accept_call(frame, values)?
+                    {
+                        return Ok(ByteExit::Return(values));
+                    }
                 }
                 Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),
                 Step::End(exit) => {

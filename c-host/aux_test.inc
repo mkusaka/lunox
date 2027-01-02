@@ -243,6 +243,17 @@ static void aux_tail_hooks(lua_State *L) {
     lua_pushnil(L); lua_setglobal(L, "via");
 }
 
+static int aux_edited_tail_resume(lua_State *L, int status, lua_KContext context) {
+    assert(status == LUA_YIELD && context == 42 && lua_gettop(L) == 4);
+    return 3;  /* the resume arguments, including the nil */
+}
+
+static int aux_edited_tail_yield(lua_State *L) {
+    assert(lua_gettop(L) == 1 && lua_tointeger(L, 1) == 5);
+    lua_pushvalue(L, 1);
+    return lua_yieldk(L, 1, 42, aux_edited_tail_resume);
+}
+
 /* Stack-index and named-slot writes must share the same cells even for
    call/return events, where yielding is not allowed. */
 static int aux_transfer_phase;
@@ -1733,6 +1744,9 @@ static void aux_test(lua_State *L) {
     aux_debug_slots(L);
     aux_tail_calls(L);
     aux_tail_hooks(L);
+    assert(luaL_loadfile(L, "tests/lua/native-tail-departure.lua") == LUA_OK);
+    lua_pushcfunction(L, aux_edited_tail_yield);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
     aux_native_transfers(L);
     aux_vararg_capacity(L);
     aux_binary_transfers(L);
