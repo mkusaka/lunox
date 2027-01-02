@@ -1203,7 +1203,7 @@ pub(super) proof fn finished_scope(a:LabelEntries,owner:usize,code:Seq<u32>,star
     }
 }
 
-closed spec fn owns_site(pairs:Set<(String,kernels::Label)>,pc:usize) -> bool {
+pub(super) closed spec fn owns_site(pairs:Set<(String,kernels::Label)>,pc:usize) -> bool {
     exists |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.1.jumps@.contains(pc)
 }
 
@@ -1253,6 +1253,11 @@ pub(crate) closed spec fn patched_scope(raw:Seq<u32>,code:Seq<u32>,pairs:Set<(St
         0<=k<code.len() && tag(code[k as int])==56 && k+1+delta(code[k as int])==p.1.pc
     &&& forall |k:int| 0<=k<code.len() && !owns_site(pairs,k as usize) ==> #[trigger] code[k]==raw[k]
 }
+
+pub(super) proof fn unowned_patch_word(raw:Seq<u32>,patched:Seq<u32>,pairs:Set<(String,kernels::Label)>,pc:int)
+    requires patched_scope(raw,patched,pairs), 0<=pc<patched.len(), !owns_site(pairs,pc as usize),
+    ensures patched[pc]==raw[pc],
+{}
 
 #[verifier::spinoff_prover]
 pub(super) proof fn patch_scope_next(raw:Seq<u32>,before:Seq<u32>,after:Seq<u32>,order:Seq<(String,kernels::Label)>,

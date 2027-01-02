@@ -5585,6 +5585,32 @@ pub(crate) closed spec fn scope_raw_entry(a:Gen,raw:Gen,b:Gen) -> bool {
         ==> halts(a,raw,x,code,c,to)
 }
 
+// Name patching and the enclosing break targets leave every other body word alone.
+#[verifier::spinoff_prover]
+proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires layout_block(body,l), l.closed==Some(b),
+        prefix(l.image.unwrap().patched,b.code), halts(l.image.unwrap().entry,b,x,code,c,to),
+    ensures ({let a=l.image.unwrap().entry; let raw=layout_image(l,a);
+        forall |i:int| l.left<=i<l.right && !goto_lowering::owns_site(l.labels,i as usize) && !stopped(a,b,i)
+            ==> #[trigger] code[i]==raw.code[i]
+    }),
+{
+    hide(layout_block);
+    layout_emitted(body,l);
+    let a=l.image.unwrap().entry;
+    let raw=layout_image(l,a);
+    let patched=l.image.unwrap().patched;
+    let aimed=aim(a,b,code);
+    assert forall |i:int| l.left<=i<l.right && !goto_lowering::owns_site(l.labels,i as usize) && !stopped(a,b,i)
+        implies #[trigger] code[i]==raw.code[i] by {
+        assert(l.right==patched.len() && patched.len()<=b.code.len()) by { reveal(prefix); }
+        goto_lowering::unowned_patch_word(raw.code,patched,l.labels,i);
+        assert(code[i]==aimed.code[i]) by { reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim); }
+        assert(aimed.code[i]==b.code[i]) by { reveal(aim); }
+        assert(b.code[i]==patched[i]);
+    }
+}
+
 // Appending the fallthrough CLOSE and restoring the compiler's locals
 // do not change how a raw, unpatched scope starts.
 #[verifier::spinoff_prover]
