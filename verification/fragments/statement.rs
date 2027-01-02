@@ -24,6 +24,8 @@ pub(super) mod linear_goto;
 #[path = "source_layout.rs"]
 pub(crate) mod source_layout;
 use source_layout::*;
+#[path = "goto_runs.rs"]
+mod goto_runs;
 #[path = "statement_runs.rs"]
 pub(super) mod statement_runs;
 use statement_runs::*;

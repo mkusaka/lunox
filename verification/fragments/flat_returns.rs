@@ -3,7 +3,7 @@ use super::*;
 
 verus! {
 
-closed spec fn flat_statement(st:Stmt) -> bool {
+pub(super) open spec fn flat_statement(st:Stmt) -> bool {
     !(st is Do || st is If || st is While || st is Repeat || st is For || st is ForIn || st is Goto || st is Label)
 }
 
@@ -32,7 +32,7 @@ proof fn agree_from_direct(st:Stmt,g:Scope,x:Ctx,s:Store)
     step_mode_view(st,g,x,s);
 }
 
-proof fn flat_step(st:Stmt,g:Scope,x:Ctx,s:Store)
+pub(super) proof fn flat_step(st:Stmt,g:Scope,x:Ctx,s:Store)
     requires flat_statement(st), step_in(st,g,x,s,true).is_some(),
     ensures step_in(st,g,x,s,true)==stmt_step(st,g,x,s),
 {

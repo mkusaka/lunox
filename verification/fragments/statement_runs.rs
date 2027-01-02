@@ -36,6 +36,29 @@ pub(super) proof fn span_more(ss:Seq<Stmt>,lo:int,i:int,g:Scope)
         ==chain(span(ss,lo,i,g),|h:Scope| one(ss[i],h))(x,s) by {}
 }
 
+pub(super) proof fn span_empty(ss:Seq<Stmt>,i:int,g:Scope,x:Ctx,s:Store)
+    requires 0<=i<=ss.len(),
+    ensures span(ss,i,i,g)(x,s)==Some((g,Outcome::Normal,s)),
+{
+    assert(ss.subrange(i,i) =~= Seq::<Stmt>::empty());
+    reveal_with_fuel(stmt_run,1);
+}
+
+pub(super) proof fn advance_group_span(ss:Seq<Stmt>,lo:int,i:int,entry:Scope,x:Ctx,start:Store,g:Scope,s:Store,h:Scope,t:Store)
+    requires 0<=lo<=i<ss.len(), span(ss,lo,i,entry)(x,start)==Some((g,Outcome::Normal,s)),
+        stmt_step(ss[i],g,x,s)==Some((h,Outcome::Normal,t)),
+    ensures span(ss,lo,i+1,entry)(x,start)==Some((h,Outcome::Normal,t)),
+{
+    if lo==i {
+        assert(ss.subrange(i,i) =~= Seq::<Stmt>::empty());
+        assert(entry==g && start==s) by { reveal_with_fuel(stmt_run,1); }
+        span_one(ss,i,g);
+    } else {
+        span_more(ss,lo,i,entry);
+        reveal(chain);
+    }
+}
+
 pub(super) open spec fn group_site(r:RunGroup,p:LayoutSite) -> bool {
     p.left==r.pre.code.len() && p.right==r.post.code.len()
         && (p.jump_words.is_some() ==> p.jump_words==Some((r.pre,r.post)) && p.right==p.left+2)
@@ -219,6 +242,48 @@ proof fn group_index_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,
 }
 
 #[verifier::spinoff_prover]
+pub(super) proof fn group_at(ast:Block,l:LayoutBlock,i:int) -> (k:int)
+    requires layout_block(ast,l), 0<=i<ast.len(),
+    ensures ({let a=l.image.unwrap().entry; let r=l.runs[k];
+        &&& k==group_index(l.runs,i) && 0<=k<l.runs.len() && 0<=r.from<=i<r.to<=ast.len()
+        &&& group_site(r,l.sites[i]) && group_child(ast@[i],r,l.sites[i])
+        &&& r.to>r.from+1 ==> (r.post.code.len()==r.pre.code.len()+1 && (ast@[i] is Local || ast@[i] is Assign))
+        &&& entered(r.pre,r.post) && prefix(r.post.code,layout_image(l,a).code)
+        &&& steps(r.pre,r.post,span(ast@,r.from,r.to,r.pre.scope))
+        &&& if r.to<ast.len() {
+            let n=l.runs[group_index(l.runs,r.to)];
+            n==l.runs[k+1] && n.pre==r.post && n.from==r.to && l.sites[r.to].left==r.post.code.len()
+        } else {l.right==r.post.code.len()}
+        &&& i+1<r.to ==> (group_index(l.runs,i+1)==k && l.sites[i+1].left==r.pre.code.len())
+    }),
+{
+    hide(layout_block);
+    layout_emitted(ast,l);
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
+    let r=l.runs[k];
+    if r.to<ast.len() {
+        assert(k+1<l.runs.len()) by {
+            if k+1==l.runs.len() { assert(l.runs.last()==r); }
+        }
+        let j=group_index_at(ast@,l.sites,l.runs,a,b,r.to);
+        assert(l.runs[k+1].from==r.to && l.runs[k+1].pre==r.post);
+        if j<k+1 { group_source_order(ast@,l.sites,l.runs,a,b,j,k+1); }
+        if j>k+1 { group_source_order(ast@,l.sites,l.runs,a,b,k+1,j); }
+    } else {
+        layout_end(ast,l);
+        assert(l.sites.last()==l.sites[r.to-1]);
+    }
+    if i+1<r.to {
+        let j=group_index_at(ast@,l.sites,l.runs,a,b,i+1);
+        if j<k { group_source_order(ast@,l.sites,l.runs,a,b,j,k); }
+        if k<j { group_source_order(ast@,l.sites,l.runs,a,b,k,j); }
+    }
+    k
+}
+
+#[verifier::spinoff_prover]
 pub(super) proof fn first_group_source(ast:Block,l:LayoutBlock,x:Ctx,s:Store)
     requires layout_block(ast,l), ast.len()>0,
     ensures ({let a=l.image.unwrap().entry; let r=l.runs[group_index(l.runs,0)];
@@ -241,10 +306,10 @@ proof fn group_source_order(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGro
     ensures groups[j].to<=groups[k].from,
     decreases k-j,
 {
-    assert(groups[k-1].to==groups[k].from);
+    hide(grouped_runs);
+    assert(groups[k-1].to==groups[k].from && groups[k-1].from<groups[k-1].to) by { reveal(grouped_runs); }
     if j<k-1 {
         group_source_order(ss,sites,groups,a,b,j,k-1);
-        assert(groups[k-1].from<groups[k-1].to);
     }
 }
 
@@ -425,6 +490,13 @@ pub(in super::super) closed spec fn related_group_entry(ast:Block,l:LayoutBlock,
         && span(ast@,r.from,i,r.pre.scope)(x,store(r.pre,x,c))==Some((g,Outcome::Normal,s))
 }
 
+pub(super) proof fn ready_group_entry(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store)
+    requires ({let r=l.runs[group_index(l.runs,i)];
+        halts(r.pre,r.post,x,code,c,to) && span(ast@,r.from,i,r.pre.scope)(x,store(r.pre,x,c))==Some((g,Outcome::Normal,s))
+    }),
+    ensures related_group_entry(ast,l,i,x,code,c,to,g,s),
+{}
+
 #[verifier::spinoff_prover]
 proof fn prefix_span(ss:Seq<Stmt>,lo:int,hi:int,g:Scope)
     requires 0<=lo<=hi<=ss.len(),
@@ -475,6 +547,22 @@ proof fn group_suffix_entered(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunG
         assert(r.post==groups[k+1].pre);
         joined(r.pre,r.post,b);
     }
+}
+
+pub(super) proof fn group_frames(ast:Block,l:LayoutBlock,k:int)
+    requires layout_block(ast,l), sane(l.image.unwrap().entry), 0<=k<l.runs.len(),
+    ensures ({let a=l.image.unwrap().entry; let r=l.runs[k]; let b=layout_image(l,a);
+        entered(a,r.pre) && entered(r.pre,r.post) && entered(r.post,b) && entered(r.pre,b) && entered(a,b)
+    }),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    let r=l.runs[k];
+    group_prefix_steps(ast@,l.sites,l.runs,a,b,k);
+    group_suffix_entered(ast@,l.sites,l.runs,a,b,k);
+    joined(a,r.pre,b);
 }
 
 // Reach the physical group of a normal source prefix without taking a

@@ -1001,6 +1001,141 @@ pub(crate) closed spec fn row_holds(row:kernels::Labels,o:SiteOrigin) -> bool {
     exists |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).1.origins@.contains(o)
 }
 
+// Use the stored row even when a newer declaration shadows its name.
+pub(crate) closed spec fn recorded_origin(stack:Seq<kernels::Labels>,o:SiteOrigin) -> bool {
+    o.scope<stack.len() && row_holds(stack[o.scope as int],o)
+}
+
+pub(crate) closed spec fn records_from(before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,new:Seq<SiteOrigin>) -> bool {
+    forall |o:SiteOrigin| #[trigger] recorded_origin(after,o) && !recorded_origin(before,o) ==> new.contains(o)
+}
+
+pub(crate) open spec fn new_records(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,a:Gen,b:Gen) -> bool {
+    records_from(s,t,b.goto_sites.skip(a.goto_sites.len() as int))
+}
+
+pub(super) proof fn recorded_at(row:kernels::Labels,k:int,o:SiteOrigin)
+    requires 0<=k<row.entries.len(), row.entries@[k].1.origins@.contains(o),
+    ensures row_holds(row,o),
+{}
+
+pub(super) proof fn records_same(s:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+    ensures records_from(s,s,new),
+{}
+
+pub(super) proof fn records_unchanged(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+    requires a.len()==b.len(), forall |j:int| 0<=j<b.len() ==> (#[trigger] b[j]).entries==a[j].entries,
+    ensures records_from(a,b,new),
+{}
+
+pub(super) proof fn records_join(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,u:Seq<kernels::Labels>,a:Gen,b:Gen,c:Gen)
+    requires new_records(s,t,a,b),new_records(t,u,b,c),jump_ownership(a,b),jump_ownership(b,c),
+    ensures new_records(s,u,a,c),
+{
+    reveal(jump_ownership);
+    reveal(prefix);
+    assert forall |o:SiteOrigin| #[trigger] recorded_origin(u,o) && !recorded_origin(s,o)
+        implies c.goto_sites.skip(a.goto_sites.len() as int).contains(o) by {
+        let k=if recorded_origin(t,o) {
+            let v=b.goto_sites.skip(a.goto_sites.len() as int);
+            (choose |i:int| 0<=i<v.len() && #[trigger] v[i]==o)+a.goto_sites.len()
+        } else {
+            let v=c.goto_sites.skip(b.goto_sites.len() as int);
+            (choose |i:int| 0<=i<v.len() && #[trigger] v[i]==o)+b.goto_sites.len()
+        };
+        let tail=c.goto_sites.skip(a.goto_sites.len() as int);
+        assert(tail[k-a.goto_sites.len()]==o);
+    }
+}
+
+pub(super) proof fn records_drop(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+    requires s.len()>0, records_from(t,s,new),
+    ensures records_from(t,s.drop_last(),new),
+{
+    assert forall |o:SiteOrigin| #[trigger] recorded_origin(s.drop_last(),o) && !recorded_origin(t,o) implies new.contains(o) by {
+        assert(s.drop_last()[o.scope as int]==s[o.scope as int]);
+        assert(recorded_origin(s,o));
+    }
+}
+
+pub(super) proof fn records_mark(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize,new:Seq<SiteOrigin>)
+    requires marked_active(a,b,name,pc),
+    ensures records_from(a,b,new),
+{
+    let k=b.len()-1;
+    let row=b[k];
+    assert forall |o:SiteOrigin| #[trigger] recorded_origin(b,o) implies recorded_origin(a,o) by {
+        if o.scope==k {
+            let i=choose |i:int| 0<=i<row.entries.len() && (#[trigger] row.entries@[i]).1.origins@.contains(o);
+            reveal(marked_name);
+            assert(a[k].entries@[i].1.origins@==row.entries@[i].1.origins@);
+        }
+    }
+}
+
+pub(super) proof fn records_jump(s:Seq<kernels::Labels>,t:Seq<kernels::Labels>,k:int,o:SiteOrigin,a:Gen,b:Gen)
+    requires s.len()==t.len(),o.scope<s.len(),b.goto_sites==a.goto_sites.push(o),
+        forall |i:int| 0<=i<s.len() && i!=o.scope ==> #[trigger] t[i]==s[i],
+        recorded_site(s[o.scope as int].entries@,t[o.scope as int].entries@,k,o),
+    ensures new_records(s,t,a,b),
+{
+    let tail=b.goto_sites.skip(a.goto_sites.len() as int);
+    assert(tail =~= seq![o]);
+    assert forall |p:SiteOrigin| #[trigger] recorded_origin(t,p) && !recorded_origin(s,p) implies tail.contains(p) by {
+        assert(p.scope==o.scope);
+        let row=t[o.scope as int];
+        let i=choose |i:int| 0<=i<row.entries.len() && (#[trigger] row.entries@[i]).1.origins@.contains(p);
+        let old=s[o.scope as int];
+        assert(row.entries.len()==old.entries.len());
+        if i!=k {
+            assert(row.entries@[i]==old.entries@[i]);
+            recorded_at(old,i,p);
+            assert(recorded_origin(s,p));
+        }
+        let origins=old.entries@[k].1.origins@;
+        assert(row.entries@[k].1.origins@==origins.push(o));
+        let j=choose |j:int| 0<=j<origins.len()+1 && #[trigger] origins.push(o)[j]==p;
+        if j<origins.len() {
+            assert(origins[j]==p && origins.contains(p));
+            recorded_at(old,k,p);
+            assert(recorded_origin(s,p));
+        }
+        assert(p==o && tail[0]==p);
+    }
+}
+
+pub(super) proof fn records_to_outer(s:Seq<kernels::Labels>,opened:Seq<kernels::Labels>,t:Seq<kernels::Labels>,new:Seq<SiteOrigin>)
+    requires s.len()==t.len(), opened==s || opened==s.push(opened.last()), records_from(opened,t,new),
+    ensures records_from(s,t,new),
+{
+    assert forall |o:SiteOrigin| #[trigger] recorded_origin(t,o) && !recorded_origin(s,o) implies new.contains(o) by {
+        assert(o.scope<s.len() && opened[o.scope as int]==s[o.scope as int]);
+    }
+}
+
+pub(super) proof fn records_in_opened_row(opened:Seq<kernels::Labels>,ran:Seq<kernels::Labels>,new:Seq<SiteOrigin>,end:int)
+    requires 0<opened.len()==ran.len()<=usize::MAX, pending_scope(opened.last().entries@,(opened.len()-1) as usize,0),
+        label_stack(ran,end), records_from(opened,ran,new),
+    ensures forall |o:SiteOrigin| #[trigger] row_holds(ran.last(),o) ==> new.contains(o),
+{
+    let k=ran.len() as int-1;
+    assert(0<=k<ran.len() && ran.last()==ran[k] && opened.last()==opened[k]);
+    assert(label_row(ran[k],k as usize,end));
+    assert forall |o:SiteOrigin| #[trigger] row_holds(ran.last(),o) implies new.contains(o) by {
+        let r=ran[k];
+        let i=choose |i:int| 0<=i<r.entries.len() && (#[trigger] r.entries@[i]).1.origins@.contains(o);
+        let os=r.entries@[i].1.origins@;
+        let j=choose |j:int| 0<=j<os.len() && #[trigger] os[j]==o;
+        assert(o.scope==k) by {
+            reveal(pending_scope);
+            assert(os.len()==r.entries@[i].1.jumps.len());
+            assert(r.entries@[i].1.origins@[j]==o);
+        }
+        if row_holds(opened[k],o) { row_end(opened[k],k as usize,0,o); }
+        assert(recorded_origin(ran,o));
+    }
+}
+
 proof fn row_end(r:kernels::Labels,i:usize,end:int,o:SiteOrigin)
     requires pending_scope(r.entries@,i,end), row_holds(r,o),
     ensures o.pc<end,
@@ -1471,6 +1606,18 @@ pub(super) closed spec fn owns_site(pairs:Set<(String,kernels::Label)>,pc:usize)
     exists |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.1.jumps@.contains(pc)
 }
 
+pub(super) proof fn owned_origin(pairs:Set<(String,kernels::Label)>,raw:Seq<u32>,start:usize,pc:usize) -> (o:SiteOrigin)
+    requires scope_sites(pairs,raw,start), owns_site(pairs,pc),
+    ensures bound_goto(pairs,o), o.pc==pc,
+{
+    let p=choose |p:(String,kernels::Label)| #[trigger] pairs.contains(p) && p.1.jumps@.contains(pc);
+    let j=choose |j:int| 0<=j<p.1.jumps.len() && #[trigger] p.1.jumps@[j]==pc;
+    let o=p.1.origins@[j];
+    assert(p.1.origins@.contains(o));
+    super::statement::source_layout::owned_by_label(pairs,p,o);
+    o
+}
+
 proof fn patch_prefix(labels:LabelEntries,a:Seq<u32>,b:Seq<u32>,start:usize)
     requires patched_scope(a,b,labels.to_set()),
         forall |j:int,i:int| 0<=j<labels.len() && 0<=i<labels[j].1.jumps.len() ==> start<=#[trigger] labels[j].1.jumps@[i],
@@ -1502,7 +1649,10 @@ proof fn patch_keeps_goto_closes(entries:LabelEntries,raw:Seq<u32>,code:Seq<u32>
         let k=choose |k:int| 0<=k<entries.len() && #[trigger] entries[k]==p;
         let i=choose |i:int| 0<=i<p.1.origins@.len() && #[trigger] p.1.origins@[i]==o;
         let at=goto_entry(o);
-        assert(0<=at<raw.len()) by { assert(p.1.jumps@[i]==o.pc && o.pc<raw.len()); }
+        assert(0<=at<raw.len()) by {
+            assert(p.1.origins@.len()==p.1.jumps.len());
+            assert(p.1.jumps@[i]==o.pc && o.pc<raw.len());
+        }
         if owns_site(pairs,at as usize) {
             let q=choose |q:(String,kernels::Label)| #[trigger] pairs.contains(q) && q.1.jumps@.contains(at as usize);
             let j=choose |j:int| 0<=j<entries.len() && #[trigger] entries[j]==q;

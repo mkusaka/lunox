@@ -571,6 +571,7 @@ impl Generator<'_> {
             && final(site)@.name==name@ && final(site)@.top==old(self).top
             && final(site)@.scope<final(site)@.depth && stack_holds(final(stack)@,final(site)@)
             && final(self)@.goto_sites==old(self)@.goto_sites.push(final(site)@)
+            && new_records(old(stack)@,final(stack)@,old(self)@,final(self)@)
             && same_outer_frontiers(old(stack)@,final(stack)@)
             && final(site)@.level<=old(stack)@[final(site)@.scope as int].frontier
             && jump_ownership(old(self)@,final(self)@)
@@ -626,6 +627,7 @@ impl Generator<'_> {
             one_name_owner(old(self)@,self@,site@);
             selected_site(old(self)@,self@,old(stack)@,stack@,name@,scope,index,level,pc);
             holds_recorded(old(stack)@,stack@,index,site@);
+            records_jump(old(stack)@,stack@,index as int,site@,old(self)@,self@);
             if label_stack(old(stack)@,old(self).proto.code.len() as int) {
                 assert(stack@ =~= old(stack)@.update(scope as int,stack@[scope as int]));
                 goto_word_view(old(self)@,self@,level as int,pc as int);

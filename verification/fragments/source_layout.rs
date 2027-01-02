@@ -126,6 +126,11 @@ pub(crate) closed spec fn site_goto(p:LayoutSite,o:goto_lowering::SiteOrigin) ->
     p.jump==Some(o) || exists |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o)
 }
 
+pub(super) proof fn empty_site_no_goto(p:LayoutSite,o:goto_lowering::SiteOrigin)
+    requires p.jump.is_none(), p.blocks.len()==0,
+    ensures !site_goto(p,o),
+{}
+
 pub(crate) closed spec fn block_goto(sites:Seq<LayoutSite>,o:goto_lowering::SiteOrigin) -> bool {
     exists |j:int| 0<=j<sites.len() && #[trigger] site_goto(sites[j],o)
 }
@@ -290,6 +295,11 @@ pub(crate) open spec fn bound_goto(labels:Set<(String,goto_lowering::kernels::La
     exists |p:(String,goto_lowering::kernels::Label)| #[trigger] labels.contains(p) && p.1.origins@.contains(o)
 }
 
+pub(in super::super) proof fn owned_by_label(labels:Set<(String,goto_lowering::kernels::Label)>,p:(String,goto_lowering::kernels::Label),o:goto_lowering::SiteOrigin)
+    requires labels.contains(p),p.1.origins@.contains(o),
+    ensures bound_goto(labels,o),
+{}
+
 pub(crate) open spec fn pending_at(sites:Seq<LayoutSite>,owner:Option<usize>) -> ISet<goto_lowering::SiteOrigin> {
     ISet::new(|o:goto_lowering::SiteOrigin| block_goto(sites,o) && owner!=Some(o.scope))
 }
@@ -427,7 +437,7 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     let m=l.image.unwrap();
     let ran=layout_image(l,m.entry);
     let raw=ran.code;
-    &&& l.image.is_some() && l.left==m.entry.code.len() && l.right==m.patched.len()
+    &&& l.image.is_some() && l.left==m.entry.code.len() && l.right==m.patched.len()<=usize::MAX
     &&& grouped_runs(b@,l.sites,l.runs,m.entry,ran)
     &&& forall |j:int| 0<=j<l.runs.len() ==>
         lexical_at(b@,(#[trigger] l.runs[j]).from as nat,m.entry,l.runs[j].pre)
@@ -436,6 +446,7 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     &&& goto_lowering::jump_ownership(m.entry,ran)
     &&& recorded_parks(l.sites,m.patched)
     &&& goto_lowering::patched_scope(raw,m.patched,l.labels)
+    &&& label_history(l)
     &&& goto_lowering::scope_sites(l.labels,raw,l.left as usize)
     &&& goto_lowering::keeps_goto_closes(raw,m.patched,l.labels)
     &&& goto_lowering::layout_targets(b@,l.sites,l.labels)
@@ -496,6 +507,35 @@ pub(super) proof fn origin_split(a:Gen,b:Gen,c:Gen,o:goto_lowering::SiteOrigin)
 pub(crate) closed spec fn child_origin(l:LayoutBlock,o:goto_lowering::SiteOrigin) -> bool {
     l.image.is_some() && added_origin(l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry),o)
 }
+
+pub(crate) closed spec fn label_history(l:LayoutBlock) -> bool {
+    forall |o:goto_lowering::SiteOrigin| #[trigger] bound_goto(l.labels,o) ==> child_origin(l,o)
+}
+
+pub(super) proof fn recorded_label_history(l:LayoutBlock,row:goto_lowering::kernels::Labels)
+    requires l.image.is_some(), l.labels==row.entries@.to_set(),
+        l.image.unwrap().entry.goto_sites.len()<=layout_image(l,l.image.unwrap().entry).goto_sites.len(),
+        (forall |o:goto_lowering::SiteOrigin| #[trigger] goto_lowering::row_holds(row,o) ==>
+            layout_image(l,l.image.unwrap().entry).goto_sites.skip(l.image.unwrap().entry.goto_sites.len() as int).contains(o)),
+    ensures label_history(l),
+{
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] bound_goto(l.labels,o) implies child_origin(l,o) by {
+        let p=choose |p:(String,goto_lowering::kernels::Label)| #[trigger] l.labels.contains(p) && p.1.origins@.contains(o);
+        let j=choose |j:int| 0<=j<row.entries.len() && #[trigger] row.entries@[j]==p;
+        goto_lowering::recorded_at(row,j,o);
+        let tail=b.goto_sites.skip(a.goto_sites.len() as int);
+        let k=choose |k:int| 0<=k<tail.len() && #[trigger] tail[k]==o;
+        assert(b.goto_sites[k+a.goto_sites.len()]==o);
+        origin_added(a,b,k+a.goto_sites.len());
+    }
+}
+
+pub(super) proof fn empty_label_history(l:LayoutBlock)
+    requires l.labels.is_empty(),
+    ensures label_history(l),
+{}
 
 pub(crate) closed spec fn child_origins(ls:Seq<LayoutBlock>,o:goto_lowering::SiteOrigin) -> bool {
     exists |j:int| 0<=j<ls.len() && child_origin(#[trigger] ls[j],o)
@@ -758,6 +798,46 @@ proof fn pending_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
     ensures routed(b,l,o), label_index(b@,o.name).is_none(),
 {}
 
+proof fn prepend_route_absence(head:ScopeId,tail:Seq<ScopeId>,name:Seq<char>)
+    requires label_index(head.body@,name).is_none(),
+        forall |k:int| 0<=k<tail.len() ==> label_index((#[trigger] tail[k]).body@,name).is_none(),
+    ensures ({let ids=seq![head]+tail;
+        forall |k:int| 0<=k<ids.len() ==> label_index((#[trigger] ids[k]).body@,name).is_none()
+    }),
+{
+    let ids=seq![head]+tail;
+    assert forall |k:int| 0<=k<ids.len() implies label_index((#[trigger] ids[k]).body@,name).is_none() by {
+        if k==0 { assert(ids[k]==head); } else { assert(ids[k]==tail[k-1]); }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn record_child_route(b:Block,l:LayoutBlock,i:int,j:int,o:goto_lowering::SiteOrigin)
+    requires 0<=i<b.len(), i<l.sites.len(), layout_site(b@[i],l.sites[i]),
+        0<=j<l.sites[i].blocks.len(), l.sites[i].blocks[j].pending.contains(o),
+        l.routes[o]==seq![i,j]+l.sites[i].blocks[j].routes[o],
+    ensures routed(b,l,o),
+{
+    hide(layout_block);
+    hide(routed);
+    hide(layout_at);
+    hide(scope_path_with);
+    let inner=l.sites[i].blocks[j];
+    site_child(b@[i],l.sites[i],j);
+    let child=source_child(b@[i],j).unwrap();
+    pending_route(child,inner,o);
+    let tail=inner.routes[o];
+    let path=l.routes[o];
+    assert(path.len()==2+tail.len() && path[0]==i && path[1]==j && path.skip(2) =~= tail);
+    assert(layout_at(l,path)==layout_at(inner,tail)) by { reveal_with_fuel(layout_at,1); }
+    let sub=scope_path(child,inner,tail);
+    assert(layout_at(inner,tail).is_some() && layout_at(inner,tail).unwrap().jump==Some(o)
+        && (forall |k:int| 0<=k<sub.len() ==> label_index((#[trigger] sub[k]).body@,o.name).is_none())) by { reveal(routed); }
+    scope_path_step(b,l,path,|id:ScopeId,image:LayoutBlock| id);
+    prepend_route_absence(ScopeId {body:child,pc:inner.left},sub,o.name);
+    assert(routed(b,l,o)) by { reveal(routed); }
+}
+
 #[verifier::spinoff_prover]
 proof fn record_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
     requires l.sites.len()==b.len() && l.routes==emitted_routes(l.sites), block_goto(l.sites,o),
@@ -773,20 +853,7 @@ proof fn record_route(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigin)
         assert(layout_at(l,seq![i])==Some(p));
     } else {
         let j=choose |j:int| 0<=j<p.blocks.len() && (#[trigger] p.blocks[j]).pending.contains(o);
-        site_child(b@[i],p,j);
-        let child=source_child(b@[i],j).unwrap();
-        let inner=p.blocks[j];
-        pending_route(child,inner,o);
-        let tail=inner.routes[o];
-        let path=l.routes[o];
-        assert(tail.len()>0 && path.skip(2) =~= tail);
-        assert(layout_at(l,path)==layout_at(inner,tail));
-        let sub=scope_path(child,inner,tail);
-        let exits=scope_path(b,l,path);
-        assert(exits==seq![ScopeId {body:child,pc:inner.left}]+sub);
-        assert forall |k:int| 0<=k<exits.len() implies label_index((#[trigger] exits[k]).body@,o.name).is_none() by {
-            if k>0 { assert(exits[k]==sub[k-1]); } else { assert(exits[k].body==child); }
-        }
+        record_child_route(b,l,i,j,o);
     }
 }
 
@@ -967,6 +1034,42 @@ pub(crate) proof fn origin_path(b:Block,l:LayoutBlock,o:goto_lowering::SiteOrigi
         let path=seq![i,j]+tail;
         assert(path.skip(2) =~= tail);
         path
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn leaf_has_no_patch(b:Block,l:LayoutBlock,i:int,k:int)
+    requires layout_block(b,l), 0<=i<b.len(), l.sites[i].jump.is_none(), l.sites[i].blocks.len()==0,
+        l.sites[i].left<=k<l.sites[i].right,
+    ensures !goto_lowering::owns_site(l.labels,k as usize),
+{
+    hide(layout_block);
+    layout_emitted(b,l);
+    assert(0<=k<l.right<=usize::MAX) by { reveal(layout_block); }
+    if goto_lowering::owns_site(l.labels,k as usize) {
+        let a=l.image.unwrap().entry;
+        let o=goto_lowering::owned_origin(l.labels,layout_image(l,a).code,l.left as usize,k as usize);
+        assert(o.pc==k);
+        assert(child_origin(l,o)) by { reveal(label_history); }
+        layout_history(b,l,o);
+        let path=origin_path(b,l,o);
+        layout_lookup(b,l,path);
+        let leaf=layout_at(l,path).unwrap();
+        let j=path[0];
+        let s=l.sites;
+        assert(s[j].left<=leaf.left<=o.pc<leaf.right<=s[j].right && leaf.left+2==leaf.right);
+        if i==j {
+            assert(path.len()==1) by { reveal_with_fuel(layout_at,1); }
+            assert(layout_at(l,path)==Some(s[i])) by { reveal_with_fuel(layout_at,1); }
+        } else {
+            assert(ordered_sites(s) && tiled_sites(s,l.left,l.right) && s.len()==b.len()) by { reveal(layout_block); }
+            if j<i { wide_site_before(s,l.left,l.right,j,i); }
+            else {
+                assert(adjoining(s[j-1],s[j]) && s[j-1].right==s[j].left);
+                assert(s[i].right<=s[j-1].right);
+            }
+        }
+        assert(false);
     }
 }
 
