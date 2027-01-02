@@ -1132,6 +1132,7 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
 }
 
 // One statement. Those without a theorem are lowered by other_statement.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), label_stack(old(stack)@,old(g)@.code.len() as int),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
@@ -1386,6 +1387,7 @@ pub(crate) fn statement(
             if out.is_ok() {
                 assert(closure_extension(start,g@));
                 assert(entered(start,g@) && housed(start,g@));
+                assert(layout_site(*stmt,layout@)) by { reveal(layout_site); }
                 record_site(layout@,stack@);
             }
         }
