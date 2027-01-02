@@ -2857,7 +2857,11 @@ proof fn stands_right(e: Expr, conjunction: bool)
         eval(*e->Binary_2, g, x, s) == eval(e, g, x, s) by {
         assert(eval(*e->Binary_1, g, x, s).is_some());
         let (v, t) = eval(*e->Binary_1, g, x, s).unwrap();
-        assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, t));
+        let op=e->Binary_0@;
+        let (left,right)=(*e->Binary_1,*e->Binary_2);
+        assert(eval(e,g,x,s)==combine_operand(op,left,v,right,g,x,t));
+        assert(logical(op));
+        assert(combine_operand(op,left,v,right,g,x,t)==combine(op,v,right,g,x,t)) by { reveal(combine_operand); }
         assert(eval(*e->Binary_2, g, x, t) == combine(e->Binary_0@, v, *e->Binary_2, g, x, t));
     }
 }
@@ -3627,6 +3631,7 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
     let m = shortcut(m1, m2, keep);
     let n = a.code.len() as int;
     grown(a, t, b);
+    closure_lowering::kept_closures(a,b,e);
     assert(b.code[n] == t.code[n]);
     assert(later(start, a, e));
     assert((1u32 << 15) == 32768u32) by(bit_vector);
@@ -3646,6 +3651,9 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
             let f: Snapshot = (d.0.update(dest, out.0), d.1, d.2, e.code.len() as int);
             join(x.l, code, c, d, f);
             assert(f.0.skip(k) =~= d.0.skip(k));
+            assert(f.0.take(e.top) =~= d.0.take(e.top));
+            assert(frame(x,d,f,dest,0,false));
+            compose_frame(x,c,d,f,lo,dest,dest);
             assert(lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), f, dest, dest, false));
         } else {
             scalar_step(x.l, code, d, regs, n + 2);
@@ -3653,14 +3661,12 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
             let f: Snapshot = (d.0, d.1, d.2, n + 2);
             join(x.l, code, c, d, f);
             allocation_schedule_reached(x,code,c,f);
-            assert(d.0.take(e.top) =~= c.0.take(e.top));
             assert(starts(t.code.len() as int, b, x, code, f));
             assert(store(b, x, f) == out.1);
             let h = run(t.code.len() as int, b, m2, dest, dest, false, x, code, f);
             join(x.l, code, c, f, h);
-            assert forall |i: int| 0 <= i < c.0.len() && i < dest && i < k implies #[trigger] h.0[i] == c.0[i] by {
-                assert(d.0[i] == c.0[i]);
-            }
+            assert(frame(x,c,f,lo,0,false));
+            compose_frame(x,c,f,h,lo,dest,dest);
             assert(lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), h, dest, dest, false));
         }
     }
@@ -3692,8 +3698,12 @@ proof fn logical_binary(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Expr
     skipped(start, first, t, second, b, m1, m2, keep, src, if next == dest { 255 } else { dest }, dest);
     assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, a.scope)(x, s)).is_some() implies
         shortcut(m1, m2, keep)(x, s) == meaning(e, a.scope)(x, s) by {
-        let (v, u) = eval(*e->Binary_1, a.scope, x, s).unwrap();
-        assert(eval(e, a.scope, x, s) == combine(e->Binary_0@, v, *e->Binary_2, a.scope, x, u));
+        let op=e->Binary_0@;
+        let (left,right)=(*e->Binary_1,*e->Binary_2);
+        assert(eval(left,a.scope,x,s).is_some());
+        let (v,u)=eval(left,a.scope,x,s).unwrap();
+        assert(eval(e,a.scope,x,s)==combine_operand(op,left,v,right,a.scope,x,u));
+        assert(combine_operand(op,left,v,right,a.scope,x,u)==combine(op,v,right,a.scope,x,u)) by { reveal(combine_operand); }
     }
     weaken(start, b, shortcut(m1, m2, keep), meaning(e, a.scope), dest, dest, false);
     patch_grows(a, first, t, second, b);
@@ -3706,6 +3716,7 @@ proof fn patch_grows(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen)
 {
     grown(a, first, t);
     grown(a, t, second);
+    closure_lowering::kept_closures(a,second,b);
 }
 
 spec fn constructor_or(e:Expr) -> bool {
@@ -3722,11 +3733,13 @@ proof fn short_circuit_constructor(e:Expr,g:Scope,x:Ctx,s:Store)
         }))
     }),
 {
+    reveal(constructor_or);
     let l=*e->Binary_1;
     let r=*e->Binary_2;
     let v=Value::Bool(l->Bool_0);
     assert(eval(l,g,x,s)==Some((v,s)));
-    assert(eval(e,g,x,s)==combine("or"@,v,r,g,x,s));
+    assert(eval(e,g,x,s)==combine_operand("or"@,l,v,r,g,x,s));
+    assert(combine_operand("or"@,l,v,r,g,x,s)==combine("or"@,v,r,g,x,s)) by { reveal(combine_operand); }
     if l->Bool_0 {
         assert(live(v));
     } else {
@@ -3758,8 +3771,10 @@ proof fn negated_logical(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Exp
     assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies shortcut(m1, m2, keep)(x, s) == m(x, s) by {
         bare_value(e);
         assert(eval(e, a.scope, x, s) == eval(bare(e), a.scope, x, s));
-        let (v, u) = eval(l, a.scope, x, s).unwrap();
-        assert(eval(bare(e), a.scope, x, s) == combine(op, v, r, a.scope, x, u));
+        assert(eval(l,a.scope,x,s).is_some());
+        let (v,u)=eval(l,a.scope,x,s).unwrap();
+        assert(eval(bare(e),a.scope,x,s)==combine_operand(op,l,v,r,a.scope,x,u));
+        assert(combine_operand(op,l,v,r,a.scope,x,u)==combine(op,v,r,a.scope,x,u)) by { reveal(combine_operand); }
     }
     weaken(start, b, shortcut(m1, m2, keep), m, dest, dest, false);
     patch_grows(a, first, t, second, b);
@@ -3794,7 +3809,6 @@ proof fn negated_logical(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Exp
             assert(regs+d.0.skip(x.l.regs.len() as int) =~= d.0);
             join(x.l,probe,c,d,entry);
             allocation_schedule_reached(x,probe,c,entry);
-            assert(d.0.take(second.top) =~= c.0.take(second.top));
             assert(starts(t.code.len() as int,second,x,probe,entry));
             assert(store(second,x,entry)==out.1);
             let fuel=choose |n:nat| #[trigger] retarget::replied_prefix_to(x.l,probe,entry,at,n).is_some();
@@ -3838,8 +3852,9 @@ proof fn double_negation(a: Gen, b: Gen, e: Expr, inner: Expr, dest: int)
         assert(eval(inner, a.scope, x, s) == eval(bare(inner), a.scope, x, s));
         let op = bare(inner)->Binary_0@;
         let (v, u) = eval(*bare(inner)->Binary_1, a.scope, x, s).unwrap();
-        assert(eval(bare(inner), a.scope, x, s) == combine(op, v, *bare(inner)->Binary_2, a.scope, x, u));
+        assert(eval(bare(inner),a.scope,x,s)==combine_operand(op,*bare(inner)->Binary_1,v,*bare(inner)->Binary_2,a.scope,x,u));
         assert(event(op).is_none() && !logical(op));
+        assert(eval(bare(inner),a.scope,x,s).unwrap().0 is Bool) by { reveal(combine_operand); }
     }
     weaken(a.code.len() as int, b, meaning(inner, a.scope), m, dest, dest, false);
 }
