@@ -84,10 +84,12 @@ pub(super) closed spec fn framed_replies(id:usize,operands:Seq<Value>,h:Heap,
     &&& match with_table {
         Reply::Raw => without_table is Raw,
         Reply::Call(None) => without_table==Reply::Call(None),
-        Reply::Call(Some((values,next))) => {
+        Reply::Coerce(None) => without_table==Reply::Coerce(None),
+        Reply::Call(Some((values,next))) | Reply::Coerce(Some((values,next))) => {
+            let answer=Some((values,public_heap(id,next)));
             &&& inaccessible(id,values,next)
             &&& private_log(id,next.log)==private_log(id,h.log)
-            &&& without_table==Reply::Call(Some((values,public_heap(id,next))))
+            &&& without_table==(if with_table is Coerce {Reply::Coerce(answer)} else {Reply::Call(answer)})
         },
     }
 }
@@ -157,6 +159,14 @@ pub(super) proof fn framed_answer(id:usize,r:Request,operands:Seq<Value>,h:Heap)
             && inaccessible(id,vs,next) && private_log(id,next.log)==private_log(id,h.log),
     },
 { reveal(framed_replies); reveal(ask); }
+
+pub(super) proof fn framed_coercion(id:usize,req:Request,args:Seq<Value>,h:Heap)
+    requires framed_replies(id,args,h,response(req,args,h),response(req,args,public_heap(id,h))),
+    ensures coercing_packet(req,args,h)==coercing_packet(req,args,public_heap(id,h)),
+{
+    reveal(framed_replies);
+    reveal(response);
+}
 
 pub(super) proof fn empty_operands(id:usize,values:Seq<Value>,h:Heap)
     requires inaccessible(id,values,h),

@@ -16,6 +16,11 @@ pub(super) closed spec fn data(l:&Layout,v:Value) -> Seq<u8> {
     l.strings@[v->Text_0 as int]@
 }
 
+pub(super) proof fn same_data(a:&Layout,b:&Layout,v:Value)
+    requires a.strings@==b.strings@,
+    ensures data(a,v)==data(b,v),
+{}
+
 fn equal(a:&Vec<u8>, b:&Vec<u8>) -> (ok:bool)
     ensures ok==(a@==b@),
 {

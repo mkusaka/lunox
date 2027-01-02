@@ -46,6 +46,14 @@ pub(super) closed spec fn compare(l:Layout,e:u32,a:Value,b:Value) -> Option<bool
     } else { None }
 }
 
+pub(super) proof fn same_compare(l:Layout,r:Layout,e:u32,a:Value,b:Value)
+    requires l.strings@==r.strings@,
+    ensures compare(l,e,a,b)==compare(r,e,a,b),
+{
+    super::super::strings::same_data(&l,&r,a);
+    super::super::strings::same_data(&l,&r,b);
+}
+
 pub(super) proof fn scalar(l:Layout,e:u32,a:Value,b:Value)
     requires 57<=e<=59, a is Int || a is FloatImmediate, b is Int || b is FloatImmediate,
     ensures compare(l,e,a,b)==Some(if e==57 { integer(a)==integer(b) }

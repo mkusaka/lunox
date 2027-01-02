@@ -11,6 +11,8 @@ mod indices;
 mod calls;
 #[path = "packed_operators.rs"]
 mod operators;
+#[path = "packed_binary.rs"]
+mod binary;
 #[path = "packed_statements.rs"]
 mod statements;
 #[path = "packed_branches.rs"]

@@ -122,7 +122,7 @@ proof fn paired_concat_reduce(v:Views,vs:Seq<Value>,s:Store,t:Store)
 }
 
 #[verifier::spinoff_prover]
-proof fn paired_concat(v:Views,vs:Seq<Value>,s:Store,t:Store)
+pub(super) proof fn paired_concat(v:Views,vs:Seq<Value>,s:Store,t:Store)
     requires aligned(v), reachable_replies(v), related_stores(v,s,t), !vs.contains(Value::Table(v.private)),
     ensures results(v,concat_result(v.hidden,vs,s),concat_result(v.packed,vs,t),|value:Value| value!=Value::Table(v.private)),
 {

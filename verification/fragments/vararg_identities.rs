@@ -359,8 +359,9 @@ pub(super) proof fn renamed_operands(r:Renaming,h:Heap,p:Heap,args:Seq<Value>,pr
 pub(super) closed spec fn renamed_replies(r:Renaming,req:Request,args:Seq<Value>,h:Heap,p:Heap,private:usize) -> bool {
     &&& related_heap(r,h,p,private) && names_values(r,args) && names_request(r,req)
     &&& match (response(req,args,h),response(rename_request(r,req),rename_values(r,args),p)) {
-        (Reply::Raw,Reply::Raw) | (Reply::Call(None),Reply::Call(None))=>true,
-        (Reply::Call(Some((vs,next))),Reply::Call(Some((ws,other))))=>exists |more:Renaming|
+        (Reply::Raw,Reply::Raw) | (Reply::Call(None),Reply::Call(None)) | (Reply::Coerce(None),Reply::Coerce(None))=>true,
+        (Reply::Call(Some((vs,next))),Reply::Call(Some((ws,other))))
+        | (Reply::Coerce(Some((vs,next))),Reply::Coerce(Some((ws,other))))=>exists |more:Renaming|
             extends(r,more) && names_values(more,vs) && #[trigger] related_heap(more,next,other,private)
                 && ws==rename_values(more,vs) && private_log(private,p.log)==private_log(private,other.log),
         _=>false,

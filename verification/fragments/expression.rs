@@ -665,7 +665,7 @@ pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
 // error: nothing is stated about such a run.
 pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
 
-pub(crate) enum Reply { Raw, Call(Option<(Seq<Value>,Heap)>) }
+pub(crate) enum Reply { Raw, Call(Option<(Seq<Value>,Heap)>), Coerce(Option<(Seq<Value>,Heap)>) }
 
 // A table miss asks for both the handler decision and its reply. An
 // assignment supplies its new value only after selecting __newindex.
@@ -692,15 +692,16 @@ pub(crate) closed spec fn response(r:Request,operands:Seq<Value>,h:Heap) -> Repl
         }
     } else {Reply::Call(world(r,operands,h))};
     // A raw length observer may choose a border but cannot change the store.
-    match reply {
+    let checked=match reply {
         Reply::Call(Some(out)) if r is RawLength && out.1!=h || out.1.outside.len()!=h.outside.len()
             || bind::close_slots(out.1.log)!=bind::close_slots(h.log) => Reply::Call(None),
         _ => reply,
-    }
+    };
+    if coercing_packet(r,operands,h) && checked is Call { Reply::Coerce(checked->Call_0) } else {checked}
 }
 
 pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
-    match response(r,operands,h) {Reply::Raw=>None,Reply::Call(answer)=>answer}
+    match response(r,operands,h) {Reply::Raw=>None,Reply::Call(answer) | Reply::Coerce(answer)=>answer}
 }
 
 // These are adapters for the selected string-library handler and the
@@ -717,9 +718,13 @@ spec fn numeric_coercion(l:Layout,v:Value) -> Option<Value> {
     } else { None }
 }
 
+closed spec fn coercing_packet(r:Request,args:Seq<Value>,h:Heap) -> bool {
+    r is Arithmetic && r->Arithmetic_0<7 && args.len()==2 && (args[0] is Text || args[1] is Text)
+        && builtin_string_arithmetic(r->Arithmetic_0,args,h)
+}
+
 closed spec fn binary_reply(l:Layout,event:usize,args:Seq<Value>,h:Heap) -> Option<(Seq<Value>,Heap)> {
-    if event<7 && args.len()==2 && (args[0] is Text || args[1] is Text)
-        && builtin_string_arithmetic(event,args,h) {
+    if coercing_packet(Request::Arithmetic(event),args,h) {
         match (numeric_coercion(l,args[0]),numeric_coercion(l,args[1])) {
             (Some(a),Some(b)) => match folding::numeric_binary((event+6) as usize,a,b) {
                 Some(v) => Some((seq![v],h)), None => None,
