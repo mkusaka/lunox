@@ -101,7 +101,19 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The parser attaches
   these reservations to their parent prototypes. Guest retries use the
-  constructor acknowledgment path. C and guest text loads resize the lexer
+  constructor acknowledgment path. A variadic child reserves its initial
+  16-byte instruction vector and 4-byte line-info vector for `VARARGPREP`.
+  The quota matrix covers C and guest loads with contiguous and split
+  input. A second refusal prevents a reader refill for the function body.
+  An empty variadic child shrinks its instruction vector from 16 to 8
+  bytes and its line-info vector from 4 to 2 bytes after consuming
+  `end`. The matrix covers both reallocations for contiguous and split
+  C and guest loads. It checks emergency reclamation before retry, release
+  of the original block after a second refusal, and retention of a resized
+  block while the child closure survives. The split reader provides the
+  token after `end` before either reallocation and reaches EOF only
+  when both succeed.
+  C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes
   and normalize newlines. Long comments count scanned delimiters and reset the buffer
@@ -187,8 +199,9 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   Pre-collection clears both windows before hook entry. The fixture
   checks source and binary closures, consecutive pops, and a caller
   slot below the protected function. Before entering the hook, it also
-  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, or `lua_tocfunction`
-  on the closure and checks that the two slots remain available.
+  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, `lua_tocfunction`,
+  or `lua_topointer` on the closure and checks that the two slots remain
+  available.
   An allocation refusal matrix compares the raw hook traces for direct
   calls, initial resumes, and calls from a C callback. It checks the
   identity of the exposed userdata, preservation of the untouched slots

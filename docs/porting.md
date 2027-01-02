@@ -213,7 +213,10 @@ ownership after upvalue joins and modeling cells for guest and binary
 loads remain open. The guest source reader still lacks both final
 instruction and line-info reallocations. Larger C source chunks still
 lack matching vector growth during parsing and the associated final
-reallocations.
+reallocations. Empty variadic child functions match their final instruction
+and line-info reallocations in contiguous and streamed C and guest source
+loads. The quota tests check allocation timing, retry after emergency
+collection and ownership after success or permanent refusal.
 
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache

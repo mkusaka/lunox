@@ -382,7 +382,9 @@ int main(void) {
     assert(!reply_frame_fits(LX_PARSER_FINISH,2,2,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_PARSER_FINISH,1,1,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_PARSER_CODE,3,1,0,LUNOX_PAYLOAD_LIMIT));
-    assert(!reply_frame_fits(LX_PARSER_CODE,1,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_PARSER_CODE,1,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_CODE,0,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_CODE,2,1,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_PARSER_CODE,3,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_PARSER_CODE,3,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_PARSER_LEXER,1,8,0,LUNOX_PAYLOAD_LIMIT));

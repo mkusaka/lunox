@@ -1350,17 +1350,27 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_code(&mut self, closure: usize, lineinfo: bool) -> Result<()> {
-        let wire = *self
-            .peer
-            .as_ref()
-            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
-            .ok_or("missing parser closure")?;
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+    pub(super) fn host_parser_code(
+        &mut self,
+        closure: Option<usize>,
+        lineinfo: bool,
+        finish: bool,
+    ) -> Result<()> {
+        let wire = if let Some(id) = closure {
+            *self
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.identities.get(&super::gc::Object::Function(id)))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // An unpublished C load uses the active reader's prototype.
+        };
+        let payload = [u8::from(lineinfo) | (u8::from(finish) << 1)];
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_parser_retry()?;
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_quota_error()
@@ -1963,10 +1973,10 @@ impl Lua {
                     "open" => {}
                     // These edits write only slots below the current top.
                     "copy" | "rotate" | "resume" | "callhandler" | "top" | "dbhook"
-                    | "dbgethook" | "dbcount" | "dbmask" | "status" | "gc" | "gcparam"
-                    | "emergency" | "type" | "integer" | "truth" | "toint" | "tonum" | "rawlen"
-                    | "equal" | "isc" | "cfunc" | "rawget" | "checkstack" | "stackbytes"
-                    | "framebytes" => {}
+                    | "dbgethook" | "dbcount" | "dbmask" | "dbptr" | "status" | "gc"
+                    | "gcparam" | "emergency" | "type" | "integer" | "truth" | "toint"
+                    | "tonum" | "rawlen" | "equal" | "isc" | "cfunc" | "rawget" | "checkstack"
+                    | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }
@@ -2214,7 +2224,11 @@ impl Lua {
             crate::lexer::ParseEvent::Refill => 0,
             crate::lexer::ParseEvent::ChildPrototype => 1,
             crate::lexer::ParseEvent::CloseChild => 2,
-            crate::lexer::ParseEvent::GrowLexer(_) => unreachable!(),
+            crate::lexer::ParseEvent::ChildVarargPrep
+            | crate::lexer::ParseEvent::ChildVarargFinish
+            | crate::lexer::ParseEvent::GrowLexer(_) => {
+                unreachable!()
+            }
         };
         let mut response = FileReply {
             #[cfg(target_os = "linux")]
