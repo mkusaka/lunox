@@ -29,6 +29,9 @@ mod declarations;
 #[path = "global_declaration.rs"]
 mod global_declaration;
 
+#[path = "global_env.rs"]
+mod global_env;
+
 #[path = "function_body.rs"]
 mod function_body;
 

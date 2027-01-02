@@ -3041,6 +3041,12 @@ arguments observe the heap after lookup. `non_table_nan_index`,
 `non_table_nil_write` and `string_receiver_method` witness these cases in
 ordinary evaluation. `non-table-lookups.lua` exercises the receiver kinds
 against Lua 5.5.1, including the default string method lookup.
+[`global_env_read`](fragments/global_env.rs) composes a free-name read
+with the value of its lexical `_ENV`, whether that binding is local or
+captured. Proxy tables and userdata use the original receiver and name
+when the lookup replies. `lowering-global-env.lua` exercises both
+bindings and receiver kinds. Unanswered or raised lookups still depend
+on the error-lowering theorem.
 
 An unparenthesized final call or method call can request all results.
 `open_lands` records where the contiguous producer/consumer run begins
