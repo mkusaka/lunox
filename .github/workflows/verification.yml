@@ -159,6 +159,10 @@ jobs:
           cargo build --locked --release --bins --example live_files --example inspect_code --example internal
           # Ratios differ between the CPU models of the hosted pool.
           grep -m1 'model name' /proc/cpuinfo
+          echo 'Lua 5.5.1 label compilation'
+          target/reference/lua-5.5.1/src/lua scripts/bench-labels.lua
+          echo 'Lunox label compilation'
+          target/release/lunox scripts/bench-labels.lua
           bench_pair() {
             echo "Source execution"
             python3 scripts/bench.py --samples 21 --cpu "$@"
