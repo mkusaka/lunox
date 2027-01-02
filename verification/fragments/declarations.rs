@@ -147,7 +147,9 @@ fn lower_plain_globals(g:&mut Generator<'_>, bindings:&mut Vec<Binding>, prefix:
     let st=kernels::plain_globals(bindings,prefix,last);
     let Stmt::Do(body)=&st else { return failure("expected empty declaration"); };
     let mut layout = Ghost(statement::source_layout::empty_layout(0));
-    statement::scope(g,&mut Vec::new(),body,&mut layout)?;
+    let mut labels=Vec::new();
+    proof { super::goto_lowering::empty_label_stack(g@.code.len() as int); assert(labels@ =~= Seq::empty()); }
+    statement::scope(g,&mut labels,body,&mut layout)?;
     proof {
         assert forall |x:Ctx,s:Store| #[trigger] statement::block_run(st->Do_0,old(g)@.scope,x,s)
             ==Some((statement::Outcome::Normal,s)) by {

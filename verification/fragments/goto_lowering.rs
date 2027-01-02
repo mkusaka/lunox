@@ -432,6 +432,15 @@ pub(super) proof fn no_declared_slots(ss:Seq<Stmt>)
 {
 }
 
+pub(super) proof fn next_declared_slots(ss:Seq<Stmt>,i:nat)
+    requires i<ss.len(),
+    ensures declared_slots(ss,i+1)==declared_slots(ss,i)+match ss[i as int] {
+        Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) => names.len() as nat,
+        Stmt::LocalFunction(..) => 1nat,
+        _ => 0nat,
+    },
+{}
+
 pub(crate) type LabelEntries = Seq<(String,kernels::Label)>;
 
 pub(crate) open spec fn has_label(a:LabelEntries,name:Seq<char>) -> bool {
@@ -952,6 +961,7 @@ pub(crate) open spec fn clear_closers(a:LabelEntries) -> bool {
 pub(crate) open spec fn label_row(row:kernels::Labels,owner:usize,end:int) -> bool {
     &&& pending_scope(row.entries@,owner,end) && clear_closers(row.entries@)
     &&& row.opened@<=end && row.next_mark<=row.entries.len()
+    &&& row_frontier(row)
     &&& forall |j:int| 0<=j<row.entries.len() && (#[trigger] row.entries@[j]).1.marked@.is_some() ==> j<row.next_mark
     &&& forall |j:int,i:int| 0<=j<row.entries.len() && 0<=i<row.entries@[j].1.jumps.len() ==>
         row.opened@<=#[trigger] row.entries@[j].1.jumps@[i]
@@ -968,6 +978,16 @@ pub(crate) open spec fn label_stack(stack:Seq<kernels::Labels>,end:int) -> bool 
     &&& separate_rows(stack)
 }
 
+#[verifier::opaque]
+pub(crate) open spec fn row_frontier(row:kernels::Labels) -> bool {
+    forall |o:SiteOrigin| #[trigger] row_holds(row,o) ==> o.level<=row.frontier
+}
+
+pub(crate) proof fn held_frontier(row:kernels::Labels,o:SiteOrigin,i:usize,end:int)
+    requires label_row(row,i,end), row_holds(row,o),
+    ensures o.level<=row.frontier,
+{ reveal(row_frontier); }
+
 pub(crate) closed spec fn row_holds(row:kernels::Labels,o:SiteOrigin) -> bool {
     exists |k:int| 0<=k<row.entries.len() && (#[trigger] row.entries@[k]).1.origins@.contains(o)
 }
@@ -982,6 +1002,25 @@ proof fn row_end(r:kernels::Labels,i:usize,end:int,o:SiteOrigin)
     assert(os.len()==r.entries@[k].1.jumps.len());
 }
 
+proof fn empty_frontier(row:kernels::Labels,owner:usize)
+    requires pending_scope(row.entries@,owner,0),
+    ensures row_frontier(row),
+{
+    reveal(row_frontier);
+    assert forall |o:SiteOrigin| #[trigger] row_holds(row,o) implies o.level<=row.frontier by {
+        row_end(row,owner,0,o);
+    }
+}
+
+pub(super) proof fn empty_label_stack(end:int)
+    ensures label_stack(Seq::empty(),end),
+{}
+
+pub(crate) proof fn marks_same(ss:Seq<Stmt>,sites:Seq<super::statement::source_layout::LayoutSite>,a:kernels::Labels,b:kernels::Labels)
+    requires marks_match(ss,sites,a), a.entries==b.entries,
+    ensures marks_match(ss,sites,b),
+{}
+
 pub(super) proof fn open_label_row(s:Seq<kernels::Labels>,r:kernels::Labels,end:int)
     requires label_stack(s,end), label_row(r,s.len() as usize,end), s.len()<=usize::MAX,
         pending_scope(r.entries@,s.len() as usize,0),
@@ -994,6 +1033,39 @@ pub(super) proof fn open_label_row(s:Seq<kernels::Labels>,r:kernels::Labels,end:
         if j==s.len() { row_end(r,s.len() as usize,0,p); }
         else { assert(a[i]==s[i] && a[j]==s[j]); }
     }
+}
+
+// A child can extend the stack, but restoring it cannot advance the
+// suspended frontier of any enclosing block.
+pub(crate) open spec fn same_outer_frontiers(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>) -> bool {
+    &&& a.len()<=b.len()
+    &&& forall |i:int| 0<=i<a.len() ==> (#[trigger] a[i]).frontier==(#[trigger] b[i]).frontier
+}
+
+pub(crate) proof fn keep_frontiers(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,c:Seq<kernels::Labels>)
+    requires same_outer_frontiers(a,b), same_outer_frontiers(b,c),
+    ensures same_outer_frontiers(a,c),
+{
+    assert forall |i:int| 0<=i<a.len() implies (#[trigger] a[i]).frontier==(#[trigger] c[i]).frontier by {
+        assert(a[i].frontier==b[i].frontier);
+    }
+}
+
+pub(crate) proof fn advance_frontier(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,top:usize,end:int)
+    requires label_stack(a,end), 0<a.len()<=usize::MAX, a.last().frontier<=top,
+        b==a.update(a.len()-1,kernels::Labels{frontier:top,..a.last()}),
+    ensures label_stack(b,end), kept_label_stack(a,b), b.last().frontier==top,
+        b.last().entries==a.last().entries, same_outer_frontiers(a.drop_last(),b),
+{
+    let k=(a.len()-1) as usize;
+    let r=a[k as int]; let q=b[k as int];
+    assert(r==a.last() && q==b.last());
+    reveal(row_frontier);
+    assert forall |o:SiteOrigin| #[trigger] row_holds(q,o) implies row_holds(r,o) by {
+        assert(q.entries==r.entries);
+    }
+    label_stack_same(a);
+    label_stack_update(a,b,k,end,end);
 }
 
 pub(crate) open spec fn stack_holds(stack:Seq<kernels::Labels>,o:SiteOrigin) -> bool {
@@ -1180,12 +1252,13 @@ proof fn marked_preserves_scope(a:LabelEntries,b:LabelEntries,owner:usize,name:S
 
 proof fn mark_keeps_row(a:kernels::Labels,b:kernels::Labels,owner:usize,name:Seq<char>,pc:usize,k:int)
     requires label_row(a,owner,pc as int), marked_name(a.entries@,b.entries@,name,pc,k),
-        a.next_mark<=k, b.next_mark==k+1, b.opened@==a.opened@,
+        a.next_mark<=k, b.next_mark==k+1, b.opened@==a.opened@, b.frontier==a.frontier,
     ensures label_row(b,owner,pc as int), kept_label_row(a,b),
         forall |o:SiteOrigin| #[trigger] row_holds(b,o) ==> row_holds(a,o),
 {
     let x=a.entries@;
     let y=b.entries@;
+    reveal(row_frontier);
     marked_preserves_scope(x,y,owner,name,pc,k);
     assert forall |j:int| 0<=j<x.len() implies ({
         let u=#[trigger] x[j]; let v=#[trigger] y[j];
@@ -1204,11 +1277,13 @@ proof fn mark_keeps_row(a:kernels::Labels,b:kernels::Labels,owner:usize,name:Seq
 proof fn record_keeps_row(a:kernels::Labels,b:kernels::Labels,k:int,o:SiteOrigin)
     requires label_row(a,o.scope,goto_entry(o)), recorded_site(a.entries@,b.entries@,k,o),
         o.scope<o.depth, o.level<=o.top, a.next_mark==b.next_mark && a.opened@==b.opened@,
+        o.level<=a.frontier && b.frontier==a.frontier,
     ensures label_row(b,o.scope,o.pc+1), kept_label_row(a,b),
         forall |p:SiteOrigin| #[trigger] row_holds(b,p) && p!=o ==> row_holds(a,p),
 {
     let x=a.entries@;
     let y=b.entries@;
+    reveal(row_frontier);
     label_row_extends(a,o.scope,goto_entry(o),o.pc as int);
     recorded_preserves_scope(x,y,k,o);
     assert forall |j:int| 0<=j<x.len() implies ({
@@ -1250,11 +1325,11 @@ proof fn record_keeps_row(a:kernels::Labels,b:kernels::Labels,k:int,o:SiteOrigin
             if y[l].1.jumps@.contains(pc) { assert(x[l].1.jumps@.contains(pc)); }
         }
     }
-    assert forall |p:SiteOrigin| #[trigger] row_holds(b,p) && p!=o implies row_holds(a,p) by {
+    assert forall |p:SiteOrigin| #[trigger] row_holds(b,p) implies p==o || row_holds(a,p) by {
         let j=choose |j:int| 0<=j<y.len() && (#[trigger] y[j]).1.origins@.contains(p);
         if j==k { assert(y[j].1.origins@==x[j].1.origins@.push(o)); }
         else { assert(y[j]==x[j]); }
-        assert(x[j].1.origins@.contains(p));
+        if p!=o { assert(x[j].1.origins@.contains(p)); }
     }
 }
 

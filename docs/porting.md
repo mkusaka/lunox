@@ -12,10 +12,9 @@ and ownership differ.
 
 For source text, use `codegen::compile_chunk` to retain the parser's lexical
 checks. The lower-level `codegen::generate` accepts a `Block` directly and
-is not a verifier for hand-built or modified ASTs. For example, an inner
-block's local can make a jump into a later outer local appear in range to the
-emitter even though the parser rejects it. With a `<close>` local in the
-inner block, that jump can leave its cleanup pending past the block exit.
+is not a verifier for hand-built or modified ASTs. The emitter independently
+rejects a goto that would enter a local in the declaring block, even when the
+jumping child has enough live registers to reach that local's slot.
 
 ## Source map
 

@@ -36,6 +36,11 @@ pub(crate) fn lower_function_body(
     #[cfg(verus_keep_ghost)]
     let mut layout = verus_exec_expr!(Ghost(empty_layout(g@.code.len() as int)));
     let mut labels = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        super::goto_lowering::empty_label_stack(g@.code.len() as int);
+        assert(labels@ =~= Seq::empty());
+    }
     statements(
         g,
         &mut labels,

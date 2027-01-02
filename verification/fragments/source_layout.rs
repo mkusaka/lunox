@@ -129,6 +129,11 @@ pub(crate) closed spec fn block_goto(sites:Seq<LayoutSite>,o:goto_lowering::Site
     exists |j:int| 0<=j<sites.len() && #[trigger] site_goto(sites[j],o)
 }
 
+pub(super) proof fn goto_site_not_nil(st:Stmt,p:LayoutSite,o:goto_lowering::SiteOrigin)
+    requires layout_site(st,p), site_goto(p,o),
+    ensures !(st is Local || st is Assign),
+{}
+
 pub(super) proof fn goto_in_site(p:LayoutSite,o:goto_lowering::SiteOrigin,j:int)
     requires p.jump==Some(o) || 0<=j<p.blocks.len() && p.blocks[j].pending.contains(o),
     ensures site_goto(p,o),
@@ -252,6 +257,15 @@ pub(super) proof fn patched_parks(l:LayoutBlock,raw:Seq<u32>,stack:Seq<goto_lowe
     }
 }
 
+pub(super) proof fn named_landing_width(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
+    requires layout_block(b,l), 0<=i<b.len(), site_goto(l.sites[i],o), label_index(b@,o.name).is_some(),
+    ensures o.level<=l.image.unwrap().entry.top+goto_lowering::declared_slots(b@,i as nat),
+{
+    goto_in_block(l.sites,i,o);
+    assert(l.owner==Some(o.scope));
+    assert(site_frontier(l.sites[i],o.scope,l.image.unwrap().entry.top+goto_lowering::declared_slots(b@,i as nat)));
+}
+
 pub(in super::super) proof fn park_in_image(b:Block,l:LayoutBlock,i:int,o:goto_lowering::SiteOrigin)
     requires layout_block(b,l), 0<=i<b.len(), site_goto(l.sites[i],o),
     ensures park_in(l.image.unwrap().patched,l.left,l.right,o),
@@ -317,8 +331,31 @@ pub(super) proof fn record_site(p:LayoutSite,s:Seq<goto_lowering::kernels::Label
     }
 }
 
+pub(crate) closed spec fn site_frontier(p:LayoutSite,owner:usize,width:int) -> bool {
+    forall |o:goto_lowering::SiteOrigin| #[trigger] site_goto(p,o) && o.scope==owner ==> o.level<=width
+}
+
+pub(super) proof fn record_frontier(p:LayoutSite,s:Seq<goto_lowering::kernels::Labels>,owner:usize,end:int,width:int)
+    requires site_recorded(p,s), goto_lowering::label_stack(s,end), owner<s.len(), s[owner as int].frontier==width,
+    ensures site_frontier(p,owner,width),
+{
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] site_goto(p,o) && o.scope==owner implies o.level<=width by {
+        assert(goto_lowering::stack_holds(s,o));
+        goto_lowering::held_frontier(s[owner as int],o,owner,end);
+    }
+}
+
 pub(super) open spec fn block_recorded(sites:Seq<LayoutSite>,s:Seq<goto_lowering::kernels::Labels>) -> bool {
     forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(sites,o) ==> goto_lowering::stack_holds(s,o)
+}
+
+pub(super) proof fn keep_block_recorded(sites:Seq<LayoutSite>,before:Seq<goto_lowering::kernels::Labels>,after:Seq<goto_lowering::kernels::Labels>)
+    requires block_recorded(sites,before), goto_lowering::kept_label_stack(before,after),
+    ensures block_recorded(sites,after),
+{
+    assert forall |o:goto_lowering::SiteOrigin| #[trigger] block_goto(sites,o) implies goto_lowering::stack_holds(after,o) by {
+        goto_lowering::retain_site(before,after,o);
+    }
 }
 
 pub(super) proof fn empty_recorded(s:Seq<goto_lowering::kernels::Labels>)
@@ -385,6 +422,10 @@ pub(crate) open spec fn emitted_block(b:Block,l:LayoutBlock) -> bool {
     let raw=ran.code;
     &&& l.image.is_some() && l.left==m.entry.code.len() && l.right==m.patched.len()
     &&& grouped_runs(b@,l.sites,l.runs,m.entry,ran)
+    &&& forall |j:int| 0<=j<l.runs.len() ==>
+        lexical_at(b@,(#[trigger] l.runs[j]).from as nat,m.entry,l.runs[j].pre)
+    &&& forall |j:int| 0<=j<l.sites.len() && l.owner.is_some() ==>
+        site_frontier(#[trigger] l.sites[j],l.owner.unwrap(),m.entry.top+goto_lowering::declared_slots(b@,j as nat))
     &&& goto_lowering::jump_ownership(m.entry,ran)
     &&& recorded_parks(l.sites,m.patched)
     &&& goto_lowering::patched_scope(raw,m.patched,l.labels)

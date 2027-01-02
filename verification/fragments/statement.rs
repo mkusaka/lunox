@@ -1596,6 +1596,17 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+proof fn scoped_binding(a:Gen,b:Gen,names:Seq<String>)
+    requires scoped(a,b,names),
+    ensures b.scope==bound(a.scope,names,a.top), b.top==a.top+names.len(),
+{
+    reveal(scoped);
+    reveal(bound);
+    reveal(prefix);
+    let h=bound(a.scope,names,a.top);
+    assert(b.scope.locals =~= h.locals);
+}
+
 pub(crate) closed spec fn close_init(names: Seq<String>, values: Seq<Expr>, g: Scope, i: usize) -> Steps {
     |x: Ctx, s: Store| {
         let slot = s.locals.len() + i;
@@ -2916,7 +2927,7 @@ pub(super) proof fn label_index_view(ss:Seq<Stmt>,name:Seq<char>)
     }
 }
 
-pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
+pub(crate) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
     decreases i,
 {
     if i==0 { g } else {
@@ -2929,6 +2940,28 @@ pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) ->
         }
     }
 }
+
+pub(crate) open spec fn lexical_at(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen) -> bool {
+    b.scope==lexical_prefix(ss,i,a.scope,a.top) && b.top==a.top+goto_lowering::declared_slots(ss,i)
+}
+
+pub(crate) open spec fn lexical_step(st:Stmt,a:Gen,b:Gen) -> bool {
+    match st {
+        Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) =>
+            b.scope==bound(a.scope,names@,a.top) && b.top==a.top+names.len(),
+        Stmt::LocalFunction(name,_) => b.scope==bound(a.scope,seq![name],a.top) && b.top==a.top+1,
+        _ => b.scope==a.scope && b.top==a.top,
+    }
+}
+
+pub(super) proof fn lexical_start(ss:Seq<Stmt>,a:Gen)
+    ensures lexical_at(ss,0,a,a),
+{ reveal(lexical_prefix); goto_lowering::no_declared_slots(ss); }
+
+pub(super) proof fn lexical_append(ss:Seq<Stmt>,i:nat,a:Gen,b:Gen,c:Gen)
+    requires i<ss.len(), lexical_at(ss,i,a,b), lexical_step(ss[i as int],b,c),
+    ensures lexical_at(ss,i+1,a,c),
+{ reveal_with_fuel(lexical_prefix,1); goto_lowering::next_declared_slots(ss,i); }
 
 // A trailing label is outside the local scope being left, except in a
 // repeat body: its test still runs in the body's scope.
@@ -5481,6 +5514,7 @@ impl Generator<'_> {
                 || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return || *stmt is Label || *stmt is Goto),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits && final(self)@.goto_sites==old(self)@.goto_sites
+            && final(self)@.scope==old(self)@.scope && final(self)@.top==old(self)@.top
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
     { failure("not modeled") }
 
