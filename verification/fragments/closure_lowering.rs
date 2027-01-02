@@ -69,6 +69,69 @@ pub(crate) open spec fn marked_child(p:crate::lowering::fixed::sequence::Proto,o
         ==> p.upvalues@[i].index<owners.len() && owners[p.upvalues@[i].index as int]
 }
 
+pub(crate) struct ScopeFlags {
+    pub first_child: int,
+    pub close: Seq<bool>,
+}
+
+pub(crate) open spec fn scanned_flags(children:Seq<crate::lowering::fixed::sequence::Proto>,first:int) -> ScopeFlags {
+    ScopeFlags {first_child:first, close:Seq::new(256,|r:int|
+        super::statement::children_capture(children,first,children.len() as int,Some(r as usize)))}
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn closures_marked(words:Seq<u32>,children:Seq<crate::lowering::fixed::sequence::Proto>,
+    flags:ScopeFlags) -> bool {
+    &&& 0<=flags.first_child<=children.len()
+    &&& forall |pc:int| 0<=pc<words.len() && tag(#[trigger] words[pc])==79 ==> {
+        let p=bx_of(words[pc]);
+        flags.first_child<=p<children.len() && marked_child(children[p],flags.close)
+    }
+}
+
+pub(super) proof fn closures_empty(children:Seq<crate::lowering::fixed::sequence::Proto>,flags:ScopeFlags)
+    requires 0<=flags.first_child<=children.len(),
+    ensures closures_marked(Seq::empty(),children,flags),
+{ reveal(closures_marked); }
+
+pub(super) proof fn closures_append(words:Seq<u32>,word:u32,before:Seq<crate::lowering::fixed::sequence::Proto>,
+    after:Seq<crate::lowering::fixed::sequence::Proto>,flags:ScopeFlags)
+    requires closures_marked(words,before,flags), prefix(before,after),
+        tag(word)==79 ==> flags.first_child<=bx_of(word)<after.len() && marked_child(after[bx_of(word)],flags.close),
+    ensures closures_marked(words.push(word),after,flags),
+{
+    reveal(closures_marked);
+    let out=words.push(word);
+    assert forall |pc:int| 0<=pc<out.len() && tag(#[trigger] out[pc])==79 implies
+        flags.first_child<=bx_of(out[pc])<after.len() && marked_child(after[bx_of(out[pc])],flags.close) by {
+        if pc<words.len() { assert(before[bx_of(words[pc])]==after[bx_of(words[pc])]); }
+    }
+}
+
+pub(super) open spec fn keeps_flags(from:ScopeFlags,to:ScopeFlags) -> bool {
+    &&& to.first_child<=from.first_child
+    &&& forall |r:int| 0<=r<from.close.len() && #[trigger] from.close[r] ==> r<to.close.len() && to.close[r]
+}
+
+pub(super) proof fn closures_absorb(parent:Seq<u32>,child:Seq<u32>,before:Seq<crate::lowering::fixed::sequence::Proto>,
+    after:Seq<crate::lowering::fixed::sequence::Proto>,outer:ScopeFlags,inner:ScopeFlags,kept:ScopeFlags)
+    requires closures_marked(parent,before,outer), closures_marked(child,after,inner),
+        prefix(before,after), 0<=kept.first_child, keeps_flags(outer,kept), keeps_flags(inner,kept),
+    ensures closures_marked(parent+child,after,kept),
+{
+    reveal(closures_marked);
+    let words=parent+child;
+    assert forall |pc:int| 0<=pc<words.len() && tag(#[trigger] words[pc])==79 implies
+        kept.first_child<=bx_of(words[pc])<after.len() && marked_child(after[bx_of(words[pc])],kept.close) by {
+        let p=bx_of(words[pc]);
+        if pc<parent.len() { assert(before[p]==after[p]); }
+        else {
+            assert(words[pc]==child[pc-parent.len()]);
+            assert(marked_child(after[p],inner.close));
+        }
+    }
+}
+
 #[verifier::opaque]
 pub(crate) closed spec fn marked_range(code:Seq<u32>,lo:int,hi:int,
     children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>) -> bool {

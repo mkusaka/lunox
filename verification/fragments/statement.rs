@@ -4826,6 +4826,14 @@ pub(crate) closed spec fn children_capture(children: Seq<Proto>, first: int, end
     exists |i: int| first <= i < end && #[trigger] has_capture(children[i],reg,children[i].upvalues.len() as int)
 }
 
+pub(super) proof fn scan_mark_child(children:Seq<Proto>,first:int,p:int,r:usize,i:int)
+    requires 0<=first<=p<children.len(), 0<=i<children[p].upvalues.len(),
+        children[p].upvalues@[i].in_stack, children[p].upvalues@[i].index==r,
+    ensures children_capture(children,first,children.len() as int,Some(r)),
+{
+    assert(has_capture(children[p],Some(r),children[p].upvalues.len() as int));
+}
+
 pub(super) closed spec fn scope_owners(outer:Seq<bool>,top:int,close:bool) -> Seq<bool> {
     outer+Seq::new((top-outer.len()) as nat,|_:int| close)
 }
