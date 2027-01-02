@@ -4,6 +4,10 @@ use super::super::vararg_scan::{confined_expr, confined_target};
 
 #[path = "packed_values.rs"]
 mod values;
+#[path = "packed_indices.rs"]
+mod indices;
+#[path = "packed_calls.rs"]
+mod calls;
 
 verus! {
 
@@ -20,8 +24,29 @@ spec fn aligned(v:Views) -> bool {
     &&& v.slot<h.l.regs.len() && v.slot<p.l.regs.len()
     &&& h.l.args@==p.l.args@ && h.l.args.len()<=1073741823
     &&& h.l.n_token==p.l.n_token && h.l.strings@==p.l.strings@
-    &&& h.child_at==p.child_at
+    &&& h.l.bodies.len()==p.l.bodies.len()
+    &&& crate::bindings::capture::detached(&h.l,0)==crate::bindings::capture::detached(&p.l,0)
+    &&& h.child_at==p.child_at && h.cap==p.cap
+    &&& h.l.up.len()==p.l.up.len()==h.cap.len()
+    &&& forall |i:int| 0<=i<h.l.up.len() ==>
+        (#[trigger] h.l.up@[i])-h.l.regs.len()==(#[trigger] p.l.up@[i])-p.l.regs.len()
     &&& bind::constructor::fresh(&p.l,v.seed.0,v.seed.1,v.private)
+}
+
+// Frame the decision and reply in the shared logical space. Keep the
+// reserved identity below the logical fresh frontier after any reply.
+spec fn reachable_replies(v:Views) -> bool {
+    forall |req:Request,args:Seq<Value>,h:Heap| inaccessible(v.private,args,h) && v.private<h.id ==> ({
+        &&& framed_replies(v.private,args,h,#[trigger] response(req,args,h),response(req,args,public_heap(v.private,h)))
+        &&& ask(req,args,h).is_some() ==> v.private<ask(req,args,h).unwrap().1.id
+    })
+}
+
+proof fn reply_keeps_clock(v:Views,r:Request,args:Seq<Value>,h:Heap)
+    requires reachable_replies(v), inaccessible(v.private,args,h), v.private<h.id,
+    ensures ask(r,args,h).is_some() ==> v.private<ask(r,args,h).unwrap().1.id,
+{
+    assert(response(r,args,h)==response(r,args,h));
 }
 
 spec fn related_scopes(v:Views,h:Scope,p:Scope) -> bool {

@@ -184,7 +184,7 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
 #[verifier::spinoff_prover]
 proof fn fresh_packed_index(e:Expr,g:Scope,x:Ctx,initial:Snapshot,s:Store,t:Store,id:usize,k:Value)
     requires e is Index, (*e->Index_0) is Var, g.vararg.is_none(),
-        0<=g.fixed<s.locals.len()<=usize::MAX, slot((*e->Index_0)->Var_0@,g)==Some(g.fixed as usize),
+        0<=g.fixed<s.locals.len(), g.fixed<=usize::MAX, slot((*e->Index_0)->Var_0@,g)==Some(g.fixed as usize),
         s.locals[g.fixed]==Value::Table(id), eval(*e->Index_1,g,x,s)==Some((k,t)),
         bind::constructor::fresh(&x.l,initial.0,initial.1,id), x.l.args.len()<=i64::MAX,
         private_log(id,t.log)==private_log(id,packed_fields(&x.l,initial.1,id,x.l.args@)),

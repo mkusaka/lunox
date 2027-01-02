@@ -128,6 +128,57 @@ proof fn public_lookup(id:usize,h:Heap,at:Address)
     }
 }
 
+pub(super) proof fn framed_answer(id:usize,r:Request,operands:Seq<Value>,h:Heap)
+    requires framed_replies(id,operands,h,response(r,operands,h),response(r,operands,public_heap(id,h))),
+    ensures match ask(r,operands,h) {
+        None => ask(r,operands,public_heap(id,h)).is_none(),
+        Some((vs,next)) => ask(r,operands,public_heap(id,h))==Some((vs,public_heap(id,next)))
+            && inaccessible(id,vs,next) && private_log(id,next.log)==private_log(id,h.log),
+    },
+{ reveal(framed_replies); reveal(ask); }
+
+pub(super) proof fn empty_operands(id:usize,values:Seq<Value>,h:Heap)
+    requires inaccessible(id,values,h),
+    ensures inaccessible(id,Seq::empty(),h), !values.contains(Value::Table(id)),
+{ reveal(inaccessible); }
+
+pub(super) proof fn public_operands(id:usize,values:Seq<Value>,h:Heap)
+    requires inaccessible(id,Seq::empty(),h), !values.contains(Value::Table(id)),
+    ensures inaccessible(id,values,h),
+{ reveal(inaccessible); }
+
+pub(super) proof fn public_outside(id:usize,h:Heap)
+    requires inaccessible(id,Seq::empty(),h),
+    ensures public_heap(id,h).outside==h.outside, !h.outside.contains(Value::Table(id)),
+{ reveal(public_heap); reveal(inaccessible); }
+
+pub(super) proof fn public_raw_is_public(id:usize,at:Address,h:Heap)
+    requires at.table!=id, inaccessible(id,Seq::empty(),h),
+    ensures raw(h.log,at)!=Value::Table(id),
+    decreases h.log.len(),
+{
+    reveal(inaccessible);
+    if h.log.len()==0 { reveal(raw); }
+    else {
+        let i=h.log.len()-1;
+        let before=Heap {log:h.log.drop_last(),..h};
+        let e=h.log[i];
+        assert(h.log =~= before.log.push(e));
+        bind::last_write(before.log,e,at);
+        if e is Write && bind::same_address(e->Write_at,at) {
+            assert(e->Write_at.table==at.table);
+        } else {
+            assert forall |j:int| 0<=j<before.log.len() implies match #[trigger] before.log[j] {
+                Entry::Write {at,value} if at.table!=id => at.key!=Value::Table(id) && value!=Value::Table(id),
+                Entry::Metatable {table,meta} if table!=id => meta!=Some(id),
+                Entry::CloseError(value) => value!=Value::Table(id),
+                _ => true,
+            } by { assert(before.log[j]==h.log[j]); }
+            public_raw_is_public(id,at,before);
+        }
+    }
+}
+
 pub(super) proof fn framed_field_decision(id:usize,at:Address,h:Heap,value:Option<Value>)
     requires ({
         let (req,args)=match value {
@@ -156,14 +207,35 @@ pub(super) proof fn framed_public_index(id:usize,at:Address,x:Ctx,y:Ctx,s:Store,
         None => read_ref(y,Ref::Field(at),t).is_none(),
         Some((v,next)) => match read_ref(y,Ref::Field(at),t) {
             None => false,
-            Some((w,other)) => v==w && store_heap(other)==public_heap(id,store_heap(next))
-                && next.locals==s.locals && other.locals==t.locals,
+            Some((w,other)) => v==w && v!=Value::Table(id) && store_heap(other)==public_heap(id,store_heap(next))
+                && next.locals==s.locals && other.locals==t.locals
+                && private_log(id,next.log)==private_log(id,s.log)
+                && inaccessible(id,Seq::empty(),store_heap(next))
+                && (!needs_field(Request::Index,at,store_heap(s)) ==> next==s)
+                && (needs_field(Request::Index,at,store_heap(s)) ==>
+                    ask(Request::Index,seq![Value::Table(at.table),at.key],store_heap(s)).is_some()
+                    && store_heap(next)==ask(Request::Index,seq![Value::Table(at.table),at.key],store_heap(s)).unwrap().1),
         }
     },
 {
     let h=store_heap(s);
+    let args=seq![Value::Table(at.table),at.key];
     framed_field_decision(id,at,h,None);
     public_lookup(id,h,at);
+    if needs_field(Request::Index,at,h) {
+        framed_answer(id,Request::Index,args,h);
+        if let Some((values,next))=ask(Request::Index,args,h) {
+            empty_operands(id,values,next);
+            assert(first_result(values)!=Value::Table(id)) by {
+                reveal(first_result);
+                if values.len()>0 { assert(values.contains(values[0])); }
+            }
+        }
+    } else {
+        reveal(framed_replies);
+        empty_operands(id,args,h);
+        public_raw_is_public(id,at,h);
+    }
     reveal(read_ref);
     reveal(deref);
     reveal(store_heap);

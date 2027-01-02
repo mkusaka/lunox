@@ -72,6 +72,8 @@ for _, prefix in ipairs{'', 'if false then return args end; '} do
   })
   local value, miss = f(t, 7, 11)
   assert(value == 12 and miss == nil and t[2] == 12)
+  local nested = assert(load('return function(...args) ' .. prefix .. 'return args[args[1]] end'))()
+  assert(nested(2, 7) == 7)
 end
 
 -- Allocating a fresh packed table must not inherit a recycled metatable.

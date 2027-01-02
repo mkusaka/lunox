@@ -32,7 +32,9 @@ pub(crate) open spec fn confined_expr(name:Seq<char>,e:Expr) -> bool
             && forall |i:int| 0<=i<steps.len() ==> confined_expr(name,(#[trigger] steps@[i]).1),
         Expr::Concat(values) => forall |i:int| 0<=i<values.len() ==> confined_expr(name,#[trigger] values@[i]),
         Expr::Function(_,_,_,lines) => !mentions(name,lines.captures@),
-        Expr::Call(f,args,_) | Expr::Method(f,_,args,_) => confined_expr(name,*f)
+        Expr::Call(f,args,_) => confined_expr(name,*f)
+            && forall |i:int| 0<=i<args.len() ==> confined_expr(name,#[trigger] args@[i]),
+        Expr::Method(f,_,args,_) => confined_expr(name,*f)
             && forall |i:int| 0<=i<args.len() ==> confined_expr(name,#[trigger] args@[i]),
         _ => true,
     }
@@ -102,6 +104,32 @@ pub(crate) open spec fn confined_stmt(name:Seq<char>,st:Stmt) -> bool
             &&& mentions(name,names@) || confined_block(name,body,None)
         },
         _ => true,
+    }
+}
+
+pub(super) proof fn confined_call_args(name:Seq<char>,e:Expr)
+    requires e is Call, confined_expr(name,e),
+    ensures confined_expr(name,*e->Call_0),
+        forall |i:int| 0<=i<e->Call_1.len() ==> confined_expr(name,#[trigger] e->Call_1@[i]),
+{
+    reveal(confined_expr);
+    if let Expr::Call(f,args,line)=e {
+        assert forall |i:int| 0<=i<args.len() implies confined_expr(name,#[trigger] args@[i]) by {
+            assert(args@[i]==Expr::Call(f,args,line)->Call_1@[i]);
+        }
+    }
+}
+
+pub(super) proof fn confined_method_args(name:Seq<char>,e:Expr)
+    requires e is Method, confined_expr(name,e),
+    ensures confined_expr(name,*e->Method_0),
+        forall |i:int| 0<=i<e->Method_2.len() ==> confined_expr(name,#[trigger] e->Method_2@[i]),
+{
+    reveal(confined_expr);
+    if let Expr::Method(f,key,args,line)=e {
+        assert forall |i:int| 0<=i<args.len() implies confined_expr(name,#[trigger] args@[i]) by {
+            assert(args@[i]==Expr::Method(f,key,args,line)->Method_2@[i]);
+        }
     }
 }
 
