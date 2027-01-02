@@ -1457,7 +1457,7 @@ pub(crate) fn statements(
             } else { declared_stack==outer_stack },
             previous_nil ==> groups.len()>0 && groups.last().pre==m
                 && last(m.scope)==span(body@,groups.last().from,i as int,m.scope)
-                && (forall |j:int| groups.last().from<=j<i ==> !(#[trigger] body@[j] is Do)),
+                && (forall |j:int| groups.last().from<=j<i ==> ({ let st=#[trigger] body@[j]; !(st is Do || st is Label) })),
             forall |j:int| 0<=j<i ==> ({
                 let p=#[trigger] sites[j]; first.code.len()<=p.left<=p.right<=g@.code.len() && layout_site(body@[j],p)
             }),
@@ -1541,7 +1541,7 @@ pub(crate) fn statements(
                 let r=groups.last();
                 assert(r.post==old_gen && group_site(r,p));
                 assert(last(m.scope)==span(body@,r.from,i as int+1,m.scope));
-                assert forall |j:int| r.from<=j<=i implies !(#[trigger] body@[j] is Do) by {
+                assert forall |j:int| r.from<=j<=i implies ({ let st=#[trigger] body@[j]; !(st is Do || st is Label) }) by {
                     if j==i { assert(current_nil); }
                 }
                 fuse_group(body@,sites,groups,first,old_gen,g@,p);

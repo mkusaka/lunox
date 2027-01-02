@@ -5673,13 +5673,13 @@ proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:S
     requires layout_block(body,l), l.closed==Some(b), halts(l.image.unwrap().entry,b,x,code,c,to),
         body.len()==0 ==> b==l.image.unwrap().entry,
     ensures ({let a=l.image.unwrap().entry; let s=store(a,x,c);
-        &&& reaches(x.l,code,c,c) && c.3==l.left
+        &&& reaches(x.l,code,c,c) && c.3==l.left && a.top<=x.l.regs.len()<=c.0.len()
         &&& if body.len()==0 {
             c.3==l.right==b.code.len() && s.locals.len()<=x.l.regs.len()<=c.0.len()
                 && c.0.take(s.locals.len() as int)==s.locals && heap(x.l,c)==store_heap(s)
         } else {
             let r=l.runs[group_index(l.runs,0)];
-            c.3==l.sites[0].left==r.pre.code.len()
+            r.pre==a && c.3==l.sites[0].left==r.pre.code.len()
                 && span(body@,r.from,0,r.pre.scope)(x,store(r.pre,x,c))==Some((a.scope,Outcome::Normal,s))
         }
     }),

@@ -42,8 +42,9 @@ pub(super) open spec fn group_site(r:RunGroup,p:LayoutSite) -> bool {
 }
 
 pub(crate) open spec fn group_child(st:Stmt,r:RunGroup,p:LayoutSite) -> bool {
-    st is Do ==> p.blocks.len()==1 && p.blocks[0].image.is_some() && !p.blocks[0].image.unwrap().repeat
-        && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post)
+    &&& (st is Do ==> p.blocks.len()==1 && p.blocks[0].image.is_some() && !p.blocks[0].image.unwrap().repeat
+        && p.blocks[0].image.unwrap().entry==r.pre && p.blocks[0].closed==Some(r.post))
+    &&& (st is Label ==> r.pre==r.post)
 }
 
 closed spec fn grouped_width(r:RunGroup) -> bool {
@@ -145,7 +146,7 @@ pub(super) proof fn fuse_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Run
             &&& entered(r.pre,f) && f.code.len()==b.code.len()==r.pre.code.len()+1
             &&& steps(r.pre,f,span(ss,r.from,sites.len() as int+1,r.pre.scope))
             &&& group_site(r,p)
-            &&& forall |j:int| r.from<=j<=sites.len() ==> !(#[trigger] ss[j] is Do)
+            &&& forall |j:int| r.from<=j<=sites.len() ==> ({ let st=#[trigger] ss[j]; !(st is Do || st is Label) })
         }),
     ensures grouped_runs(ss,sites.push(p),groups.update(groups.len()-1,RunGroup {
         to:sites.len() as int+1,post:f,..groups.last()
@@ -230,6 +231,56 @@ pub(super) proof fn first_group_source(ast:Block,l:LayoutBlock,x:Ctx,s:Store)
     if k>0 { assert(0<l.runs[k-1].to==l.runs[k].from<=0); }
     assert(l.runs[k].pre==a && l.sites[0].left==l.left);
     assert(ast@.subrange(0,0) =~= Seq::<Stmt>::empty());
+    reveal_with_fuel(stmt_run,1);
+}
+
+proof fn group_source_order(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,j:int,k:int)
+    requires grouped_runs(ss,sites,groups,a,b), 0<=j<k<groups.len(),
+    ensures groups[j].to<=groups[k].from,
+    decreases k-j,
+{
+    assert(groups[k-1].to==groups[k].from);
+    if j<k-1 {
+        group_source_order(ss,sites,groups,a,b,j,k-1);
+        assert(groups[k-1].from<groups[k-1].to);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn label_group_successor(ast:Block,l:LayoutBlock,i:int,x:Ctx,s:Store)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Label,
+    ensures ({ let r=l.runs[group_index(l.runs,i)];
+        &&& r.from==i && r.pre==r.post && l.sites[i].left==r.pre.code.len()
+        &&& span(ast@,r.from,i,r.pre.scope)(x,s)==Some((r.pre.scope,Outcome::Normal,s))
+        &&& if i+1==ast.len() { l.right==r.pre.code.len() } else {
+            let next=l.runs[group_index(l.runs,i+1)];
+            next.from==i+1 && next.pre==r.pre && l.sites[i+1].left==r.pre.code.len()
+                && span(ast@,next.from,i+1,next.pre.scope)(x,s)==Some((r.pre.scope,Outcome::Normal,s))
+        }
+    }),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    root_layout_site(ast,l,i);
+    let a=l.image.unwrap().entry;
+    let b=layout_image(l,a);
+    let k=group_index_at(ast@,l.sites,l.runs,a,b,i);
+    let r=l.runs[k];
+    assert(r.pre==r.post && r.to==r.from+1 && r.from==i);
+    assert(ast@.subrange(i,i) =~= Seq::<Stmt>::empty());
+    if i+1==ast.len() {
+        layout_end(ast,l);
+        assert(l.sites.last()==l.sites[i]);
+    } else {
+        assert(k+1<l.runs.len()) by {
+            if k+1==l.runs.len() { assert(l.runs.last()==r); }
+        }
+        let j=group_index_at(ast@,l.sites,l.runs,a,b,i+1);
+        assert(l.runs[k+1].from==i+1 && l.runs[k+1].pre==r.pre);
+        if j<k+1 { group_source_order(ast@,l.sites,l.runs,a,b,j,k+1); }
+        if j>k+1 { group_source_order(ast@,l.sites,l.runs,a,b,k+1,j); }
+        assert(j==k+1 && ast@.subrange(i+1,i+1) =~= Seq::<Stmt>::empty());
+    }
     reveal_with_fuel(stmt_run,1);
 }
 
