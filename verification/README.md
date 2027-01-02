@@ -5669,8 +5669,13 @@ fixed-arity call hook makes that slot a root until the hook returns.
 Collection during the hook finalizes the other thread's userdata.
 Editing the exposed slot to nil allows both to finalize during the
 hook. The fixture compares the full traces at direct protected call
-and initial resume for source and binary closures. It exercises only
-windows recorded by shrinking the base C API frame.
+and initial resume for source and binary closures. The allocation
+refusal rows also cover a protected call from a C callback. They check
+the identity of the retained userdata when the base shifts and when a
+growth of the API top overwrites the first retired slot. The hook then
+forces collection before making an allocation that succeeds immediately,
+succeeds on emergency retry, or returns a memory error. These are
+differential checks for explicitly retired API windows.
 
 The table checkpoint shares the userdata gate. The default client
 receives a negative table identity only when a step is due, installs
