@@ -10,22 +10,21 @@ pub(super) open spec fn without_registration(w:u32) -> u32 {
     if tag(w)==55 || tag(w)==75 {127u32} else {w}
 }
 
-pub(super) open spec fn masked_registrations(a:Seq<u32>,b:Seq<u32>) -> bool {
-    a.len()==b.len() && forall |i:int| 0<=i<a.len() ==> #[trigger] b[i]==without_registration(a[i])
+pub(super) open spec fn masked_stops(a:Seq<u32>,b:Seq<u32>) -> bool {
+    a.len()==b.len() && forall |i:int| 0<=i<a.len() && #[trigger] b[i]!=a[i] ==>
+        b[i]==127u32 && (tag(a[i])==55 || tag(a[i])==75 || tag(a[i])==79)
 }
 
 proof fn masked_word(a:Seq<u32>,b:Seq<u32>,i:int)
-    requires masked_registrations(a,b), 0<=i<a.len(),
-    ensures tag(a[i])==55 || tag(a[i])==75 ==> b[i]==127u32 && tag(b[i])==127,
-        tag(a[i])!=55 && tag(a[i])!=75 ==> a[i]==b[i],
+    requires masked_stops(a,b), 0<=i<a.len(),
+    ensures a[i]!=b[i] ==> tag(b[i])==127 && (tag(a[i])==55 || tag(a[i])==75 || tag(a[i])==79),
         tag(a[i])==83 <==> tag(b[i])==83,
 {
-    assert(b[i]==without_registration(a[i]));
     assert(tag(127u32)==127) by(bit_vector);
 }
 
 proof fn masked_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,top:Option<OpenTop>,n:nat)
-    requires masked_registrations(a,b),
+    requires masked_stops(a,b),
     ensures drain_calls(l,s,a,top,n)==drain_calls(l,s,b,top,n),
     decreases n,
 {
@@ -49,14 +48,14 @@ proof fn masked_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,top:Option<OpenT
 
 #[verifier::spinoff_prover]
 proof fn masked_step(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
-    requires masked_registrations(a,b), 0<=s.3<a.len(), l.regs.len()<=s.0.len(), world_enabled(l,s,b),
+    requires masked_stops(a,b), 0<=s.3<a.len(), l.regs.len()<=s.0.len(), world_enabled(l,s,b),
     ensures world_enabled(l,s,a), world_step(l,s,a)==world_step(l,s,b),
 {
     let pc=s.3;
     masked_calls(l,a,b,s,None,(a.len()-pc) as nat);
     masked_word(a,b,pc);
     masked_word(a,b,0);
-    if tag(a[pc])==55 || tag(a[pc])==75 {
+    if a[pc]!=b[pc] {
         assert(!world_enabled(l,s,b)) by {
             reveal(world_enabled);
             reveal(super::super::valid);
@@ -65,6 +64,11 @@ proof fn masked_step(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
     }
     assert(a[pc]==b[pc]);
     if pc+1<a.len() { masked_word(a,b,pc+1); }
+    if tag(a[pc])==75 {
+        let next=pc+1+bx_of(a[pc]);
+        if 0<=next<a.len() { masked_word(a,b,next); }
+        assert(iterator_prep_answer(l,s,a)==iterator_prep_answer(l,s,b)) by { reveal(iterator_prep_answer); }
+    }
     assert(arithmetic_packet(l,s,a)==arithmetic_packet(l,s,b));
     assert(compare_answer(l,s,a)==compare_answer(l,s,b));
     assert(numeric_answer(l,s,a)==numeric_answer(l,s,b));
@@ -80,7 +84,7 @@ proof fn masked_step(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
 }
 
 proof fn masked_trace(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot,n:nat)
-    requires masked_registrations(a,b), world_trace(l,s,b,n)==Some(d),
+    requires masked_stops(a,b), world_trace(l,s,b,n)==Some(d),
     ensures world_trace(l,s,a,n)==Some(d),
     decreases n,
 {
@@ -92,7 +96,7 @@ proof fn masked_trace(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot,n:nat
 }
 
 pub(super) proof fn masked_allocations(x:Ctx,a:Seq<u32>,b:Seq<u32>,s:Snapshot)
-    requires masked_registrations(a,b), allocation_schedule(x,a,s),
+    requires masked_stops(a,b), allocation_schedule(x,a,s),
     ensures allocation_schedule(x,b,s),
 {
     reveal(allocation_schedule);

@@ -2208,6 +2208,23 @@ pub(crate) closed spec fn prefix<T>(a: Seq<T>, b: Seq<T>) -> bool {
     a.len() <= b.len() && forall |i: int| 0 <= i < a.len() ==> #[trigger] b[i] == a[i]
 }
 
+#[verifier::opaque]
+closed spec fn descriptor_layout(l:Layout,children:Seq<Proto>) -> bool {
+    children.len()<=l.descriptors.len() && forall |i:int| 0<=i<children.len() ==>
+        super::super::capture::descriptor_cells(l.descriptors@[i]@,(#[trigger] children[i]).upvalues@)
+}
+
+proof fn descriptor_prefix(l:Layout,a:Seq<Proto>,b:Seq<Proto>)
+    requires descriptor_layout(l,b), prefix(a,b),
+    ensures descriptor_layout(l,a),
+{
+    reveal(descriptor_layout);
+    assert forall |i:int| 0<=i<a.len() implies super::super::capture::descriptor_cells(
+        l.descriptors@[i]@,(#[trigger] a[i]).upvalues@) by {
+        assert(b[i]==a[i]);
+    }
+}
+
 pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
     &&& prefix(g.captured, x.cap) && x.cap.len() == x.l.up.len()
     &&& forall |i: int| 0 <= i < x.cap.len() ==> visible(g.outer, #[trigger] x.cap[i]@)
@@ -2216,6 +2233,7 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
         x.l.constants@[i] == constant_value(#[trigger] g.constants[i], x.l)
     &&& g.stack <= x.l.regs.len() <= 255
     &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
+    &&& descriptor_layout(x.l,g.children)
 }
 
 // These are source list-flush widths, not destinations. Lua can observe
@@ -2343,6 +2361,7 @@ proof fn earlier_wired(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sn
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
         assert(b.captured[i] == a.captured[i]);
     }
+    descriptor_prefix(x.l,a.children,b.children);
 }
 
 proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store),

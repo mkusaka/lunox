@@ -305,6 +305,49 @@ pub(super) proof fn marked_range_step(l:Layout,code:Seq<u32>,lo:int,hi:int,d:Sna
     world_owners_step(l,d,code,owners);
 }
 
+// Outside the certified range the probe cannot dispatch CLOSURE.
+#[verifier::spinoff_prover]
+pub(super) proof fn marked_probe(x:Ctx,raw:Seq<u32>,code:Seq<u32>,lo:int,hi:int,c:Snapshot,d:Snapshot,n:nat,
+    children:Seq<crate::lowering::fixed::sequence::Proto>,owners:Seq<bool>)
+    requires marked_range(raw,lo,hi,children,owners), 0<=lo<=hi<=raw.len(),
+        forall |pc:int| 0<=pc<code.len() && tag(#[trigger] code[pc])==79 ==> lo<=pc<hi && code[pc]==raw[pc],
+        world_trace(x.l,c,code,n)==Some(d), allocation_schedule(x,code,c),
+        descriptor_layout(x.l,children), heap_owners(heap(x.l,c),owners), owners.len()<=x.l.regs.len(),
+        forall |r:int| 0<=r<x.l.regs.len() ==> #[trigger] x.l.regs@[r]==r,
+        forall |i:int| 0<=i<x.l.up.len() ==> #[trigger] x.l.up@[i]>=x.l.regs.len(),
+    ensures heap_owners(heap(x.l,d),owners),
+    decreases n,
+{
+    if n>0 {
+        assert(world_enabled(x.l,c,code));
+        world_threading::trace_entry_size(x.l,code,c,n);
+        let w=code[c.3];
+        if tag(w)==79 {
+            stay(x.l,code,c);
+            assert(valid(&x.l,c.0,c.1,c.2,c.3,code)) by { reveal(allocation_schedule); }
+            let p=bx_of(w);
+            reveal(marked_range);
+            reveal(descriptor_layout);
+            let desc=x.l.descriptors@[p]@;
+            let child=children[p];
+            capture::admitted_child(&x.l,c.0,c.1,c.2,w);
+            assert forall |i:int| 0<=i<child.upvalues.len() && !(#[trigger] child.upvalues@[i]).in_stack
+                implies child.upvalues@[i].index<x.l.up.len() by {
+                capture::captured_slot(&x.l,desc,child.upvalues@,i);
+                assert(0<=i<desc.len() && !desc[i].in_stack);
+                assert(desc[i].index<x.l.up.len());
+            }
+            marked_child_addresses(&x.l,desc,child,owners);
+        }
+        world_owners_step(x.l,c,code,owners);
+        let next=world_step(x.l,c,code);
+        assert(world_trace(x.l,next,code,0)==Some(next));
+        assert(world_trace(x.l,c,code,1)==Some(next));
+        allocation_schedule_reached(x,code,c,next);
+        marked_probe(x,raw,code,lo,hi,next,d,(n-1) as nat,children,owners);
+    }
+}
+
 pub(super) proof fn closure_opcode(a:Gen,b:Gen,dest:int,i:int)
     requires installs_child(a,b,dest,i),
     ensures grows(a,b), b.code==a.code.push(b.code.last()), tag(b.code.last())==79, a_of(b.code.last())==dest,

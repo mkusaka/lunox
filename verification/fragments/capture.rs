@@ -96,6 +96,12 @@ pub(super) proof fn owned_below(log:Seq<Entry>,owners:Seq<bool>)
     reveal(cells_owned);
 }
 
+pub(super) proof fn owners_at_entry(log:Seq<Entry>,owners:Seq<bool>,base:int)
+    requires 0<=base<=owners.len(), open_below(log,base),
+        forall |i:int| 0<=i<base ==> #[trigger] owners[i],
+    ensures cells_owned(log,owners),
+{ reveal(cells_owned); }
+
 pub(super) proof fn owners_enter(log:Seq<Entry>,outer:Seq<bool>,inner:Seq<bool>)
     requires cells_owned(log,outer), outer.len()<=inner.len(), inner.take(outer.len() as int)==outer,
     ensures cells_owned(log,inner),
@@ -259,7 +265,8 @@ pub(super) proof fn captured_count(l:&Layout,desc:Seq<Descriptor>,slots:Seq<crat
 
 pub(super) proof fn captured_slot(l:&Layout,desc:Seq<Descriptor>,slots:Seq<crate::lowering::fixed::sequence::Upvalue>,i:int)
     requires descriptor_cells(desc,slots), 0<=i<slots.len(),
-    ensures captured(l,desc).len()==slots.len(), captured(l,desc)[i]==
+    ensures desc.len()==slots.len(), desc[i].in_stack==slots[i].in_stack, desc[i].index==slots[i].index,
+        captured(l,desc).len()==slots.len(), captured(l,desc)[i]==
         if slots[i].in_stack { l.regs@[slots[i].index as int] } else { l.up@[slots[i].index as int] },
 {}
 
@@ -346,6 +353,8 @@ pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,log:Seq<super::Ent
 pub(super) proof fn admitted_child(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32)
     requires admitted(l,cells,log,id,w),
     ensures crate::bx_of(w)<l.descriptors.len(),
+        forall |i:int| 0<=i<l.descriptors@[crate::bx_of(w)].len() && !(#[trigger] l.descriptors@[crate::bx_of(w)]@[i]).in_stack
+            ==> l.descriptors@[crate::bx_of(w)]@[i].index<l.up.len(),
 {}
 
 pub(super) closed spec fn writes(cells:Seq<Value>,id:usize,w:u32) -> Seq<Value> {

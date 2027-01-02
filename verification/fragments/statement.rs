@@ -3461,6 +3461,9 @@ proof fn joined(a: Gen, m: Gen, b: Gen)
     assert forall |i: int| 0 <= i < a.exits.len() implies #[trigger] b.exits[i] == a.exits[i] by {
         assert(m.exits[i] == a.exits[i]);
     }
+    assert forall |i:int| 0<=i<a.children.len() implies #[trigger] b.children[i]==a.children[i] by {
+        assert(b.children[i]==m.children[i]);
+    }
     assert forall |j: int| a.exits.len() <= j < b.exits.len() implies
         a.code.len() <= #[trigger] b.exits[j] < b.code.len() by {
         if j < m.exits.len() { assert(b.exits[j] == m.exits[j]); }
@@ -4776,7 +4779,7 @@ proof fn rest_part(a: Gen, m: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, 
 pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len() && a.top <= b.top && a.stack <= b.stack && a.outer == b.outer
     &&& forall |i: int| 0 <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
-    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && prefix(a.children,b.children)
     &&& prefix(a.scope.locals, b.scope.locals)
     &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed && a.scope.flags == b.scope.flags
     &&& prefix(a.exits, b.exits)
@@ -4968,7 +4971,7 @@ proof fn jump_step(l: Layout, code: Seq<u32>, a: Snapshot, to: int)
 // A state that serves a later generator serves the earlier one.
 proof fn served(x: Ctx, a: Gen, b: Gen)
     requires
-        serves(x, b), prefix(a.constants, b.constants), prefix(a.captured, b.captured),
+        serves(x, b), prefix(a.constants, b.constants), prefix(a.captured, b.captured), prefix(a.children,b.children),
         a.outer == b.outer, a.stack <= b.stack,
     ensures serves(x, a),
 {
@@ -4979,6 +4982,7 @@ proof fn served(x: Ctx, a: Gen, b: Gen)
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
         assert(b.captured[i] == a.captured[i]);
     }
+    descriptor_prefix(x.l,a.children,b.children);
 }
 
 proof fn scope_word(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot,
@@ -5155,7 +5159,7 @@ proof fn scope_body_entry(a:Gen,inner:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,t
 
 closed spec fn grown_scope_end(a:Gen,inner:Gen,b:Gen) -> bool {
     prefix(inner.code,b.code) && prefix(inner.captured,b.captured) && prefix(inner.constants,b.constants)
-        && b.exits==inner.exits && inner.outer==b.outer && inner.stack<=b.stack
+        && prefix(inner.children,b.children) && b.exits==inner.exits && inner.outer==b.outer && inner.stack<=b.stack
         && inner.scope.flags==b.scope.flags && b.top==a.top
 }
 
@@ -5218,16 +5222,55 @@ proof fn scope_register_shape(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block)
 }
 
 #[verifier::spinoff_prover]
-proof fn scope_exit_cells(a:Gen,inner:Gen,body:Block,x:Ctx,s:Store,g:Scope,t:Store,d:Snapshot)
-    requires reflects(inner,x,d,t), stmt_run(body@,a.scope,x,s)==Some((g,Outcome::Normal,t)),
-        0<=a.top<=inner.top, !close_pending(s.log,a.top), !declares_closer(body@,body@.len() as int),
+proof fn scope_exit_cells(a:Gen,inner:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,t:Store,d:Snapshot)
+    requires entered(a,inner), halts(a,inner,x,code,c,to), reflects(inner,x,d,t),
+        stmt_run(body@,a.scope,x,store(a,x,c))==Some((g,Outcome::Normal,t)),
+        steps(a,inner,upto(body@,a.scope,body@.len() as int)),
+        0<=a.top<=inner.top, !close_pending(c.1,a.top), !declares_closer(body@,body@.len() as int),
         a.top<inner.top ==> super::closure_lowering::marked_range(
             inner.code,a.code.len() as int,inner.code.len() as int,inner.children,
             scope_owners(Seq::new(a.top as nat,|_:int| true),inner.top,false)),
     ensures !close_pending(t.log,a.top), super::super::super::capture::open_below(t.log,a.top),
 {
+    use super::super::super::capture;
+    let s=store(a,x,c);
     body_keeps_registrations(body@,a.scope,x,s,g,t);
     reveal(no_live_exit);
+    if a.top<inner.top {
+        let (lo,hi)=(a.code.len() as int,inner.code.len() as int);
+        let outer=Seq::new(a.top as nat,|_:int| true);
+        let owners=scope_owners(outer,inner.top,false);
+        let probe=Seq::new(code.len(),|pc:int| if (pc<lo || hi<=pc) && tag(code[pc])==79 {127u32} else {code[pc]});
+        assert(starts(lo,aim(a,inner,code),x,code,c));
+        world_threading::masked_allocations(x,code,probe,c);
+        assert(halts(a,inner,x,probe,c,to)) by {
+            assert forall |i:int| lo<=i<hi implies #[trigger] probe[i]==aim(a,inner,probe).code[i] by {
+                assert(code[i]==aim(a,inner,code).code[i]);
+            }
+            if x.l.hidden || inner.scope.flags==2 { assert(probe[0]==code[0]); }
+            assert forall |j:int| a.exits.len()<=j<inner.exits.len() implies
+                jumps_to(probe,#[trigger] inner.exits[j] as int,to) by {
+                assert(lo<=inner.exits[j]<hi);
+            }
+        }
+        assert(body@.take(body@.len() as int) =~= body@);
+        assert(stepped(a,inner,x,probe,c,to,(g,Outcome::Normal,t)));
+        let e=choose |e:Snapshot| #[trigger] arrived(a,inner,x,probe,c,e,Outcome::Normal,t,to);
+        let n=choose |n:nat| #[trigger] world_trace(x.l,c,probe,n)==Some(e);
+        assert forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 implies
+            lo<=pc<hi && probe[pc]==inner.code[pc] by {
+            assert(tag(127u32)==127) by(bit_vector);
+            if stopped(a,inner,pc) {
+                let j=choose |j:int| a.exits.len()<=j<inner.exits.len() && #[trigger] inner.exits[j]==pc;
+                assert(jumps_to(code,pc,to));
+            }
+        }
+        capture::owners_at_entry(c.1,owners,a.top);
+        capture::published(capture::open_slots(c.1),c.0);
+        super::closure_lowering::marked_probe(x,inner.code,probe,lo,hi,c,e,n,inner.children,owners);
+        assert(scope_cells(t.log,outer,inner.top,false)) by { reveal(scope_cells); }
+        scope_unmarked_cells(t.log,outer,inner.top);
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -5253,7 +5296,7 @@ proof fn scope_block_point(a:Gen,inner:Gen,closed:Gen,b:Gen,body:Block,x:Ctx,cod
             assert(!close_pending(s.log,a.top)) by {
                 reveal(block_meaning); reveal(linear_block_run); reveal(run_block); reveal(block_steps);
             }
-            scope_exit_cells(a,inner,body,x,s,g,t,d);
+            scope_exit_cells(a,inner,body,x,code,c,to,g,t,d);
         }
         scope_after_body(a,inner,closed,b,x,code,c,d,o,t,exit,post,to);
     }
