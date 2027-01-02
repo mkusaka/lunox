@@ -42,6 +42,11 @@ pub(crate) closed spec fn same_jump_exits(a:Seq<u32>, b:Seq<u32>) -> bool {
     && forall |p:int, q:int| #[trigger] has_exit(a,p,q) == #[trigger] has_exit(b,p,q)
 }
 
+pub(crate) proof fn same_jump_lengths(a:Seq<u32>,b:Seq<u32>)
+    requires same_jump_exits(a,b),
+    ensures a.len()==b.len(),
+{ reveal(same_jump_exits); }
+
 pub(super) proof fn same_original(code:Seq<u32>)
     ensures same_jump_exits(code,code),
 {

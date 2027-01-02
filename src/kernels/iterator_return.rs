@@ -4,6 +4,22 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{Value, Values};
 
+// A late-enabled return hook can inspect all arguments in the callback
+// window. The last cell holds the index and belongs to the return suffix.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == if return_slots && callback_slots > 0 {
+            Some((callback_slots - 1) as usize)
+        } else { None },
+))]
+pub(crate) fn iterator_prefix(callback_slots: usize, return_slots: bool) -> Option<usize> {
+    if return_slots {
+        callback_slots.checked_sub(1)
+    } else {
+        None
+    }
+}
+
 // A terminal nil is the only result, but the index is still visible as
 // a separate native temporary when the return hook can inspect it.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

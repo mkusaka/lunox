@@ -7,13 +7,14 @@ use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
 use crate::kernels::closing::close_each;
+use crate::kernels::extreme_scan::ExtremeScan;
 use crate::kernels::finalization::close_arguments;
 pub(super) use crate::kernels::handler_frames::native_call_full as protected_native_error;
 use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
 use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
-use crate::kernels::iterator_return::iterator_results;
+use crate::kernels::iterator_return::{iterator_prefix, iterator_results};
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{
     begin_close_error, defer_error_closers, finish_close_error, record_close_success,
@@ -23,7 +24,7 @@ pub(super) use crate::kernels::retry::reject_protected_overflow;
 use crate::kernels::scoped::scoped;
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count};
 use crate::kernels::stack_limit::stack_fits;
-use crate::kernels::transitions::exchange;
+use crate::kernels::transitions::{exchange, pairs_results};
 use crate::ops::{binary, render, truth, unary};
 use crate::scope_slot::ScopeSlot;
 use std::cell::{OnceCell, RefCell};
@@ -50,6 +51,11 @@ type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 #[path = "host_windows.rs"]
 mod host_windows;
+
+enum ExtremeStep {
+    Compare(Value, Values),
+    Winner(Value),
+}
 
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
@@ -1539,6 +1545,16 @@ impl Lua {
             return Err(error.into());
         }
         self.sync_dispatches += 1;
+        // TFORCALL already retired its argument window. Once the Lua
+        // iterator binds its parameters, its editable slots own the arguments.
+        let transfer = transfer
+            || kind == "for iterator"
+                && match &f {
+                    Value::Function(id) => self.byte_functions.contains_key(id),
+                    Value::Native(_) => false,
+                    _ => matches!(self.check_call_chain(&f), Ok(Value::Function(id))
+                        if self.byte_functions.contains_key(&id)),
+                };
         let result = self.invoke_scoped_with_transfer(
             f,
             args,
@@ -2479,24 +2495,42 @@ impl Lua {
                 }
                 return true;
             }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if anchor.is_some()
+                && let Some(id) = _parser_closure
+                && matches!(event, ChildPrototype | CloseChild)
+            {
+                let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                if let Err(error) = self.host_parser_child(id, matches!(event, CloseChild)) {
+                    failure = Some(self.reader_error(error, saved));
+                    return false;
+                }
+            }
             if matches!(event, CloseChild) {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if let Some((id, _)) = anchor
-                    && let Some(cache) = children.pop()
-                {
-                    self.set(id, Key::Table(cache), Value::Nil);
+                if let Some((id, _)) = anchor {
+                    if _c_load {
+                        match refill(self, level - depth, event) {
+                            Ok(ControlFlow::Continue(_)) => {}
+                            Ok(ControlFlow::Break(values)) => {
+                                failure = Some(Ok(values));
+                                return false;
+                            }
+                            Err(error) => {
+                                failure = Some(Err(error));
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(cache) = children.pop() {
+                        self.set(id, Key::Table(cache), Value::Nil);
+                    }
                 }
                 return true;
             }
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if let Some(id) = _parser_closure
-                && matches!(event, ChildPrototype)
-            {
-                let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                if let Err(error) = self.host_parser_child(id) {
-                    failure = Some(self.reader_error(error, saved));
-                    return false;
-                }
+            if _c_load && anchor.is_none() && matches!(event, ChildPrototype) {
+                return true;
             }
             let piece = refill(self, level - depth, event).and_then(|piece| match piece {
                 ControlFlow::Continue(piece) => {
@@ -2809,7 +2843,7 @@ impl Lua {
                             }
                         };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if closure.id.is_some() || (allow_fixed && materialized_cache) {
+                    if materialized_cache {
                         let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
                         if let Err(error) =
                             self.host_finish_parser(closure.id, function.proto.code.len())
@@ -2911,7 +2945,7 @@ impl Lua {
                 {
                     self.transfer_resume(*id, *caller);
                 }
-                self.native_library(name, args)
+                self.native_library(name, args, caller.copied())
             }
             "pcall" | "xpcall" => self.native_protected(name, args, caller, None),
             _ => self.native_base(name, args),
@@ -2999,8 +3033,24 @@ impl Lua {
         Err(self.caller_location(self.debug_state.argument_text(body)))
     }
 
-    // lua_compare checks each candidate against the current winner, not
-    // against the immediately preceding argument. Keep the first tie.
+    fn scan_extreme(
+        &mut self,
+        scan: &mut ExtremeScan,
+        count: usize,
+        read: impl Fn(usize) -> Value,
+    ) -> Result<ExtremeStep> {
+        while scan.next < count {
+            let (left, right) = scan.operands();
+            match self.prepare_binary("<", read(left), read(right))? {
+                meta::Operation::Ready(value) => scan.accept(truth(&value)),
+                meta::Operation::Call(target, operands, _) => {
+                    return Ok(ExtremeStep::Compare(target, operands));
+                }
+            }
+        }
+        Ok(ExtremeStep::Winner(read(scan.best)))
+    }
+
     fn math_extreme(
         &mut self,
         name: &str,
@@ -3011,23 +3061,15 @@ impl Lua {
             return self.base_argument(name, args, 1, None);
         }
         let mut live: Option<locals::Bindings> = None;
-        let mut best = 0;
-        for i in 1..args.len() {
-            let (left, right) = if name == "math.max" {
-                (best, i)
-            } else {
-                (i, best)
-            };
-            let (a, b) = if let Some(slots) = &live {
-                (
-                    slots[left].1.borrow().clone(),
-                    slots[right].1.borrow().clone(),
-                )
-            } else {
-                (args[left].clone(), args[right].clone())
-            };
-            let operation = match self.prepare_binary("<", a, b) {
-                Ok(operation) => operation,
+        let mut scan = ExtremeScan::new(name == "math.max");
+        loop {
+            let step = self.scan_extreme(&mut scan, args.len(), |i| match &live {
+                Some(slots) => slots[i].1.borrow().clone(),
+                None => args[i].clone(),
+            });
+            let (target, operands) = match step {
+                Ok(ExtremeStep::Winner(value)) => return Ok(vec![value]),
+                Ok(ExtremeStep::Compare(target, operands)) => (target, operands),
                 Err(message) => {
                     let values = live.map_or(args, |slots| {
                         slots
@@ -3038,10 +3080,7 @@ impl Lua {
                     return self.primitive_failure(values, message);
                 }
             };
-            // Only __lt can run a debugger while the winner is undecided.
-            // Reuse any return hook prefix and keep replacement cells live
-            // through nested collections, comparisons and the final copy.
-            if live.is_none() && matches!(operation, meta::Operation::Call(..)) {
+            if live.is_none() {
                 if self
                     .debug_state
                     .locals
@@ -3060,27 +3099,19 @@ impl Lua {
                     live = Some(frame.bindings.clone());
                 }
             }
-            let better = match operation {
-                meta::Operation::Ready(value) => truth(&value),
-                meta::Operation::Call(target, operands, _) => {
-                    // Only the first result is tested. Drop the temporary
-                    // roots before comparing the next pair.
-                    let mark = self.roots.mark();
-                    // A native caller has no LT instruction to name __lt.
-                    let values = self.native_library_transfer(target, operands, live.is_some());
-                    self.roots.restore(mark);
-                    values?.first().is_some_and(truth)
-                }
+            // A native caller has no LT instruction to name __lt.
+            let mark = self.roots.mark();
+            let values = if live.is_some()
+                && self.standalone_library_callbacks()
+                && native_call_full(self.native_depth, self.sync_dispatches).is_none()
+            {
+                self.run_unnamed_library_callback(target, operands)
+            } else {
+                self.native_library_transfer(target, operands, live.is_some())
             };
-            if better {
-                best = i;
-            }
+            self.roots.restore(mark);
+            scan.accept(values?.first().is_some_and(truth));
         }
-        let winner = live.map_or_else(
-            || args[best].clone(),
-            |slots| slots[best].1.borrow().clone(),
-        );
-        Ok(vec![winner])
     }
 
     // Format only after the generator has committed its state. A failed
@@ -3509,9 +3540,10 @@ impl Lua {
         let results = slots.call(self, method, vec![first], None, &mut args);
         self.library_dispatches -= 1;
         self.sync_dispatches -= 1;
-        slots.finish(self);
+        let keep_args = results.is_ok() && self.debug_state.return_slots();
+        slots.finish_with_prefix(self, keep_args.then_some(args.len()));
         let mut results = results?;
-        results.resize(4, Value::Nil);
+        pairs_results(&mut results);
         Ok(results)
     }
 
@@ -3538,7 +3570,7 @@ impl Lua {
                     && native_call_full(self.native_depth, self.sync_dispatches).is_none()
                 {
                     slots.expose(self, &args);
-                    let result = self.run_iterator_callback(method, arguments);
+                    let result = self.run_unnamed_library_callback(method, arguments);
                     slots.read(&mut args);
                     result
                 } else {
@@ -3553,7 +3585,11 @@ impl Lua {
                     self.library_dispatches -= 1;
                     result
                 };
-                slots.finish(self);
+                let prefix = iterator_prefix(
+                    args.len(),
+                    results.is_ok() && self.debug_state.return_slots(),
+                );
+                slots.finish_with_prefix(self, prefix);
                 (args.pop().unwrap(), at(&results?, 0))
             }
             Err(message) => {
@@ -3726,13 +3762,18 @@ impl Lua {
     }
 
     #[inline(never)]
-    fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    fn native_library(
+        &mut self,
+        name: &str,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         let v = match name {
             name if name.starts_with("T.") => {
                 let dispatch = self.test_dispatch.ok_or("test API disabled")?;
                 return (dispatch.native)(self, name, args);
             }
-            _ if name.starts_with("table.") => return self.table_lib(name, args),
+            _ if name.starts_with("table.") => return self.table_lib(name, args, caller),
             "package.loadlib" => return self.load_library(args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {

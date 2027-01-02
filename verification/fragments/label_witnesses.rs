@@ -4,7 +4,7 @@ use super::*;
 verus! {
 fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
     let body=vec![Stmt::Goto("done".to_string()),Stmt::Local(vec!["skipped".to_string()],vec![Expr::Int(1)]),Stmt::Label("done".to_string())];
-    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
     let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
     proof {
         reveal_strlit("done");
@@ -23,59 +23,56 @@ fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
     }
 }
+#[verifier::spinoff_prover]
+proof fn goto_terminal_after(body:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
+    requires body.len()==2, body@[1] is Label && body@[1]->Label_0@==name,
+        step_in(body@[0],g,x,s,true)==Some((g,Outcome::Goto(name,t),t)),
+        s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+    ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
+{
+    hide(step_in);
+    let base=s.locals.len() as int;
+    assert(label_index(body@,name)==Some(1));
+    goto_lowering::no_declared_slots(body@);
+    leave_jump_view(base as usize,t);
+    walk_end(body,g,base,false,g,x,t,0);
+    walk_jump(body,g,base,false,0,g,x,s,1,g,name,t,t,1);
+    completed_walk(body,g,x,s,false,1);
+    ordinary_exit(body,g,x,s,g,Outcome::Normal,t);
+    quiet_leave(s,t);
+}
+
 fn single_escaped_goto(Ghost(x):Ghost<Ctx>) {
     let body=vec![Stmt::Do(vec![Stmt::Goto("done".to_string())]),Stmt::Label("done".to_string())];
-    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
     let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
     proof {
         reveal_strlit("done");
         assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
         single_do_goto(body@[0],g,x,s,"done"@);
-        assert(label_index(body@,"done"@)==Some(1));
-        assert(label_frontier(body@,1,false)==0);
-        goto_lowering::no_declared_slots(body@);
-        leave_jump_view(0,s);
-        walk_end(body,g,0,false,g,x,s,0);
-        walk_jump(body,g,0,false,0,g,x,s,1,g,"done"@,s,s,1);
-        completed_walk(body,g,x,s,false,1);
-        ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
         assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
-        quiet_leave(s,s);
-        assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
+        goto_terminal_after(body,g,x,s,s,"done"@);
     }
 }
 
 #[verifier::spinoff_prover]
 fn repeat_escapes_before_test(Ghost(x):Ghost<Ctx>) {
+    hide(step_in);
     let body=vec![Stmt::Repeat(vec![Stmt::Goto("done".to_string())],Expr::Bool(false)),
         Stmt::Label("done".to_string())];
-    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None};
+    let ghost g=Scope {locals:Seq::empty(),vararg:None,fixed:0,flags:0};
     let ghost s=Store {locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0};
     proof {
         reveal_strlit("done");
         assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
         let child=body@[0]->Repeat_0;
-        let test=body@[0]->Repeat_1;
         label_index_view(child@,"done"@);
         walk_outer_goto(child,g,0,true,0,g,x,s,1,"done"@);
         completed_walk(child,g,x,s,true,1);
         assert(clip(s,0)==s) by { assert(s.locals.take(0) =~= s.locals); }
-        let o=Outcome::Goto("done"@,s);
-        let round=passes_in(child,test,g,x,true);
-        assert(round(s)==Some((Some(o),s)));
-        assert forall |n:nat| n>0 implies #[trigger] turns(round,n,s)==Some((o,s)) by {};
-        assert(turns(round,1,s)==Some((o,s)));
-        assert(step_in(body@[0],g,x,s,true)==Some((g,o,s)));
-        assert(label_index(body@,"done"@)==Some(1));
-        goto_lowering::no_declared_slots(body@);
-        leave_jump_view(0,s);
-        walk_end(body,g,0,false,g,x,s,0);
-        walk_jump(body,g,0,false,0,g,x,s,1,g,"done"@,s,s,1);
-        completed_walk(body,g,x,s,false,1);
-        ordinary_exit(body,g,x,s,g,Outcome::Normal,s);
+        repeat_goto_view(body@[0],g,x,s,g,"done"@,s,s);
         assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
-        quiet_leave(s,s);
-        assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
+        goto_terminal_after(body,g,x,s,s,"done"@);
     }
 }
 
@@ -111,6 +108,8 @@ proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
     assert(s.locals.update(0,vs[0]) =~= vs);
     assert(put_ref(x,s,refs[0],vs[0])==Some(t));
     assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
+    assert(stmt_step(st,g,x,s)==Some((g,Outcome::Normal,t))) by { reveal(stmt_step); reveal(step_in); }
+    linear_step_agrees(st,g,x,s);
     t
 }
 
@@ -141,7 +140,22 @@ proof fn backward_body(back:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
 
 // The selected child's entry cannot be recovered from its jumping store.
 #[verifier::spinoff_prover]
+proof fn assignment_exit_head(st:Stmt,g:Scope,x:Ctx,s:Store,name:Seq<char>,live:Store)
+    requires st is Do, st->Do_0.len()==2, st->Do_0@[0] is Assign, st->Do_0@[1] is Goto,
+        block_run(st->Do_0,g,x,s)==Some((Outcome::Goto(name,live),live)), s!=live,
+    ensures step_in(st,g,x,s,true)==Some((g,Outcome::Goto(name,live),live)),
+{
+    hide(step_in);
+    do_goto_view(st,g,x,s,name,live,live);
+    let (_,_,i,entry,u)=do_escaping_head(st,g,x,s,name,live,live);
+    if i==0 { assignment_does_not_escape(st->Do_0@[i],entry,x,u); assert(false); }
+    direct_goto(st->Do_0@[i],entry,x,u);
+    assert(i==1 && u==live && u!=s);
+}
+
+#[verifier::spinoff_prover]
 fn escaping_goto_after_assignment(Ghost(x):Ghost<Ctx>) {
+    hide(step_in);
     let flag="flag".to_string();
     let child=vec![Stmt::Assign(vec![Expr::Var("flag".to_string())],vec![Expr::Bool(false)]),Stmt::Goto("done".to_string())];
     let body=vec![Stmt::Do(child),Stmt::Label("done".to_string())];
@@ -149,7 +163,7 @@ fn escaping_goto_after_assignment(Ghost(x):Ghost<Ctx>) {
         reveal_strlit("flag");
         reveal_strlit("done");
         let b=body@[0]->Do_0;
-        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
         let dst=b@[0]->Assign_0@[0];
         assert(dst is Var && dst->Var_0@=="flag"@ && b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
@@ -157,23 +171,11 @@ fn escaping_goto_after_assignment(Ghost(x):Ghost<Ctx>) {
         let live=assign_false(b@[0],g,x,s);
         assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
         backward_body(b,g,x,s,live,"done"@);
-        assert(clip(live,1)==live && live!=s) by { assert(live.locals.take(1) =~= live.locals); }
-        assert(step_in(body@[0],g,x,s,true)==Some((g,Outcome::Goto("done"@,live),live)));
-        let (_,visible,i,entry,u)=do_escaping_head(body@[0],g,x,s,"done"@,live,live);
-        assert(visible==live);
-        if i==0 { assignment_does_not_escape(b@[i],entry,x,u); assert(false); }
-        direct_goto(b@[i],entry,x,u);
-        assert(i==1 && u==live && u!=s);
-        assert(label_index(body@,"done"@)==Some(1));
-        goto_lowering::no_declared_slots(body@);
-        leave_jump_view(1,live);
-        walk_end(body,g,1,false,g,x,live,0);
-        walk_jump(body,g,1,false,0,g,x,s,1,g,"done"@,live,live,1);
-        completed_walk(body,g,x,s,false,1);
-        ordinary_exit(body,g,x,s,g,Outcome::Normal,live);
+        assert(live.locals[0]==Value::Bool(false) && s.locals[0]==Value::Bool(true));
+        assert(live!=s);
+        assignment_exit_head(body@[0],g,x,s,"done"@,live);
         assert(no_live_exit(s,live)) by { reveal(no_live_exit); }
-        quiet_leave(s,live);
-        assert(block_run(body,g,x,s)==Some((Outcome::Normal,live)));
+        goto_terminal_after(body,g,x,s,live,"done"@);
     }
 }
 
@@ -230,6 +232,10 @@ proof fn selected_backedge(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>)
     }
     assert(run_block(bs[0].1,g,x,s,true)==block_run(bs[0].1,g,x,s));
     assert(run_block(st->If_1,g,x,t,true)==Some((Outcome::Normal,t)));
+    if linear_block_run(bs[0].1,g,x,s).is_some() { linear_agrees(bs[0].1,g,x,s); }
+    assert(run_block(bs[0].1,g,x,s,false)==linear_block_run(bs[0].1,g,x,s));
+    assert(run_block(st->If_1,g,x,t,false)==Some((Outcome::Normal,t)));
+    reveal_with_fuel(step_in,2);
 }
 
 #[verifier::spinoff_prover]
@@ -242,7 +248,7 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
     let rest=vec![(Expr::Var("flag".to_string()),back)];
     let body=vec![Stmt::Label("again".to_string()),Stmt::If(rest,Vec::new())];
     proof {
-        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
         let branches=body@[1]->If_0@;
         let test=branches[0].0;
@@ -266,6 +272,20 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,t)));
     }
 }
+proof fn settles_once(test:Expr,g:Scope,x:Ctx,s:Store,t:Store,r:spec_fn(Store)->Run)
+    requires meaning(test,g)(x,s)==Some((Value::Bool(true),s)), meaning(test,g)(x,t)==Some((Value::Bool(false),t)),
+        r(s)==Some((Outcome::Normal,t)), s.locals.len()==t.locals.len()<=usize::MAX,
+        !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+    ensures settle(test,g,r,x,s)==Some((Outcome::Normal,t)),
+{
+    reveal_with_fuel(whirl,2);
+    assert(whirl(test,g,r,2,x,s)==Some((Outcome::Normal,t)));
+    let n=choose |n:nat| #[trigger] whirl(test,g,r,n,x,s).is_some();
+    assert(n>1);
+    assert(whirl(test,g,r,n,x,s)==Some((Outcome::Normal,t)));
+    quiet_leave(s,t);
+}
+
 #[verifier::spinoff_prover]
 proof fn continue_once(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
     requires st is While, eval(st->While_0,g,x,s)==Some((Value::Bool(true),s)),
@@ -279,13 +299,17 @@ proof fn continue_once(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
     assert(r(s)==block_run(st->While_1,g,x,s));
     assert(meaning(test,g)(x,s)==Some((Value::Bool(true),s)));
     assert(meaning(test,g)(x,t)==Some((Value::Bool(false),t)));
-    reveal_with_fuel(whirl,2);
-    assert(whirl(test,g,r,2,x,s)==Some((Outcome::Normal,t)));
-    let n=choose |n:nat| #[trigger] whirl(test,g,r,n,x,s).is_some();
-    assert(n>1);
-    assert(whirl(test,g,r,n,x,s)==Some((Outcome::Normal,t)));
-    quiet_leave(s,t);
-    assert(settle(test,g,r,x,s)==Some((Outcome::Normal,t)));
+    settles_once(test,g,x,s,t,r);
+    let old=rounds_in(st->While_1,g,x,false);
+    assert(old(s)==linear_block_run(st->While_1,g,x,s));
+    if old(s).is_some() {
+        linear_agrees(st->While_1,g,x,s);
+        settles_once(test,g,x,s,t,old);
+    } else {
+        assert forall |n:nat| (#[trigger] whirl(test,g,old,n,x,s)).is_none() by { reveal_with_fuel(whirl,1); }
+        assert(settle(test,g,old,x,s).is_none());
+    }
+    reveal_with_fuel(step_in,2);
 }
 
 #[verifier::spinoff_prover]
@@ -297,7 +321,7 @@ fn while_goto_continues(Ghost(x):Ghost<Ctx>) {
     proof {
         reveal_strlit("flag");
         reveal_strlit("continue");
-        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0,table_slot:None};
+        let g=Scope {locals:seq![(flag,0usize)],vararg:None,fixed:0,flags:0};
         let s=Store {locals:seq![Value::Bool(true)],outside:Seq::empty(),log:Seq::empty(),id:0};
         let st=program@[0];
         let b=st->While_1;

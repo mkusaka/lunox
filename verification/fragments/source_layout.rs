@@ -96,6 +96,21 @@ pub(crate) closed spec fn block_goto(sites:Seq<LayoutSite>,o:goto_lowering::Site
     exists |j:int| 0<=j<sites.len() && #[trigger] site_goto(sites[j],o)
 }
 
+pub(super) proof fn goto_in_site(p:LayoutSite,o:goto_lowering::SiteOrigin,j:int)
+    requires p.jump==Some(o) || 0<=j<p.blocks.len() && p.blocks[j].pending.contains(o),
+    ensures site_goto(p,o),
+{}
+
+pub(super) proof fn goto_in_block(sites:Seq<LayoutSite>,i:int,o:goto_lowering::SiteOrigin)
+    requires 0<=i<sites.len(), site_goto(sites[i],o),
+    ensures block_goto(sites,o),
+{}
+
+pub(super) proof fn goto_site_index(sites:Seq<LayoutSite>,o:goto_lowering::SiteOrigin) -> (i:int)
+    requires block_goto(sites,o),
+    ensures 0<=i<sites.len(), site_goto(sites[i],o),
+{ choose |i:int| 0<=i<sites.len() && #[trigger] site_goto(sites[i],o) }
+
 pub(crate) open spec fn bound_goto(labels:Set<(String,goto_lowering::kernels::Label)>,o:goto_lowering::SiteOrigin) -> bool {
     exists |p:(String,goto_lowering::kernels::Label)| #[trigger] labels.contains(p) && p.1.origins@.contains(o)
 }

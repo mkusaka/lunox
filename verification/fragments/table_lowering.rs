@@ -306,8 +306,7 @@ spec fn field_parts(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,
 
 pub(crate) closed spec fn constructor_field_words(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int) -> bool {
     exists |mid:Gen,op:Op,i:usize,end:int| #[trigger] field_parts(a,mid,b,t,key,value,next,op,i,end)
-        && if op is Settable { record_placement_refines(a,b,t,key,value,next,Some(next),end) }
-            else { record_placement_refines(a,b,t,key,value,next,None,next) }
+        && record_placement_refines(a,b,t,key,value,next)
 }
 
 pub(super) proof fn emit_specialized_field(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,op:Op,i:usize,next:int)
@@ -338,31 +337,17 @@ pub(super) proof fn emit_computed_field(a:Gen,pooled:Gen,mid:Gen,b:Gen,t:usize,k
 }
 
 // Source behavior of a record field: key, value, then write.
-spec fn record_at_slot(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>) -> Option<Store>
+#[verifier::opaque]
+spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store) -> Option<Store>
     decreases f,0int,
 {
-    let value_scope=match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
-    let key_scope=match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
-    if f.0.is_none() { None } else { match eval(f.0.unwrap(),key_scope,x,s) {
-        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,value_scope,x,t)) {
+    if f.0.is_none() { None } else { match eval(f.0.unwrap(),g,x,s) {
+        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,g,x,t)) {
             (Some(r),Some((v,u))) => put_ref(x,u,r,v),
             _ => None,
         },
         None => None,
     } }
-}
-
-spec fn record_slots(f:(Option<Expr>,Expr),next:int) -> (Option<int>,Option<int>) {
-    // A constructor-valued key is never specialized or a reusable local.
-    if f.0.is_some() && table_expr(f.0.unwrap()) { (Some(next),Some(next+1)) }
-    else { (None,None) }
-}
-
-spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int) -> Option<Store>
-    decreases f,1int,
-{
-    let (key,value) = record_slots(f,next);
-    record_at_slot(g,x,id,f,s,key,value)
 }
 
 proof fn literal_key_value(g:Gen,x:Ctx,key:Expr,op:Op,i:usize,s:Store)
@@ -384,30 +369,26 @@ proof fn literal_key_value(g:Gen,x:Ctx,key:Expr,op:Op,i:usize,s:Store)
     }
 }
 
-spec fn record_key_slot(op:Op,next:int) -> Option<int> {
-    if op is Settable { Some(next) } else { None }
-}
-
 proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:usize,id:usize,
                          key:Expr,value:Expr,queued:Seq<Value>,op:Op,i:usize,end:int) -> (d:Snapshot)
     requires
         a.top<=dest, dest+queued.len()<x.l.regs.len(), list_window(c.0,dest as int,id,queued),
         starts(a.code.len() as int,b,x,code,c),
         field_parts(a,mid,b,dest,key,value,dest+1+queued.len(),op,i,end),
-        (table_expr(value) || op is Settable && table_expr(key)) ==> fresh_path(x.l,code,c),
-        record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),record_key_slot(op,dest+1+queued.len()),Some(end)).is_some(),
+        record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some(),
     ensures
         reaches(x.l,code,c,d), d.3==b.code.len(),
         frame(x,c.0,d.0,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
-        store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),record_key_slot(op,dest+1+queued.len()),Some(end)).unwrap(),
+        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap(),
 {
+    reveal(record_value);
     let start=a.code.len() as int;
     let next=dest+1+queued.len();
     let p=field_of(op,dest,i).unwrap();
     earlier(start,mid,b,x,code,c);
     let s=store(a,x,c);
-    let scope=if op is Settable { at_slot(key,a.scope,next) } else { a.scope };
-    let (k,t)=eval(key,scope,x,s).unwrap();
+    started_fresh(start,b,x,code,c);
+    let (k,t)=eval(key,a.scope,x,s).unwrap();
     let r=field(Value::Table(id),k).unwrap();
     constructor_places(dest,i);
     let ready=if op is Settable {
@@ -427,8 +408,7 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
     assert(denotes(x,ready.0,p,r));
     assert(starts(mid.code.len() as int,b,x,code,ready));
     assert(store(b,x,ready)==t);
-    assert(eval(value,at_slot(value,a.scope,end),x,t).is_some()) by {};
-    let (v,u)=eval(value,at_slot(value,a.scope,end),x,t).unwrap();
+    let (v,u)=eval(value,a.scope,x,t).unwrap();
     if table_expr(value) { fresh_suffix(x.l,code,c,ready); }
     assert(a.top==b.top && next<=end);
     let d=run_field_store(mid,b,x,code,ready,p,r,value,end,v,u);
@@ -439,36 +419,33 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
     assert forall |j:int| 0<=j<queued.len() implies #[trigger] d.0[dest+1+j]==queued[j] by {
         assert(c.0[dest+1+j]==queued[j]);
     }
-    eval_locals(key,scope,x,s);
-    eval_locals(value,at_slot(value,a.scope,end),x,t);
+    eval_locals(key,a.scope,x,s);
+    eval_locals(value,a.scope,x,t);
     assert(d.0.take(b.top) =~= c.0.take(a.top));
     d
 }
 
-spec fn record_placement_refines(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,key_slot:Option<int>,end:int) -> bool {
+spec fn record_placement_refines(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot,id:usize,q:Seq<Value>|
         #[trigger] starts(a.code.len() as int,b,x,code,c) && next==t+1+q.len()
         && a.top<=t && t+q.len()<x.l.regs.len() && #[trigger] list_window(c.0,t as int,id,q)
-        && (table_expr(value) || key_slot.is_some() && table_expr(key) ==> fresh_path(x.l,code,c))
-        && record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).is_some() ==>
+        && record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some() ==>
         exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len()
             && frame(x,c.0,d.0,next,0,false) && list_window(d.0,t as int,id,q)
-            && store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).unwrap()
+            && store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap()
 }
 
 proof fn record_placement(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,op:Op,i:usize,end:int)
     requires field_parts(a,mid,b,t,key,value,next,op,i,end),
-    ensures record_placement_refines(a,b,t,key,value,next,record_key_slot(op,next),end),
+    ensures record_placement_refines(a,b,t,key,value,next),
 {
-    let key_slot=record_key_slot(op,next);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,id:usize,q:Seq<Value>|
         #[trigger] starts(a.code.len() as int,b,x,code,c) && next==t+1+q.len()
         && a.top<=t && t+q.len()<x.l.regs.len() && #[trigger] list_window(c.0,t as int,id,q)
-        && (table_expr(value) || key_slot.is_some() && table_expr(key) ==> fresh_path(x.l,code,c))
-        && record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).is_some() implies
+        && record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len()
             && frame(x,c.0,d.0,next,0,false) && list_window(d.0,t as int,id,q)
-            && store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).unwrap() by {
+            && store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap() by {
         record_field_at(a,mid,b,x,code,c,t,id,key,value,q,op,i,end);
     }
 }
@@ -479,20 +456,14 @@ proof fn record_field_finishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:u
         a.top<=dest, dest+queued.len()<x.l.regs.len(), list_window(c.0,dest as int,id,queued),
         starts(a.code.len() as int,b,x,code,c),
         constructor_field_words(a,b,dest,key,value,dest+1+queued.len()),
-        table_expr(key) ==> fresh_path(x.l,code,c),
-        record_value(a.scope,x,id,(Some(key),value),store(a,x,c),dest+1+queued.len()).is_some(),
+        record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some(),
     ensures
         reaches(x.l,code,c,d), d.3==b.code.len(),
         frame(x,c.0,d.0,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
-        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c),dest+1+queued.len()).unwrap(),
+        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap(),
 {
     let next=dest+1+queued.len();
     let (mid,op,i,end)=choose |mid:Gen,op:Op,i:usize,end:int| #[trigger] field_parts(a,mid,b,dest,key,value,next,op,i,end);
-    if !table_expr(key) && table_expr(value) {
-        let t=eval(key,a.scope,x,store(a,x,c)).unwrap().1;
-        unplaced_table(value,a.scope,x,t);
-        assert(false);
-    }
     record_field_at(a,mid,b,x,code,c,dest,id,key,value,queued,op,i,end)
 }
 
@@ -510,47 +481,47 @@ spec fn publish_pending(id:usize,p:Progress) -> Store {
     Store { log:table::publish_values(p.mem.log,id,p.stored,p.queued,p.queued.len()), ..p.mem }
 }
 
-spec fn queue_field(id:usize,dest:int,p:Progress,v:Value,mem:Store) -> Option<Progress> {
+spec fn queue_field(id:usize,width:int,p:Progress,v:Value,mem:Store) -> Option<Progress> {
     let q = Progress { mem, queued:p.queued.push(v), ..p };
-    let width = batch_width(dest);
     if q.queued.len()==width {
         if q.mem.log.len()+q.queued.len()>usize::MAX { None }
         else { Some(Progress { mem:publish_pending(id,q), stored:q.stored+width, queued:Seq::empty() }) }
     } else { Some(q) }
 }
 
-spec fn field_progress(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress>
+spec fn field_progress(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress>
     decreases f,2int,
 {
-    match f.0 {
-        Some(_) => match record_value(g,x,id,f,p.mem,dest+1+p.queued.len()) {
+    if f.0.is_some() {
+        match record_value(g,x,id,f,p.mem) {
             Some(mem) => Some(Progress { mem, ..p }),
             None => None,
-        },
-        None => match eval(f.1,at_slot(f.1,g,dest+1+p.queued.len()),x,p.mem) {
-            Some((v,mem)) => queue_field(id,dest,p,v,mem),
-            None => None,
-        },
-    }
-}
-
-spec fn source_prefix(fs:Seq<(Option<Expr>,Expr)>,i:nat,dest:int,g:Scope,x:Ctx,s:Store) -> Option<Progress>
-    decreases fs,2int,i,
-{
-    if i==0 { Some(Progress { mem:Store{ id:(s.id+1) as usize, ..s },stored:0,queued:Seq::empty() }) }
-    else if i>fs.len() { None }
-    else {
-        match source_prefix(fs,(i-1) as nat,dest,g,x,s) {
-            Some(p) => field_progress(s.id,dest,g,x,p,fs[i-1]),
+        }
+    } else {
+        match eval(f.1,g,x,p.mem) {
+            Some((v,mem)) => queue_field(id,width,p,v,mem),
             None => None,
         }
     }
 }
 
-spec fn source_constructor(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+spec fn source_prefix(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store) -> Option<Progress>
+    decreases fs,2int,i,
+{
+    if i==0 { Some(Progress { mem:Store{ id:(s.id+1) as usize, ..s },stored:0,queued:Seq::empty() }) }
+    else if i>fs.len() { None }
+    else {
+        match source_prefix(fs,(i-1) as nat,width,g,x,s) {
+            Some(p) => field_progress(s.id,width,g,x,p,fs[i-1]),
+            None => None,
+        }
+    }
+}
+
+spec fn source_constructor(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
     decreases fs,3int,
 {
-    match source_prefix(fs,fs.len(),dest,g,x,s) {
+    match source_prefix(fs,fs.len(),width,g,x,s) {
         Some(p) => if p.mem.log.len()+p.queued.len()<=usize::MAX {
             Some((Value::Table(s.id),publish_pending(s.id,p)))
         } else { None },
@@ -558,154 +529,175 @@ spec fn source_constructor(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:
     }
 }
 
-proof fn source_prefix_next(fs:Seq<(Option<Expr>,Expr)>,i:nat,dest:int,g:Scope,x:Ctx,s:Store)
-    requires i<fs.len(), source_prefix(fs,i+1,dest,g,x,s).is_some(),
-    ensures source_prefix(fs,i,dest,g,x,s).is_some(),
-        source_prefix(fs,i+1,dest,g,x,s)==field_progress(s.id,dest,g,x,source_prefix(fs,i,dest,g,x,s).unwrap(),fs[i as int]),
+proof fn source_prefix_next(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store)
+    requires i<fs.len(), source_prefix(fs,i+1,width,g,x,s).is_some(),
+    ensures source_prefix(fs,i,width,g,x,s).is_some(),
+        source_prefix(fs,i+1,width,g,x,s)==field_progress(s.id,width,g,x,source_prefix(fs,i,width,g,x,s).unwrap(),fs[i as int]),
 {
 }
 
-pub(super) closed spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
+pub(super) closed spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)>
     decreases fs,4int,
 {
-    if !(0<=dest<255) || s.id==usize::MAX { None }
+    if s.id==usize::MAX { None }
     else {
         let out=if open_field(fs) {
-            match expanded_result(g,fs,dest,x,s) { Some(t) => Some((Value::Table(s.id),t)), None => None }
-        } else { source_constructor(fs,dest,g,x,s) };
+            match expanded_result(g,fs,width,x,s) { Some(t) => Some((Value::Table(s.id),t)), None => None }
+        } else { source_constructor(fs,width,g,x,s) };
         match out { Some((v,t)) if t.locals==s.locals => Some((v,t)), _ => None }
     }
 }
 
-proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)
-    ensures record_at_slot(g,x,id,f,s,key_slot,value_slot) == ({
-        let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
-        let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
-        if f.0.is_none() { None } else { match eval(f.0.unwrap(),kg,x,s) {
-            Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
-                (Some(r),Some((v,u))) => put_ref(x,u,r,v),
-                _ => None,
-            },
-            None => None,
-        } }
-    }),
+proof fn singleton_table_child(fields:Seq<(Option<Expr>,Expr)>,g:Scope,x:Ctx,s:Store,v:Value,t:Store)
+    requires fields.len()==1, fields[0].0.is_none(), !open_field(fields), s.id<usize::MAX,
+        eval(fields[0].1,g,x,Store {id:(s.id+1) as usize,..s})==Some((v,t)),
+        t.log.len()<usize::MAX, t.locals==s.locals,
+    ensures eval_table(fields,constructor_width(x,s.id),g,x,s)==Some((Value::Table(s.id),Store {
+        log:t.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:v}),..t
+    })),
 {
+    assert(fields.last()==fields[0]);
+    table::publish_one(t.log,s.id,v);
+    table::publish_empty(t.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:v}),
+        s.id,1,Seq::empty());
+    reveal_with_fuel(source_prefix,2);
+    reveal(field_progress);
+    reveal(queue_field);
+    reveal(eval_table);
+}
+
+pub(super) proof fn singleton_table_value(fields:Seq<(Option<Expr>,Expr)>,g:Scope,x:Ctx,s:Store,v:i64)
+    requires fields==seq![(None,Expr::Int(v))], s.id<usize::MAX, s.log.len()<usize::MAX,
+    ensures eval_table(fields,constructor_width(x,s.id),g,x,s)==Some((Value::Table(s.id),Store {
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(v)}),
+        id:(s.id+1) as usize,..s
+    })),
+{
+    let t=Store {id:(s.id+1) as usize,..s};
+    singleton_table_child(fields,g,x,s,Value::Int(v),t);
+}
+
+proof fn closure_list_value(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Table, e->Table_0@.len()==1, e->Table_0@[0].0.is_none(), e->Table_0@[0].1 is Function,
+        s.id+1<usize::MAX, s.log.len()<usize::MAX,
+    ensures eval(e,g,x,s)==Some((Value::Table(s.id),Store {
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},
+            value:Value::Closure((s.id+1) as usize,child_prototype::child_index(x,(s.id+1) as usize))}),
+        id:(s.id+2) as usize,..s
+    })),
+{
+    let t=Store {id:(s.id+1) as usize,..s};
+    let (v,u)=child_prototype::make_source_closure(x,t).unwrap();
+    singleton_table_child(e->Table_0@,g,x,s,v,u);
+}
+
+proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store)
+    ensures record_value(g,x,id,f,s)==(if f.0.is_none() { None } else { match eval(f.0.unwrap(),g,x,s) {
+        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,g,x,t)) {
+            (Some(r),Some((v,u))) => put_ref(x,u,r,v),
+            _ => None,
+        },
+        None => None,
+    } }),
+{
+    reveal(record_value);
 }
 
 #[verifier::spinoff_prover]
-proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)
-    requires f.0.is_some(), record_at_slot(g,x,id,f,s,key_slot,value_slot).is_some(),
-    ensures registrations(record_at_slot(g,x,id,f,s,key_slot,value_slot).unwrap()) == registrations(s),
+proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store)
+    requires f.0.is_some(), record_value(g,x,id,f,s).is_some(),
+    ensures registrations(record_value(g,x,id,f,s).unwrap()) == registrations(s),
     decreases f,0int,
 {
     hide(eval);
-    hide(record_at_slot);
-    record_view(g,x,id,f,s,key_slot,value_slot);
-    let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
-    let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
-    if let Some((k,t)) = eval(f.0.unwrap(),kg,x,s) {
-        if let (Some(r),Some((v,u))) = (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
-            eval_locals(f.0.unwrap(),kg,x,s);
-            eval_locals(f.1,vg,x,t);
+    hide(record_value);
+    record_view(g,x,id,f,s);
+    if let Some((k,t))=eval(f.0.unwrap(),g,x,s) {
+        if let (Some(r),Some((v,u)))=(field(Value::Table(id),k),eval(f.1,g,x,t)) {
+            eval_locals(f.0.unwrap(),g,x,s);
+            eval_locals(f.1,g,x,t);
             statement::field_put_keeps_registrations(x,u,r,v);
         }
     }
 }
 
-proof fn record_progress_view(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr))
-    requires f.0.is_some(),
-    ensures field_progress(id,dest,g,x,p,f) == (match record_value(g,x,id,f,p.mem,dest+1+p.queued.len()) {
-        Some(mem) => Some(Progress { mem, ..p }), None => None,
-    }),
-{
-    hide(eval);
-}
-
-proof fn array_progress_view(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,e:Expr)
-    ensures field_progress(id,dest,g,x,p,(None,e)) == (match eval(e,at_slot(e,g,dest+1+p.queued.len()),x,p.mem) {
-        Some((v,mem)) => queue_field(id,dest,p,v,mem),
+proof fn array_progress_view(id:usize,width:int,g:Scope,x:Ctx,p:Progress,e:Expr)
+    ensures field_progress(id,width,g,x,p,(None,e)) == (match eval(e,at_slot(e,g,0),x,p.mem) {
+        Some((v,mem)) => queue_field(id,width,p,v,mem),
         None => None,
     }),
 {
 }
 
 #[verifier::spinoff_prover]
-proof fn array_field_keeps_registrations(id:usize,dest:int,g:Scope,x:Ctx,p:Progress,e:Expr,v:Value,t:Store)
-    requires eval(e,at_slot(e,g,dest+1+p.queued.len()),x,p.mem) == Some((v,t)),
-        field_progress(id,dest,g,x,p,(None,e)).is_some(), registrations(t) == registrations(p.mem),
-    ensures registrations(field_progress(id,dest,g,x,p,(None,e)).unwrap().mem) == registrations(p.mem),
+proof fn array_field_keeps_registrations(id:usize,width:int,g:Scope,x:Ctx,p:Progress,e:Expr,v:Value,t:Store)
+    requires eval(e,at_slot(e,g,0),x,p.mem) == Some((v,t)),
+        field_progress(id,width,g,x,p,(None,e)).is_some(), registrations(t) == registrations(p.mem),
+    ensures registrations(field_progress(id,width,g,x,p,(None,e)).unwrap().mem) == registrations(p.mem),
 {
     hide(field_progress);
     hide(eval);
-    array_progress_view(id,dest,g,x,p,e);
+    array_progress_view(id,width,g,x,p,e);
     let q = p.queued.push(v);
     table::publish_keeps_registrations(t.log,id,p.stored,q,q.len());
 }
 
 #[verifier::spinoff_prover]
-proof fn record_value_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int)
-    requires f.0.is_some(), record_value(g,x,id,f,s,next).is_some(),
-    ensures registrations(record_value(g,x,id,f,s,next).unwrap()) == registrations(s),
-    decreases f,1int,
-{
-    let (key,value) = record_slots(f,next);
-    assert(record_value(g,x,id,f,s,next) == record_at_slot(g,x,id,f,s,key,value));
-    record_keeps_registrations(g,x,id,f,s,key,value);
-}
-
-#[verifier::spinoff_prover]
-proof fn prefix_keeps_registrations(fs:Seq<(Option<Expr>,Expr)>,i:nat,dest:int,g:Scope,x:Ctx,s:Store)
-    requires source_prefix(fs,i,dest,g,x,s).is_some(),
-    ensures registrations(source_prefix(fs,i,dest,g,x,s).unwrap().mem) == registrations(s),
+proof fn prefix_keeps_registrations(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store)
+    requires source_prefix(fs,i,width,g,x,s).is_some(),
+    ensures registrations(source_prefix(fs,i,width,g,x,s).unwrap().mem) == registrations(s),
     decreases fs,2int,i,
 {
     hide(field_progress);
     hide(source_prefix);
     if i > 0 {
         assert(i <= fs.len()) by { reveal_with_fuel(source_prefix,1); }
-        source_prefix_next(fs,(i-1) as nat,dest,g,x,s);
-        let p = source_prefix(fs,(i-1) as nat,dest,g,x,s).unwrap();
-        prefix_keeps_registrations(fs,(i-1) as nat,dest,g,x,s);
+        source_prefix_next(fs,(i-1) as nat,width,g,x,s);
+        let p = source_prefix(fs,(i-1) as nat,width,g,x,s).unwrap();
+        prefix_keeps_registrations(fs,(i-1) as nat,width,g,x,s);
         let f = fs[i-1];
         if f.0.is_some() {
-            record_progress_view(s.id,dest,g,x,p,f);
-            record_value_keeps_registrations(g,x,s.id,f,p.mem,dest+1+p.queued.len());
+            assert(record_value(g,x,s.id,f,p.mem).is_some()
+                && source_prefix(fs,i,width,g,x,s).unwrap().mem==record_value(g,x,s.id,f,p.mem).unwrap()) by {
+                reveal(field_progress);
+            }
+            record_keeps_registrations(g,x,s.id,f,p.mem);
         }
         else {
             let e = f.1;
             assert(f == (None,e));
-            array_progress_view(s.id,dest,g,x,p,e);
-            let scope = at_slot(e,g,dest+1+p.queued.len());
+            array_progress_view(s.id,width,g,x,p,e);
+            let scope = at_slot(e,g,0);
             let (v,t) = eval(e,scope,x,p.mem).unwrap();
             assert(decreases_to!(fs => f));
             assert(decreases_to!(f => e));
             eval_locals(e,scope,x,p.mem);
-            array_field_keeps_registrations(s.id,dest,g,x,p,e,v,t);
+            array_field_keeps_registrations(s.id,width,g,x,p,e,v,t);
         }
     } else {
-        assert(source_prefix(fs,i,dest,g,x,s).unwrap().mem.log == s.log) by { reveal_with_fuel(source_prefix,1); }
+        assert(source_prefix(fs,i,width,g,x,s).unwrap().mem.log == s.log) by { reveal_with_fuel(source_prefix,1); }
     }
 }
 
 #[verifier::spinoff_prover]
-pub(super) proof fn table_keeps_locals(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:Store)
-    ensures eval_table(fs,dest,g,x,s).is_some() ==> eval_table(fs,dest,g,x,s).unwrap().1.locals==s.locals
-        && registrations(eval_table(fs,dest,g,x,s).unwrap().1) == registrations(s),
+pub(super) proof fn table_keeps_locals(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Scope,x:Ctx,s:Store)
+    ensures eval_table(fs,width,g,x,s).is_some() ==> eval_table(fs,width,g,x,s).unwrap().1.locals==s.locals
+        && registrations(eval_table(fs,width,g,x,s).unwrap().1) == registrations(s),
     decreases fs,4int,
 {
-    if eval_table(fs,dest,g,x,s).is_some() {
+    if eval_table(fs,width,g,x,s).is_some() {
         if open_field(fs) {
             let i = (fs.len()-1) as nat;
-            let p = source_prefix(fs,i,dest,g,x,s).unwrap();
-            prefix_keeps_registrations(fs,i,dest,g,x,s);
+            let p = source_prefix(fs,i,width,g,x,s).unwrap();
+            prefix_keeps_registrations(fs,i,width,g,x,s);
             assert(fs.last() == fs[fs.len()-1]);
             let e = fs.last().1;
             call_window_locals(e,g,x,p.mem);
             let (vs,h) = eval_all(e,g,x,p.mem).unwrap();
             table::publish_keeps_registrations(h.log,s.id,p.stored,p.queued+vs,p.queued.len()+vs.len());
         } else {
-            let p = source_prefix(fs,fs.len(),dest,g,x,s).unwrap();
-            prefix_keeps_registrations(fs,fs.len(),dest,g,x,s);
+            let p = source_prefix(fs,fs.len(),width,g,x,s).unwrap();
+            prefix_keeps_registrations(fs,fs.len(),width,g,x,s);
             table::publish_keeps_registrations(p.mem.log,s.id,p.stored,p.queued,p.queued.len());
         }
     }
@@ -725,16 +717,31 @@ pub(crate) closed spec fn constructor_header(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
 // The allocation premise applies at every reached NEWTABLE, not only
 // to the first allocation in a nested constructor.
 pub(super) closed spec fn fresh_path(l:Layout,code:Seq<u32>,c:Snapshot) -> bool {
-    forall |d:Snapshot| #[trigger] reaches(l,code,c,d) && 0<=d.3<code.len() && tag(code[d.3])==19 ==>
-        table::fresh(&l,d.0,d.1,d.2)
+    forall |d:Snapshot| #[trigger] reaches(l,code,c,d) && l.regs.len()<=d.0.len()
+        && 0<=d.3<code.len() && tag(code[d.3])==19 ==> table::fresh(&l,d.0,d.1,d.2)
 }
 
 proof fn fresh_suffix(l:Layout,code:Seq<u32>,c:Snapshot,d:Snapshot)
     requires fresh_path(l,code,c), reaches(l,code,c,d),
     ensures fresh_path(l,code,d),
 {
-    assert forall |e:Snapshot| #[trigger] reaches(l,code,d,e) && 0<=e.3<code.len() && tag(code[e.3])==19 implies
+    assert forall |e:Snapshot| #[trigger] reaches(l,code,d,e) && l.regs.len()<=e.0.len()
+        && 0<=e.3<code.len() && tag(code[e.3])==19 implies
         table::fresh(&l,e.0,e.1,e.2) by { join(l,code,c,d,e); }
+}
+
+pub(super) proof fn started_fresh(start:int,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires starts(start,b,x,code,c),
+    ensures fresh_path(x.l,code,c),
+{ reveal(allocation_schedule); reveal(allocation_word); }
+
+proof fn header_policy(start:int,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires starts(start,b,x,code,c), 0<=c.3<code.len(), tag(code[c.3])==19,
+    ensures table::fresh(&x.l,c.0,c.1,c.2), constructor_width(x,c.2)==batch_width(a_of(code[c.3])),
+{
+    stay(x.l,code,c);
+    reveal(allocation_schedule);
+    reveal(allocation_word);
 }
 
 spec fn constructor_starts(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int) -> bool {
@@ -753,15 +760,15 @@ spec fn prefix_landed(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,p:Pr
 
 pub(crate) closed spec fn constructor_prefix(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && source_prefix(fs,i,dest,a.scope,x,store(a,x,c)).is_some() ==>
+        && source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c)).is_some() ==>
         exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
-            source_prefix(fs,i,dest,a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending)
+            source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending)
 }
 
 pub(crate) closed spec fn constructed(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() ==>
-        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false)
+        && source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).is_some() ==>
+        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false)
 }
 
 // Reserving the expression destination changes the frame watermark,
@@ -784,8 +791,8 @@ pub(super) proof fn constructor_expression(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr
     assert(header_written(a,h,fs,dest));
     if open_field(fs) { return; }
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() implies
-        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
+        && source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
         assert(constructor_starts(m,b,x,code,c,dest));
         assert(store(a,x,c)==store(m,x,c));
     }
@@ -830,6 +837,11 @@ pub(super) closed spec fn settle_list(l:Layout,c:Snapshot,code:Seq<u32>,top:Open
         consume_list_tail(l,c,code,ListTail {base,values:top.spill})
     } else { None }
 }
+
+pub(super) proof fn settle_forward(l:Layout,s:Snapshot,code:Seq<u32>,top:OpenTop,out:Snapshot)
+    requires settle_list(l,s,code,top)==Some(out),
+    ensures out.3>s.3,
+{ reveal(settle_list); reveal(consume_list_tail); }
 
 pub(super) proof fn settle_keeps_registrations(l:Layout,s:Snapshot,code:Seq<u32>,top:OpenTop,out:Snapshot)
     requires settle_list(l,s,code,top)==Some(out),
@@ -935,7 +947,7 @@ spec fn open_constructor_lands(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,f:Snap
 
 spec fn open_constructor_result(a:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,x:Ctx,s:Store) -> Option<Store> {
     if !open_field(fs) { None }
-    else if let Some(p)=source_prefix(fs,(fs.len()-1) as nat,dest,a.scope,x,s) {
+    else if let Some(p)=source_prefix(fs,(fs.len()-1) as nat,batch_width(dest),a.scope,x,s) {
         match call_window(fs.last().1,a.scope,x,p.mem) {
             Some((args,t)) if super::super::super::calls::external(&x.l,args[0]) =>
                 match ask(Request::CallAll,args,store_heap(t)) {
@@ -974,7 +986,7 @@ pub(super) proof fn finish_open_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Seq<(O
         exists |f:Snapshot| #[trigger] open_constructor_lands(a,b,x,code,c,f,dest,
             open_constructor_result(a,fs,dest,x,store(a,x,c)).unwrap()) by {
         let s=store(a,x,c);
-        let p=source_prefix(fs,i,dest,a.scope,x,s).unwrap();
+        let p=source_prefix(fs,i,batch_width(dest),a.scope,x,s).unwrap();
         let d=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
         let e=fs.last().1;
         let (args,t)=call_window(e,a.scope,x,p.mem).unwrap();
@@ -1034,11 +1046,11 @@ proof fn consume_emitted_tail(a:Gen,b:Gen,l:Layout,code:Seq<u32>,d:Snapshot,dest
     assert(open_values(l,d,base,top)==pending+reply);
 }
 
-spec fn expanded_result(g:Scope,fs:Seq<(Option<Expr>,Expr)>,dest:int,x:Ctx,s:Store) -> Option<Store>
+spec fn expanded_result(g:Scope,fs:Seq<(Option<Expr>,Expr)>,width:int,x:Ctx,s:Store) -> Option<Store>
     decreases fs,3int,
 {
     if !open_field(fs) { None } else {
-        match source_prefix(fs,(fs.len()-1) as nat,dest,g,x,s) {
+        match source_prefix(fs,(fs.len()-1) as nat,width,g,x,s) {
             Some(p) => match eval_all(fs.last().1,g,x,p.mem) {
                 Some((reply,h)) if p.stored+p.queued.len()+reply.len()<=usize::MAX
                     && h.log.len()+p.queued.len()+reply.len()<=usize::MAX => Some(Store {
@@ -1066,8 +1078,8 @@ spec fn expanded_lands(b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,expected:St
 
 pub(crate) closed spec fn constructed_expanded(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && expanded_result(a.scope,fs,dest,x,store(a,x,c)).is_some() ==>
-        expanded_lands(b,x,code,c,dest,expanded_result(a.scope,fs,dest,x,store(a,x,c)).unwrap())
+        && expanded_result(a.scope,fs,batch_width(dest),x,store(a,x,c)).is_some() ==>
+        expanded_lands(b,x,code,c,dest,expanded_result(a.scope,fs,batch_width(dest),x,store(a,x,c)).unwrap())
 }
 
 #[verifier::spinoff_prover]
@@ -1084,10 +1096,10 @@ pub(super) proof fn finish_expanded_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Se
     let base=dest+1+pending;
     let meaning=|x:Ctx,s:Store| eval_all(fs.last().1,m.scope,x,s);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && expanded_result(a.scope,fs,dest,x,store(a,x,c)).is_some() implies
-        expanded_lands(b,x,code,c,dest,expanded_result(a.scope,fs,dest,x,store(a,x,c)).unwrap()) by {
+        && expanded_result(a.scope,fs,batch_width(dest),x,store(a,x,c)).is_some() implies
+        expanded_lands(b,x,code,c,dest,expanded_result(a.scope,fs,batch_width(dest),x,store(a,x,c)).unwrap()) by {
         let s=store(a,x,c);
-        let p=source_prefix(fs,i,dest,a.scope,x,s).unwrap();
+        let p=source_prefix(fs,i,batch_width(dest),a.scope,x,s).unwrap();
         let d=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
         earlier(m.code.len() as int,tail,b,x,code,d);
         let (first,filled,n)=statement::open_yields_at(m.code.len() as int,tail,meaning,base,x,code,d);
@@ -1112,9 +1124,9 @@ pub(super) proof fn finish_expanded_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Se
         assert(h.locals==d.0.take(b.top));
         assert(f.0.skip(x.l.regs.len() as int)==h.outside);
         assert(f.0.take(b.top) =~= d.0.take(b.top));
-        assert(store(b,x,f)==expanded_result(a.scope,fs,dest,x,s).unwrap());
+        assert(store(b,x,f)==expanded_result(a.scope,fs,batch_width(dest),x,s).unwrap());
         assert(frame(x,c.0,f.0,dest,0,false));
-        let expected=expanded_result(a.scope,fs,dest,x,s).unwrap();
+        let expected=expanded_result(a.scope,fs,batch_width(dest),x,s).unwrap();
         assert(lands(b,x,code,c,(Value::Table(c.2),expected),f,dest,dest,false));
         assert(expanded_lands(b,x,code,c,dest,expected));
     }
@@ -1124,17 +1136,7 @@ pub(crate) open spec fn table_expr(e:Expr) -> bool {
     bare(e) is Table
 }
 
-pub(super) proof fn unplaced_table(e:Expr,g:Scope,x:Ctx,s:Store)
-    requires bare(e) is Table, g.table_slot.is_none(),
-    ensures eval(e,g,x,s).is_none(),
-    decreases e,
-{
-    if let Expr::Paren(inner)=e { unplaced_table(*inner,g,x,s); }
-}
-
-pub(super) open spec fn at_slot(e:Expr,g:Scope,dest:int) -> Scope {
-    if table_expr(e) { Scope {table_slot:Some(dest),..g} } else { g }
-}
+pub(super) open spec fn at_slot(e:Expr,g:Scope,dest:int) -> Scope { g }
 
 pub(crate) closed spec fn placed_table(a:Gen,b:Gen,e:Expr,dest:int) -> bool {
     table_expr(e) ==> forall |x:Ctx,code:Seq<u32>,c:Snapshot| {
@@ -1188,36 +1190,51 @@ pub(super) proof fn parenthesized_table(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
     }
 }
 
-// The source rule receives the exact result slot selected by the caller.
-// In particular this is not a fixed batching width inferred from the AST.
+spec fn header_allocated(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,d:Snapshot) -> bool {
+    &&& reaches(x.l,code,c,d) && d.3==a.code.len()+2
+    &&& d.0==c.0.update(dest,Value::Table(c.2)) && d.1==c.1 && d.2==c.2+1
+    &&& forall |key:Value| #[trigger] crate::bindings::raw(d.1,Address {table:c.2,key})==Value::Nil
+}
+
+// The source retains the chosen flush width, not the result slot.
 pub(crate) closed spec fn contextual_table(a:Gen,b:Gen,e:Expr,dest:int) -> bool {
     e is Table && forall |x:Ctx,code:Seq<u32>,c:Snapshot| {
-        let result=eval(e,Scope { table_slot:Some(dest),..a.scope },x,store(a,x,c));
-        #[trigger] constructor_starts(a,b,x,code,c,dest) && result.is_some() ==>
-            if open_field(e->Table_0@) {
+        let result=eval(e,a.scope,x,store(a,x,c));
+        #[trigger] constructor_starts(a,b,x,code,c,dest) && result.is_some() ==> {
+            &&& exists |d:Snapshot| #[trigger] header_allocated(a,x,code,c,dest,d)
+            &&& if open_field(e->Table_0@) {
                 expanded_lands(b,x,code,c,dest,result.unwrap().1)
             } else {
                 exists |d:Snapshot| #[trigger] lands(b,x,code,c,result.unwrap(),d,dest,dest,false)
             }
+        }
     }
 }
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(24)]
 pub(super) proof fn table_expression_at(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
-    requires grows(a,m), a.code==m.code, e is Table, a.scope.table_slot.is_none(),
+    requires grows(a,m), a.code==m.code, e is Table,
         a.top<=dest<b.stack, constructor_header(a,b,e->Table_0@,dest),
         if open_field(e->Table_0@) { constructed_expanded(m,b,e->Table_0@,dest) }
         else { constructed(m,b,e->Table_0@,dest) },
-    ensures contextual_table(a,b,e,dest), placed_table(a,b,e,dest),
+    ensures contextual_table(a,b,e,dest), placed_table(a,b,e,dest), emits(a,b,e,dest,dest,false),
 {
-    let g=Scope { table_slot:Some(dest),..a.scope };
+    let g=a.scope;
     let fs=e->Table_0@;
-    assert(Scope { table_slot:None,..g }==a.scope);
+    let header=choose |h:Gen| #[trigger] header_written(a,h,fs,dest) && grows(h,b);
+    let array=array_fields(fs,fs.len());
+    let hash=fs.len()-array;
+    let count=if hash==0 {0int} else {usize::BITS-((hash-1) as usize).leading_zeros()+1};
+    let fixed=array-(if open_field(fs) {1int} else {0int});
+    let w=choose |w:(Instruction,Option<Instruction>)| #[trigger] table_tail(a,header,w)
+        && table_words_shape(true,dest,count,fixed,w);
+    assert(b.code[a.code.len() as int]==w.0.0);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
         && eval(e,g,x,store(a,x,c)).is_some() implies {
             let r=eval(e,g,x,store(a,x,c)).unwrap();
-            if open_field(fs) { expanded_lands(b,x,code,c,dest,r.1) }
+            &&& exists |d:Snapshot| #[trigger] header_allocated(a,x,code,c,dest,d)
+            &&& if open_field(fs) { expanded_lands(b,x,code,c,dest,r.1) }
             else { exists |d:Snapshot| #[trigger] lands(b,x,code,c,r,d,dest,dest,false) }
         } by {
         assert(constructor_starts(m,b,x,code,c,dest));
@@ -1225,30 +1242,32 @@ pub(super) proof fn table_expression_at(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
         assert(m.scope==a.scope);
         let s=store(a,x,c);
         let r=eval(e,g,x,s).unwrap();
-        assert(eval(e,g,x,s)==eval_table(fs,dest,a.scope,x,s));
+        earlier(a.code.len() as int,header,b,x,code,c);
+        assert(constructor_starts(a,header,x,code,c,dest));
+        let d=open_constructor(a,header,x,code,c,dest,count,fixed);
+        assert(header_allocated(a,x,code,c,dest,d));
+        header_policy(a.code.len() as int,b,x,code,c);
+        assert(eval(e,g,x,s)==eval_table(fs,batch_width(dest),a.scope,x,s));
         if open_field(fs) {
-            assert(expanded_result(m.scope,fs,dest,x,store(m,x,c))==Some(r.1));
+            assert(expanded_result(m.scope,fs,batch_width(dest),x,store(m,x,c))==Some(r.1));
         } else {
-            assert(source_constructor(fs,dest,m.scope,x,store(m,x,c))==Some(r));
+            assert(source_constructor(fs,batch_width(dest),m.scope,x,store(m,x,c))==Some(r));
         }
     }
     {
-        let header=choose |h:Gen| #[trigger] header_written(a,h,fs,dest) && grows(h,b);
-        let w=choose |w:(Instruction,Option<Instruction>)| #[trigger] table_tail(a,header,w)
-            && tag(w.0.0)==19;
-        assert(b.code[a.code.len() as int]==w.0.0);
         assert forall |x:Ctx,code:Seq<u32>,c:Snapshot|
-            #[trigger] starts(a.code.len() as int,b,x,code,c) && fresh_path(x.l,code,c)
+            #[trigger] starts(a.code.len() as int,b,x,code,c)
             && eval(e,at_slot(e,a.scope,dest),x,store(a,x,c)).is_some() implies
             exists |d:Snapshot| #[trigger] lands(b,x,code,c,eval(e,at_slot(e,a.scope,dest),x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
             assert(code[c.3]==b.code[a.code.len() as int]);
             assert(tag(code[c.3])==19);
-            stay(x.l,code,c);
+            started_fresh(a.code.len() as int,b,x,code,c);
+            header_policy(a.code.len() as int,b,x,code,c);
             assert(constructor_starts(a,b,x,code,c,dest));
             if open_field(fs) {
                 let s=store(a,x,c);
                 let r=eval(e,g,x,s).unwrap();
-                assert(eval(e,g,x,s)==eval_table(fs,dest,a.scope,x,s));
+                assert(eval(e,g,x,s)==eval_table(fs,batch_width(dest),a.scope,x,s));
                 assert(r.0==Value::Table(s.id));
                 assert(expanded_lands(b,x,code,c,dest,r.1));
             }
@@ -1276,20 +1295,28 @@ pub(super) proof fn constructor_grows(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Exp
 // header, including the suffix consumed by the VM.
 proof fn open_constructor(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,count:int,array:int) -> (d:Snapshot)
     requires table_emitted(a,b,true,dest,count,array), count<=32, constructor_starts(a,b,x,code,c,dest),
-    ensures reaches(x.l,code,c,d), d== (c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int),
+    ensures header_allocated(a,x,code,c,dest,d), d.3==b.code.len(),
 {
     let start=a.code.len() as int;
     let words=choose |words:(Instruction,Option<Instruction>)| table_tail(a,b,words)
         && table_words_shape(true,dest,count,array,words);
     let w=words.0.0;
+    assert(words.1.is_some());
+    assert(b.code.len()==start+2);
     assert(code[start]==b.code[start]==w && code[start+1]==b.code[start+1]==words.1.unwrap().0);
     assert(1u32<<15u32==32768u32) by(bit_vector);
     let hi=table::high(w,code,start);
     assert(hi==array/1024);
     table::admit_newtable(&x.l,c.0,c.1,c.2,w,hi);
     table::newtable_empty(&x.l,c.0,c.1,c.2,w,hi,Value::Int(0));
+    let d=(c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int);
+    assert forall |key:Value| #[trigger] crate::bindings::raw(d.1,Address {table:c.2,key})==Value::Nil by {
+        table::newtable_empty(&x.l,c.0,c.1,c.2,w,hi,key);
+    }
     once(x.l,code,c);
-    (c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int)
+    assert(reaches(x.l,code,c,d));
+    assert(d.2==c.2+1);
+    d
 }
 
 pub(super) proof fn started_constructor(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,count:int,array:int,width:int)
@@ -1305,18 +1332,18 @@ pub(super) proof fn started_constructor(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,
     assert(header_written(a,b,fs,dest));
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
         implies exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
-            source_prefix(fs,0,dest,a.scope,x,store(a,x,c)).unwrap(),dest,0,0) by {
+            source_prefix(fs,0,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,0,0) by {
         let d=open_constructor(a,b,x,code,c,dest,count,array);
         assert(d.0.take(b.top) =~= c.0.take(a.top));
         assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
-        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,0,dest,a.scope,x,store(a,x,c)).unwrap(),dest,0,0));
+        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,0,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,0,0));
     }
 }
 
 proof fn prefix_end(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int,
                     x:Ctx,code:Seq<u32>,c:Snapshot,p:Progress) -> (d:Snapshot)
     requires grows(a,m), grows(m,b), constructor_prefix(a,m,fs,dest,i,stored,pending), constructor_starts(a,b,x,code,c,dest),
-        source_prefix(fs,i,dest,a.scope,x,store(a,x,c))==Some(p),
+        source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c))==Some(p),
     ensures prefix_landed(a,m,x,code,c,d,p,dest,stored,pending),
         starts(m.code.len() as int,b,x,code,d), store(b,x,d)==p.mem,
 {
@@ -1325,6 +1352,7 @@ proof fn prefix_end(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat
     let d=choose |d:Snapshot| #[trigger] prefix_landed(a,m,x,code,c,d,p,dest,stored,pending);
     assert(d.0.len()==c.0.len());
     assert(d.3>=a.code.len());
+    allocation_schedule_reached(x,code,c,d);
     assert(starts(d.3,b,x,code,d));
     d
 }
@@ -1341,12 +1369,12 @@ pub(super) proof fn constructor_record(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
     let start=a.code.len() as int;
     let width=batch_width(dest);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).is_some() implies
+        && source_prefix(fs,i+1,batch_width(dest),a.scope,x,store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
-            source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending) by {
-        let p=source_prefix(fs,i,dest,a.scope,x,store(a,x,c)).unwrap();
+            source_prefix(fs,i+1,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending) by {
+        let p=source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c)).unwrap();
         let z=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
-        source_prefix_next(fs,i,dest,a.scope,x,store(a,x,c));
+        source_prefix_next(fs,i,batch_width(dest),a.scope,x,store(a,x,c));
         let (key,value)=fs[i as int];
         fresh_suffix(x.l,code,c,z);
         let d=record_field_finishes(m,b,x,code,z,dest as usize,c.2,key.unwrap(),value,p.queued);
@@ -1354,7 +1382,7 @@ pub(super) proof fn constructor_record(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
         assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
             assert(d.0[j]==z.0[j] && z.0[j]==c.0[j]);
         }
-        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending));
+        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending));
     }
 }
 
@@ -1376,17 +1404,17 @@ pub(super) proof fn constructor_list(a:Gen,m:Gen,r:Gen,b:Gen,fs:Seq<(Option<Expr
     let done_stored=if flush {stored+pending+1} else {stored};
     let done_pending=if flush {0int} else {pending+1};
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).is_some() implies
+        && source_prefix(fs,i+1,batch_width(dest),a.scope,x,store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
-            source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending) by {
-        let p=source_prefix(fs,i,dest,a.scope,x,store(a,x,c)).unwrap();
+            source_prefix(fs,i+1,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending) by {
+        let p=source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c)).unwrap();
         let z=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
-        source_prefix_next(fs,i,dest,a.scope,x,store(a,x,c));
+        source_prefix_next(fs,i,batch_width(dest),a.scope,x,store(a,x,c));
         let e=fs[i as int].1;
         let next=dest+1+pending;
         assert(eval(e,at_slot(e,m.scope,next),x,p.mem).is_some()) by {
             assert(m.scope==a.scope && p.queued.len()==pending);
-            assert(field_progress(c.2,dest,a.scope,x,p,fs[i as int]).is_some());
+            assert(field_progress(c.2,batch_width(dest),a.scope,x,p,fs[i as int]).is_some());
         };
         let (v,s)=eval(e,at_slot(e,m.scope,next),x,p.mem).unwrap();
         fresh_suffix(x.l,code,c,z);
@@ -1400,7 +1428,7 @@ pub(super) proof fn constructor_list(a:Gen,m:Gen,r:Gen,b:Gen,fs:Seq<(Option<Expr
             assert(d.0[j]==z.0[j] && z.0[j]==c.0[j]);
         }
         if flush { assert(Seq::<Value>::empty().len()==0); }
-        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,dest,a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending));
+        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending));
     }
     assert(constructor_prefix(a,b,fs,dest,i+1,done_stored,done_pending));
 }
@@ -1413,9 +1441,9 @@ pub(super) proof fn finish_constructor(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
 {
     constructor_grows(a,m,b,fs,dest);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
-        && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() implies
-        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
-        let p=source_prefix(fs,fs.len(),dest,a.scope,x,store(a,x,c)).unwrap();
+        && source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
+        let p=source_prefix(fs,fs.len(),batch_width(dest),a.scope,x,store(a,x,c)).unwrap();
         let z=prefix_end(a,m,b,fs,dest,fs.len(),stored,pending,x,code,c,p);
         let log=publish_pending(c.2,p).log;
         let d=(z.0,log,z.2,b.code.len() as int);
@@ -1428,7 +1456,7 @@ pub(super) proof fn finish_constructor(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Ex
         }
         join(x.l,code,c,z,d);
         assert(d.0.take(b.top) =~= c.0.take(a.top));
-        assert(lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false));
+        assert(lands(b,x,code,c,source_constructor(fs,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false));
     }
 }
 

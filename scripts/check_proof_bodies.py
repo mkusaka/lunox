@@ -896,12 +896,17 @@ def check(module, model, name):
     if name == "vararg_adjustment":
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         kernel = "".join((ROOT / "src/kernels/statement.rs").read_text().split())
+        body = "".join((ROOT / "src/kernels/function_body.rs").read_text().split())
+        child = "".join((ROOT / "src/kernels/child_prototype.rs").read_text().split())
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
-                or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("child.emit_implicit_return(child.return_adjustment())?;") != 1
-                or emitter.count("generator.emit_implicit_return(generator.return_adjustment())?;") != 1
+                or body.count("vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
+                or emitter.count("emit_child(") != 1
+                or child.count("lower_child_words(&mutchild,body,return_line)?;") != 1
+                or body.count("letadjustment=g.return_adjustment();lower_function_body(g,body,return_line,adjustment,false)?;") != 1
+                or body.count("lower_function_body(g,body,return_line,1,true)?;") != 1
+                or body.count("g.emit_implicit_return(adjustment)?;") != 1
                 or kernel.count("letadjustment=g.return_adjustment();") != 2
                 or kernel.count("emit_call(g,&exprs[0],base,argc,adjustment,true)") != 1):
             raise ValueError("review return and tail-call frame adjustment")
@@ -1996,6 +2001,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
         Self {
             key: Default::default(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: if owners.is_empty() {
                 Vec::new()
             } else {
@@ -2057,18 +2064,19 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         }
         Ok(Some(bytes))
     }"""),
-            (codegen, "Origin::source(info, lowered.children)"),
+            (codegen, "Origin::source(info, children)"),
+            ((ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8"), "parent.record_child(info, lowered.children);"),
             (codegen, "children: Self::share(children),"),
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.install_child(lowered.proto, dest, info.last)"),
+            ((ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8"), "parent.install_child(lowered.proto, dest, info.last)?;"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
             (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
             (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
-            (bytevm, "origin: f.origin.children()[index].clone(),"),
+            (bytevm, "let origin = f.origin.children()[index].clone();"),
             (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => vm.new_closure(r, a, ins.bx())?,"),
         ):
             if source.count(edge) != 1:
@@ -4530,9 +4538,10 @@ impl Sweeping for Lua {
         let results = slots.call(self, method, vec![first], None, &mut args);
         self.library_dispatches -= 1;
         self.sync_dispatches -= 1;
-        slots.finish(self);
+        let keep_args = results.is_ok() && self.debug_state.return_slots();
+        slots.finish_with_prefix(self, keep_args.then_some(args.len()));
         let mut results = results?;
-        results.resize(4, Value::Nil);
+        pairs_results(&mut results);
         Ok(results)
     }"""
         pairs_entry = '"pairs" if !args.is_empty() => self.native_pairs(args, caller.copied()),'
@@ -4590,12 +4599,21 @@ impl Sweeping for Lua {
         heap_pairs_return = """                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
-                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
-                                    let index = row.0.last().unwrap().1.borrow().clone();
-                                    let frame = self.debug_state.locals.last_mut().unwrap();
-                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
-                                    values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);"""
+                                if let Some(callback) = &row.2 {
+                                    if let LibraryContinuation::Iterator { prefix } =
+                                        callback.continuation
+                                    {
+                                        let index = row.0.last().unwrap().1.borrow().clone();
+                                        let prefix = iterator_prefix(
+                                            row.0.len(),
+                                            self.debug_state.return_slots(),
+                                        )
+                                        .unwrap_or(prefix);
+                                        let frame = self.debug_state.locals.last_mut().unwrap();
+                                        Rc::make_mut(&mut frame.bindings).truncate(prefix);
+                                        values = self.iterator_result(index, super::at(&values, 0));
+                                    }
+                                    self.roots.restore(callback.mark);"""
         heap_pairs_recover = """        if coroutine_resume {
             rebase_pairs(stack, &mut self.native_depth, native_floor);
         } else {
@@ -4634,7 +4652,7 @@ impl Sweeping for Lua {
                     && native_call_full(self.native_depth, self.sync_dispatches).is_none()
                 {
                     slots.expose(self, &args);
-                    let result = self.run_iterator_callback(method, arguments);
+                    let result = self.run_unnamed_library_callback(method, arguments);
                     slots.read(&mut args);
                     result
                 } else {
@@ -4649,10 +4667,14 @@ impl Sweeping for Lua {
                     self.library_dispatches -= 1;
                     result
                 };
-                slots.finish(self);
+                let prefix = iterator_prefix(
+                    args.len(),
+                    results.is_ok() && self.debug_state.return_slots(),
+                );
+                slots.finish_with_prefix(self, prefix);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
-        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);") != 1
+        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<LibraryCallback>);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
                 or coroutine.count(heap_pairs_recover) != 1
@@ -6074,8 +6096,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             return self.raise(Bytes(message)).map(|_| ());
         }
         self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
+        refused = """        if !accepted {
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
@@ -6108,8 +6129,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             release_identity(L,identity_slot(L,value));
             continue;
         }"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
+        refused = """        if !accepted {
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
@@ -6141,7 +6161,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                             "fn identity(&mut self, object: K)")
     if name == "forget_wrapper":
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        wrapper = """        self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
+        wrapper = """        self.host_register_object(super::gc::Object::Function(function), [1, 1], None)?;
         self.callbacks.insert(function, Callback::Peer(handle));
         self.callback_slots
             .insert(function, vec![Rc::new(RefCell::new(state))]);"""
@@ -6352,13 +6372,13 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count(".invoke_evaluated(") != 1
                 or bytevm.count(".enumerate().skip(first).take(args.len())") != 1
                 or bytevm.count("let first = *a + 1;") != 1
-                or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
+                or bytevm.count("if !retire || !vm.roots.temporary(mark, i, cell) {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
                 or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 4
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 5
                 or coroutine.count("&& caller.release_arguments(vm, &target, &args)") != 1
                 or coroutine.count("vm.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
@@ -6878,6 +6898,7 @@ let (result, installed) = scoped(self, active, |vm: &mut Self| {
                     | "ipairsaux"
                     | "math.min"
                     | "math.max"
+                    | "table.concat"
             ) | Value::Function(_)
         )
         && let Some(Activation::Lua(caller)) = stack.last()
@@ -6888,7 +6909,15 @@ let (result, installed) = scoped(self, active, |vm: &mut Self| {
         let label = name
             .take()
             .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-        vm.invoke_scoped(target.clone(), args, label, false)
+        // A protected activation has no caller argument registers
+        // to move. concat replaces these roots with its editable row.
+        vm.invoke_scoped_with_transfer(
+            target.clone(),
+            args,
+            label,
+            false,
+            target == Value::Native("table.concat"),
+        )
     };
     if let Ok(values) = &outcome {
         vm.roots.values(values);
@@ -7521,23 +7550,6 @@ pub(crate) fn binary64(
             or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
             or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
         raise ValueError("review integer binary register selection, helper consumption and result")
-    conditional_dispatch = """fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
-    let op = match name {
-        Opcode::Lt | Opcode::Lti => "<",
-        Opcode::Le | Opcode::Lei => "<=",
-        Opcode::Gti => ">",
-        Opcode::Gei => ">=",
-        _ => "==",
-    };
-    let rhs = match name {
-        Opcode::Eqk => r.constant(ins.b())?,
-        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(ins.b())?,
-        _ if ins.c() != 0 => whole_float(ins.sb()),
-        _ => Value::Int(ins.sb()),
-    };
-    let operation = vm.prepare_binary(op, r.read(ins.a())?, rhs)?;
-    finish(vm, r, operation, Destination::Test(ins.k()), None)
-}"""
     conditional_destination = """        Destination::Test(expected) if truth(&value) != expected => r.jump(1),
         Destination::Test(_) => r.next_jump(),"""
     conditional_frame = """    pub(crate) fn next_jump(&mut self) -> Result<()> {
@@ -7590,8 +7602,7 @@ pub(crate) fn binary64(
                 r.next_jump()?;
             }
         }"""
-    if (source.count(conditional_dispatch) != 1
-            or source.count(conditional_test) != 1
+    if (source.count(conditional_test) != 1
             or source.count(conditional_destination) != 1
             or source.count(conditional_frame) != 1
             or validate.count(conditional_validation) != 1
@@ -7859,8 +7870,16 @@ pub(crate) fn binary64(
             let value = r.read(a)?;
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }"""
+    function_body = (ROOT / "src/kernels/function_body.rs").read_text(encoding="utf8")
+    child_prototype = (ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8")
     if (closure_lowering.count(logical_return_emit) != 1
-            or codegen.count(".emit_implicit_return(") != 2
+            or function_body.count("g.emit_implicit_return(adjustment)?;") != 1
+            or function_body.count("lower_function_body(g, body, return_line, 1, true)?;") != 1
+            or codegen.count("    emit_child(") != 1
+            or child_prototype.count("lower_and_bind_child(parent, child, body, info.return_line,") != 1
+            or child_prototype.count("lower_child_words(&mut child, body, return_line)?;") != 1
+            or function_body.count("lower_function_body(g, body, return_line, adjustment, false)?;") != 1
+            or codegen.count("    lower_main_prototype(\n") != 1
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:

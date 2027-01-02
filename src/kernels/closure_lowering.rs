@@ -45,15 +45,19 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires sane(old(self)@), old(self).top < usize::MAX,
         ensures binds_child_slot(old(self)@,final(self)@,name@),
+            binds_named_slot(old(self)@,final(self)@,name),
     ))]
-    pub(crate) fn bind_child_slot(&mut self, name: &str) {
+    pub(crate) fn bind_child_slot(&mut self, name: String) {
         let base = self.top;
-        self.locals.push((name.to_owned(), base));
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost label=name; }
+        self.locals.push((name, base));
         self.top += 1;
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self@.scope.locals.drop_last() =~= old(self)@.scope.locals);
-            local_for_child(old(self)@,self@,name@);
+            local_for_child(old(self)@,self@,label@);
+            reveal(binds_named_slot);
         }
     }
 

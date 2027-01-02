@@ -17,6 +17,7 @@ use crate::{
             place, read, unparen,
         },
         goto_lowering::Labels,
+        local_function::local_function,
         loop_words::loop_words,
         operands::short_constant,
     },
@@ -87,6 +88,7 @@ impl Generator<'_> {
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && out.unwrap() == final(g)@.code.len() - 1
         && chooses(old(g)@, final(g)@, meaning(*expr, old(g)@.scope))
         && final(g)@.code.len() > old(g)@.code.len(),
+    decreases expr,5int,
 ))]
 pub(crate) fn condition(g: &mut Generator<'_>, expr: &Expr) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -250,6 +252,7 @@ pub(crate) fn multiple(
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && (count > 0 ==> base + count <= final(g)@.stack)
         && adjusted(old(g)@, final(g)@, exprs@, base as int, count as int),
+    decreases exprs@,2int,
 ))]
 pub(crate) fn adjust(
     g: &mut Generator<'_>,
@@ -282,6 +285,8 @@ pub(crate) fn adjust(
     while i < exprs.len() {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost before = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(decreases_to!(exprs@=>exprs@[i as int])); }
         if i + 1 == exprs.len() {
             let Some(arity) = adjusted_arity(count, i) else {
                 return failure("bytecode operand overflow");
@@ -609,6 +614,7 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
     ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope)
         && grows(old(g)@,final(g)@) && returned_values(old(g)@,final(g)@,exprs@,old(g).inside_closing_scope)
         && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@)),
+    decreases exprs@,2int,
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -638,6 +644,8 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
     // Only a bare, single call can transfer its frame. An iterator
     // may still have a pending close operation, even in nested blocks.
     if !closing && exprs.len() == 1 && matches!(exprs[0], Expr::Call(..) | Expr::Method(..)) {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(decreases_to!(exprs@=>exprs@[0])); }
         let argc = call_operands(g, &exprs[0], base)?;
         let adjustment = g.return_adjustment();
         #[cfg(verus_keep_ghost)]
@@ -744,6 +752,7 @@ fn protect(
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
         emits(old(g)@, final(g)@, *expr, dest as int, old(g)@.top, true)
     } else { final(g)@.code == old(g)@.code },
+    decreases expr,4int,
 ))]
 fn assign_local(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
@@ -815,17 +824,25 @@ fn assign_local(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool>
     requires sane(old(g)@), old(g)@.top <= old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && performs(old(g)@, final(g)@, assignment(targets@, values@, old(g)@.scope)),
+    decreases Stmt::Assign(*targets,*values),4int,
 ))]
-pub(crate) fn assign(g: &mut Generator<'_>, targets: &[Expr], values: &[Expr]) -> Result<()> {
+#[allow(clippy::ptr_arg)] // Measure the original assignment, not a copy of its slices.
+pub(crate) fn assign(g: &mut Generator<'_>, targets: &Vec<Expr>, values: &Vec<Expr>) -> Result<()> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; }
+    proof_decl! { let ghost start = g@; let ghost whole=Stmt::Assign(*targets,*values); }
     #[cfg(verus_keep_ghost)]
-    proof! { same(start); }
+    proof! {
+        same(start);
+        assert(decreases_to!(whole=>whole->Assign_0) && decreases_to!(whole=>whole->Assign_1));
+        assert(decreases_to!(*targets=>targets@) && decreases_to!(*values=>values@));
+    }
     if targets.len() == 1 && values.len() == 1 {
         if let Expr::Var(name) = &targets[0] {
             if let Some(dest) = g.local(name) {
                 #[cfg(verus_keep_ghost)]
                 proof! { slot_below(start, name@); }
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(decreases_to!(values@=>values@[0])); }
                 if assign_local(g, &values[0], dest)? {
                     #[cfg(verus_keep_ghost)]
                     proof! { local_assigned(start, g@, targets@, values@, dest as int); }
@@ -844,7 +861,7 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &[Expr], values: &[Expr]) -
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= targets.len(), start == old(g)@, sane(start), start.top <= next <= 255,
-            grows(start, g@),
+            whole==Stmt::Assign(*targets,*values), grows(start, g@),
             located(start, g@, targets@.take(i as int), places@, next as int),
         decreases targets.len() - i,
     ))]
@@ -854,6 +871,12 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &[Expr], values: &[Expr]) -
             let ghost before = g@;
             let ghost earlier = places@;
             let ghost low = next as int;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(decreases_to!(whole=>whole->Assign_0));
+            assert(decreases_to!(*targets=>targets@));
+            assert(decreases_to!(targets@=>targets@[i as int]));
         }
         let target = place(g, &targets[i], &mut next)?;
         #[cfg(verus_keep_ghost)]
@@ -884,6 +907,7 @@ pub(crate) fn assign(g: &mut Generator<'_>, targets: &[Expr], values: &[Expr]) -
         forall |j: int| 0 <= j < places@.len() ==> settled(#[trigger] places@[j], next as int),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && fills(old(g)@, final(g)@, places@, values@),
+    decreases values@,3int,
 ))]
 fn assign_places(
     g: &mut Generator<'_>,
@@ -987,6 +1011,7 @@ fn assign_places(
             && scoped(old(g)@, final(g)@, names@) && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
             && final(g)@.exits == old(g)@.exits
             && steps(old(g)@, final(g)@, close_init(names@, exprs@, old(g)@.scope, close.unwrap())),
+    decreases exprs@,3int,
 ))]
 pub(crate) fn local_declaration(
     g: &mut Generator<'_>,
@@ -1135,6 +1160,7 @@ pub(crate) fn statement(
     #[cfg(verus_keep_ghost)]
     let mut jump: Ghost<Option<goto_lowering::SiteOrigin>> = verus_exec_expr!(Ghost(None));
     let out = match stmt {
+        Stmt::LocalFunction(name, rhs) => local_function(g, name, rhs),
         Stmt::Local(names, exprs) => {
             local_declaration(g, names, exprs, None)?;
             #[cfg(verus_keep_ghost)]
@@ -1664,7 +1690,9 @@ pub(crate) fn scope(
         layout_left_scope(*body,layout@,g@);
     }
     #[cfg(verus_keep_ghost)]
-    { *layout=verus_exec_expr!(Ghost(LayoutBlock {closed:Some(g@),..layout@})); }
+    {
+        *layout = verus_exec_expr!(Ghost(LayoutBlock {closed:Some(g@),..layout@}));
+    }
     Ok(())
 }
 
@@ -1712,7 +1740,7 @@ use super::sequence as close_scan;
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left_loop(*test, *body, old(g)@.scope, n)),
-    decreases body, 4int,
+    decreases Stmt::While(*test,*body),4int,
 ))]
 #[inline(never)]
 pub(crate) fn while_loop(
@@ -1822,7 +1850,7 @@ impl Generator<'_> {
         && loop_parts(old(g)@,final(layout)@.image.unwrap().entry,final(layout)@.closed.unwrap(),final(g)@,*test,*body)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n))
             && no_tbc_exit(old(g)@,final(g)@,out.unwrap().1 as int,looped(*test,*body,old(g)@.scope,n)),
-    decreases body, 3int,
+    decreases Stmt::While(*test,*body),3int,
 ))]
 pub(crate) fn while_words(
     g: &mut Generator<'_>,
@@ -1833,6 +1861,11 @@ pub(crate) fn while_words(
 ) -> Result<(usize, usize)> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let whole=Stmt::While(*test,*body);
+        assert(decreases_to!(whole=>whole->While_0) && decreases_to!(whole=>whole->While_1));
+    }
     let begin = g.position();
     let skip = if literal_truth(test) == Some(true) {
         None
@@ -1884,7 +1917,7 @@ pub(crate) fn while_words(
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@)
         && forall |n: nat| runs(old(g)@,final(g)@,#[trigger] repeat_finished(*body,*until,old(g)@.scope,n)),
-    decreases body, 3int,
+    decreases Stmt::Repeat(*body,*until),3int,
 ))]
 #[inline(never)]
 pub(crate) fn repeat_loop(
@@ -1894,6 +1927,11 @@ pub(crate) fn repeat_loop(
     until: &Expr,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let whole=Stmt::Repeat(*body,*until);
+        assert(decreases_to!(whole=>whole->Repeat_0) && decreases_to!(whole=>whole->Repeat_1));
+    }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     let base = g.top;
@@ -2008,21 +2046,29 @@ pub(crate) fn repeat_loop(
         && label_stack(final(stack)@,final(g)@.code.len() as int) && kept_label_stack(old(stack)@,final(stack)@)
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@)
-        && runs(old(g)@, final(g)@, left(counted(*name, *first, *last, *step, *body, old(g)@.scope))),
-    decreases body, 3int,
+        && runs(old(g)@, final(g)@, left(counted(*name, *first, *last, **step, *body, old(g)@.scope))),
+    decreases Stmt::For(*name,*first,*last,*step,*body),3int,
 ))]
 #[inline(never)]
-#[allow(clippy::ptr_arg)] // The theorem binds this very string.
+#[allow(clippy::ptr_arg, clippy::borrowed_box)] // Measure the original loop node.
 pub(crate) fn numeric_loop(
     g: &mut Generator<'_>,
     stack: &mut Vec<Labels>,
     name: &String,
     first: &Expr,
     last: &Expr,
-    step: &Expr,
+    step: &Box<Expr>,
     body: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let whole=Stmt::For(*name,*first,*last,*step,*body);
+        assert(decreases_to!(whole=>whole->For_1) && decreases_to!(whole=>whole->For_2));
+        assert(decreases_to!(whole=>*whole->For_3));
+        assert(decreases_to!(whole=>whole->For_4));
+    }
+    let step = &**step;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     let base = g.top;
@@ -2135,14 +2181,15 @@ pub(crate) fn numeric_loop(
         && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && pending_recorded(final(layout)@,final(stack)@)
         && runs(old(g)@, final(g)@, generic_meaning(names@, values@, *body, old(g)@.scope)),
-    decreases body, 3int,
+    decreases Stmt::ForIn(*names,*values,*body),3int,
 ))]
 #[inline(never)]
+#[allow(clippy::ptr_arg)] // Measure the original iterator loop node.
 pub(crate) fn generic_loop(
     g: &mut Generator<'_>,
     stack: &mut Vec<Labels>,
-    names: &[String],
-    values: &[Expr],
+    names: &Vec<String>,
+    values: &Vec<Expr>,
     body: &Block,
     #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<()> {
@@ -2151,6 +2198,12 @@ pub(crate) fn generic_loop(
     let base = g.top;
     let outer = g.exits.len();
     let locals = g.locals.len();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let whole=Stmt::ForIn(*names,*values,*body);
+        assert(decreases_to!(whole=>whole->ForIn_1) && decreases_to!(*values=>values@));
+        assert(decreases_to!(whole=>whole->ForIn_2));
+    }
     adjust(g, values, base, 4)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost args = g@; }
@@ -2239,10 +2292,11 @@ pub(crate) fn generic_loop(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost words = g@; }
     #[cfg(verus_keep_ghost)]
-    proof! {
+    proof_decl! { let ghost w = outside(start, words); }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(generic_parts(start, args, prepared, ran, w, names@, values@, *body)) by {
         assert forall |j: int| outer <= j < words.exits.len() implies
             prepared.code.len() <= #[trigger] words.exits[j] < ran.code.len() by { assert(words.exits[j] == ran.exits[j]); }
-        let w = outside(start, words);
         assert(widened(start, w)) by {
             assert forall |k: int| 0 <= k < args.code.len() implies #[trigger] w.code[k] == args.code[k] by {
                 assert(patched_header.code[k] == closed.code[k]);
@@ -2287,8 +2341,7 @@ pub(crate) fn generic_loop(
         assert forall |k: int| prepared.code.len() <= k < ran.code.len() implies #[trigger] w.code[k] == ran.code[k] by {
             assert(patched_header.code[k] == closed.code[k]);
         }
-        assert(generic_parts(start, args, prepared, ran, w, names@, values@, *body));
-    }
+    } }
     g.finish_loop(outer)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost patched = g@; }
@@ -2365,18 +2418,20 @@ pub(crate) fn conditional(
         proof_decl! { let ghost (g0, before) = (g@, ends@); let ghost before_branch=stack@; }
         let test = &branches[i].0;
         let body = &branches[i].1;
-        let skip = condition(g, test)?;
-        #[cfg(verus_keep_ghost)]
-        proof_decl! { let ghost g1 = g@; }
         #[cfg(verus_keep_ghost)]
         proof! {
             let whole = Stmt::If(*branches, *fallback);
             assert(decreases_to!(whole => whole->If_0));
             assert(decreases_to!(*branches => branches@));
             assert(decreases_to!(branches@ => branches@[i as int]));
+            assert(decreases_to!(branches@[i as int] => branches@[i as int].0));
             assert(decreases_to!(branches@[i as int] => branches@[i as int].1));
-            label_stack_extends(stack@,g0.code.len() as int,g1.code.len() as int);
         }
+        let skip = condition(g, test)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost g1 = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { label_stack_extends(stack@,g0.code.len() as int,g1.code.len() as int); }
         #[cfg(verus_keep_ghost)]
         let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
         scope(

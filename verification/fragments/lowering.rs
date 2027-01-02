@@ -345,6 +345,7 @@ pub(super) proof fn immediate_fields(i:Immediate,event:usize,flip:bool,v:i64,des
         let words = emitted(Seq::empty(),i,dest,reg);
         let w = words[1];
         words.len() == 2 && a_of(words[0]) == dest && b_of(words[0]) == reg
+            && c_of(words[0])-127 == (if event==7 || (event==16 && !flip) { -(v as int) } else { v as int })
             && tag(words[0]) == (if event <= 7 { 21u32 } else if flip { 32u32 } else { 33u32 })
             && tag(w) == 47 && a_of(w) == reg && b_of(w)-127 == v
             && c_of(w) == event && (w & (1u32 << 15) != 0) == flip
@@ -447,7 +448,7 @@ pub(super) proof fn indexed_math(event:usize,flip:bool,dest:u8,reg:u8,index:u8,w
     assert(arithmetic_value(word,regs,constants) == binary(event,x,y));
 }
 
-proof fn commute(event:usize,x:i64,y:i64)
+pub(super) proof fn commute(event:usize,x:i64,y:i64)
     requires allowed(event,true,true),
     ensures binary(event,Value::Int(x),Value::Int(y)) == binary(event,Value::Int(y),Value::Int(x)),
 {

@@ -241,15 +241,19 @@ CASES["constructor-batch-boundaries"] = (
 for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     source = script.read_text(encoding="utf8")
     CASES[f"script-{script.stem}"] = source
-    # Repeat stack-depth and numeric regressions through the register VM
+    # Repeat stack-depth, GC and numeric regressions through the register VM
     # without local names or source locations.
     if script.stem in {
-        "gsub-recursive-depth", "ipairs-callback-depth", "ipairs-edit-error", "library-direct-descent", "library-edit-error",
+        "concat-edit-gc", "generic-iterator-gc", "gsub-recursive-depth", "ipairs-callback-depth",
+        "ipairs-edit-error", "ipairs-late-return-hook", "library-direct-descent", "library-edit-error",
         "library-first-callback-depth", "library-mixed-callback-depth",
-        "library-protected-close-depth", "library-resumed-close-depth", "load-reader-depth",
+        "library-protected-close-depth", "library-resumed-close-depth", "library-string-count",
+        "load-reader-depth",
         "load-reader-order",
-        "math-boundary", "math-callable", "math-handler", "math-protected-depth", "math-reentrant",
-        "pairs-ipairs-edit-error", "pairs-overflow-recovery-depth", "parser-callback-depth",
+        "math-boundary", "math-callable", "math-callback-depth", "math-handler",
+        "math-protected-depth", "math-reentrant",
+        "pairs-ipairs-edit-error", "pairs-overflow-recovery-depth", "pairs-return-hook-resume",
+        "parser-callback-depth",
         "parser-raw-token",
         "protected-native-admission", "reader-raw-token",
         "sequence-protected-depth", "sort-gsub-nested-edit-error",

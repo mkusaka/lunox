@@ -62,6 +62,14 @@ while the table function's frame is still visible. The admission model in
 propagation. Physical worker stack usage and arbitrary combinations of
 nested callbacks remain open.
 
+In a generic `for` loop, the caller retains the generator, state and
+closing value while the iterator runs. The differential corpus checks that
+the old control value becomes collectible when the Lua iterator edits its
+argument, including a callable generator and a suspended iterator. Previous
+extra results also become collectible before the next iterator returns.
+The source compiler still keeps loop-variable names active at `TFORCALL`,
+so `debug.getlocal` can expose a loop-variable slot during the iterator call.
+
 In a resumed coroutine, recovery from recursive `pcall` overflow within
 `__pairs` restores the resumer's native depth. If the method then throws,
 the outer `xpcall` handler can enter 195 recursive protected calls, or
@@ -69,6 +77,10 @@ the outer `xpcall` handler can enter 195 recursive protected calls, or
 `__pairs` calls themselves overflow, the handler can enter 18 more
 `pcall` calls before receiving `error in error handling`. This holds in
 both the main thread and a coroutine.
+If `__pairs` enables a return hook after editing its caller's native
+arguments, the hook sees the edited arguments followed by exactly four
+results. The differential fixture checks the transfer offsets and edits,
+including an edit made by the resumer while the coroutine is suspended.
 An `xpcall` that reaches the native depth limit runs its message handler
 before returning the overflow, even though its target never started.
 
@@ -86,18 +98,33 @@ recursion through a table's `__call`, and chains alternating with
 thread and 195 in a resumed coroutine. The pending lookup owns the
 editable arguments and incremented index. A successful return uses the
 edited index and the first lookup result. A nil lookup result
-leaves the index visible to the return hook. The C host and the test API
+leaves the index visible to the return hook. A hook installed by the
+lookup also sees the edited arguments below the result and can clear
+their only references before collecting. The C host and the test API
 still use their synchronous callback path.
+
+Standalone `math.min` and `math.max` hold the winning index and editable
+argument slots in the same loop while `__lt` runs. Direct recursion,
+callable comparison methods, callable extrema and chains alternating with
+`string.gsub` in either order reach 196 callbacks on the main thread and 195
+after resuming a coroutine. A comparison releases its native level before
+the scan continues. The C host and test API use the synchronous path.
 
 The mixed-callback regression exercises both entry orders for
 `ipairsaux`, `table.sort`, `table.concat` and `math.min`, on the main
 thread and after a yield and resume. At callback depths 1, 2, 11 and 12
-and at depth 96 for `ipairsaux`, an error reaches the handler before any
+and at depth 96 for `ipairsaux` and `math.min`, an error reaches the handler before any
 closer runs. All pending close targets survive collection in the
 handler and receive the transformed error in reverse activation order.
-The targets become collectible afterwards. Alternating substitution
-with `table.sort`, `table.concat` or `math.min` can still reach the
-interpreter limit before consuming the Lua native budget.
+The targets become collectible afterwards.
+
+In `table.concat`, the first sequence callback moves argument roots into
+the editable native slots. The differential test replaces an extra
+argument from `__len` or `__index`, collects the original during the
+callback, and checks that the replacement survives through later lookups
+and becomes collectible after return. Alternating substitution with
+`table.sort`, `table.concat` or `math.min` can still reach the interpreter
+limit before consuming the Lua native budget.
 A yieldable `xpcall` in a resumed coroutine runs its message handler
 while a synchronous library callback's failing frames are live. Pending
 close targets then return to the coroutine recovery loop. The resumed
@@ -602,3 +629,10 @@ For executable chunks each long debug string retains the wire definition
 it references, including backreferences to constants. Standalone debug
 vectors in the public Proto remain owned copies. Source-local names with
 no retained owner remain estimates.
+
+In direct standalone calls to `pairs`, `ipairsaux`, `math.min` and `math.max`,
+the editable native slots take over temporary string arguments. After a
+callback overwrites an unaliased 257-byte string and collects, the
+reported count drops by 290 bytes, including its header. The regression
+covers that drop, the charge for a replacement string and the case
+where a caller local still holds the original string.

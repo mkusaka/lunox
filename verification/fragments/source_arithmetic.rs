@@ -16,14 +16,21 @@ pub(super) open spec fn source_choice(
     } else { PrimitiveChoice::AsWritten }
 }
 
-spec fn primitive(op: Seq<char>, a: Value, b: Value) -> Option<Value> {
+pub(super) open spec fn subtraction_literal(op:Seq<char>, right:Option<Value>) -> Option<i64> {
+    match right {
+        Some(Value::Int(k)) if source_choice(op,None,Some(LiteralNumber::Integer(k))) is AddNegation => Some(k),
+        _ => None,
+    }
+}
+
+pub(super) open spec fn primitive(op: Seq<char>, a: Value, b: Value) -> Option<Value> {
     match event(op) {
         Some(e) => folding::numeric_binary(e, a, b),
         None => None,
     }
 }
 
-spec fn selected_numeric(
+pub(super) open spec fn selected_numeric(
     op: Seq<char>, left: Option<LiteralNumber>, right: Option<LiteralNumber>, a: Value, b: Value,
 ) -> Option<Value> {
     match source_choice(op, left, right) {
@@ -36,7 +43,7 @@ spec fn selected_numeric(
     }
 }
 
-proof fn integer_selection(op: Seq<char>, left: Option<LiteralNumber>, right: Option<LiteralNumber>, a: i64, b: i64)
+pub(super) proof fn integer_selection(op: Seq<char>, left: Option<LiteralNumber>, right: Option<LiteralNumber>, a: i64, b: i64)
     requires right matches Some(LiteralNumber::Integer(k)) ==> k == b,
     ensures selected_numeric(op, left, right, Value::Int(a), Value::Int(b))
         == primitive(op, Value::Int(a), Value::Int(b)),
@@ -64,9 +71,19 @@ proof fn integer_selection(op: Seq<char>, left: Option<LiteralNumber>, right: Op
     }
 }
 
+// Canonical and reversed numerical evaluation agree when a source numeral
+// is present. Source numerals cannot supply a NaN literal.
+proof fn reversed_numeral(op:Seq<char>,left:LiteralNumber,a:Value,b:Value)
+    requires source_choice(op,Some(left),None) is Reverse, !folding::nan_value(a),
+    ensures selected_numeric(op,Some(left),None,a,b)==primitive(op,a,b),
+{
+    words();
+    folding::numeric_commutes(event(op).unwrap(),a,b);
+}
+
 // The numbers premise supplies these two results; the fixture checks
 // their signs on the reference rather than deriving native float bits.
-proof fn signed_zero_selection(negative: Value, positive: Value)
+pub(super) proof fn signed_zero_selection(negative: Value, positive: Value)
     requires negative == Value::FloatBits(0x8000_0000_0000_0000u64), positive == Value::FloatImmediate(0),
         folding::numeric_binary_reply(6, negative, Value::Int(0)) == Some(positive),
         folding::numeric_binary_reply(7, negative, Value::Int(0)) == Some(negative),

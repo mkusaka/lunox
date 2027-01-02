@@ -21,6 +21,7 @@ pub mod codegen;
 pub mod opcode;
 pub mod validate;
 
+#[cfg(test)]
 mod vararg;
 
 mod writer;

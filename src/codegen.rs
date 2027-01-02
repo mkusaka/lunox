@@ -2,24 +2,23 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::branch::thread_jumps;
-use crate::kernels::closure_lowering::child_vararg_flags;
+use crate::kernels::child_prototype::emit_child;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
-use crate::kernels::emitter::byte;
+#[cfg(test)]
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::expression;
+use crate::kernels::function_body::lower_main_prototype;
 use crate::kernels::global_declaration::global_declaration;
-use crate::kernels::main_lowering::main_environment;
+#[cfg(test)]
+use crate::kernels::main_lowering::main_generator;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 #[cfg(test)]
 use crate::kernels::sequence::has_closer;
-use crate::kernels::sequence::specialize_code;
-use crate::kernels::statement::{parameter_slots, statements};
+#[cfg(test)]
+use crate::kernels::statement::statements;
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
-use crate::kernels::upvalues::descriptors;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -28,10 +27,18 @@ use std::collections::HashSet;
 mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
-const PF_VAHID: u8 = 1;
+pub(crate) const PF_VAHID: u8 = 1;
 pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn child_source(parent: &Generator<'_>, info: &FunctionLines) -> Option<Vec<u8>> {
+    parent
+        .proto
+        .source
+        .clone()
+        .or_else(|| info.source.as_deref().cloned())
+}
 
 #[cold]
 pub(crate) fn failure<T>(message: &str) -> Result<T> {
@@ -129,6 +136,8 @@ pub(crate) struct Origin {
     pub key: std::rc::Rc<Vec<u32>>,
     pub names: Vec<std::rc::Rc<Vec<u8>>>,
     pub children: Option<std::rc::Rc<Vec<Origin>>>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub parser_child_index: Option<usize>,
 }
 
 impl Origin {
@@ -153,6 +162,8 @@ impl Origin {
     pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
         Self {
             key: Default::default(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: if owners.is_empty() {
                 Vec::new()
             } else {
@@ -190,6 +201,12 @@ impl Lowered {
                 .bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());
             origin.bind_debug_identifiers(&self.proto, &ids.names);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(ids) = identifiers
+            && !ids.prototype_indices.is_empty()
+        {
+            origin.bind_parser_children(&ids.prototype_indices);
+        }
         (self.proto, origin)
     }
 }
@@ -198,6 +215,8 @@ impl Origin {
     fn source(info: &FunctionLines, children: Vec<Self>) -> Self {
         Self {
             key: info.statements.clone(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: info
                 .source
                 .iter()
@@ -205,6 +224,19 @@ impl Origin {
                 .cloned()
                 .collect(),
             children: Self::share(children),
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn bind_parser_children(
+        &mut self,
+        indices: &std::collections::HashMap<*const Vec<u32>, usize>,
+    ) {
+        self.parser_child_index = indices.get(&std::rc::Rc::as_ptr(&self.key)).copied();
+        if let Some(children) = &mut self.children {
+            for child in std::rc::Rc::make_mut(children) {
+                child.bind_parser_children(indices);
+            }
         }
     }
 
@@ -254,7 +286,7 @@ impl Generator<'_> {
     // Statement lines exclude nested bodies. Estimate five instructions
     // per statement plus the implicit return, with a bounded reservation
     // even for a caller-supplied line table. Both vectors can still grow.
-    fn reserve_body(&mut self) {
+    pub(crate) fn reserve_body(&mut self) {
         if let Some(lines) = self.lines {
             let hint = lines
                 .len()
@@ -270,31 +302,9 @@ impl Generator<'_> {
         self.end_locals_encoded(top, String::into_bytes);
     }
 
+    #[cfg(test)]
     fn finish(self) -> Lowered {
-        self.finish_with_names(String::into_bytes, |captures| {
-            captures
-                .into_iter()
-                .map(|name| Some(name.into_bytes()))
-                .collect()
-        })
-    }
-
-    pub(crate) fn return_adjustment(&self) -> usize {
-        crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
-    }
-
-    // Specialize after lowering the whole body. Even a later closure can
-    // capture a local before a backwards jump reaches an earlier return.
-    fn specialize_returns(&mut self) -> Result<()> {
-        if specialize_code(self.proto.flags, &self.proto.protos, &mut self.proto.code) {
-            Ok(())
-        } else {
-            Err("invalid opcode".into())
-        }
-    }
-
-    fn thread_jumps(&mut self) -> Result<()> {
-        Ok(thread_jumps(&mut self.proto.code)?)
+        self.finish_with_names(String::into_bytes, capture_debug_bytes)
     }
 
     pub(crate) fn closure(
@@ -305,90 +315,19 @@ impl Generator<'_> {
         info: &FunctionLines,
         dest: usize,
     ) -> Result<()> {
-        let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = self.child_proto(
+        emit_child(
+            self,
             params,
             variadic.as_deref(),
             body,
             info,
-            self.proto.source.clone(),
-            outer,
-        )?;
-        self.children.push(Origin::source(info, lowered.children));
-        self.install_child(lowered.proto, dest, info.last)
+            dest,
+            (String::into_bytes, capture_debug_bytes),
+        )
     }
 
-    fn child_proto(
-        &mut self,
-        params: &[String],
-        variadic: Option<&str>,
-        body: &Block,
-        info: &FunctionLines,
-        source: Option<Vec<u8>>,
-        outer: HashSet<String>,
-    ) -> Result<Lowered> {
-        let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
-        let mut child = Generator {
-            children: Vec::new(),
-            literals: Default::default(),
-            debug_slots: Vec::new(),
-            indexed_vararg: indexed.map(str::to_owned),
-            lines: Some(&info.statements),
-            line: info.first,
-            previous_line: info.first,
-            last_line: info.first,
-            last_label_pc: 0,
-            proto: Proto {
-                source: source.or_else(|| info.source.as_deref().cloned()),
-                line_defined: info.first,
-                last_line_defined: info.last,
-                num_params: byte(params.len())?,
-                flags: child_vararg_flags(variadic, indexed.is_some()),
-                max_stack: byte(params.len().max(2))?,
-                ..Proto::default()
-            },
-            top: params.len(),
-            locals: parameter_slots(params),
-            exits: Vec::new(),
-            inside_closing_scope: false,
-            // First-use order is still determined by upvalue_slot. Only
-            // use the lexical count as a hint, bounded by the wire limit.
-            captured: Vec::with_capacity(info.captures.len().min(u8::MAX as usize)),
-            outer,
-        };
-        child.reserve_body();
-        // Fixed parameters are visible at PC zero to debug.getlocal(f,n).
-        // The vararg table is bound only once VARARGPREP has executed.
-        child.begin_locals();
-        if let Some(name) = variadic {
-            child.register(params.len())?;
-            child.emit_vararg_prep()?;
-            let label = if name.is_empty() {
-                "(vararg table)"
-            } else {
-                name
-            };
-            child.bind_child_slot(label);
-        }
-        child.begin_locals();
-        // The terminal RETURN belongs to the function scope. Leave
-        // local debug ranges open through that instruction. A pending
-        // to-be-closed slot prevents shortening this return.
-        statements(&mut child, &mut Vec::new(), body, false)?;
-        child.line = info.return_line;
-        // A also bounds the visible temporary registers in a stripped
-        // return hook, even though B=1 transfers no values.
-        child.emit_implicit_return(child.return_adjustment())?;
-        child.specialize_returns()?;
-        child.thread_jumps()?;
-        byte(child.captured.len())?;
-        child.proto.upvalues = descriptors(
-            &self.locals,
-            &mut self.captured,
-            &self.outer,
-            &child.captured,
-        )?;
-        Ok(child.finish())
+    pub(crate) fn record_child(&mut self, info: &FunctionLines, children: Vec<Origin>) {
+        self.children.push(Origin::source(info, children));
     }
 
     // The statements whose lowering has no theorem yet; the rest are
@@ -396,10 +335,10 @@ impl Generator<'_> {
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
-            Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(..)
             | Stmt::Goto(..)
             | Stmt::Local(..)
+            | Stmt::LocalFunction(..)
             | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
@@ -412,14 +351,6 @@ impl Generator<'_> {
             | Stmt::Call(_)
             | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
-    }
-
-    fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
-        let base = self.top;
-        self.bind_child_slot(name);
-        expression(self, expr, base)?;
-        self.begin_locals();
-        Ok(())
     }
 }
 
@@ -435,34 +366,6 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
     lower(&block, Some(&lines), Some(name.to_vec()))
 }
 
-fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
-    let (captured, upvalues) = main_environment();
-    Generator {
-        children: Vec::new(),
-        literals: Default::default(),
-        debug_slots: Vec::new(),
-        indexed_vararg: None,
-        lines,
-        line: u32::from(lines.is_some()),
-        previous_line: 0,
-        last_line: 0,
-        last_label_pc: 0,
-        proto: Proto {
-            source,
-            flags: PF_VAHID,
-            max_stack: 2,
-            upvalues,
-            ..Proto::default()
-        },
-        top: 0,
-        locals: Vec::new(),
-        exits: Vec::new(),
-        inside_closing_scope: false,
-        captured,
-        outer: Default::default(),
-    }
-}
-
 pub(crate) fn lower(
     block: &Block,
     info: Option<&FunctionLines>,
@@ -471,24 +374,26 @@ pub(crate) fn lower(
     Ok(lower_main(block, info, source)?.proto)
 }
 
+fn capture_debug_bytes(captures: Vec<String>) -> Vec<Option<Vec<u8>>> {
+    captures
+        .into_iter()
+        .map(|name| Some(name.into_bytes()))
+        .collect()
+}
+
 pub(crate) fn lower_main(
     block: &Block,
     info: Option<&FunctionLines>,
     source: Option<Vec<u8>>,
 ) -> Result<Lowered> {
-    let mut generator = main_generator(info.map(|info| info.statements.as_slice()), source);
-    generator.reserve_body();
-    generator.emit_vararg_prep()?;
-    // As for nested functions, the implicit return still sees locals.
-    statements(&mut generator, &mut Vec::new(), block, false)?;
-    if !generator.exits.is_empty() {
-        return Err("break outside loop".into());
-    }
-    generator.line = info.map_or(0, |info| info.return_line);
-    generator.emit_implicit_return(generator.return_adjustment())?;
-    generator.specialize_returns()?;
-    generator.thread_jumps()?;
-    Ok(generator.finish())
+    lower_main_prototype(
+        block,
+        info.map(|info| info.statements.as_slice()),
+        info.map_or(0, |info| info.return_line),
+        source,
+        String::into_bytes,
+        capture_debug_bytes,
+    )
 }
 
 #[cfg(kani)]
@@ -564,7 +469,7 @@ mod tests {
     #[test]
     fn closing_register_suffixes_moves_only_their_names() {
         for gap in [0, 2, 3] {
-            let mut generator = main_generator(Some(&[]), None);
+            let (mut generator, _) = main_generator(Some(&[]), None);
             generator.locals.push(("outer".to_owned(), 0));
             generator.begin_locals();
             let outer = generator.locals[0].0.as_ptr();
@@ -595,7 +500,7 @@ mod tests {
 
     #[test]
     fn finishing_a_prototype_moves_capture_bytes_in_order() {
-        let mut generator = main_generator(None, None);
+        let (mut generator, _) = main_generator(None, None);
         let mut second = String::with_capacity(128);
         second.push_str("other");
         generator.captured.push(second);
@@ -1694,7 +1599,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn borrowed_names_and_string_literals_share_indices_across_promotion() {
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         for i in 0..12 {
             let name = format!("name{i}");
             let value = Constant::Bytes(name.as_bytes().to_vec().into());
@@ -1711,7 +1616,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn literal_pool_preserves_exact_keys_across_promotion() {
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         let items = [
             Constant::Nil,
             Constant::Bool(false),
@@ -1854,7 +1759,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     #[test]
     fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
         let block = compile(b"do local x=1 if x then print(x) end end")?;
-        let mut generator = main_generator(None, None);
+        let (mut generator, _) = main_generator(None, None);
         let mut labels = Vec::new();
         statements(&mut generator, &mut labels, &block, false)?;
         assert_eq!(labels.capacity(), 0);
@@ -1865,7 +1770,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     fn nil_fusion_keeps_the_marked_entry() -> Result<()> {
         use crate::kernels::statement::merge_nil;
 
-        let mut g = main_generator(None, None);
+        let (mut g, _) = main_generator(None, None);
         let mut labels = Vec::new();
         g.declare_labels(&mut labels, &compile(b"::entry::")?, false)?;
         g.emit(Op::Loadnil, 0, 0, 0)?;

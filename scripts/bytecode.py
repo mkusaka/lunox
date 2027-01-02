@@ -43,6 +43,8 @@ COMPILER_CASES = {
     "sum": b"local n=0; for i=1,5 do n=n+i end print(n)",
     "branch": b"if 2<3 then print('ok') end",
     "array": b"local t={1,2}; print(t[1])",
+    "geti-metamethod-reply": (ROOT / "tests/lua/geti-metamethod-reply.lua").read_bytes(),
+    "lowering-generic-for": (ROOT / "tests/lua/lowering-generic-for.lua").read_bytes(),
     "yielding-comparisons": (ROOT / "tests/lua/yielding-comparisons.lua").read_bytes(),
     "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_bytes(),
 }
@@ -50,8 +52,11 @@ VM_CASES = {
     "dispatch-yield-close": (ROOT / "tests/lua/dispatch-yield-close.lua").read_bytes(),
     **COMPILER_CASES,
     "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
+    "ipairs-late-return-hook": (ROOT / "tests/lua/ipairs-late-return-hook.lua").read_bytes(),
+    "math-callback-depth": (ROOT / "tests/lua/math-callback-depth.lua").read_bytes(),
     "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
     "library-resumed-close-depth": (ROOT / "tests/lua/library-resumed-close-depth.lua").read_bytes(),
+    "pairs-return-hook-resume": (ROOT / "tests/lua/pairs-return-hook-resume.lua").read_bytes(),
     "closure": b"local n=20; local function f(x) return n+x end print(f(22))",
     "library": b"print(string.sub('abcdef', 2, 4))",
 }

@@ -5,6 +5,8 @@ use vstd::prelude::*;
 #[path = "../src/kernels/prototype.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/return_shape.rs"]
+mod return_shape;
 #[path = "../src/kernels/constructor.rs"]
 mod constructor;
 use constructor::constructor_batch;

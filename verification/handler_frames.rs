@@ -358,6 +358,15 @@ verus! {
         requires hook_slots(slots@, old(rows)@, caller),
         ensures final(rows)@ == caller,
     {
-        finish_traced_rows(slots, rows);
+        pop_heap_rows(rows, slots.len());
+    }
+
+    // A reset discards the whole visible stack before invoking a closer.
+    fn clear_reset_rows(rows: &mut Vec<HookRow>)
+        ensures final(rows)@ == Seq::<HookRow>::empty(),
+    {
+        let count = rows.len();
+        pop_heap_rows(rows, count);
+        assert(rows@ =~= Seq::<HookRow>::empty());
     }
 }
