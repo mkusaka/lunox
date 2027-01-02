@@ -310,8 +310,7 @@ spec fn live_tail_site(before: LiveView) -> bool {
 fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecovery)
     -> (out: (TailEnd, Ghost<TailTrace>))
     requires live_tail_site(view(*old(s))),
-        old(s).vm.keeps_caller ==> active(view(*old(s))).tail_return == Ok::<bool, Error>(false)
-            && offer.reply.stops.len() == 0,
+        old(s).vm.keeps_caller ==> offer.reply.stops.len() == 0,
         offer.reply.end matches GuestEnd::Return(values, _) ==> values.len() < usize::MAX,
         tail_recovery_ready(old(s).frames@.drop_last(), recovery),
         old(s).vm.keeps_caller ==> tail_recovery_ready(old(s).frames@, recovery),
@@ -399,7 +398,7 @@ fn interrupted_native_tail(s: &mut Live, offer: GuestOffer, recovery: TailRecove
     -> (out: (TailEnd, Ghost<InterruptedTail>))
     requires live_tail_site(view(*old(s))), old(s).vm.keeps_caller,
         ({ let r = active(view(*old(s)));
-           r.tail_return == Ok::<bool, Error>(false) && r.pc + 1 < r.code.len() && {
+           r.pc + 1 < r.code.len() && {
                let j = r.code@[r.pc + 1];
                j.0 == Opcode::Return && j.1.rb == 0 && j.1.ra < r.code@[r.pc as int].1.ra
            } }),

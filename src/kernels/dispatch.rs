@@ -706,13 +706,8 @@ pub(crate) fn call(
             return Err(vm.pending_tail_close());
         }
         if vm.tail_keeps_caller(&callee) {
-            // A matching trailer already returns this exact result window.
-            // Only an interrupted native call may execute any other trailer.
-            r.suspension.waiting = Some(if r.tail_returns(a)? {
-                Destination::Results(a, 0)
-            } else {
-                Destination::NativeTail(a)
-            });
+            // Only an interrupted native call executes the saved word.
+            r.suspension.waiting = Some(Destination::NativeTail(a));
             return Ok(Some(Step::Call(callee, argv, None)));
         }
         // Drop this frame before the shared dispatcher enters its

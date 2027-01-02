@@ -258,7 +258,7 @@ struct Frame {
     // Prototype flags, fixed parameters, pending closers and the answers
     // about them.
     is_variadic: bool, is_vatab: bool, params: usize, no_closers: bool,
-    captured: Result<()>, tail_return: Result<bool>, dropped: Ghost<bool>,
+    captured: Result<()>, dropped: Ghost<bool>,
     varargs: Values,
 }
 
@@ -527,7 +527,6 @@ impl Frame {
     fn detach_captured(&mut self) -> (out: Result<()>)
         ensures out == old(self).captured, *final(self) == *old(self),
     { self.captured }
-    fn tail_returns(&self, a: usize) -> (out: Result<bool>) ensures out == self.tail_return { self.tail_return }
     fn variadic(&self) -> (out: bool) ensures out == self.is_variadic { self.is_variadic }
     fn vatab(&self) -> (out: bool) ensures out == self.is_vatab { self.is_vatab }
     fn fixed(&self) -> (out: usize) ensures out == self.params { self.params }
@@ -2275,16 +2274,13 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
             &&& r1.no_closers == r0.no_closers
             &&& if name == Opcode::Tailcall && !r0.no_closers {
                     out is Err && r1.suspension == r0.suspension
-                } else if name == Opcode::Tailcall && v0.keeps_caller && r0.tail_return is Err {
-                    out is Err && r1.suspension == r0.suspension
                 } else if name == Opcode::Tailcall && !v0.keeps_caller {
                     &&& r1.suspension == r0.suspension
                     &&& out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
                 } else {
                     &&& r1.suspension == (Suspension { waiting: Some(if name == Opcode::Call {
                         Destination::Results(a, c)
-                    } else if r0.tail_return->Ok_0 { Destination::Results(a, 0) }
-                    else { Destination::NativeTail(a) }), ..r0.suspension })
+                    } else { Destination::NativeTail(a) }), ..r0.suspension })
                     &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
                 }
         }
@@ -3242,7 +3238,6 @@ fn tail_window(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Op
         old(r).regs@[ins.ra as int] is Function || old(r).regs@[ins.ra as int] is Native || old(vm).unit is Ok,
         ins.rb == 0 ==> old(r).top is Some,
         in_stack(*old(r), ins.ra + 1, if ins.rb == 0 { old(r).top->0 as int } else { ins.ra + ins.rb }),
-        old(vm).keeps_caller ==> old(r).tail_return is Ok,
     ensures ({
         let base = ins.ra;
         let callee = old(r).regs@[base as int];
@@ -3250,9 +3245,7 @@ fn tail_window(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Op
         let args = stack(*old(r)).subrange(base + 1, end);
         if old(vm).keeps_caller {
             &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
-            &&& final(r).suspension.waiting == Some(if old(r).tail_return->Ok_0 {
-                Destination::Results(base, 0)
-            } else { Destination::NativeTail(base) })
+            &&& final(r).suspension.waiting == Some(Destination::NativeTail(base))
             &&& final(r).pc == old(r).pc
         } else {
             out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
@@ -3579,6 +3572,9 @@ include!("fragments/dispatch_close.rs");
 include!("fragments/dispatch_concat.rs");
 include!("fragments/dispatch_witnesses.rs");
 include!("fragments/dispatch_live.rs");
+#[path = "../src/kernels/tail_rebase.rs"]
+mod tail_rebase;
+use tail_rebase::rebase_native_tails;
 include!("fragments/dispatch_live_tail.rs");
 include!("fragments/dispatch_live_concat.rs");
 include!("fragments/dispatch_live_close.rs");

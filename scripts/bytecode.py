@@ -55,6 +55,7 @@ VM_CASES = {
     "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
     "ipairs-late-return-hook": (ROOT / "tests/lua/ipairs-late-return-hook.lua").read_bytes(),
     "math-callback-depth": (ROOT / "tests/lua/math-callback-depth.lua").read_bytes(),
+    "native-tail-count": (ROOT / "tests/lua/native-tail-count.lua").read_bytes(),
     "native-tail-departure": (ROOT / "tests/lua/native-tail-departure.lua").read_bytes(),
     "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
     "library-resumed-close-depth": (ROOT / "tests/lua/library-resumed-close-depth.lua").read_bytes(),

@@ -122,8 +122,7 @@ fn witness_live_t(mut vm: Lua, mode: u8) {
     let handled = Value::Bytes(30);
     vm.keeps_caller = false;
     let word = example_word(Opcode::Tailcall, 1, 1, 0);
-    let mut callee = example_frame(vec![Value::Nil, f], vec![word, example_word(Opcode::Return, 0, 0, 0)]);
-    callee.tail_return = Ok(false);
+    let callee = example_frame(vec![Value::Nil, f], vec![word, example_word(Opcode::Return, 0, 0, 0)]);
     let mut parent = example_frame(vec![Value::Int(1), Value::Nil, Value::Nil, Value::Nil], Vec::new());
     parent.suspension.waiting = Some(Destination::Results(2, 0));
     let receiver = if mode == 0 || mode == 1 { Receiver::Protected(99, if mode == 1 { Some(handler) } else { None }) }
@@ -201,9 +200,8 @@ proof fn edited_tail_result(from: LiveView, after: LiveView, values: Values,
 #[verifier::spinoff_prover]
 fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool) {
     vm.keeps_caller = true;
-    let mut frame = example_frame(vec![Value::Int(5), Value::Native(7)],
+    let frame = example_frame(vec![Value::Int(5), Value::Native(7)],
         vec![example_word(Opcode::Tailcall, 1, 1, 0), example_word(Opcode::Return, 0, 0, 0)]);
-    frame.tail_return = Ok(false);
     let top = Receiver::Lua(frame);
     let receiver = Receiver::Protected(1, None);
     let frames = if protected { vec![receiver, top] } else { vec![top] };

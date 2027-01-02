@@ -817,10 +817,9 @@ returned value and the K bit. Empty results count as nil. The proof
 applies the source-checked delivery path with no destination assumption.
 
 For CALL, `resume_call` derives the result destination from A and C.
-A native TAILCALL with a matching open RETURN uses a zero result count
-regardless of the encoded frame adjustment. The shared `native_tail_return`
-tests that condition at the post-fetch PC. An interrupted native TAILCALL
-also delivers an open list at A, even if its trailer is different. The
+A synchronous native TAILCALL does not fetch the next word. An
+interrupted native TAILCALL delivers an open list at A, regardless of
+its trailer or encoded frame adjustment. The
 proof preserves the fixed prefix and all received values, and connects
 logical top to the validated next consumer.
 
@@ -834,9 +833,8 @@ runtime's `dispatch_word` match. With no pending closers, RETURN B=2
 reads exactly local A for every encoded C. A resolved TAILCALL uses its
 fixed or open B window for arguments; it either transfers that window
 out or keeps the caller waiting at A with an open result count, never C.
-Native calls retain their caller until the outcome is known. For a
-nonmatching trailer, only resumption converts the destination to an
-open result store. [`retained_tail_return`](fragments/tail_delivery.rs) uses
+Native tail calls retain their caller until the outcome is known.
+Only an interruption converts the destination to an open result store. [`retained_tail_return`](fragments/tail_delivery.rs) uses
 `deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
 its destination with the shared stack kernel over the model `Cells`, and fetches
 the matching open RETURN at the retained PC. The returned sequence is
@@ -1302,8 +1300,7 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   adapter replies and selection of the recovery boundary are inputs.
 - `departing_tail_receiver` runs fetched TAILCALL through `follow`. A Lua
   target drops its caller before entering; a synchronous native target
-  with a nonmatching trailer returns directly from the retained caller,
-  without fetching the trailer. Normal results use the actual next
+  returns directly from the retained caller without fetching the trailer. Normal results use the actual next
   activation and `return_to`. On a downstream refusal, guest
   error, or destination-acceptance error, recovery receives the original
   fault and the live stack before unwinding. It uses the supplied
