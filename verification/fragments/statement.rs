@@ -2792,6 +2792,16 @@ pub(crate) closed spec fn stmt_step(st:Stmt,g:Scope,x:Ctx,s:Store) -> Step
     step_in(st,g,x,s,false)
 }
 
+proof fn step_mode_view(st:Stmt,g:Scope,x:Ctx,s:Store)
+    ensures stmt_step(st,g,x,s)==step_direct(st,g,x,s,false),
+        step_in(st,g,x,s,true)==if step_direct(st,g,x,s,false).is_some() {
+            step_direct(st,g,x,s,false)
+        } else {step_direct(st,g,x,s,true)},
+{
+    reveal_with_fuel(step_in,2);
+    reveal_with_fuel(stmt_step,2);
+}
+
 pub(crate) closed spec fn stmt_run(ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store) -> Step
     decreases ss, 0int, 0nat,
 {
