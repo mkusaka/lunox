@@ -1814,7 +1814,8 @@ spec fn delivered(r0: Frame, r1: Frame, results: Seq<Value>, out: Result<()>) ->
     &&& r1.suspension == ready.suspension
     &&& match r0.suspension.waiting {
         None => out == Err(raw()) && r1 == r0,
-        Some(Destination::NativeTail(_)) => out is Ok && r1 == ready,
+        Some(Destination::NativeTail(start)) =>
+            store_allowed(ready, r1, start, 0, results, out is Ok),
         Some(Destination::Results(start, count)) =>
             store_allowed(ready, r1, start, count, results, out is Ok),
         Some(dest) => completed(ready, r1, dest,
