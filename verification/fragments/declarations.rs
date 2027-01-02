@@ -94,7 +94,7 @@ proof fn live_global_check(a:Gen,read:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
 }
 
 fn lower_global_check(g:&mut Generator<'_>, p:Place, dest:usize, key:usize) -> (out:Result<()>)
-    requires sane(old(g)@), old(g)@.top<=dest<old(g)@.stack,
+    requires sane(old(g)@), old(g)@.top<=dest<old(g)@.stack, lowered_frame::place_frame(p,old(g)@.stack),
     ensures out.is_ok() ==> forall |x:Ctx,code:Seq<u32>,c:Snapshot,r:Ref|
         #![trigger starts(old(g)@.code.len() as int,final(g)@,x,code,c), denotes(x,c.0,p,r)] {
         let a=old(g)@;

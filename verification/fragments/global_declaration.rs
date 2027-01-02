@@ -740,29 +740,35 @@ proof fn reach_prepared(a:Gen,located:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn checked_prefix_growth(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,checks:Seq<CheckRange>,base:int,n:nat)
+    requires sane(rhs), checked(rhs,b,names,plan,checks,base), n<=checks.len(),
+    ensures grows(rhs,if n==0 {rhs} else {checks[n-1].after}),
+    decreases n,
+{
+    hide(sane);
+    hide(grows);
+    hide(checked);
+    hide(checked_store_words);
+    if n==0 { same(rhs); }
+    else {
+        let i=n-1;
+        let q=checks[i];
+        let j=names.len()-n;
+        let p=plan[j];
+        checked_at(rhs,b,names,plan,checks,base,i);
+        checked_prefix_growth(rhs,b,names,plan,checks,base,i as nat);
+        checked_store_grows(q.before,q.after,names[j]@,p.place,p.key as int,base+j+1,base+j);
+        grown(rhs,q.before,q.after);
+    }
+}
+
 proof fn checked_growth(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,checks:Seq<CheckRange>,base:int)
     requires sane(rhs), checked(rhs,b,names,plan,checks,base),
     ensures grows(rhs,b),
-    decreases checks.len(),
 {
-    reveal(checked);
-    if checks.len()==0 { same(rhs); }
-    else {
-        let q=checks.last();
-        assert(q==checks[checks.len()-1]);
-        let j=names.len()-checks.len();
-        let p=plan[j];
-        assert forall |i:int| 0<=i<checks.drop_last().len() implies {
-            let r=#[trigger] checks.drop_last()[i];
-            let k=names.len()-1-i;
-            let s=plan[k];
-            &&& r.before==if i==0 { rhs } else { checks.drop_last()[i-1].after }
-            &&& checked_store_words(r.before,r.after,names[k]@,s.place,s.key as int,base+k+1,base+k)
-        } by { assert(checks.drop_last()[i]==checks[i]); }
-        checked_growth(rhs,q.before,names,plan,checks.drop_last(),base);
-        checked_store_grows(q.before,b,names[j]@,p.place,p.key as int,base+j+1,base+j);
-        grown(rhs,q.before,b);
-    }
+    checked_end(rhs,b,names,plan,checks,base);
+    checked_prefix_growth(rhs,b,names,plan,checks,base,checks.len());
 }
 
 proof fn checked_at(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,checks:Seq<CheckRange>,base:int,i:int)
@@ -898,7 +904,8 @@ proof fn drop_targets(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,p
     }
 }
 
-#[verifier::rlimit(30)]
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,names:Seq<String>,plan:Seq<Prepared>,
     checks:Seq<CheckRange>,base:int,ts:Seq<GlobalTarget>,vs:Seq<Value>) -> (res:CheckedResult)
     requires
@@ -921,11 +928,17 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         }),
     decreases names.len(),
 {
+    hide(sane);
+    hide(checked);
+    hide(checked_store_words);
+    hide(targets_ready);
+    hide(ran_check);
+    hide(global_trace);
     if names.len()==0 {
         let res=CheckedResult {state:c,error:None};
+        checked_end(rhs,end,names,plan,checks,base);
         reveal(global_trace);
         reveal(checked_stores);
-        reveal(checked);
         res
     } else {
         split_check(rhs,end,names,plan,checks,base);
@@ -937,7 +950,7 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         let t=ts[j];
         let s=store(b,x,c);
         assert(t==ts.last() && vs[j]==vs.last());
-        reveal(targets_ready);
+        assert(write_target(x,c,env,t,p.place,base)) by { reveal(targets_ready); }
         assert(!(p.place is Local)) by { reveal(write_target); }
         checked_store_grows(rhs,q.after,names[j]@,p.place,p.key as int,temp,value);
         assert(sane(q.after)) by { reveal(grows); reveal(later); }
@@ -947,6 +960,11 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         target_widen(x,c,env,t,p.place,base,temp);
         stable_binding(b,x,env,s,s);
         assert(t.name==names[j]@ && t.key==text(x.l,vstd::utf8::encode_utf8(t.name)));
+        nonnegative_top(b);
+        assert(b.top<=x.l.regs.len()<=c.0.len()) by { reveal(wired); }
+        assert(s.locals.len()==b.top && s.outside.len()==c.0.len()-x.l.regs.len()) by { reveal(store); }
+        assert(env is Slot ==> 0<=env->Slot_0<b.top) by { reveal(binding); }
+        assert(env is Outside ==> 0<=env->Outside_0<c.0.len()-x.l.regs.len()) by { reveal(binding); }
         assert(constant_key(b.constants[p.key as int])==Key::Bytes(vstd::utf8::encode_utf8(t.name)));
         let read=source_check(x,env,ts,vs,s);
         let first=reached_check(rhs,q.after,b,x,code,c,env,t,p.place,p.key as int,temp,value,read);
@@ -965,8 +983,12 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
             drop_targets(x,c,d,env,ts,plan,base);
             let head=vs.drop_last();
             assert forall |i:int| 0<=i<head.len() implies 0<=base+i<x.l.regs.len() && #[trigger] head[i]==d.0[base+i] by {
+                assert(i<j && i<vs.len());
+                assert(vs[i]==c.0[base+i]);
+                assert(0<=base+i<temp && base+i<x.l.regs.len()<=c.0.len()) by { reveal(wired); }
                 reveal(frame);
-                assert(d.0[base+i]==c.0[base+i] && head[i]==vs[i]);
+                assert(d.0[base+i]==c.0[base+i]);
+                assert(head[i]==vs[i]);
             }
             assert forall |i:int| 0<=i<j implies #[trigger] ts.drop_last()[i].name==names.drop_last()[i]@
                 && ts.drop_last()[i].key==text(x.l,vstd::utf8::encode_utf8(ts.drop_last()[i].name)) by {

@@ -590,7 +590,7 @@ proof fn retargets_mixed_result(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:&
 }
 
 proof fn undo_retarget(a:Gen,b:Gen,start:int,at:int,from:int,to:int)
-    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
     ensures retargeted(b,a,start,to,from), pending_at(b,start,to,at),
 {
     selected_word(a,b,start,at,from,to);
@@ -645,7 +645,7 @@ proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:La
 }
 
 proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s:Snapshot)
-    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
         0<=from<l.regs.len()<=s.0.len(), 0<=to<l.regs.len(),
         forall |i:int| 0<=i<l.regs.len() ==> #[trigger] l.regs@[i]==i,
         world_enabled(l,s,a.code),

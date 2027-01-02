@@ -412,7 +412,20 @@ proof fn prepend_generic_goto(a:Gen,p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,
     prepend_loop_goto(p,q,body,x,code,start,c,d,o,v,to);
 }
 
+proof fn generic_turn_frame(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx,
+    code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int)
+    requires iterator_words(a,p,q,w,names,body), halts(a,w,x,code,origin,to),
+        c.0.len()==origin.0.len(), names.len()>0,
+    ensures 0<=a.top, a.top+4<=c.0.len(), a.top+3<p.top<=c.0.len(),
+{
+    reveal(halts); reveal(aim); reveal(widened); reveal(entered);
+    assert(0<=w.top) by { reveal(sane); }
+    begins_frame(a.code.len() as int,aim(a,w,code),x,code,origin);
+    reveal(starts); reveal(wired); reveal(serves);
+}
+
 #[verifier::spinoff_prover]
+#[verifier::rlimit(25)]
 proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx,
                       code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int,n:nat,f:Value,state:Value,close:Value,ctrl:Value)
     -> (edge:(Snapshot,bool))
@@ -437,10 +450,16 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     hide(pending_loop_arrived);
     hide(generic_goto_entry);
     hide(loop_goto_entry);
+    hide(sane);
+    hide(iterator_words);
+    hide(halts);
+    hide(advance);
+    hide(iterable);
     // The iterator round supplies the reply; this proof does not inspect dispatch.
     hide(response);
     let base = a.top;
     let count = names.len() as int;
+    generic_turn_frame(a,p,q,w,names,body,x,code,origin,c,to);
     let round = iterable(body, p.scope, x);
     let s = store(a, x, c);
     let run = advance(round, x, s, f, state, close, ctrl, count, n);
@@ -449,15 +468,25 @@ proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx
     assert(n > 0 && s.locals.len() == base);
     let slots = padded(reply, count);
     assert(heap(x.l, c) == store_heap(s));
-    assert(c.0.take(base+3) =~= s.locals + seq![f,state,close]);
+    assert(iterator_request(x.l,heap(x.l,c),c.0[base],c.0[base+1],c.0[base+3],count)==Some((reply,h)));
+    assert(c.0.take(base+3) =~= s.locals + seq![f,state,close]) by {
+        reveal(store);
+        assert forall |i:int| 0<=i<base+3 implies c.0.take(base+3)[i]==(s.locals+seq![f,state,close])[i] by {
+            if i<base { assert(s.locals[i]==c.0[i]); }
+        }
+    }
     if slots[0] == Value::Nil {
         iterator_exhausted(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
-        assert(o is LoopDone);
+        assert(o==Outcome::LoopDone(c.0.take(base+3)));
+        assert(t==Store {locals:s.locals,outside:h.outside,log:h.log,id:h.id});
         let d=choose |d:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to);
         return (d,false);
     }
-    let u = Store { locals: s.locals + seq![f, state, close] + slots, outside: h.outside, log: h.log, id: h.id };
-    let (bo, v) = round(u).unwrap();
+    let u = Store { locals:c.0.take(base+3)+slots,outside:h.outside,log:h.log,id:h.id };
+    assert(round(u).is_some());
+    let (bo,v)=round(u).unwrap();
+    assert(bo is Normal ==> !close_pending(v.log,base+3));
+    assert(block_meaning(body,p.scope)(x,u)==Some((bo,v))) by { reveal(iterable); }
     let next = iterator_body_edge(a,p,q,w,names,body,x,code,origin,c,to,reply,h,bo,v);
     if bo is Normal {
         join(x.l,code,origin,c,next);

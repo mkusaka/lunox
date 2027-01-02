@@ -301,13 +301,15 @@ spec fn pending_at(a: Gen, start: int, from: int, pc: int) -> bool {
 
 // Field A of the last instruction after start that is no fallback moves
 // from one register to another. Every other bit of the code stays.
+// The same word relation also applies to trace probes, which are not
+// whole generated functions. The emitter proves frame coverage separately.
 pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: int) -> bool {
     exists |pc: int| #![trigger a.code[pc]] {
         &&& pending_at(a, start, from, pc)
         &&& b == (Gen { code: a.code.update(pc, b.code[pc]), ..a })
         &&& tag(b.code[pc]) == tag(a.code[pc]) && a_of(b.code[pc]) == to && b_of(b.code[pc]) == b_of(a.code[pc])
             && c_of(b.code[pc]) == c_of(a.code[pc]) && bx_of(b.code[pc]) == bx_of(a.code[pc])
-    } && sane(b) && 0 <= to <= 255
+    } && 0 <= to <= 255
 }
 
 pub(crate) proof fn moved_field(w: u32, a: u8)
