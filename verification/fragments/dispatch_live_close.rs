@@ -83,6 +83,7 @@ proof fn close_discarded_return(initial: LiveView, after: LiveView, id: CallId,
         active(after).regs@ == bank_after(active(run.1@.before_end).regs@, script.end->Return_1.regs@),
 {
     let trace = run.1@;
+    reveal(resumed_view);
     frame_before_exchange(initial, id, None, script.stops@, trace.yields, trace.yields.len() as int);
     let (values, reply) = (script.end->Return_0, script.end->Return_1);
     let live = choose |v: LiveView| observed(trace.before_end, v, reply)

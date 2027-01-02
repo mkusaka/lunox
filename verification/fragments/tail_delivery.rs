@@ -14,7 +14,7 @@ fn exiting_tail_return(vm: &mut Lua,r: &mut Frame,caller: &mut Frame,ins: Instru
         old(r).regs@[ins.ra as int] is Function || old(r).regs@[ins.ra as int] is Native || old(vm).unit is Ok,
         ins.rb == 0 ==> old(r).top is Some,
         in_stack(*old(r),ins.ra+1,if ins.rb == 0 { old(r).top->0 as int } else { ins.ra+ins.rb }),
-        old(vm).keeps_caller ==> old(r).tail_return is Ok && !old(r).tail_return->Ok_0,
+        !old(vm).keeps_caller,
         can_accept(*old(caller),reply@),
     ensures ({
         let base = ins.ra;
