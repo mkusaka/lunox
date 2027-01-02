@@ -1286,6 +1286,31 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   downstream admission checks, recovery boundary selection, intervening
   handlers and closes, repayment and concrete frame/stack mapping are
   not proved by this composition.
+- `selected_call_resume` in [dispatch_live.rs](fragments/dispatch_live.rs)
+  extends the fetch, arithmetic pause, pending CONCAT and pending closer
+  routes to a finite transcript. Each yield records the selected target,
+  call-site arguments, charge, edited caller and exact yield and resume
+  vectors. `resume_live_call` takes an outstanding park token and uses the
+  same transcript driver. Reply state can replace projected live cell
+  contents and world answers, not the saved destination, registration
+  indices, prototype or stack shape. The final destination sees the live
+  caller and is consumed once. A local or downstream refusal leaves the
+  whole offered transcript unused; recovery distinguishes a retained
+  caller from the exact completed pop. Guest execution, alias-consistent
+  adapter replies and selection of the recovery boundary are inputs.
+- `departing_tail_receiver` runs fetched TAILCALL through `follow` and
+  the shared pop before admitting the live reply. Normal results use the
+  actual next activation and `return_to`. On a downstream refusal, guest
+  error, or destination-acceptance error, recovery receives the original
+  fault and the live stack before unwinding. It uses the supplied
+  innermost boundary, not the immediate activation. The shared
+  `protected_recovery_enabled` decision bypasses every catcher during
+  self-close. Without a catcher, the fault goes out unchanged; completed
+  recovery gives `[false, final_error]`, and pending recovery exposes the
+  supplied next action and refusal status without claiming a return.
+  Search, handler execution and unwinding stay external. The witnesses
+  cover `tail-self.lua`'s immediate `xpcall` bypass, a deeper pending
+  catcher, downstream refusal and destination-acceptance failure.
 - `short_return_to_caller` fetches RETURN0 or RETURN1, removes the departing
   frame on success, and sends the exact vector through `return_to` and
   `accept_return` in the immediately lower Lua frame. RETURN0 supplies nil
@@ -1317,6 +1342,13 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   `[0, 2)` window for the fetched window passed in the old `trace`
   (315/0); substituting it in `register_concat_outcome` fails the checked
   fetched-window equality (355 verified / 1 error).
+  `live_concat` additionally runs each reduction against the world left by
+  its predecessor's replies and supplies that reduction's own primitive
+  answers. It takes the narrowed window from the live caller, preserves
+  its left edge, and reports the value in the original A on completion.
+  Failure, refusal or an outstanding park stops without taking any later
+  answer. `witness_live_concat` uses A=3 and forces the second lookup of
+  the same operands to call the replacement `__concat` handler.
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1378,6 +1410,13 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   recovery closer. `failed-thread-frames.lua` and
   `close_can_suspend_during_return_and_protected_error` exercise the
   runtime's retention on failed or suspended unwinds.
+- `live_close` fetches CLOSE and drains the pending scope before another
+  instruction is fetched. Each admitted reply carries live slot values and
+  method answers to the next `advance_close` visit. Registrations below A
+  stay in place, and qualifying slots are popped newest first. The first
+  refusal, error or outstanding park leaves the remaining normal visits
+  and replies untouched. `witness_live_close` changes a still-registered
+  cell so the second closer sees a different object and method.
 - `normal_close_step` takes a qualifying slot with `advance_close` and
   calls [the same `stack::materialize` kernel](../src/kernels/stack.rs)
   as [`Frame::materialize_spill`](../src/bytevm.rs), before requesting the
@@ -1399,8 +1438,19 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
   then commits the original interval with the edits in call order. This
   includes formerly spilled slots and repeated writes to one slot.
   `example_spilled_closer_edits` checks that the last write to an initially
-  spilled slot wins, not either closer's return value. Register aliases,
-  callback edits, handler lookup and scheduling are adapter inputs.
+  spilled slot wins, not either closer's return value.
+  `live_return_with_closers` uses the same live-reply loop as CLOSE for
+  every valid fixed or open RETURN interval after successful setup.
+  It binds A from the fetched word and uses the pending count (`B - 1`
+  or saved top minus A). The first visit preserves the logical window
+  and existing model cell identities through materialization if needed.
+  The commit reads the saved interval from the edited live bank, not the
+  initial snapshot or the closer's reply values. On refusal, failure or
+  outstanding park, the visit records the exact stop and leaves later
+  normal slots and offers untouched. In addition to the spilled-slot
+  witness, the in-bank `RETURN 1 3 0k` and `RETURN 1 0 0k` witnesses yield
+  twice and return the edited 99 instead of 42. Actual alias projections,
+  callback edits, handler lookup and scheduling are inputs.
   `example_open_return` checks `[7, 42]` after each of three closers (one
   yields) and at commit, with `42` initially in spill. It also checks an
   error, an outstanding yield, overflow and a missing method at the second slot, while the
@@ -1474,8 +1524,8 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
 | 51 NOT | `register_step` | — | — | — |
 | 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
-| 53 CONCAT | `register_concat_outcome` (`register_step`, `reduce_concat`) | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
-| 54 CLOSE | `register_step`, `normal_close_step`, `register_close_outcome` | D | `step_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
+| 53 CONCAT | `live_concat` (`register_step`, `live_reduce_pair`) | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
+| 54 CLOSE | `register_step`, `normal_close_step`, `live_close` | D | `step_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
 | 57 EQ | `register_step` | R | `compare_post` | binary answers |
@@ -1490,8 +1540,8 @@ Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, select, blame |
-| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, downstream dispatcher refusal, caller retention, blame |
-| 70 RETURN | `register_step`, `normal_close_step`, `return_with_closers`, `spilled_closer_return` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
+| 69 TAILCALL | `register_step`, `departing_tail_receiver` | R, T; actual receiver and fault handoff | `transfer_post` + E (preflight), `protected_recovery_enabled` | Cells, admission/refusal, caller retention, recovery search and outcome, blame |
+| 70 RETURN | `register_step`, `normal_close_step`, `live_return_with_closers` | D; edited fixed, in-bank open and spilled open intervals | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers and modeled edits |
 | 71 RETURN0 | `register_step` | `short_return_to_caller` | — | lower Lua receiver |
 | 72 RETURN1 | `register_step` | `short_return_to_caller` | `step_post` + E | lower Lua receiver |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | conditional on the numeric advance: no proof the loop iterates |
