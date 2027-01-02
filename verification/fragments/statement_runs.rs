@@ -194,6 +194,15 @@ pub(super) proof fn group_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGr
     groups[k]
 }
 
+pub(in super::super) proof fn first_goto_group(ss:Seq<Stmt>,l:LayoutBlock,a:Gen)
+    requires grouped_runs(ss,l.sites,l.runs,a,layout_image(l,a)),
+        l.sites.len()>0, l.sites[0].jump_words.is_some(),
+    ensures l.sites[0].jump_words.unwrap().0==a,
+{
+    group_image(ss,l.sites,l.runs,a,layout_image(l,a));
+    assert(group_site(l.runs[0],l.sites[0]));
+}
+
 pub(in super::super) proof fn goto_group_image(ss:Seq<Stmt>,l:LayoutBlock,a:Gen,i:int)
     requires grouped_runs(ss,l.sites,l.runs,a,layout_image(l,a)), 0<=i<l.sites.len(), l.sites[i].jump_words.is_some(),
     ensures prefix(l.sites[i].jump_words.unwrap().1.code,layout_image(l,a).code),

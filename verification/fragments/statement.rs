@@ -3300,6 +3300,29 @@ proof fn quiet_leave(s:Store,t:Store)
     reveal(clip);
 }
 
+pub(super) open spec fn terminal_entry_goto(b:Block) -> bool {
+    b.len()>1 && b@[0] is Goto && label_index(b@,b@[0]->Goto_0@)==Some((b.len()-1) as int)
+}
+
+pub(super) proof fn terminal_goto_block(b:Block,g:Scope,x:Ctx,s:Store)
+    requires terminal_entry_goto(b), s.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
+    ensures block_run(b,g,x,s)==Some((Outcome::Normal,s)),
+{
+    let base=s.locals.len() as usize;
+    let to=(b.len()-1) as int;
+    let name=b@[0]->Goto_0@;
+    source_goto(b,g,base as int,false,0,g,x,s,1,name,to);
+    assert(label_frontier(b@,to,false)==0);
+    goto_lowering::no_declared_slots(b@);
+    leave_jump_view(base,s);
+    walk_end(b,g,base as int,false,g,x,s,0);
+    assert(label_walk(b,g,base as int,false,0,g,x,s,1)==Some((g,Outcome::Normal,s)));
+    completed_walk(b,g,x,s,false,1);
+    ordinary_exit(b,g,x,s,g,Outcome::Normal,s);
+    assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+    quiet_leave(s,s);
+}
+
 #[verifier::spinoff_prover]
 proof fn singleton_source(body:Block,st:Stmt,g:Scope,x:Ctx,s:Store)
     requires body@==seq![st], step_in(st,g,x,s,true).is_some() ==> !(step_in(st,g,x,s,true).unwrap().1 is Goto),
