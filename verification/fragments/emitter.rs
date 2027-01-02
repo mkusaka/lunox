@@ -20,6 +20,7 @@ pub(crate) mod retarget;
 
 #[path = "line_records.rs"]
 mod line_records;
+pub(crate) use line_records::{line_buffer_ready, records_flushed};
 
 #[path = "prototype_lines.rs"]
 mod prototype_lines;

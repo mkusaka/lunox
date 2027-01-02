@@ -5785,6 +5785,9 @@ impl View for Generator<'_> {
 
 }
 
+#[path = "published_lines.rs"]
+mod published_lines;
+
 #[path = "binary_lines.rs"]
 mod binary_lines;
 use binary_lines::{binary_span_erasure, without_binary_span};
