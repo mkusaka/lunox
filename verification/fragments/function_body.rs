@@ -10,8 +10,8 @@ use return_shape::vararg_adjustment;
 use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_return_grows, main_generator, vararg_prep_grows};
 use super::statement::linear_goto::linear_function_cannot_goto;
 use super::statement::source_layout::{LayoutBlock, empty_layout, layout_block, pending_recorded};
-use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane,
-    function_block_view, function_statement_exit, housed, linear_block_run, runs, statements, steps, stmt_run, upto};
+use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, ended_heap, entered, entered_sane,
+    function_block_view, function_statement_exit, housed, leave_store_heap, linear_block_run, runs, statements, steps, stmt_run, upto};
 use super::exit_rewrite::{rewritten_reaches, rewritten_return};
 use super::world_threading::{threaded_reaches, threaded_rejection, threaded_return};
 use crate::branch::threading::{is_jump, same_jump_lengths, unchanged_non_jump};
@@ -213,7 +213,7 @@ proof fn terminal_return(a:Gen,b:Gen,raw:Gen,adj:int,x:Ctx,c:Snapshot,d:Snapshot
     assert(raw.code[d.3]==raw.code.last());
     reveal(return_at);
     assert(d.0.subrange(b.top,b.top) =~= Seq::<Value>::empty());
-    reflected_heap(b,x,d,t);
+    ended_heap(b,x,raw.code,c,d,t);
     assert(return_at(x.l,d,raw.code,None)==Some((Seq::<Value>::empty(),store_heap(t))));
     assert(open_run(x.l,d,raw.code,None,0)==Some((d,None)));
     reveal(return_trace);
@@ -228,7 +228,7 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         begins(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top),
+        !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
         linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
@@ -273,9 +273,11 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
             same_jump_lengths(special,b.code);
         }
         publish_return(x,raw.code,special,b.code,c,d,Seq::empty(),store_heap(t));
-        let reply=drain_scope(a.top as usize,t.locals,store_heap(t),None).unwrap();
-        drain_prefix(a.top as usize,d.0.take(x.l.regs.len() as int),t.locals,store_heap(t),None,reply);
-        assert(store_heap(block_run(body,a.scope,x,s).unwrap().1)==reply.1);
+        let base=a.top as usize;
+        let h=store_heap(t);
+        let reply=drain_scope(base,t.locals,h,None).unwrap();
+        drain_prefix(base,d.0.take(x.l.regs.len() as int),t.locals,h,None,reply);
+        leave_store_heap(base,t,reply);
         reveal(body_returns);
     }
 }
@@ -336,7 +338,7 @@ proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,
         begins(0,b,x,b.code,c),
         x.l.hidden, x.l.fixed==0, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], c.0[x.l.regs.len() as int]==env,
-        !close_pending(c.1,0),
+        !close_pending(c.1,0), super::super::super::capture::open_below(c.1,0),
         linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))),
 {
@@ -358,7 +360,7 @@ proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,
 closed spec fn main_frame(b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>) -> bool {
     begins(0,b,x,b.code,c) && x.l.hidden && x.l.fixed==0 && x.l.args@==args && args.len()<=i64::MAX
         && 0<x.l.regs.len()<c.0.len() && x.l.up@==seq![x.l.regs.len()] && c.0[x.l.regs.len() as int]==env
-        && !close_pending(c.1,0)
+        && !close_pending(c.1,0) && super::super::super::capture::open_below(c.1,0)
 }
 
 // This is the postcondition of the shared production main emitter,
@@ -402,7 +404,8 @@ pub(crate) closed spec fn child_fallthrough(a:Gen,b:Gen,body:Block) -> bool {
     &&& function_body_words(a,b,body,body_adjustment(a),false)
     &&& forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
-        && !close_pending(store(a,x,c).log,a.top) && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
+        && !close_pending(store(a,x,c).log,a.top) && super::super::super::capture::open_below(c.1,a.top)
+        && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal ==>
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1)
 }
@@ -432,7 +435,8 @@ proof fn child_return_rule(a:Gen,b:Gen,body:Block,adj:int)
     reveal(child_fallthrough);
     assert forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
-        && !close_pending(store(a,x,c).log,a.top) && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
+        && !close_pending(store(a,x,c).log,a.top) && super::super::super::capture::open_below(c.1,a.top)
+        && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal implies
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1) by {
         compiled_block_returns(a,b,body,adj,false,x,c);
@@ -447,6 +451,7 @@ proof fn published_return_allocations(a:Gen,b:Gen,body:Block,es:Vec<Expr>,x:Ctx,
         body@==seq![Stmt::Return(es)], es@.len()==2,
         es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
         c.2+1<usize::MAX, c.1.len()<usize::MAX, !close_pending(c.1,a.top),
+        super::super::super::capture::open_below(c.1,a.top),
         child_prototype::make_source_closure(x,statement::table_before_return(store(a,x,c))).is_some(),
     ensures exists |d:Snapshot,h:Heap,vs:Seq<Value>| #[trigger] return_trace(x.l,b.code,c,d,vs,h)
         && vs==seq![Value::Table(c.2),Value::Closure((c.2+1) as usize,child_prototype::child_index(x,(c.2+1) as usize))],
@@ -464,8 +469,8 @@ proof fn published_child_empty(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,x:Ctx,c:
     requires child_fallthrough(a,b,body), raw.code@==b.code, same_executable(raw,p),
         begins(a.code.len() as int,b,x,p.code@,c), a.exits==b.exits, 0<=a.top<=255,
         !x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
-        block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
+        !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
+        linear_block_run(body,a.scope,x,store(a,x,c)).is_some(), block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
     ensures empty_fallthrough(a,Gen {code:p.code@,..b},x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1),
 {
     published_header(raw,p);

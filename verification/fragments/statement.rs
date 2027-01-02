@@ -92,6 +92,13 @@ pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Sna
 {
 }
 
+pub(super) proof fn ended_heap(g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,t:Store)
+    requires ended(g,x,code,c,d,t),
+    ensures heap(x.l,d)==store_heap(t),
+{
+    reflected_heap(g,x,d,t);
+}
+
 // The simulation theorem for a statement. Scratch registers above the
 // locals are free afterwards.
 pub(crate) closed spec fn performs(a: Gen, b: Gen, act: Act) -> bool {
@@ -2667,6 +2674,22 @@ proof fn leave_store_idle(t:Store)
     assert(clip(t,n).locals =~= t.locals);
 }
 
+pub(super) proof fn leave_store_heap(level:usize,t:Store,reply:(Option<Value>,Heap))
+    requires level<=t.locals.len(), drain_scope(level,t.locals,store_heap(t),None)==Some(reply),
+    ensures leave_store(level,t).is_some(), store_heap(leave_store(level,t).unwrap().1)==reply.1,
+        leave_store(level,t).unwrap().0==if reply.0.is_none() {Outcome::Normal} else {Outcome::Raised(reply.0.unwrap())},
+{
+    use super::super::super::capture;
+    let h=store_heap(t);
+    capture::published(capture::open_slots(t.log),t.locals);
+    assert(t.locals.take(t.locals.len() as int) =~= t.locals);
+    drain_prefix(level,t.locals,t.locals,h,None,reply);
+    let slots=capture::open_slots(reply.1.log);
+    capture::publish_refreshed(slots,t.locals,reply.1.open);
+    capture::refresh_length(t.locals,reply.1.open);
+    capture::publish_prefix(slots,reply_store(t,reply.1).locals,level as int);
+}
+
 // Only labels directly declared by this block are visible to its jump
 // resolver. A jump propagates outward until one of these searches succeeds.
 pub(crate) closed spec fn label_index(ss:Seq<Stmt>,name:Seq<char>) -> Option<int>
@@ -3258,34 +3281,23 @@ pub(super) proof fn linear_agrees(body:Block,g:Scope,x:Ctx,s:Store)
     }
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn function_block_view(body:Block,g:Scope,x:Ctx,s:Store)
     requires linear_block_run(body,g,x,s).is_some(), s.locals.len()<=usize::MAX,
-        !close_pending(s.log,s.locals.len() as int),
+        !close_pending(s.log,s.locals.len() as int), super::super::super::capture::open_below(s.log,s.locals.len() as int),
     ensures !declares_label(body@), stmt_run(body@,g,x,s).is_some(),
         ({ let (_,o,t)=stmt_run(body@,g,x,s).unwrap();
-            if o is Normal {
-                let drained=drain_scope(s.locals.len() as usize,t.locals,store_heap(t),None);
-                &&& drained.is_some()
-                &&& block_run(body,g,x,s)==Some((
-                    if drained.unwrap().0.is_none() { Outcome::Normal } else { Outcome::Raised(drained.unwrap().0.unwrap()) },
-                    Store { locals:clip(t,s.locals.len() as int).locals, outside:drained.unwrap().1.outside,
-                        log:drained.unwrap().1.log, id:drained.unwrap().1.id }))
-            } else { block_run(body,g,x,s)==Some((o,clip(t,s.locals.len() as int))) }
+            block_run(body,g,x,s)==if o is Normal { leave_store(s.locals.len() as usize,t) }
+                else { Some((o,clip(t,s.locals.len() as int))) }
         }),
 {
     linear_agrees(body,g,x,s);
-    reveal(linear_block_run);
-    reveal(run_block);
-    reveal(leave_store);
     if body@.len()==0 {
+        reveal(linear_block_run);
+        reveal(run_block);
         reveal(stmt_run);
-        reveal(drain_scope);
-        assert(drain_scope(s.locals.len() as usize,s.locals,store_heap(s),None)==Some((None,store_heap(s))));
-        assert(clip(s,s.locals.len() as int)==s) by {
-            reveal(clip);
-            assert(s.locals.take(s.locals.len() as int) =~= s.locals);
-        }
-    }
+        leave_store_idle(s);
+    } else { linear_outcome(body,g,x,s); }
 }
 
 pub(crate) closed spec fn block_meaning(b:Block,g:Scope) -> Blocks { |x:Ctx,s:Store| linear_block_run(b,g,x,s) }
@@ -3410,7 +3422,8 @@ pub(crate) closed spec fn steps(a: Gen, b: Gen, act: Steps) -> bool {
 pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot)
     -> (d:Snapshot)
     requires steps(a,b,upto(body@,a.scope,body@.len() as int)), a.exits==b.exits,
-        begins(a.code.len() as int,b,x,code,c), stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
+        begins(a.code.len() as int,b,x,code,c), super::super::super::capture::open_below(c.1,a.top),
+        stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
         !(stmt_run(body@,a.scope,x,store(a,x,c)).unwrap().1 is Goto),
     ensures ({ let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
         &&& arrived(a,b,x,code,c,d,o,t,b.code.len() as int)

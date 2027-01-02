@@ -160,7 +160,7 @@ pub(super) proof fn compiled_child_closure(before:Gen,parent:Gen,after:Gen,entry
 proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:Ctx,c:Snapshot)
     requires prepared_child(before,parent,entry,p,body), 0<=entry.top<=255,
         (!x.l.hidden && entry.scope.flags!=2 || entry.code.len()>0 && tag(entry.code[0])==83),
-        !close_pending(store(entry,x,c).log,entry.top),
+        !close_pending(store(entry,x,c).log,entry.top), capture::open_below(c.1,entry.top),
         statement::linear_block_run(body,entry.scope,x,store(entry,x,c)).is_some(),
         forall |b:Gen| #[trigger] child_fallthrough(entry,b,body) && p.code@==b.code && closure_bindings(parent,p,b.captured)
             ==> statement::begins(entry.code.len() as int,b,x,p.code@,c) && b.exits==entry.exits,
