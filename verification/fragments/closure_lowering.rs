@@ -132,11 +132,46 @@ pub(super) proof fn closures_absorb(parent:Seq<u32>,child:Seq<u32>,before:Seq<cr
     }
 }
 
+pub(crate) closed spec fn named_slot(g:Gen,r:int) -> bool {
+    exists |i:int| 0<=i<g.scope.locals.len() && (#[trigger] g.scope.locals[i]).1==r
+}
+
+pub(super) proof fn named_slot_at(g:Gen,i:int)
+    requires 0<=i<g.scope.locals.len(),
+    ensures named_slot(g,g.scope.locals[i].1 as int),
+{}
+
+pub(super) proof fn unnamed_slot(g:Gen,r:int)
+    requires forall |i:int| 0<=i<g.scope.locals.len() ==> (#[trigger] g.scope.locals[i]).1!=r,
+    ensures !named_slot(g,r),
+{}
+
+pub(super) open spec fn names_below(a:Gen,b:Gen) -> bool {
+    &&& a.top<=b.top && prefix(a.scope.locals,b.scope.locals)
+    &&& forall |i:int| a.scope.locals.len()<=i<b.scope.locals.len() ==> a.top<=(#[trigger] b.scope.locals[i]).1
+}
+
+pub(super) proof fn names_below_slot(a:Gen,b:Gen,r:int)
+    requires names_below(a,b), 0<=r<a.top, named_slot(b,r),
+    ensures named_slot(a,r),
+{
+    let i=choose |i:int| 0<=i<b.scope.locals.len() && (#[trigger] b.scope.locals[i]).1==r;
+    assert(a.scope.locals[i]==b.scope.locals[i]);
+}
+
+pub(crate) open spec fn captures_named(g:Gen,p:crate::lowering::fixed::sequence::Proto) -> bool {
+    forall |i:int| 0<=i<p.upvalues.len() && (#[trigger] p.upvalues@[i]).in_stack
+        && p.upvalues@[i].index<g.top ==> named_slot(g,p.upvalues@[i].index as int)
+}
+
+// A child can capture only named slots below the incoming lexical frontier.
+// Registers above that frontier can become locals within the emitted range.
 pub(crate) open spec fn closure_extension(a:Gen,b:Gen) -> bool {
     if a.code.len()==b.code.len() && a.children==b.children { true }
     else {
         a.code.len()<=b.code.len() && prefix(a.children,b.children)
             && closures_marked(b.code.skip(a.code.len() as int),b.children,scanned_flags(b.children,a.children.len() as int))
+            && forall |p:int| a.children.len()<=p<b.children.len() ==> captures_named(a,#[trigger] b.children[p])
     }
 }
 
@@ -158,8 +193,20 @@ pub(super) proof fn appended_plain_closures(a:Gen,b:Gen,w:u32)
 #[verifier::spinoff_prover]
 pub(super) proof fn closure_extensions_join(a:Gen,b:Gen,c:Gen)
     requires closure_extension(a,b), closure_extension(b,c), prefix(b.code,c.code),
+        b.children!=c.children ==> names_below(a,b),
     ensures closure_extension(a,c),
 {
+    assert forall |p:int| a.children.len()<=p<c.children.len() implies captures_named(a,#[trigger] c.children[p]) by {
+        if p<b.children.len() { assert(c.children[p]==b.children[p]); }
+        else {
+            let child=c.children[p];
+            assert(captures_named(b,child));
+            assert forall |i:int| 0<=i<child.upvalues.len() && (#[trigger] child.upvalues@[i]).in_stack
+                && child.upvalues@[i].index<a.top implies named_slot(a,child.upvalues@[i].index as int) by {
+                names_below_slot(a,b,child.upvalues@[i].index as int);
+            }
+        }
+    }
     if a.code.len()==b.code.len() && a.children==b.children { return; }
     if b.code.len()==c.code.len() && b.children==c.children {
         assert(b.code =~= c.code);
@@ -287,11 +334,12 @@ pub(super) proof fn mark_range_from_children(code:Seq<u32>,lo:int,hi:int,first:i
 pub(super) proof fn marked_child_addresses(l:&Layout,desc:Seq<capture::Descriptor>,
     child:crate::lowering::fixed::sequence::Proto,owners:Seq<bool>)
     requires capture::descriptor_cells(desc,child.upvalues@), marked_child(child,owners),
-        owners.len()<=l.regs.len(),
         forall |r:int| 0<=r<l.regs.len() ==> #[trigger] l.regs@[r]==r,
         forall |i:int| 0<=i<l.up.len() ==> #[trigger] l.up@[i]>=l.regs.len(),
-        forall |i:int| 0<=i<child.upvalues.len() && !(#[trigger] child.upvalues@[i]).in_stack
-            ==> child.upvalues@[i].index<l.up.len(),
+        forall |i:int| 0<=i<child.upvalues.len() ==> {
+            let d=#[trigger] child.upvalues@[i];
+            if d.in_stack {d.index<l.regs.len()} else {d.index<l.up.len()}
+        },
     ensures capture::captured_marked(l,desc,owners),
 {
     let ds=child.upvalues@;
@@ -325,6 +373,8 @@ pub(super) proof fn marked_range_step(l:Layout,code:Seq<u32>,lo:int,hi:int,d:Sna
     let w=code[d.3];
     if tag(w)==79 {
         let p=bx_of(w);
+        assert forall |i:int| 0<=i<children[p].upvalues.len() && (#[trigger] children[p].upvalues@[i]).in_stack
+            implies children[p].upvalues@[i].index<l.regs.len() by { assert(marked_child(children[p],owners)); }
         marked_child_addresses(&l,l.descriptors@[p]@,children[p],owners);
     }
     world_owners_step(l,d,code,owners);
@@ -337,7 +387,7 @@ pub(super) proof fn marked_probe(x:Ctx,raw:Seq<u32>,code:Seq<u32>,lo:int,hi:int,
     requires marked_range(raw,lo,hi,children,owners), 0<=lo<=hi<=raw.len(),
         forall |pc:int| 0<=pc<code.len() && tag(#[trigger] code[pc])==79 ==> lo<=pc<hi && code[pc]==raw[pc],
         world_trace(x.l,c,code,n)==Some(d), allocation_schedule(x,code,c),
-        descriptor_layout(x.l,children), heap_owners(heap(x.l,c),owners), owners.len()<=x.l.regs.len(),
+        descriptor_layout(x.l,children), heap_owners(heap(x.l,c),owners),
         forall |r:int| 0<=r<x.l.regs.len() ==> #[trigger] x.l.regs@[r]==r,
         forall |i:int| 0<=i<x.l.up.len() ==> #[trigger] x.l.up@[i]>=x.l.regs.len(),
     ensures heap_owners(heap(x.l,d),owners),
@@ -356,11 +406,12 @@ pub(super) proof fn marked_probe(x:Ctx,raw:Seq<u32>,code:Seq<u32>,lo:int,hi:int,
             let desc=x.l.descriptors@[p]@;
             let child=children[p];
             capture::admitted_child(&x.l,c.0,c.1,c.2,w);
-            assert forall |i:int| 0<=i<child.upvalues.len() && !(#[trigger] child.upvalues@[i]).in_stack
-                implies child.upvalues@[i].index<x.l.up.len() by {
+            assert forall |i:int| 0<=i<child.upvalues.len() implies {
+                let d=#[trigger] child.upvalues@[i];
+                if d.in_stack {d.index<x.l.regs.len()} else {d.index<x.l.up.len()}
+            } by {
                 capture::captured_slot(&x.l,desc,child.upvalues@,i);
-                assert(0<=i<desc.len() && !desc[i].in_stack);
-                assert(desc[i].index<x.l.up.len());
+                assert(0<=i<desc.len());
             }
             marked_child_addresses(&x.l,desc,child,owners);
         }

@@ -1330,8 +1330,12 @@ proof fn next_name(a: Gen, mid: Gen, b: Gen, names: Seq<String>, i: int)
 proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Seq<Expr>)
     requires
         sane(a), grows(a, ready), adjusted(a, ready, values, a.top, names.len() as int), declared(ready, b, names),
-    ensures scoped(a, b, names), performs(a, b, declaration(names, values, a.scope)),
+    ensures scoped(a, b, names), entered(a,b), performs(a, b, declaration(names, values, a.scope)),
 {
+    let n=a.scope.locals.len() as int;
+    assert forall |i:int| n<=i<b.scope.locals.len() implies a.top<=(#[trigger] b.scope.locals[i]).1 by {
+        assert(b.scope.locals[n+(i-n)].0==names[i-n]);
+    }
     let start = a.code.len() as int;
     let act = declaration(names, values, a.scope);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start, b, x, code, c)
@@ -3498,10 +3502,10 @@ pub(super) proof fn housed_top(a:Gen,b:Gen,n:int)
 
 #[verifier::spinoff_prover]
 proof fn arrival_from_suffix(a:Gen,m:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e:Snapshot,o:Outcome,u:Store,to:int)
-    requires entered(a,m), arrived(m,b,x,code,c,e,o,u,to), 0<=a.top, m.top<=x.l.regs.len()<=c.0.len(),
+    requires arrived(m,b,x,code,c,e,o,u,to), 0<=a.top<=m.top<=x.l.regs.len()<=c.0.len(),
+        a.code.len()<=m.code.len(), a.exits.len()<=m.exits.len(),
     ensures arrived(a,b,x,code,c,e,o,u,to),
 {
-    entered_sane(a,m);
     if let Outcome::Returned(vs,regs)=o {
         let h=store_heap(Store {locals:regs,..u});
         let bank=return_bank(x.l,code,e,h);
@@ -3563,6 +3567,9 @@ proof fn joined(a: Gen, m: Gen, b: Gen)
     }
     assert forall |i: int| 0 <= i < a.exits.len() implies #[trigger] b.exits[i] == a.exits[i] by {
         assert(m.exits[i] == a.exits[i]);
+    }
+    assert forall |i:int| a.scope.locals.len()<=i<b.scope.locals.len() implies a.top<=(#[trigger] b.scope.locals[i]).1 by {
+        if i<m.scope.locals.len() { assert(b.scope.locals[i]==m.scope.locals[i]); }
     }
     assert forall |i:int| 0<=i<a.children.len() implies #[trigger] b.children[i]==a.children[i] by {
         assert(b.children[i]==m.children[i]);
@@ -4942,7 +4949,7 @@ pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len() && a.top <= b.top && a.stack <= b.stack && a.outer == b.outer
     &&& forall |i: int| 0 <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
     &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured) && prefix(a.children,b.children)
-    &&& prefix(a.scope.locals, b.scope.locals)
+    &&& super::closure_lowering::names_below(a,b)
     &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed && a.scope.flags == b.scope.flags
     &&& prefix(a.exits, b.exits)
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> a.code.len() <= #[trigger] b.exits[j] < b.code.len()
@@ -5422,7 +5429,7 @@ proof fn scope_probe_owners(a:Gen,inner:Gen,x:Ctx,probe:Seq<u32>,c:Snapshot,e:Sn
         super::closure_lowering::marked_range(inner.code,a.code.len() as int,inner.code.len() as int,inner.children,owners),
         forall |pc:int| 0<=pc<probe.len() && tag(#[trigger] probe[pc])==79 ==>
             a.code.len()<=pc<inner.code.len() && probe[pc]==inner.code[pc],
-        super::super::super::capture::cells_owned(c.1,owners), owners.len()<=x.l.regs.len(),
+        super::super::super::capture::cells_owned(c.1,owners),
     ensures super::super::super::capture::cells_owned(e.1,owners),
 {
     use super::super::super::capture;
@@ -5626,7 +5633,7 @@ proof fn marked_body_exit(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,act:
     requires entered(a,b), halts(a,b,x,code,c,to), runs(a,b,act), act(x,store(a,x,c))==Some((o,t)),
         o is Normal || o is Broke,
         super::closure_lowering::marked_range(b.code,a.code.len() as int,b.code.len() as int,b.children,owners),
-        super::super::super::capture::cells_owned(c.1,owners), owners.len()<=x.l.regs.len(),
+        super::super::super::capture::cells_owned(c.1,owners),
     ensures super::super::super::capture::cells_owned(t.log,owners),
 {
     let probe=scope_probe(a,b,x,code,c,to);
@@ -7210,6 +7217,48 @@ proof fn counted_meaning(name: String, first: Expr, last: Expr, step: Expr, body
     reveal(counted);
 }
 
+#[verifier::spinoff_prover]
+proof fn unnamed_capture_scan(a:Gen,b:Gen,reg:usize)
+    requires closure_extension(a,b), reg<a.top, !super::closure_lowering::named_slot(a,reg as int),
+    ensures !children_capture(b.children,a.children.len() as int,b.children.len() as int,Some(reg)),
+{
+    if children_capture(b.children,a.children.len() as int,b.children.len() as int,Some(reg)) {
+        let first=a.children.len() as int;
+        let p=choose |p:int| first<=p<b.children.len() && #[trigger] has_capture(b.children[p],Some(reg),b.children[p].upvalues.len() as int);
+        let child=b.children[p];
+        let i=choose |i:int| 0<=i<child.upvalues.len() && (#[trigger] child.upvalues@[i]).in_stack && child.upvalues@[i].index==reg;
+        assert(super::closure_lowering::captures_named(a,child));
+        assert(super::closure_lowering::named_slot(a,reg as int));
+    }
+}
+
+pub(crate) open spec fn counted_owners(base:int,closed:bool) -> Seq<bool> {
+    Seq::new(256,|r:int| r!=base && r!=base+1 && (closed || r!=base+2))
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_range(p:Gen,q:Gen,base:int,closed:bool)
+    requires closure_extension(p,q), 0<=base<=253,
+        !children_capture(q.children,p.children.len() as int,q.children.len() as int,Some(base as usize)),
+        !children_capture(q.children,p.children.len() as int,q.children.len() as int,Some((base+1) as usize)),
+        !closed ==> !children_capture(q.children,p.children.len() as int,q.children.len() as int,Some((base+2) as usize)),
+    ensures super::closure_lowering::marked_range(q.code,p.code.len() as int,q.code.len() as int,q.children,counted_owners(base,closed)),
+{
+    extension_range(p,q);
+    let owners=counted_owners(base,closed);
+    let first=p.children.len() as int;
+    let end=q.children.len() as int;
+    assert forall |i:int| first<=i<end implies super::closure_lowering::marked_child(#[trigger] q.children[i],owners) by {
+        let child=q.children[i];
+        assert forall |j:int| 0<=j<child.upvalues.len() && (#[trigger] child.upvalues@[j]).in_stack implies
+            child.upvalues@[j].index<owners.len() && owners[child.upvalues@[j].index as int] by {
+            let r=child.upvalues@[j].index as usize;
+            if r==base || r==base+1 || (!closed && r==base+2) { scan_mark_child(q.children,first,i,r,j); }
+        }
+    }
+    super::closure_lowering::mark_range_from_children(q.code,p.code.len() as int,q.code.len() as int,first,end,q.children,owners);
+}
+
 // The parts of the finished loop: three values, FORPREP, the body, the
 // CLOSE of a captured variable and FORLOOP.
 pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen,
@@ -7223,10 +7272,12 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
     &&& p.top == a.top + 3 && p.top <= p.stack && p.code.len() == pc + 1 && p.exits == a.exits
     &&& widened(p, q) && runs(p, q, block_meaning(body, p.scope))
     &&& w.top == p.top && w.scope == p.scope && w.exits == q.exits && w.outer == q.outer
-    &&& prefix(q.constants, w.constants) && prefix(q.captured, w.captured) && q.stack <= w.stack
+    &&& prefix(q.constants,w.constants) && prefix(q.captured,w.captured) && prefix(q.children,w.children) && q.stack<=w.stack
     &&& prefix(v3.constants, w.constants) && prefix(v3.captured, w.captured) && prefix(v3.children,w.children) && v3.stack <= w.stack
         && v3.outer == w.outer
     &&& q.code.len() <= back <= q.code.len() + 1
+    &&& super::closure_lowering::marked_range(q.code,p.code.len() as int,q.code.len() as int,q.children,
+        counted_owners(a.top,back==q.code.len()+1))
     &&& forall |k: int| 0 <= k < q.code.len() && k != pc ==> #[trigger] w.code[k] == q.code[k]
     &&& forall |k: int| 0 <= k < v3.code.len() ==> #[trigger] w.code[k] == v3.code[k]
     &&& back == q.code.len() + 1 ==> tag(w.code[q.code.len() as int]) == 54
@@ -7270,120 +7321,228 @@ proof fn counted_cut_step(q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,base:i
     at
 }
 
-// From the start of the body, with n further passes to go.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(70)]
-proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
-                        first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>,
-                        origin:Snapshot, c: Snapshot, n: u64, k: i64, o: Outcome, out: Store, to: int)
-    requires
-        sane(a), counted_parts(a, v1, v2, v3, p, q, w, first, last, step, body),
-        p.scope == counting(a.scope, name, a.top), widened(a, outside(a, w)),
-        c.3 == v3.code.len() + 1, halts(a, outside(a, w), x, code, origin, to),
-        reaches(x.l,code,origin,c), c.0.len()==origin.0.len(),
-        c.0[a.top] == Value::Int(n as i64), c.0[a.top + 1] == Value::Int(k), c.0[a.top + 2] is Int,
-        iterate(body, p.scope, x, a.top, n, k, store(p, x, c)) == Some((o, out)),
-    ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to),
+proof fn counted_body_frame(a:Gen,v1:Gen,v2:Gen,v3:Gen,p:Gen,q:Gen,w:Gen,first:Expr,last:Expr,step:Expr,body:Block,
+    x:Ctx,code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int)
+    requires counted_parts(a,v1,v2,v3,p,q,w,first,last,step,body), halts(a,outside(a,w),x,code,origin,to),
+        reaches(x.l,code,origin,c), c.3==p.code.len(), c.0.len()==origin.0.len(), p.scope.flags==a.scope.flags,
+        super::super::super::capture::open_below(c.1,p.top),
+    ensures halts(p,q,x,code,c,to), forall |i:int| q.code.len()<=i<w.code.len() ==> #[trigger] code[i]==w.code[i],
+{
+    let v=outside(a,w);
+    let av=aim(a,v,code);
+    let pq=aim(p,q,code);
+    allocation_schedule_reached(x,code,origin,c);
+    served(x,pq,av);
+    assert forall |i:int| p.code.len()<=i<q.code.len() implies #[trigger] code[i]==pq.code[i] by {
+        if !stopped(p,q,i) {
+            assert(!stopped(a,v,i));
+            assert(code[i]==av.code[i] && w.code[i]==q.code[i]);
+        }
+    }
+    assert forall |j:int| p.exits.len()<=j<q.exits.len() implies
+        jumps_to(code,#[trigger] q.exits[j] as int,to) by { assert(v.exits[j]==q.exits[j]); }
+    assert(starts(p.code.len() as int,pq,x,code,c));
+    assert forall |i:int| q.code.len()<=i<w.code.len() implies #[trigger] code[i]==w.code[i] by {
+        assert(!stopped(a,v,i)) by {
+            assert forall |j:int| a.exits.len()<=j<v.exits.len() implies #[trigger] v.exits[j]!=i by {
+                assert(q.exits[j]==v.exits[j]);
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_epilogue(a:Gen,p:Gen,q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,u:Store,pc:int,back:int,n:u64,k:i64)
+    -> (e:Snapshot)
+    requires 0<=a.top, a.top+3==p.top==q.top<=x.l.regs.len()<=c.0.len(), ended(q,x,code,c,d,u),
+        0<=pc<q.code.len()<=back<=q.code.len()+1 && back+1<code.len(),
+        back==q.code.len()+1 ==> tag(code[q.code.len() as int])==54 && a_of(code[q.code.len() as int])==a.top+2,
+        tag(code[back])==73 && a_of(code[back])==a.top && back+1-bx_of(code[back])==pc+1,
+        u.locals[a.top]==Value::Int(n as i64), u.locals[a.top+1]==Value::Int(k), u.locals[a.top+2] is Int,
+        !close_pending(u.log,a.top+2),
+        super::super::super::capture::cells_owned(u.log,counted_owners(a.top,back==q.code.len()+1)),
+    ensures reaches(x.l,code,c,e), e.0.len()==c.0.len(), super::super::super::capture::open_below(e.1,a.top),
+        if n==0 {e.3==back+1 && reflects(a,x,e,clip(counted_cut(a.top,u),a.top))}
+        else {e.3==pc+1 && reflects(p,x,e,passed_on(counted_cut(a.top,u),a.top,n,k))},
+{
+    use super::super::super::capture;
+    let base=a.top;
+    let owners=counted_owners(base,back==q.code.len()+1);
+    let cut=counted_cut(base,u);
+    let at=if back==q.code.len()+1 {
+        counted_cut_step(q,x,code,c,d,base,u)
+    } else {
+        stay(x.l,code,d);
+        capture::owned_cut_below(u.log,owners,base+2,p.top);
+        assert(cut==u) by {
+            let slots=capture::open_slots(u.log);
+            assert(slots.filter(|r:int| 0<=r<base+2) =~= slots);
+        }
+        d
+    };
+    detached_heap_view((base+2) as usize,store_heap(u));
+    capture::owners_keep(u.log,at.1,owners);
+    capture::owned_cut_below(at.1,owners,base,base+2);
+    join(x.l,code,c,d,at);
+    let size=x.l.regs.len() as int;
+    let regs=d.0.take(size);
+    assert(regs.take(p.top) =~= u.locals);
+    assert((n as i64) as u64 == n) by(bit_vector);
+    let next=advance_regs(regs,base);
+    let target=if n==0 {back+1} else {pc+1};
+    scalar_step(x.l,code,at,next,target);
+    let e=(next+at.0.skip(size),at.1,at.2,target);
+    join(x.l,code,c,at,e);
+    assert(e.0.skip(size) =~= u.outside);
+    assert(e.1==cut.log && e.2==u.id);
+    if n==0 {
+        assert(e.0.take(base) =~= u.locals.take(base));
+        assert(reflects(a,x,e,clip(cut,base)));
+    } else {
+        assert(e.0.take(p.top) =~= passed_on(cut,base,n,k).locals);
+        assert(reflects(p,x,e,passed_on(cut,base,n,k)));
+    }
+    e
+}
+
+proof fn counted_iteration(body:Block,g:Scope,x:Ctx,base:int,n:u64,k:i64,t:Store,o:Outcome,out:Store)
+    requires iterate(body,g,x,base,n,k,t)==Some((o,out)),
+    ensures ({let run=linear_block_run(body,g,x,t); let (oc,u)=run.unwrap();
+        &&& run.is_some()
+        &&& if oc is Normal {
+            let cut=counted_cut(base,u);
+            &&& u.locals.len()==base+3 && u.locals[base]==Value::Int(n as i64)
+            &&& u.locals[base+1]==Value::Int(k) && u.locals[base+2] is Int && !close_pending(u.log,base+2)
+            &&& if n==0 {o==oc && out==cut}
+                else {iterate(body,g,x,base,(n-1) as u64,k,passed_on(cut,base,n,k))==Some((o,out))}
+        } else {o==oc && out==u}
+    }),
+{ reveal_with_fuel(iterate_in,1); }
+
+#[verifier::spinoff_prover]
+proof fn counted_escape(a:Gen,p:Gen,q:Gen,v:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,o:Outcome,u:Store,to:int)
+    requires arrived(p,q,x,code,c,d,o,u,to), !(o is Normal), q.code.len()<=v.code.len(), q.exits==v.exits,
+        0<=a.top<=p.top<=x.l.regs.len()<=c.0.len(), a.code.len()<=p.code.len(), a.exits==p.exits,
+    ensures arrived(a,v,x,code,c,d,o,clip(u,a.top),to),
+{
+    assert(arrived(p,v,x,code,c,d,o,u,to));
+    arrival_from_suffix(a,p,v,x,code,c,d,o,u,to);
+    if a.top<=u.locals.len() {
+        assert(u.locals.take(a.top).take(a.top) =~= u.locals.take(a.top));
+    }
+    assert(clip(clip(u,a.top),a.top)==clip(u,a.top));
+}
+
+proof fn same_body_entry(p:Gen,q:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e:Snapshot,to:int)
+    requires halts(p,q,x,code,c,to), reaches(x.l,code,c,e), e.3==c.3, e.0.len()==c.0.len(),
+        super::super::super::capture::open_below(e.1,p.top),
+    ensures halts(p,q,x,code,e,to),
+{
+    allocation_schedule_reached(x,code,c,e);
+}
+
+closed spec fn counted_footer(a:Gen,p:Gen,q:Gen,v:Gen,code:Seq<u32>) -> bool {
+    let back=v.code.len()-1;
+    &&& entered(p,q) && 0<=a.top && a.top+3==p.top==q.top && v.top==a.top && a.exits==p.exits && q.exits==v.exits
+    &&& a.code.len()<=p.code.len() && 0<p.code.len()<=q.code.len()<=back<=q.code.len()+1 && back+1<code.len()
+    &&& tag(code[back])==73 && a_of(code[back])==a.top && back+1-bx_of(code[back])==p.code.len()
+    &&& back==q.code.len()+1 ==> tag(code[q.code.len() as int])==54 && a_of(code[q.code.len() as int])==a.top+2
+    &&& super::closure_lowering::marked_range(q.code,p.code.len() as int,q.code.len() as int,q.children,
+        counted_owners(a.top,back==q.code.len()+1))
+}
+
+proof fn counted_body_result(p:Gen,q:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,to:int) -> (result:(Outcome,Store,Snapshot))
+    requires halts(p,q,x,code,c,to), runs(p,q,block_meaning(body,p.scope)),
+        linear_block_run(body,p.scope,x,store(p,x,c)).is_some(),
+    ensures linear_block_run(body,p.scope,x,store(p,x,c))==Some((result.0,result.1)),
+        arrived(p,q,x,code,c,result.2,result.0,result.1,to),
+{
+    hide(arrived);
+    let t=store(p,x,c);
+    block_means(body,p.scope,x,t);
+    let (o,u)=linear_block_run(body,p.scope,x,t).unwrap();
+    let d=choose |d:Snapshot| #[trigger] arrived(p,q,x,code,c,d,o,u,to);
+    (o,u,d)
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_normal_edge(a:Gen,p:Gen,q:Gen,v:Gen,act:Blocks,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,n:u64,k:i64,u:Store,to:int)
+    -> (e:Snapshot)
+    requires counted_footer(a,p,q,v,code), halts(p,q,x,code,c,to), runs(p,q,act),
+        act(x,store(p,x,c))==Some((Outcome::Normal,u)), ended(q,x,code,c,d,u),
+        super::super::super::capture::cells_owned(c.1,counted_owners(a.top,v.code.len()==q.code.len()+2)),
+        u.locals[a.top]==Value::Int(n as i64), u.locals[a.top+1]==Value::Int(k), u.locals[a.top+2] is Int,
+        !close_pending(u.log,a.top+2),
+    ensures if n==0 { arrived(a,v,x,code,c,e,Outcome::Normal,clip(counted_cut(a.top,u),a.top),to) } else {
+        &&& reaches(x.l,code,c,e) && e.0.len()==c.0.len() && halts(p,q,x,code,e,to)
+        &&& super::super::super::capture::cells_owned(e.1,counted_owners(a.top,v.code.len()==q.code.len()+2))
+        &&& store(p,x,e)==passed_on(counted_cut(a.top,u),a.top,n,k)
+    },
+{
+    use super::super::super::capture;
+    let back=v.code.len()-1;
+    let owners=counted_owners(a.top,back==q.code.len()+1);
+    marked_body_exit(p,q,x,code,c,to,act,Outcome::Normal,u,owners);
+    let e=counted_epilogue(a,p,q,x,code,c,d,u,p.code.len()-1,back as int,n,k);
+    if n>0 {
+        capture::owners_at_entry(e.1,owners,a.top);
+        same_body_entry(p,q,x,code,c,e,to);
+    }
+    e
+}
+
+#[verifier::spinoff_prover]
+proof fn counted_once(a:Gen,p:Gen,q:Gen,v:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,n:u64,k:i64,o:Outcome,out:Store,to:int)
+    -> (next:(bool,Snapshot))
+    requires counted_footer(a,p,q,v,code), halts(p,q,x,code,c,to), runs(p,q,block_meaning(body,p.scope)),
+        super::super::super::capture::cells_owned(c.1,counted_owners(a.top,v.code.len()==q.code.len()+2)),
+        iterate(body,p.scope,x,a.top,n,k,store(p,x,c))==Some((o,out)),
+    ensures if next.0 { arrived(a,v,x,code,c,next.1,o,clip(out,a.top),to) } else {
+        &&& n>0 && reaches(x.l,code,c,next.1) && next.1.0.len()==c.0.len()
+        &&& halts(p,q,x,code,next.1,to)
+        &&& super::super::super::capture::cells_owned(next.1.1,counted_owners(a.top,v.code.len()==q.code.len()+2))
+        &&& iterate(body,p.scope,x,a.top,(n-1) as u64,k,store(p,x,next.1))==Some((o,out))
+    },
+{
+    hide(iterate);
+    hide(counted_footer);
+    let t=store(p,x,c);
+    counted_iteration(body,p.scope,x,a.top,n,k,t,o,out);
+    let (oc,u,d)=counted_body_result(p,q,body,x,code,c,to);
+    if !(oc is Normal) {
+        assert(0<=a.top<=p.top==q.top && a.code.len()<=p.code.len() && q.code.len()<=v.code.len()
+            && a.exits==p.exits && q.exits==v.exits) by { reveal(counted_footer); }
+        counted_escape(a,p,q,v,x,code,c,d,o,u,to);
+        (true,d)
+    } else {
+        block_means(body,p.scope,x,t);
+        let e=counted_normal_edge(a,p,q,v,block_meaning(body,p.scope),x,code,c,d,n,k,u,to);
+        (n==0,e)
+    }
+}
+
+// The recursive suffix depends only on the body entry and its footer, not
+// on the header expressions that ran before FORPREP.
+#[verifier::spinoff_prover]
+proof fn counted_passes(a:Gen,p:Gen,q:Gen,v:Gen,body:Block,x:Ctx,code:Seq<u32>,c:Snapshot,n:u64,k:i64,o:Outcome,out:Store,to:int)
+    requires counted_footer(a,p,q,v,code), halts(p,q,x,code,c,to), runs(p,q,block_meaning(body,p.scope)),
+        super::super::super::capture::cells_owned(c.1,counted_owners(a.top,v.code.len()==q.code.len()+2)),
+        iterate(body,p.scope,x,a.top,n,k,store(p,x,c))==Some((o,out)),
+    ensures ran(a,v,x,code,c,to,o,clip(out,a.top)),
     decreases n,
 {
-    reveal_with_fuel(iterate_in,1);
-    let v = outside(a, w);
-    let pc = v3.code.len() as int;
-    let back = w.code.len() - 1;
-    let base = a.top;
-    let av = aim(a, v, code);
-    allocation_schedule_reached(x,code,origin,c);
-    served(x, av, av);
-    assert(serves(x, av));
-    assert(a.code.len() <= v3.code.len());
-    assert(p.top <= x.l.regs.len());
-    assert(x.l.regs.len() <= c.0.len());
-    let t = store(p, x, c);
-    let pq = aim(p, q, code);
-    assert forall |i: int| p.code.len() <= i < q.code.len() implies #[trigger] code[i] == pq.code[i] by {
-        if !stopped(p, q, i) {
-            assert(!stopped(a, v, i)) by {
-                assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != i by {
-                    assert(q.exits[j] == v.exits[j]);
-                }
-            }
-            assert(code[i] == av.code[i]);
-            assert(w.code[i] == q.code[i]);
-        }
-    }
-    assert forall |j: int| p.exits.len() <= j < q.exits.len() implies
-        jumps_to(code, #[trigger] q.exits[j] as int, to) by { assert(v.exits[j] == q.exits[j]); }
-    assert(serves(x, pq)) by {
-        assert forall |i: int| 0 <= i < pq.constants.len() implies
-            x.l.constants@[i] == constant_value(#[trigger] pq.constants[i], x.l) by {
-            assert(av.constants[i] == pq.constants[i]);
-        }
-    }
-    assert(halts(p, q, x, code, c, to));
-    let act = block_meaning(body, p.scope);
-    assert(act(x,t)==linear_block_run(body,p.scope,x,t));
-    let (oc,u)=linear_block_run(body,p.scope,x,t).unwrap();
-    assert(ran(p, q, x, code, c, to, oc, u));
-    let d = choose |d: Snapshot| #[trigger] arrived(p, q, x, code, c, d, oc, u, to);
-    if !(oc is Normal) {
-        assert(o == oc && out == u);
-        assert(store(a, x, d).locals =~= store(p, x, d).locals.take(base));
-        assert(clip(clip(u, p.top), base).locals =~= clip(u, base).locals);
-        assert(store(v, x, d) == store(a, x, d));
-        assert(clip(clip(out, base), base).locals =~= clip(out, base).locals);
-        if oc is Broke { assert(store(a, x, d) == clip(clip(out, base), base)); }
-        else { assert(d.0.take(a.top) =~= clip(clip(out, base), base).locals); }
-        assert(arrived(a, v, x, code, c, d, o, clip(out, base), to));
-    } else {
-        assert(u.locals.len() == base + 3);
-        assert(d.0.take(p.top) =~= u.locals);
-        assert(d.0[base] == u.locals[base] && d.0[base + 1] == u.locals[base + 1] && d.0[base + 2] == u.locals[base + 2]);
-        let at: Snapshot = (d.0, d.1, d.2, back as int);
-        if back == q.code.len() + 1 {
-            assert(!stopped(a, v, q.code.len() as int)) by {
-                assert forall |j: int| a.exits.len() <= j < v.exits.len() implies
-                    #[trigger] v.exits[j] != q.code.len() by { assert(q.exits[j] == v.exits[j]); }
-            }
-            assert(code[q.code.len() as int] == av.code[q.code.len() as int]);
-            close_step(x.l, code, d);
-        } else {
-            assert(d == at);
-            stay(x.l, code, d);
-        }
-        join(x.l, code, c, d, at);
-        assert(!stopped(a, v, back as int)) by {
-            assert forall |j: int| a.exits.len() <= j < v.exits.len() implies #[trigger] v.exits[j] != back by {
-                assert(q.exits[j] == v.exits[j]);
-            }
-        }
-        assert(code[back as int] == av.code[back as int]);
-        let size = x.l.regs.len() as int;
-        let regs = d.0.take(size);
-        assert(regs[base] == d.0[base] && regs[base + 1] == d.0[base + 1] && regs[base + 2] == d.0[base + 2]);
-        assert((n as i64) as u64 == n) by(bit_vector);
-        let next = advance_regs(regs, base);
-        let target = if n == 0 { back + 1 } else { pc + 1 };
-        scalar_step(x.l, code, at, next, target);
-        let e: Snapshot = (next + d.0.skip(size), d.1, d.2, target);
-        join(x.l, code, c, at, e);
-        if n == 0 {
-            assert(next + d.0.skip(size) =~= d.0);
-            assert(o == oc && out == u);
-            assert(store(v, x, e).locals =~= clip(u, base).locals);
-            assert(store(v, x, e) == clip(u, base));
-            assert(arrived(a, v, x, code, c, e, o, clip(out, base), to));
-        } else {
-            let after = passed_on(u, base, n, k);
-            assert(store(p, x, e).locals =~= after.locals);
-            assert(e.0.skip(size) =~= d.0.skip(size));
-            assert(store(p, x, e) == after);
-            join(x.l,code,origin,c,e);
-            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, origin, e, (n - 1) as u64, k,
-                o, out, to);
-            let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, clip(out, base), to);
-            prepend_arrival(a, v, x, code, c, e, z, o, clip(out, base), to);
-            assert(arrived(a, v, x, code, c, z, o, clip(out, base), to));
-        }
+    hide(counted_footer);
+    hide(iterate);
+    hide(arrived);
+    let t=clip(out,a.top);
+    let (done,e)=counted_once(a,p,q,v,body,x,code,c,n,k,o,out,to);
+    if done { witness(a,v,x,code,c,e,o,t,to); }
+    else {
+        counted_passes(a,p,q,v,body,x,code,e,(n-1) as u64,k,o,out,to);
+        let z=choose |z:Snapshot| #[trigger] arrived(a,v,x,code,e,z,o,t,to);
+        prepend_arrival(a,v,x,code,c,e,z,o,t,to);
+        witness(a,v,x,code,c,z,o,t,to);
     }
 }
 
@@ -7539,8 +7698,10 @@ proof fn counted_entry(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen
                 == iterate(body, p.scope, x, a.top, n, k->Int_0, t)) by { reveal(counted_body); }
             let (ol, u) = iterate(body, p.scope, x, a.top, n, k->Int_0, t).unwrap();
             assert(o == ol && out == clip(u, a.top));
-            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, c, e, n, k->Int_0,
-                ol, u, to);
+            super::super::super::capture::owners_at_entry(e.1,counted_owners(a.top,w.code.len()==q.code.len()+2),a.top);
+            counted_body_frame(a,v1,v2,v3,p,q,w,first,last,step,body,x,code,c,e,to);
+            assert(counted_footer(a,p,q,v,code));
+            counted_passes(a,p,q,v,body,x,code,e,n,k->Int_0,ol,u,to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, ol, clip(u, a.top), to);
             prepend_arrival(a, v, x, code, c, e, z, o, out, to);
             assert(arrived(a, v, x, code, c, z, o, out, to));

@@ -91,6 +91,21 @@ pub(crate) open spec fn appended_closure(a:Gen,b:Gen,dest:int) -> bool {
     grows(a,b) && b.code==a.code.push(b.code.last()) && tag(b.code.last())==79 && a_of(b.code.last())==dest
 }
 
+proof fn prepared_names(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block)
+    requires prepared_child(before,parent,entry,p,body),
+    ensures super::closure_lowering::captures_named(parent,p),
+{
+    let finished=choose |f:Gen| #[trigger] child_fallthrough(entry,f,body) && p.code@==f.code
+        && closure_bindings(parent,p,f.captured);
+    let order=finished.captured;
+    assert forall |i:int| 0<=i<p.upvalues.len() && (#[trigger] p.upvalues@[i]).in_stack
+        && p.upvalues@[i].index<parent.top implies super::closure_lowering::named_slot(parent,p.upvalues@[i].index as int) by {
+        upvalues::selected_stack_index(parent.scope.locals,parent.captured,order[i]@,p.upvalues@[i]);
+        let j=choose |j:int| 0<=j<parent.scope.locals.len() && (#[trigger] parent.scope.locals[j]).1==p.upvalues@[i].index;
+        super::closure_lowering::named_slot_at(parent,j);
+    }
+}
+
 proof fn installed_prepared(before:Gen,parent:Gen,after:Gen,entry:Gen,p:Proto,body:Block,dest:int,i:int)
     requires prepared_child(before,parent,entry,p,body), installs_child(parent,after,dest,i),
     ensures appended_closure(before,after,dest),

@@ -96,6 +96,15 @@ pub(super) proof fn owned_below(log:Seq<Entry>,owners:Seq<bool>)
     reveal(cells_owned);
 }
 
+pub(super) proof fn owned_cut_below(log:Seq<Entry>,owners:Seq<bool>,base:int,cut:int)
+    requires cells_owned(log,owners), open_below(log,cut), 0<=base<=cut,
+        forall |i:int| base<=i<cut && i<owners.len() ==> !#[trigger] owners[i],
+    ensures open_below(log,base),
+{
+    reveal(cells_owned);
+    reveal(open_below);
+}
+
 pub(super) proof fn owners_at_entry(log:Seq<Entry>,owners:Seq<bool>,base:int)
     requires 0<=base<=owners.len(), open_below(log,base),
         forall |i:int| 0<=i<base ==> #[trigger] owners[i],
@@ -353,8 +362,10 @@ pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,log:Seq<super::Ent
 pub(super) proof fn admitted_child(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32)
     requires admitted(l,cells,log,id,w),
     ensures crate::bx_of(w)<l.descriptors.len(),
-        forall |i:int| 0<=i<l.descriptors@[crate::bx_of(w)].len() && !(#[trigger] l.descriptors@[crate::bx_of(w)]@[i]).in_stack
-            ==> l.descriptors@[crate::bx_of(w)]@[i].index<l.up.len(),
+        forall |i:int| 0<=i<l.descriptors@[crate::bx_of(w)].len() ==> {
+            let d=#[trigger] l.descriptors@[crate::bx_of(w)]@[i];
+            if d.in_stack {d.index<l.regs.len()} else {d.index<l.up.len()}
+        },
 {}
 
 pub(super) closed spec fn writes(cells:Seq<Value>,id:usize,w:u32) -> Seq<Value> {

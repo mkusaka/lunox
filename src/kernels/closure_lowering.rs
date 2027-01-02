@@ -25,7 +25,7 @@ pub(crate) fn child_vararg_flags(variadic: Option<&str>, indexed: bool) -> u8 {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@),
+        requires sane(old(self)@), captures_named(old(self)@,child),
         ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
             final(self).line == old(self).line,
             out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int)

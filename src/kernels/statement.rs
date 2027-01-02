@@ -2222,6 +2222,16 @@ pub(crate) fn numeric_loop(
                 assert(closed.code[i] == ran.code[i]);
             }
         }
+        assert(prepared.scope.locals =~= start.scope.locals.push((*name,(base+2) as usize)));
+        super::super::closure_lowering::unnamed_slot(prepared,base as int);
+        super::super::closure_lowering::unnamed_slot(prepared,base as int+1);
+        unnamed_capture_scan(prepared,ran,base);
+        unnamed_capture_scan(prepared,ran,(base+1) as usize);
+        let closed_cell=closed.code.len()==ran.code.len()+1;
+        if !closed_cell {
+            assert(!children_capture(ran.children,first_child as int,ran.children.len() as int,Some((base+2) as usize)));
+        }
+        counted_range(prepared,ran,base as int,closed_cell);
         assert(counted_parts(start, v1, v2, v3, prepared, ran, looped, *first, *last, *step, *body));
         counted_runs(start, v1, v2, v3, prepared, ran, looped, *name, *first, *last, *step, *body);
         assert(looped.exits == words.exits);
