@@ -1854,6 +1854,23 @@ static void package_nested_reentry(void) {
     assert(L);
     luaL_openlibs(L);
     lua_register(L,"loader_call",loader_call);
+    /* The native tail's result remains in its shared call window. */
+    assert(luaL_dostring(L,
+        "local function guard(n) return setmetatable({n=n},{__close=function() end}) end\n"
+        "local function leaf(n)\n"
+        "    local g <close> = guard(n,37)\n"
+        "    local x={}\n"
+        "    return x+1\n"
+        "end\n"
+        "local co=coroutine.create(function()\n"
+        "    loader_call(function() local v=leaf(0); return v end,guard('peer'))\n"
+        "end)\n"
+        "local ok,err=coroutine.resume(co)\n"
+        "assert(not ok and err:find('arithmetic',1,true))\n"
+        "local name,guard=debug.getlocal(co,0,2)\n"
+        "local slot,inactive=debug.getlocal(co,0,4)\n"
+        "assert(name=='g' and slot=='(temporary)' and rawequal(inactive,guard))\n"
+        "assert(not coroutine.close(co))\n")==LUA_OK);
     assert(luaL_dostring(L,
         "local function run(mode,caught,replace,kind)\n"
         "    local seen,marker,newer={},{},{}\n"

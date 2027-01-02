@@ -1,9 +1,11 @@
 <&std::io::stdio::Stdout as core::io::write::Write>::flush
 <&std::io::stdio::Stdout as core::io::write::Write>::write_all
 <<lunox::vm::Lua>::open_registry::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+<alloc::collections::btree::map::IntoIter<*const u8, alloc::rc::Rc<alloc::vec::Vec<u8>>>>::dying_next
+<alloc::collections::btree::map::IntoIter<usize, alloc::collections::btree::set_val::SetValZST>>::dying_next
 <alloc::io::buffered::bufwriter::BufWriter<std::io::stdio::StdoutRaw>>::flush_buf
 <alloc::raw_vec::RawVec<(i32, signal_hook_registry::Slot)>>::grow_one
-<alloc::raw_vec::RawVec<(signal_hook_registry::ActionId, alloc::rcs::arc::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>)>>::grow_one
+<alloc::raw_vec::RawVec<(signal_hook_registry::ActionId, alloc::sync::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>)>>::grow_one
 <alloc::raw_vec::RawVec<(usize, bool)>>::grow_one
 <alloc::raw_vec::RawVec<lunox::chunk::Proto>>::grow_one
 <alloc::raw_vec::RawVec<lunox::codegen::Origin>>::grow_one
@@ -15,13 +17,13 @@
 <alloc::raw_vec::RawVecInner>::finish_grow
 <alloc::raw_vec::RawVecInner>::grow_amortized
 <alloc::raw_vec::RawVecInner>::reserve_exact
-<alloc::rcs::rc::Rc<alloc::vec::Vec<(alloc::rcs::rc::Rc<str>, alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>)>>>::drop_slow
-<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>::drop_slow
-<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::string::String>>>::drop_slow
-<alloc::rcs::rc::Rc<alloc::vec::Vec<lunox::codegen::Origin>>>::drop_slow
-<alloc::rcs::rc::Rc<alloc::vec::Vec<u8>>>::drop_slow
-<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>::drop_slow
-<alloc::rcs::rc::Rc<lunox::vm::bytevm::ByteFn>>::drop_slow
+<alloc::rc::Rc<alloc::vec::Vec<(alloc::rc::Rc<str>, alloc::rc::Rc<core::cell::RefCell<lunox::vm::Value>>)>>>::drop_slow
+<alloc::rc::Rc<alloc::vec::Vec<alloc::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>::drop_slow
+<alloc::rc::Rc<alloc::vec::Vec<alloc::string::String>>>::drop_slow
+<alloc::rc::Rc<alloc::vec::Vec<lunox::codegen::Origin>>>::drop_slow
+<alloc::rc::Rc<alloc::vec::Vec<u8>>>::drop_slow
+<alloc::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>::drop_slow
+<alloc::rc::Rc<lunox::vm::bytevm::ByteFn>>::drop_slow
 <alloc::vec::Vec<(i32, signal_hook_registry::Slot)> as core::clone::Clone>::clone
 <alloc::vec::Vec<core::option::Option<alloc::vec::Vec<u8>>>>::push_mut
 <alloc::vec::Vec<i8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<i8, core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <lunox::chunk::Reader>::proto::{closure#0}>>>::from_iter
@@ -38,8 +40,8 @@
 <core::cell::once::OnceCell<std::hash::random::RandomState>>::try_init::<<core::cell::once::OnceCell<std::hash::random::RandomState>>::get_or_init<<std::hash::random::RandomState>::new>::{closure#0}, !>
 <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
 <hashbrown::map::HashMap<alloc::string::String, (), std::hash::random::RandomState>>::contains_key::<str>
-<hashbrown::map::HashMap<usize, alloc::rcs::rc::Rc<lunox::vm::bytevm::ByteFn>, lunox::vm::DeferredSeed>>::insert
-<hashbrown::raw::RawTable<(usize, alloc::rcs::rc::Rc<lunox::vm::bytevm::ByteFn>)>>::reserve_rehash::<hashbrown::map::make_hasher<usize, alloc::rcs::rc::Rc<lunox::vm::bytevm::ByteFn>, lunox::vm::DeferredSeed>::{closure#0}>
+<hashbrown::map::HashMap<usize, alloc::rc::Rc<lunox::vm::bytevm::ByteFn>, lunox::vm::DeferredSeed>>::insert
+<hashbrown::raw::RawTable<(usize, alloc::rc::Rc<lunox::vm::bytevm::ByteFn>)>>::reserve_rehash::<hashbrown::map::make_hasher<usize, alloc::rc::Rc<lunox::vm::bytevm::ByteFn>, lunox::vm::DeferredSeed>::{closure#0}>
 <hashbrown::raw::RawTableInner>::fallible_with_capacity::<alloc::alloc::Global>
 <lunox::chunk::Proto as core::clone::Clone>::clone
 <lunox::chunk::Reader>::align
@@ -143,8 +145,9 @@
 <lunox::vm::storage::Table>::get
 <lunox::vm::storage::Table>::install_argument
 <signal_hook_registry::half_lock::WriteGuard<signal_hook_registry::SignalData>>::store
-<signal_hook_registry::vec_map::VecMap<signal_hook_registry::ActionId, alloc::rcs::arc::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>>>::insert
+<signal_hook_registry::vec_map::VecMap<signal_hook_registry::ActionId, alloc::sync::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>>>::insert
 <std::io::stdio::Stdin>::lock
+<std::io::stdio::StdinLock as alloc::io::buf_read::BufRead>::fill_buf
 <std::io::stdio::Stdout>::lock
 <std::io::stdio::StdoutLock as core::io::write::Write>::flush
 <std::io::stdio::StdoutLock as core::io::write::Write>::write_all
@@ -160,6 +163,7 @@
 <std::sync::once_lock::OnceLock<std::sync::poison::mutex::Mutex<alloc::io::buffered::bufreader::BufReader<std::io::stdio::StdinRaw>>>>::initialize::<<std::sync::once_lock::OnceLock<std::sync::poison::mutex::Mutex<alloc::io::buffered::bufreader::BufReader<std::io::stdio::StdinRaw>>>>::get_or_init<std::io::stdio::stdin::{closure#0}>::{closure#0}, !>
 <std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::initialize::<<std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::get_or_init<std::io::stdio::stdout::{closure#0}>::{closure#0}, !>
 <std::sys::fs::unix::File>::open_c
+<std::sys::pal::unix::time::Timespec>::now
 <std::sys::sync::once::futex::Once>::call
 __rustc::__rust_alloc
 alloc::boxed::box_new_uninit
@@ -167,12 +171,14 @@ alloc::io::read::default_read_to_end::small_probe_read::<std::fs::File>
 btree_destroy
 cli_entry::cli::execute
 cli_entry::lunox_cli_entry
-core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<*const u8, alloc::rcs::rc::Rc<alloc::vec::Vec<u8>>>>
+core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<*const u8, alloc::rc::Rc<alloc::vec::Vec<u8>>>>
+core::ptr::drop_glue::<alloc::collections::btree::set::BTreeSet<lunox::kernels::edges::Object>>
+core::ptr::drop_glue::<alloc::collections::btree::set::BTreeSet<usize>>
 core::ptr::drop_glue::<alloc::vec::Vec<(alloc::string::String, usize, u32)>>
-core::ptr::drop_glue::<alloc::vec::Vec<(signal_hook_registry::ActionId, alloc::rcs::arc::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>)>>
-core::ptr::drop_glue::<alloc::vec::Vec<alloc::rcs::rc::Rc<alloc::vec::Vec<u8>>>>
-core::ptr::drop_glue::<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<alloc::vec::Vec<lunox::vm::Value>>>>>
-core::ptr::drop_glue::<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>
+core::ptr::drop_glue::<alloc::vec::Vec<(signal_hook_registry::ActionId, alloc::sync::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>)>>
+core::ptr::drop_glue::<alloc::vec::Vec<alloc::rc::Rc<alloc::vec::Vec<u8>>>>
+core::ptr::drop_glue::<alloc::vec::Vec<alloc::rc::Rc<core::cell::RefCell<alloc::vec::Vec<lunox::vm::Value>>>>>
+core::ptr::drop_glue::<alloc::vec::Vec<alloc::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>
 core::ptr::drop_glue::<alloc::vec::Vec<lunox::compiler::Binding>>
 core::ptr::drop_glue::<alloc::vec::Vec<lunox::vm::debug::CallSite>>
 core::ptr::drop_glue::<core::cell::once::OnceCell<std::collections::hash::map::HashMap<lunox::vm::KeyRef, usize>>>
@@ -196,12 +202,11 @@ core::ptr::drop_glue::<lunox::vm::coroutine::Threads>
 core::ptr::drop_glue::<lunox::vm::debug::DebugState>
 core::ptr::drop_glue::<lunox::vm::debug::UpvalueIds>
 core::ptr::drop_glue::<lunox::vm::gc::Collector>
-core::ptr::drop_glue::<lunox::vm::gc::Finalizers>
 core::ptr::drop_glue::<lunox::vm::gc::Roots>
 core::ptr::drop_glue::<lunox::vm::locals::Locals>
 core::ptr::drop_glue::<lunox::vm::reader::Readers>
 core::ptr::drop_glue::<std::collections::hash::map::HashMap<alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, lunox::vm::DeferredSeed>>
-core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::kernels::transitions::State, lunox::vm::DeferredSeed>>
+core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::kernels::transitions::thread_state::State, lunox::vm::DeferredSeed>>
 core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::vm::Callback, lunox::vm::DeferredSeed>>
 core::slice::memchr::memrchr_aligned
 core::str::converts::from_utf8
@@ -222,8 +227,8 @@ lunox::kernels::expression::read
 lunox::kernels::expression::string_field
 lunox::kernels::flow::top_flow
 lunox::kernels::function_body::lower_function_body
-lunox::kernels::stack::range::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
-lunox::kernels::stack::store_results::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
+lunox::kernels::stack::range::<alloc::rc::Rc<alloc::vec::Vec<alloc::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
+lunox::kernels::stack::store_results::<alloc::rc::Rc<alloc::vec::Vec<alloc::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
 lunox::kernels::statement::call_operands
 lunox::kernels::statement::multiple
 lunox::kernels::statement::statements

@@ -56,12 +56,17 @@ pub fn install_interrupt_handler() -> Result<(), String> {
     Ok(())
 }
 
+#[inline]
+fn interrupt_requested() -> bool {
+    #[cfg(all(unix, feature = "signals"))]
+    return INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(unix, feature = "signals")))]
+    false
+}
+
 fn interrupt_pending() -> bool {
     #[cfg(all(unix, feature = "signals"))]
-    {
-        use std::sync::atomic::Ordering;
-        INTERRUPTED.load(Ordering::Relaxed) && INTERRUPTED.swap(false, Ordering::Relaxed)
-    }
+    return interrupt_requested() && INTERRUPTED.swap(false, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(all(unix, feature = "signals")))]
     false
 }

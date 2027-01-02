@@ -311,7 +311,8 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
     -> (out: (TailEnd, Ghost<TailTrace>))
     requires live_tail_site(view(*old(s))),
         old(s).vm.keeps_caller ==> offer.reply.stops.len() == 0,
-        offer.reply.end matches GuestEnd::Return(values, _) ==> values.len() < usize::MAX,
+        offer.reply.end matches GuestEnd::Return(values, _) ==> values.len() < usize::MAX
+            && (old(s).vm.keeps_caller ==> stack(active(view(*old(s)))).len() + values.len() <= usize::MAX),
         tail_recovery_ready(old(s).frames@.drop_last(), recovery),
         old(s).vm.keeps_caller ==> tail_recovery_ready(old(s).frames@, recovery),
     ensures ({
@@ -328,7 +329,15 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
             &&& lower == a.selected && active(lower).pc == active(before).pc + 1
             &&& active(lower).suspension.waiting == Some(Destination::NativeTail(active(before).code@[active(before).pc as int].1.ra))
             &&& entered(lower, t.completion, call_id(f, args, None, a), adjusted, t.run)
-            &&& (b.refusal is None && offer.reply.end is Return ==> t.run.end == LiveEnd::DirectTail(offer.reply.end->Return_0))
+            &&& (b.refusal is None && offer.reply.end is Return ==> {
+                let (values, edits) = (offer.reply.end->Return_0, offer.reply.end->Return_1);
+                let base = active(before).code@[active(before).pc as int].1.ra;
+                let departed = active(t.completion);
+                &&& t.run.end == LiveEnd::DirectTail(values)
+                &&& departed.pc == active(before).pc + 1 && departed.suspension.waiting is None
+                &&& exists |live: LiveView| #[trigger] observed(lower, live, edits)
+                    && result_contents(active(live).regs@, active(live).spill@, departed, base, 0, values@)
+            })
         } else {
             &&& t.run.action matches Some(Follow::Leave(ByteExit::TailCall(f, args)))
             &&& lower.frames == before.frames.drop_last() && lower.vm == a.selected.vm && lower.slots == a.selected.slots
@@ -371,8 +380,20 @@ fn departing_tail_receiver(s: &mut Live, offer: GuestOffer, recovery: TailRecove
                 assert(trace.before_end == receiver);
                 let seen = choose |v: LiveView| observed(trace.before_end, v, script.end->Return_1)
                     && #[trigger] live_return(v, completion, Recovery::Retain, script.end->Return_0, d.end);
-                assert(lua_top(seen) && active(seen).suspension.waiting == active(receiver).suspension.waiting);
-                assert(d.end == LiveEnd::DirectTail(script.end->Return_0));
+                let frame = active(seen);
+                let base = active(start).code@[active(start).pc as int].1.ra;
+                let values = script.end->Return_0;
+                assert(lua_top(seen) && frame.suspension.waiting == Some(Destination::NativeTail(base)));
+                assert(stack(frame).len() <= stack(active(start)).len());
+                if d.end is Fault {
+                    let (used, e) = choose |v: LiveView, e: Error|
+                        #[trigger] live_fault(v, completion, Recovery::Retain, e, d.end)
+                        && v.frames =~= seen.frames.drop_last().push(Receiver::Lua(active(v)))
+                        && delivered(frame, active(v), values@, Err(e)) && v.vm == seen.vm && v.slots == seen.slots;
+                    assert(false);
+                }
+                assert(d.end == LiveEnd::DirectTail(values));
+                assert(result_contents(frame.regs@, frame.spill@, active(completion), base, 0, values@));
                 assert(completion.frames.drop_last() =~= start.frames.drop_last());
             }
         }
@@ -400,7 +421,7 @@ fn interrupted_native_tail(s: &mut Live, offer: GuestOffer, recovery: TailRecove
         ({ let r = active(view(*old(s)));
            r.pc + 1 < r.code.len() && {
                let j = r.code@[r.pc + 1];
-               j.0 == Opcode::Return && j.1.rb == 0 && j.1.ra < r.code@[r.pc as int].1.ra
+               j.0 == Opcode::Return && j.1.rb == 0 && j.1.ra <= r.code@[r.pc as int].1.ra
            } }),
         offer.budget.refusal is None, offer.reply.stops.len() > 0,
         offer.reply.end matches GuestEnd::Return(values, _)

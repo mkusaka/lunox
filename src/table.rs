@@ -48,11 +48,11 @@ struct SequenceRow {
 }
 
 impl SequenceRow {
-    fn new(vm: &Lua, values: Values) -> Self {
+    fn new(vm: &Lua, values: Values, caller: Option<super::gc::Mark>) -> Self {
         Self {
             values,
             frame: None,
-            roots: vm.roots.mark(),
+            roots: caller.unwrap_or_else(|| vm.roots.mark()),
         }
     }
 
@@ -61,7 +61,8 @@ impl SequenceRow {
             return;
         }
         if let Some(index) = vm.debug_state.locals.len().checked_sub(1) {
-            // The vector's result roots are superseded by editable cells.
+            // The editable cells supersede the vector's result roots and
+            // any argument roots transferred from the caller.
             vm.roots.restore(self.roots);
             vm.debug_state.locals[index].bindings = std::rc::Rc::default();
             vm.debug_state.retain_native(self.values.drain(..));
@@ -492,7 +493,7 @@ impl Lua {
     }
 
     fn sort_sequence(&mut self, args: Values) -> Result<Values> {
-        let mut row = SequenceRow::new(self, args);
+        let mut row = SequenceRow::new(self, args, None);
         let len = self.sequence_row_length(&mut row)?;
         if len < 2 {
             if row.frame.is_none() && self.debug_state.hook_enabled {
@@ -727,7 +728,7 @@ impl Lua {
                 return self.base_failure(name, args, usize::from(arg), None, reason);
             }
         };
-        let mut row = SequenceRow::new(self, args);
+        let mut row = SequenceRow::new(self, args, None);
         if count != 0 {
             let span = count - 1;
             let end = target + span;
@@ -1037,7 +1038,7 @@ impl Lua {
                 return self.base_argument(name, args, 1, Some("table"));
             }
             let argc = args.len();
-            let mut row = SequenceRow::new(self, args);
+            let mut row = SequenceRow::new(self, args, None);
             let len = self.sequence_row_length(&mut row)?;
             let indices = if row.frame.is_some() {
                 Self::sequence_indices(&row.snapshot(self), 1, [Some(1), Some(len)])
@@ -1132,7 +1133,7 @@ impl Lua {
         match name {
             "table.sort" => self.sort_sequence(args),
             "table.insert" => {
-                let mut row = SequenceRow::new(self, args);
+                let mut row = SequenceRow::new(self, args, caller);
                 let argc = row.values.len();
                 let end = self.sequence_row_length(&mut row)?.wrapping_add(1);
                 let pos = match argc {
@@ -1177,7 +1178,7 @@ impl Lua {
                 Ok(Vec::new())
             }
             "table.remove" => {
-                let mut row = SequenceRow::new(self, args);
+                let mut row = SequenceRow::new(self, args, None);
                 let len = self.sequence_row_length(&mut row)?;
                 let pos = match row.get(self, 1) {
                     Value::Nil => len,

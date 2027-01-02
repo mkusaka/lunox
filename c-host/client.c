@@ -1691,9 +1691,9 @@ retry_request:
                 accepted=cell!=NULL;
             } else if (status == LX_PARSER_FINISH) {
                 unsigned char request[2];
-                if (!transfer(L->fd,request,sizeof(request),0) ||
-                    request[0]<1 || request[0]>4 ||
-                    !request[1] || request[1]>INITIAL_LINEINFO_BYTES) abort();
+                if (n!=sizeof(request) || !transfer(L->fd,request,sizeof(request),0) ||
+                    request[0]<1 || request[0]>4 || !request[1] ||
+                    (request[0]>2 && request[1]!=1) || (request[1]>5 && request[1]!=8)) abort();
                 PrototypeAddress *main;
                 if (value==1) {
                     main=reader && reader->pending ? reader->pending->prototype : NULL;
@@ -1716,8 +1716,13 @@ retry_request:
                         abort();
                     Capacity *block=request[0]==1 ? &main->code :
                                     request[0]==2 ? &main->lineinfo : &main->upvalues;
-                    size_t bytes=request[0]==1 ? sizeof(uint32_t)*request[1] :
-                                 request[0]==2 ? request[1] : MAIN_UPVALUE_BYTES;
+                    size_t bytes=MAIN_UPVALUE_BYTES;
+                    if (request[0]<=2) {
+                        size_t unit=request[0]==1 ? sizeof(uint32_t) : 1;
+                        size_t capacity=request[1]==5 ? 8 : INITIAL_LINEINFO_BYTES;
+                        if (block->bytes!=unit*capacity) abort();
+                        bytes=unit*request[1];
+                    }
                     accepted=resize_parser_vector(L,block,bytes);
                 }
             } else if (status == LX_PARSER_CACHE) {

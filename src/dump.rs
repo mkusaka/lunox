@@ -36,7 +36,11 @@ impl Lua {
         }
         self.roots.value(&Value::Table(table));
         args.push(Value::Table(table));
-        let function = self.byte_functions[&id].clone();
+        let function = self
+            .byte_functions
+            .get(&id)
+            .expect("checked Lua function")
+            .clone();
         let encoded = crate::chunk::dump_indexed(&function.proto, strip, |literal, index| {
             self.checked_set(
                 table,

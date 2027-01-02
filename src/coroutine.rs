@@ -1721,6 +1721,7 @@ impl Lua {
                                             | "math.min"
                                             | "math.max"
                                             | "table.concat"
+                                            | "table.insert"
                                     ) | Value::Function(_)
                                 )
                                 && let Some(Activation::Lua(caller)) = stack.last()
@@ -1732,13 +1733,16 @@ impl Lua {
                                     .take()
                                     .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
                                 // A protected activation has no caller argument registers
-                                // to move. concat replaces these roots with its editable row.
+                                // to move. The editable row takes ownership of its arguments.
                                 vm.invoke_scoped_with_transfer(
                                     target.clone(),
                                     args,
                                     label,
                                     false,
-                                    target == Value::Native("table.concat"),
+                                    matches!(
+                                        target,
+                                        Value::Native("table.concat" | "table.insert")
+                                    ),
                                 )
                             };
                             if let Ok(values) = &outcome {

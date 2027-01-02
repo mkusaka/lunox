@@ -629,15 +629,13 @@ impl Table {
     // without an index. The slots remain the ordinary iteration vector,
     // so next, weak references and deletion see the same positions.
     fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
-        // A lone entry needs one equality check even in an indexed
-        // table. Deleted entries still serve as iteration cursors.
-        match self.sparse.as_slice() {
-            [] => return None,
-            [(stored, _)] => {
+        // A small sparse vector is cheaper to scan than hash. Deleted
+        // entries still serve as iteration cursors.
+        if self.sparse.len() <= 4 {
+            return self.sparse.iter().position(|(stored, _)| {
                 let stored: &KeyRef<'a> = stored;
-                return (stored == key).then_some(0);
-            }
-            _ => {}
+                stored == key
+            });
         }
         if let Some(map) = self.index.get().filter(|map| !map.is_empty()) {
             let index: &HashMap<KeyRef<'a>, usize> = map;
@@ -1127,6 +1125,25 @@ impl Table {
         let key = KeyRef::Bytes(super::byte_key::ByteKey::Borrowed(name));
         let value = &self.sparse[self.sparse_slot(&key)?].1;
         (*value != Value::Nil).then(|| value.clone())
+    }
+
+    #[inline]
+    pub(super) fn get_array(&self, index: i64) -> Option<Value> {
+        let value = self.array.get(growth::array_offset(index)?)?;
+        (!matches!(value, Value::Nil)).then(|| value.clone())
+    }
+
+    #[inline]
+    pub(super) fn live_overwrite_slot(&mut self, key: &Key) -> Option<&mut Value> {
+        let slot = match key {
+            Key::Int(i) => self.array.get_mut(growth::array_offset(*i)?)?,
+            Key::Bytes(_) if !self.unindexed() => {
+                let i = self.sparse_slot(key)?;
+                &mut self.sparse[i].1
+            }
+            _ => return None,
+        };
+        (!matches!(slot, Value::Nil)).then_some(slot)
     }
 
     pub(super) fn get(&self, key: &Key) -> Option<Value> {

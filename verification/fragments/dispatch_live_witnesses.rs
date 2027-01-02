@@ -200,7 +200,7 @@ proof fn edited_tail_result(from: LiveView, after: LiveView, values: Values,
 #[verifier::spinoff_prover]
 fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool, matching: bool) {
     vm.keeps_caller = true;
-    let j = if matching && !interrupted { 1 } else { 0 };
+    let j = if matching { 1 } else { 0 };
     let frame = example_frame(vec![Value::Int(5), Value::Native(7)],
         vec![example_word(Opcode::Tailcall, 1, 1, 0), example_word(Opcode::Return, j, 0, 0)]);
     let top = Receiver::Lua(frame);
@@ -227,7 +227,7 @@ fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool, m
             assert(active(exchange.held).regs@[0] == Value::Int(5));
             assert(active(t.receipt).regs@[0] == Value::Int(5));
             assert(stack(active(t.receipt)).subrange(0, 1) =~= seq![Value::Int(5)]);
-            assert(t.returned@ =~= seq![Value::Int(5), Value::Int(7), Value::Nil, Value::Int(9)]);
+            assert(t.returned@ =~= if matching { reply@ } else { seq![Value::Int(5)] + reply@ });
             edited_tail_result(t.exit, view(s), t.returned, recovery, out, protected);
         }
     } else {
@@ -235,7 +235,10 @@ fn witness_edited_native_tail(mut vm: Lua, protected: bool, interrupted: bool, m
         let (out, Ghost(t)) = departing_tail_receiver(&mut s, offer, recovery);
         proof {
             assert(t.run.end == LiveEnd::DirectTail(reply));
-            assert(active(t.completion).pc == 1);
+            reveal(result_contents);
+            let departed = active(t.completion);
+            assert(departed.pc == 1 && departed.top == Some(4) && departed.suspension.waiting is None);
+            assert(stack(departed).subrange(1, 4) == reply@);
             assert(t.completion.frames =~= if protected {
                 seq![receiver, Receiver::Lua(active(t.completion))]
             } else { seq![Receiver::Lua(active(t.completion))] });
@@ -304,8 +307,8 @@ fn witness_tail_acceptance_fault(mut vm: Lua) {
         && original == raw() && values@ =~= seq![Value::Bool(false), final_error]);
 }
 
-// witness.lua's first __concat replaces the method for the same operands.
-// Use the nonzero A/three-register shape of audit_concat_nonzero_a.
+// concat-resumed-method.lua. The first __concat stops twice, replacing
+// the method between stops. Use the nonzero A/three-register shape.
 #[verifier::spinoff_prover]
 fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
     let t = Value::Table(9);
@@ -319,17 +322,19 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
     let mut s = Live { frames: vec![Receiver::Lua(f)], vm, slots: no_live_slots() };
     let mut update = no_live_edits(); update.world = Some(changed);
     let a = GuestOffer { budget: live_budget(), reply: GuestScript {
-        stops: vec![Exchange { yielded: vec![Value::Bytes(1)], resume: Vec::new(), state: no_live_edits() }],
-        end: GuestEnd::Return(vec![t], update),
+        stops: vec![
+            Exchange { yielded: vec![Value::Bytes(2)], resume: vec![Value::Int(11)], state: update },
+            Exchange { yielded: vec![Value::Bytes(1)], resume: vec![Value::Int(10)], state: no_live_edits() },
+        ],
+        end: GuestEnd::Return(vec![t], no_live_edits()),
     } };
     let b = GuestOffer { budget: live_budget(), reply: GuestScript {
-        stops: vec![Exchange { yielded: vec![Value::Bytes(2)], resume: Vec::new(), state: no_live_edits() }],
+        stops: vec![Exchange { yielded: vec![Value::Bytes(3)], resume: vec![Value::Int(12)], state: no_live_edits() }],
         end: GuestEnd::Return(vec![Value::Bytes(88)], no_live_edits()),
     } };
-    let mut offers = vec![
-        LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: b },
-        LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: a },
-    ];
+    let right = LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: a };
+    let left = LiveConcatOffer { run: Ok(None), primitive: Err(e), miss: Err(e), call: b };
+    let mut offers = vec![left, right];
     let (out, Ghost(installed), Ghost(h)) = live_concat(&mut s, &mut offers);
     proof {
         reveal_strlit(".."); reveal_strlit("__concat"); reveal_with_fuel(probe, 3); reveal(prepared_binary);
@@ -339,6 +344,18 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
         let edge = h[0];
         assert(active(edge.before).concat == Some((3, 6)) && active(edge.before).regs@[4] == t && active(edge.before).regs@[5] == t);
         assert(edge.run.action matches Some(Follow::Enter(ByteExit::TailCall(f, args), _)) && f == first && args@ =~= seq![t,t]);
+        assert(concat_visit(edge, right, 3));
+        assert(edge.run.trace@.guest is Some);
+        let stops = edge.run.trace@.guest->0.yields;
+        assert(stops.len() == 2);
+        assert(stops[0].yielded =~= seq![Value::Bytes(1)] && stops[1].yielded =~= seq![Value::Bytes(2)]);
+        assert(stops[0].id.target == first && stops[1].id == stops[0].id);
+        assert(stops[1].input == Some(seq![Value::Int(10)]));
+        assert(edge.run.trace@.guest->0.last_input == Some(seq![Value::Int(11)]));
+        assert(stops[1].held.vm.methods@ == expected);
+        assert(active(stops[0].held).concat == Some((3, 5)) && active(stops[1].held).concat == Some((3, 5)));
+        assert(active(stops[0].held).suspension.waiting == Some(Destination::Register(4))
+            && active(stops[1].held).suspension.waiting == Some(Destination::Register(4)));
         assert(keep_reducing(edge.run));
         assert(active(edge.after).concat == Some((3,5)));
         assert(edge.after.vm.methods@ == expected);
@@ -346,6 +363,11 @@ fn witness_live_concat(mut vm: Lua, mut changed: Lua) {
         let next = h[1];
         assert(active(next.before).regs@[3] == t && active(next.before).regs@[4] == t);
         assert(next.run.action matches Some(Follow::Enter(ByteExit::TailCall(f, args), _)) && f == second && args@ =~= seq![t,t]);
+        assert(concat_visit(next, left, 3));
+        let last = next.run.trace@.guest->0;
+        assert(next.run.trace@.guest is Some && last.yields.len() == 1);
+        assert(last.yields[0].id.target == second && last.yields[0].yielded =~= seq![Value::Bytes(3)]);
+        assert(last.last_input == Some(seq![Value::Int(12)]));
         assert(out == LiveConcatEnd::Value(Value::Bytes(88)));
     }
 }
@@ -544,7 +566,7 @@ fn witness_three_unwound_tails(mut vm: Lua, placement: u8) {
     let recovery = TailRecovery { closing_self: false,
         found: Some((caught, TailRecoveryStep::Complete(Value::Int(99)))) };
     let fault = Error { blame: Blame::Raw, cause: 37, pc: 1 };
-    let (err, step, Ghost(t)) = unwind_native_tail(&mut s, fault, recovery);
+    let (Ghost(err), step, Ghost(t)) = unwind_native_tail(&mut s, fault, recovery);
     proof {
         reveal(rebased_tails); reveal(resumed_receiver);
         assert(err matches TailEnd::ProtectedError(original, index, reply) && original == fault
@@ -603,7 +625,7 @@ fn witness_unwind_stops(mut vm: Lua, pending: bool) {
     let recovery = TailRecovery { closing_self: false, found: if pending {
         Some((1, TailRecoveryStep::Pending(next, Some(refusal))))
     } else { None } };
-    let (end, step, Ghost(t)) = unwind_native_tail(&mut s, original, recovery);
+    let (Ghost(end), step, Ghost(t)) = unwind_native_tail(&mut s, original, recovery);
     proof {
         assert(step is None && view(s) == t.rebased);
         if pending {
@@ -616,6 +638,41 @@ fn witness_unwind_stops(mut vm: Lua, pending: bool) {
             assert(s.frames@[0]->Lua_0.suspension.waiting == Some(Destination::NativeTail(1)));
         }
     }
+}
+
+// A normal CALL receives the recovery reply first. Its return still reaches
+// the older native tail with the open destination installed by this unwind.
+#[verifier::spinoff_prover]
+fn witness_unwind_through_call(mut vm: Lua) {
+    vm.keeps_caller = true;
+    let outer = Receiver::Lua(pending_unwind_frame(&mut vm, Value::Int(5)));
+    let protected = Receiver::Protected(0, None);
+    let mut direct = example_frame(vec![Value::Int(4), Value::Native(7), Value::Nil],
+        vec![example_word(Opcode::Call, 1, 1, 3), example_word(Opcode::Return, 1, 3, 0)]);
+    let admission = register_step(&mut vm, &mut direct);
+    assert(admission matches Ok(Some(Step::Call(Value::Native(7), _, None))));
+    let frames = vec![outer, protected, Receiver::Lua(direct), Receiver::Protected(1, None)];
+    let mut s = Live { frames, vm, slots: no_live_slots() };
+    let error = Error { blame: Blame::Raw, cause: 7, pc: 1 };
+    let (Ghost(end), step, Ghost(t)) = unwind_native_tail(&mut s, error, TailRecovery {
+        closing_self: false, found: Some((3, TailRecoveryStep::Complete(Value::Int(99)))),
+    });
+    proof {
+        reveal(rebased_tails); reveal(resumed_receiver); reveal(result_contents);
+        assert(end matches TailEnd::ProtectedError(original, 3, values) && original == error
+            && values@ =~= seq![Value::Bool(false), Value::Int(99)]);
+        assert(step is None && t.delivery == Some(LiveEnd::Accepted));
+        assert(t.receiver.frames[2] == Receiver::Lua(direct));
+        assert(s.frames@[0]->Lua_0.suspension.waiting == Some(Destination::Results(1, 0)));
+        assert(active(view(s)).regs@.subrange(1, 3) =~= seq![Value::Bool(false), Value::Int(99)]);
+    }
+    let step = selected_live_step(&mut s, CallSource::Word);
+    let Ok(Some(Step::End(ByteExit::Return(values)))) = step else { unreachable!() };
+    let TailEnd::ProtectedReturn(reply) = route_tail_exit(&mut s, LiveEnd::DirectTail(values), TailRecovery {
+        closing_self: false, found: Some((1, TailRecoveryStep::Complete(Value::Nil))),
+    }) else { unreachable!() };
+    let (step, _) = continue_rebased_tail(&mut s, reply, Ghost(1));
+    assert(returns(step, seq![Value::Int(5), Value::Bool(true), Value::Bool(false), Value::Int(99)]));
 }
 
 // The other accepted shape consumes the open window as CALL's arguments.
@@ -632,7 +689,7 @@ fn witness_unwind_open_call(mut vm: Lua) {
     let ghost saved = f;
     let mut s = Live { frames: vec![Receiver::Lua(f), Receiver::Protected(0, None)], vm, slots: no_live_slots() };
     let error = Error { blame: Blame::Raw, cause: 7, pc: 1 };
-    let (end, step, Ghost(t)) = unwind_native_tail(&mut s, error, TailRecovery {
+    let (Ghost(end), step, Ghost(t)) = unwind_native_tail(&mut s, error, TailRecovery {
         closing_self: false, found: Some((1, TailRecoveryStep::Complete(Value::Int(99)))),
     });
     proof {

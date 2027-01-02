@@ -47,7 +47,7 @@ pub(crate) fn resume_native_tail(waiting: &mut Option<Destination>) {
     }
 }
 
-// Only a native tail that completed without suspending bypasses delivery.
+// A synchronous native tail stores its reply but does not fetch the trailer.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires can_accept(*old(r), results@),
@@ -55,7 +55,10 @@ pub(crate) fn resume_native_tail(waiting: &mut Option<Destination>) {
 ))]
 pub(crate) fn accept_call(r: &mut Frame, results: Values) -> Result<Option<Values>> {
     match r.suspension.take_destination()? {
-        Destination::NativeTail(_) => return Ok(Some(results)),
+        Destination::NativeTail(start) => {
+            r.store_results(start, 0, &results)?;
+            return Ok(Some(results));
+        }
         Destination::Results(start, count) => r.store_owned(start, count, results)?,
         dest => complete(r, dest, at(&results, 0))?,
     }

@@ -17,6 +17,32 @@ pub(crate) fn assign_chain(
     key: AssignmentKey,
     value: Value,
 ) -> Result<Operation> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost original = value; }
+    let mut pending = value;
+    let replaced = match root {
+        Value::Table(id) => vm.assignment_replace_live(id, &key, &mut pending),
+        _ => false,
+    };
+    if replaced {
+        let out = Ok(Operation::Ready(Value::Nil));
+        #[cfg(verus_keep_ghost)]
+        proof! { assignment_exit(*old(vm), *vm, root, root, key, original, 0, out); }
+        return out;
+    }
+    assign_chain_slow(vm, root, key, pending)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures assignment_answer(*old(vm), *final(vm), root, key, value, out),
+))]
+#[inline(never)]
+fn assign_chain_slow(
+    vm: &mut Lua,
+    root: Value,
+    key: AssignmentKey,
+    value: Value,
+) -> Result<Operation> {
     let mut base = root;
     let mut hop = 0;
     macro_rules! done {

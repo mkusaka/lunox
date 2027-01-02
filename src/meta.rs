@@ -487,6 +487,12 @@ impl Lua {
     }
 
     pub(crate) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+        if let (Value::Table(id), Value::Int(i)) = (&base, &key)
+            && let Some(table) = super::TableSlot::get(&self.tables[*id])
+            && let Some(value) = table.get_array(*i)
+        {
+            return Ok(Operation::Ready(value));
+        }
         if let Value::Bytes(text) = &key {
             return self.lookup_text(base, text);
         }
@@ -568,6 +574,32 @@ impl Lua {
         value: Value,
     ) -> Result<Operation> {
         assign_chain(self, base, (slot, number), value)
+    }
+
+    #[inline]
+    pub(crate) fn assignment_replace_live(
+        &mut self,
+        id: usize,
+        key: &AssignmentKey,
+        value: &mut Value,
+    ) -> bool {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            return false;
+        }
+        let Ok(key) = &key.0 else { return false };
+        if matches!(value, Value::Nil) {
+            return false;
+        }
+        let Some(table) = super::TableSlot::get_mut(&mut self.tables[id]) else {
+            return false;
+        };
+        let Some(slot) = table.live_overwrite_slot(key) else {
+            return false;
+        };
+        self.collector.store(id, key, value);
+        *slot = std::mem::replace(value, Value::Nil);
+        true
     }
 
     pub(crate) fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> bool {
@@ -1047,6 +1079,29 @@ mod tests {
             panic!("expected a callback");
         };
         assert!(matches!(&args[1], Value::Bytes(s) if std::rc::Rc::ptr_eq(s, &key)));
+        Ok(())
+    }
+
+    #[test]
+    fn existing_array_and_field_slots_do_not_invoke_missing_key_handlers() -> Result<()> {
+        let source = br#"
+            local reads, writes = 0, 0
+            local t = setmetatable({false, x = 1, y = 2}, {
+                __index = function() reads = reads + 1; return 42 end,
+                __newindex = function() writes = writes + 1 end,
+            })
+            local k = 1
+            assert(t[k] == false and t.x == 1)
+            t[k], t.x = 5, false
+            assert(t[k] == 5 and t.x == false and reads == 0 and writes == 0)
+            t[k], t.x = nil, nil
+            assert(t[k] == 42 and t.x == 42 and reads == 2)
+            t[k], t.x = 9, 9
+            assert(writes == 2 and rawget(t, k) == nil and rawget(t, 'x') == nil)
+        "#;
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=raw-slots")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
         Ok(())
     }
 

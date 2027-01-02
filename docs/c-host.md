@@ -118,7 +118,13 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   8 bytes, then closing the prototype shrinks them to 20 and 5 bytes.
   The quota matrix compares all four reallocations with Lua 5.5.1 for
   contiguous and split C and guest loads, including a successful retry,
-  permanent refusal and the child closure's lifetime.
+  permanent refusal and the child closure's lifetime. A single-line main
+  chunk returning two small integers makes the same four reallocations
+  for its implicit return at EOF. The main prototype fixture compares
+  allocator ordering for C and guest buffer and reader loads. It checks
+  that the reader finishes before either growth, emergency collection
+  reclaims a temporary userdata before retry, and the loaded closure
+  retains the resized vector until it is collected.
   C and guest text loads resize the lexer
   buffer when scanning an identifier, numeral, quoted string, long string
   or long comment beyond its capacity. Long strings count delimiter bytes
@@ -266,7 +272,12 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   are deeper in the stack. A separate case creates and pops a single
   named metatable after opening libraries. The plain registry lookup,
   table push, and field writes preserve the two deep slots across the
-  nested call. A successful readerless load of a contiguous text or
+  nested call. The userdata route allocates two finalizable userdata
+  and attaches their metatable above the two caller slots. Those API
+  operations preserve the deeper pair. The nested hook compares their
+  identities and allocator retries in source and binary form. Explicit
+  collection before entry clears the pair and runs both finalizers.
+  A successful readerless load of a contiguous text or
   binary buffer uses an anchor and one temporary slot. The fixture loads
   and pops a second closure above the two-slot caller prefix. The anchor
   and temporary use physical slots three and four, and the nested call

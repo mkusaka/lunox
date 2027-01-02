@@ -131,6 +131,12 @@ callback, and checks that the replacement survives through later lookups
 and becomes collectible after return. Alternating substitution with
 `table.sort`, `table.concat` or `math.min` can still reach the interpreter
 limit before consuming the Lua native budget.
+
+In `table.insert`, the length callback can overwrite a temporary table
+argument and collect the original. The value installed by the shifting
+write stays live through a protected error handler. The main thread and a
+resumed coroutine recover the prior native depth after the error.
+
 A yieldable `xpcall` in a resumed coroutine runs its message handler
 while a synchronous library callback's failing frames are live. Pending
 close targets then return to the coroutine recovery loop. The resumed
@@ -216,16 +222,15 @@ of the 40-byte closed environment cell. The quota fixture verifies
 reclamation of userdata dropped at EOF before retrying each request.
 The C reservation follows the loaded closure's lifetime. Matching cell
 ownership after upvalue joins and modeling cells for guest and binary
-loads remain open. The guest source reader still lacks both final
-instruction and line-info reallocations. Larger C source chunks still
-lack matching vector growth during parsing and the associated final
-reallocations. Empty variadic child functions match their final instruction
-and line-info reallocations in contiguous and streamed C and guest source
-loads. A single-line child with only a variadic parameter and a return
+loads remain open. General instruction-vector growth during parsing and its final
+reallocations remain open for C and guest loaders. Empty variadic child
+functions match the final instruction and line-info reallocations in C
+and guest source loads. A single-line variadic child with only a return
 of two small integers also matches both growths for the implicit return
-and both final reallocations. The quota tests check allocation timing,
-retry after emergency collection and ownership after success or permanent
-refusal.
+and both final reallocations. The same case matches at EOF for the main
+prototype. The quota tests cover contiguous and streamed inputs,
+allocation timing, retry after emergency collection and ownership after
+success or permanent refusal.
 
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache
@@ -253,6 +258,37 @@ reachable through the caller's registers until it returns, even after it
 removes them from its stack. Lua can collect them during the call.
 Tracebacks now render `(...tail calls...)` for a live or directly captured
 frame with the tail flag. Reconstructed failed frames do not retain that flag.
+
+The standalone CLI exposes a failed frame's register bank, not Lua's
+reused physical call window or the temporary strings pushed while
+constructing the error. For example, this reproduces the difference
+without a native tail call:
+
+```lua
+local function guard(n)
+  local g = setmetatable({n = n}, {__close = function() end})
+  return g
+end
+local function dive(n)
+  local g <close> = guard(n, 37)
+  if n == 0 then local x = {}; return x + 1 end
+  local x = dive(n - 1)
+  return x
+end
+local co = coroutine.create(dive)
+assert(not coroutine.resume(co, 1))
+local _, guard_at_error = debug.getlocal(co, 0, 2)
+for slot = 4, 6 do
+  local _, value = debug.getlocal(co, 0, slot)
+  print(slot, type(value), rawequal(value, guard_at_error))
+end
+```
+
+Lua 5.5.1 shows the same guard table in slot 4 and strings in slots 5
+and 6. Lunox leaves the old argument `37` in slot 4 and exposes no slots
+5 or 6. The named guard and the arithmetic error agree. This is separate
+from storing a successful native tail reply at its actual destination.
+
 The plain Cargo binary reports a write to a closed pipe and exits with
 status 1, where `lua.c` ends by SIGPIPE. The binary from
 `scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the

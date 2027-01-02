@@ -60,6 +60,11 @@ pub enum Expr {
 
 pub(crate) type Parsed<T> = Result<T, String>;
 
+pub(crate) fn returns_two_small_integers(body: &[Stmt]) -> bool {
+    matches!(body, [Stmt::Return(values)] if matches!(values.as_slice(),
+        [Expr::Int(a), Expr::Int(b)] if i16::try_from(*a).is_ok() && i16::try_from(*b).is_ok()))
+}
+
 /// Parse a text chunk, including its top-level vararg scope.
 pub fn compile(source: &[u8]) -> Result<Block, String> {
     parse(source).map(|(block, _)| block)
@@ -1694,12 +1699,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         if STREAM && vararg.is_some() {
             let event = match body.as_slice() {
                 [] => Some(ParseEvent::ChildVarargFinish),
-                [Stmt::Return(values)]
-                    if params.is_empty()
-                        && vararg.as_deref() == Some("")
-                        && first == self.token_lines()[self.position - 1]
-                        && matches!(values.as_slice(), [Expr::Int(a), Expr::Int(b)]
-                            if i16::try_from(*a).is_ok() && i16::try_from(*b).is_ok()) =>
+                _ if params.is_empty()
+                    && vararg.as_deref() == Some("")
+                    && first == self.token_lines()[self.position - 1]
+                    && returns_two_small_integers(&body) =>
                 {
                     // VARARGPREP, two LOADI instructions, and the explicit
                     // return fill the initial vectors. The implicit return

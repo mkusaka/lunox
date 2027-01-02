@@ -87,22 +87,39 @@ fn continue_rebased_tail(s: &mut Live, reply: Values, base: Ghost<usize>)
     (step, Ghost(TailWord { placed, step }))
 }
 
-struct TailUnwind { rebased: LiveView, receiver: LiveView, word: Option<TailWord> }
+struct TailUnwind {
+    rebased: LiveView, receiver: LiveView, word: Option<TailWord>, delivery: Option<LiveEnd>,
+}
+
+spec fn pending_below_catch(frames: Seq<Receiver>, index: usize) -> Option<usize> {
+    if index == 0 { None } else {
+        match frames[index - 1] {
+            Receiver::Lua(r) => match r.suspension.waiting {
+                Some(Destination::NativeTail(a)) => Some(a),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
 
 spec fn unwind_tail_outcome(before: LiveView, after: LiveView, fault: Error, recovery: TailRecovery,
     out: TailEnd, t: TailUnwind) -> bool {
     &&& tail_delivered(before, before, LiveEnd::Fault(fault, None), recovery, out)
     &&& t.rebased.vm == before.vm && t.rebased.slots == before.slots
     &&& match out {
-        TailEnd::FaultOut(_) => t.rebased == before && t.receiver == before && after == before && t.word is None,
+        TailEnd::FaultOut(_) => t.rebased == before && t.receiver == before && after == before
+            && t.word is None && t.delivery is None,
         TailEnd::RecoveryPending(_, index, _, _) => rebased_tails(before.frames, t.rebased.frames, index as int)
-            && after == t.rebased && t.receiver == t.rebased && t.word is None,
+            && after == t.rebased && t.receiver == t.rebased && t.word is None && t.delivery is None,
         TailEnd::ProtectedError(_, index, reply) => {
-            let r = before.frames[index - 1]->Lua_0;
-            let a = r.code@[r.pc - 1].1.ra;
             &&& rebased_tails(before.frames, t.rebased.frames, index as int)
             &&& t.receiver == LiveView { frames: t.rebased.frames.take(index as int), ..t.rebased }
-            &&& t.word is Some && tail_word(t.receiver, after, a, reply@, t.word->0)
+            &&& match pending_below_catch(before.frames, index) {
+                Some(a) => t.delivery is None && t.word is Some && tail_word(t.receiver, after, a, reply@, t.word->0),
+                None => t.word is None && t.delivery is Some
+                    && live_return(t.receiver, after, Recovery::Retain, reply, t.delivery->0),
+            }
         },
         _ => false,
     }
@@ -112,43 +129,60 @@ spec fn unwind_tail_outcome(before: LiveView, after: LiveView, fault: Error, rec
 // recovery removes the catch/suffix and delivers its actual error reply.
 #[verifier::spinoff_prover]
 fn unwind_native_tail(s: &mut Live, fault: Error, recovery: TailRecovery)
-    -> (out: (TailEnd, Option<Result<Option<Step>>>, Ghost<TailUnwind>))
+    -> (out: (Ghost<TailEnd>, Option<Result<Option<Step>>>, Ghost<TailUnwind>))
     requires tail_recovery_ready(old(s).frames@, recovery),
         match if recovery.closing_self { None } else { recovery.found } {
-            Some((i, TailRecoveryStep::Complete(e))) => {
-                let r = old(s).frames@[i - 1]->Lua_0;
-                &&& 0 < i < old(s).frames.len() && old(s).frames@[i - 1] is Lua
-                &&& (r.suspension.waiting matches Some(Destination::NativeTail(a))
-                    && saved_tail(r, a) && store_valid(r, a, 0, seq![Value::Bool(false), e]))
+            Some((i, TailRecoveryStep::Complete(e))) => match pending_below_catch(old(s).frames@, i) {
+                Some(a) => {
+                    let r = old(s).frames@[i - 1]->Lua_0;
+                    saved_tail(r, a) && store_valid(r, a, 0, seq![Value::Bool(false), e])
+                },
+                None => true,
             },
             _ => true,
         },
-    ensures unwind_tail_outcome(view(*old(s)), view(*final(s)), fault, recovery, out.0, out.2@),
+    ensures unwind_tail_outcome(view(*old(s)), view(*final(s)), fault, recovery, out.0@, out.2@),
         out.1 == if out.2@.word is Some { Some(out.2@.word->0.step) } else { None },
 {
     let ghost before = view(*s);
     let out = route_tail_receiver(s, LiveEnd::Fault(fault, None), recovery);
+    let outcome = Ghost(out);
     let index = match &out {
-        TailEnd::FaultOut(_) => return (out, None, Ghost(TailUnwind { rebased: before, receiver: before, word: None })),
+        TailEnd::FaultOut(_) => return (outcome, None, Ghost(TailUnwind {
+            rebased: before, receiver: before, word: None, delivery: None,
+        })),
         TailEnd::RecoveryPending(_, i, ..) | TailEnd::ProtectedError(_, i, _) => *i,
         _ => { assert(false); unreachable!() },
     };
+    let base = if index == 0 { None } else {
+        match &s.frames[index - 1] {
+            Receiver::Lua(r) => match r.suspension.waiting {
+                Some(Destination::NativeTail(a)) => Some(a),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    assert(base == pending_below_catch(before.frames, index));
     rebase_native_tails(s.frames.as_mut_slice(), index);
     let ghost rebased = view(*s);
-    if let TailEnd::ProtectedError(_, _, reply) = &out {
+    if let TailEnd::ProtectedError(_, _, reply) = out {
         s.frames.truncate(index);
         let ghost receiver = view(*s);
-        let ghost r = before.frames[index - 1]->Lua_0;
-        let ghost a = r.code@[r.pc - 1].1.ra;
-        proof {
-            reveal(rebased_tails); reveal(resumed_receiver);
-            assert(receiver.frames =~= rebased.frames.take(index as int));
-            assert(receiver.frames.last() == rebased.frames[index - 1]);
+        assert(receiver.frames =~= rebased.frames.take(index as int));
+        if let Some(a) = base {
+            proof {
+                reveal(rebased_tails); reveal(resumed_receiver);
+                assert(receiver.frames.last() == rebased.frames[index - 1]);
+            }
+            let (step, Ghost(word)) = continue_rebased_tail(s, reply, Ghost(a));
+            (outcome, Some(step), Ghost(TailUnwind { rebased, receiver, word: Some(word), delivery: None }))
+        } else {
+            let received = route_live_return(s, Recovery::Retain, reply);
+            (outcome, None, Ghost(TailUnwind { rebased, receiver, word: None, delivery: Some(received) }))
         }
-        let (step, Ghost(word)) = continue_rebased_tail(s, copy(reply), Ghost(a));
-        (out, Some(step), Ghost(TailUnwind { rebased, receiver, word: Some(word) }))
     } else {
-        (out, None, Ghost(TailUnwind { rebased, receiver: rebased, word: None }))
+        (outcome, None, Ghost(TailUnwind { rebased, receiver: rebased, word: None, delivery: None }))
     }
 }
 

@@ -97,7 +97,7 @@ spec fn width(count:usize,values:Seq<Value>) -> int {
 spec fn fits(r:Frame,d:Destination,values:Seq<Value>) -> bool {
     match d {
         Destination::Discard => true,
-        Destination::NativeTail(_) => false,
+        Destination::NativeTail(a) => a+values.len() <= r.regs.len(),
         Destination::Register(i) => i < r.regs.len(),
         Destination::Results(a,c) => a+width(c,values) <= r.regs.len(),
         Destination::Test(expected) =>
@@ -116,10 +116,14 @@ spec fn state(r:Frame) -> State { (r.regs@,r.pc as int,r.top) }
 spec fn result(r:Frame,d:Destination,values:Seq<Value>) -> State {
     let x = item(values,0);
     match d {
-        Destination::Discard | Destination::NativeTail(_) => state(r),
+        Destination::Discard => state(r),
         Destination::Register(i) => (r.regs@.update(i as int,x),r.pc as int,r.top),
         Destination::Test(expected) => (r.regs@,r.pc+1+
             if live(x)==expected {delta(r.code@[r.pc as int])} else {0int},r.top),
+        Destination::NativeTail(a) => (
+            placed(r.regs@,a as int,values.len() as int,values),r.pc as int,
+            Some((a+values.len()) as usize),
+        ),
         Destination::Results(a,c) => (
             placed(r.regs@,a as int,width(c,values),values),r.pc as int,
             if c == 0 { Some((a+values.len()) as usize) } else { None },
@@ -128,8 +132,7 @@ spec fn result(r:Frame,d:Destination,values:Seq<Value>) -> State {
 }
 
 pub(super) closed spec fn can_accept(r:Frame,v:Seq<Value>) -> bool {
-    r.suspension.waiting.is_some() && !(r.suspension.waiting.unwrap() is NativeTail)
-        ==> fits(r,r.suspension.waiting.unwrap(),v)
+    r.suspension.waiting.is_some() ==> fits(r,r.suspension.waiting.unwrap(),v)
 }
 
 pub(super) closed spec fn delivered(r:Frame,next:Frame,v:Seq<Value>,out:Result<()>) -> bool {
