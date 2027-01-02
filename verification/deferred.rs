@@ -2811,7 +2811,7 @@ verus! {
     //                 && native_call_full(self.native_depth, self.sync_dispatches).is_none()
     //             {
     //                 slots.expose(self, &args);
-    //                 let result = self.run_iterator_callback(method, arguments);
+    //                 let result = self.run_unnamed_library_callback(method, arguments);
     //                 slots.read(&mut args);
     //                 result
     //             } else {

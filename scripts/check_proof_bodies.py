@@ -4602,17 +4602,21 @@ impl Sweeping for Lua {
         heap_pairs_return = """                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
-                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
-                                    let index = row.0.last().unwrap().1.borrow().clone();
-                                    let prefix = iterator_prefix(
-                                        row.0.len(),
-                                        self.debug_state.return_slots(),
-                                    )
-                                    .unwrap_or(prefix);
-                                    let frame = self.debug_state.locals.last_mut().unwrap();
-                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
-                                    values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);"""
+                                if let Some(callback) = &row.2 {
+                                    if let LibraryContinuation::Iterator { prefix } =
+                                        callback.continuation
+                                    {
+                                        let index = row.0.last().unwrap().1.borrow().clone();
+                                        let prefix = iterator_prefix(
+                                            row.0.len(),
+                                            self.debug_state.return_slots(),
+                                        )
+                                        .unwrap_or(prefix);
+                                        let frame = self.debug_state.locals.last_mut().unwrap();
+                                        Rc::make_mut(&mut frame.bindings).truncate(prefix);
+                                        values = self.iterator_result(index, super::at(&values, 0));
+                                    }
+                                    self.roots.restore(callback.mark);"""
         heap_pairs_recover = """        if coroutine_resume {
             rebase_pairs(stack, &mut self.native_depth, native_floor);
         } else {
@@ -4651,7 +4655,7 @@ impl Sweeping for Lua {
                     && native_call_full(self.native_depth, self.sync_dispatches).is_none()
                 {
                     slots.expose(self, &args);
-                    let result = self.run_iterator_callback(method, arguments);
+                    let result = self.run_unnamed_library_callback(method, arguments);
                     slots.read(&mut args);
                     result
                 } else {
@@ -4673,7 +4677,7 @@ impl Sweeping for Lua {
                 slots.finish_with_prefix(self, prefix);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
-        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);") != 1
+        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<LibraryCallback>);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
                 or coroutine.count(heap_pairs_recover) != 1
@@ -6377,7 +6381,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 4
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 5
                 or coroutine.count("&& caller.release_arguments(vm, &target, &args)") != 1
                 or coroutine.count("vm.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):

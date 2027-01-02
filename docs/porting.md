@@ -103,10 +103,17 @@ lookup also sees the edited arguments below the result and can clear
 their only references before collecting. The C host and the test API
 still use their synchronous callback path.
 
+Standalone `math.min` and `math.max` hold the winning index and editable
+argument slots in the same loop while `__lt` runs. Direct recursion,
+callable comparison methods, callable extrema and chains alternating with
+`string.gsub` in either order reach 196 callbacks on the main thread and 195
+after resuming a coroutine. A comparison releases its native level before
+the scan continues. The C host and test API use the synchronous path.
+
 The mixed-callback regression exercises both entry orders for
 `ipairsaux`, `table.sort`, `table.concat` and `math.min`, on the main
 thread and after a yield and resume. At callback depths 1, 2, 11 and 12
-and at depth 96 for `ipairsaux`, an error reaches the handler before any
+and at depth 96 for `ipairsaux` and `math.min`, an error reaches the handler before any
 closer runs. All pending close targets survive collection in the
 handler and receive the transformed error in reverse activation order.
 The targets become collectible afterwards.

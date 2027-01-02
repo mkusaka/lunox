@@ -4915,6 +4915,15 @@ preserve the live arguments and callback failures retain their own slots.
 The model assumes a fixed caller arity, Lua truthiness and the supplied
 comparison outcomes. It does not impose a total order on metamethods.
 The source guard pins the complete reviewed `math_extreme` body.
+The integer-loop theorem calls the production scan kernel for operand
+order and updating the winning index. The `transitions::comparison_cycle`
+theorem uses the runtime's native admission and repayment functions. It
+checks that each completed comparison restores its pre-call depth and
+that a second admission sees the same budget. The standalone
+differential tests exercise callable comparison methods and extrema,
+alternate both library entry orders with `string.gsub`, and run 249
+consecutive callbacks through one scan. They also check a late return
+hook and protected errors with 96 open close targets.
 
 The Kani harnesses `mixed_small_binary64` and `mixed_large_binary64` in
 [stdlib.rs](../src/stdlib.rs) compare the integer–float ordering helper

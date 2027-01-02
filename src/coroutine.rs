@@ -1,7 +1,10 @@
 //! Cooperative suspension of register frames. No replay or host threads.
 use super::bytevm::{ByteExit, Frame};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
-use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
+use super::{
+    DeferredMap, ExtremeScan, ExtremeStep, Lua, Rc, Result, Slot, Value, Values, bytes,
+    locals::Bindings, truth,
+};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
     DispatchDepth, enter_dispatch_depth, enter_run, leave_dispatch_depth, protected_dispatch_floor,
@@ -19,13 +22,13 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, SpareStack, State, Unwound, admit_substitution,
-    begin_thread_close, catching_boundary, close_refusal, drive_children, enter_pairs,
-    enter_protected, enter_protected_run, enter_resume_guards, enter_resume_level, exchange,
-    follow, kind, leave_boundary, leave_frame, leave_protected_run, native_reply, new_spare_stack,
-    pairs_results, park_activation, park_child, pop_frame, publish, push_frame, rebase_pairs,
-    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_reply,
-    resume_thread_state, return_success, store_state,
+    ChildStep, Failure, Follow, ResetStep, SpareStack, State, Unwound, admit_library_callback,
+    admit_substitution, begin_thread_close, catching_boundary, close_refusal, drive_children,
+    enter_pairs, enter_protected, enter_protected_run, enter_resume_guards, enter_resume_level,
+    exchange, follow, kind, leave_boundary, leave_frame, leave_protected_run, native_reply,
+    new_spare_stack, pairs_results, park_activation, park_child, pop_frame, publish, push_frame,
+    rebase_pairs, recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error,
+    resume_reply, resume_thread_state, return_success, store_state,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::{host_entry, protected_count};
@@ -75,12 +78,17 @@ impl Activation {
     }
 }
 
-// pairs and ipairs park editable operands and use the same native charge.
-pub(crate) struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);
+// Library callbacks park editable operands and use the same native charge.
+pub(crate) struct PairsSlots(Bindings, pub(crate) bool, Option<LibraryCallback>);
 
-struct IteratorLookup {
+struct LibraryCallback {
     mark: super::gc::Mark,
-    prefix: usize,
+    continuation: LibraryContinuation,
+}
+
+enum LibraryContinuation {
+    Iterator { prefix: usize },
+    Extreme(ExtremeScan),
 }
 
 impl Drop for PairsSlots {
@@ -825,7 +833,7 @@ impl RecoveryClosing<RecoveryAction> for Recovering<'_> {
             Unwound::Frame(Activation::Pairs(PairsSlots(
                 _,
                 _,
-                Some(IteratorLookup { mark, .. }),
+                Some(LibraryCallback { mark, .. }),
             ))) => {
                 vm.roots.restore(mark);
                 Ok(message)
@@ -1027,7 +1035,11 @@ impl Lua {
         )
     }
 
-    pub(super) fn run_iterator_callback(&mut self, method: Value, args: Values) -> Result<Values> {
+    pub(super) fn run_unnamed_library_callback(
+        &mut self,
+        method: Value,
+        args: Values,
+    ) -> Result<Values> {
         self.sync_dispatches += 1;
         let result =
             self.run_library_callback(vec![Activation::Forward], ByteExit::TailCall(method, args));
@@ -1074,7 +1086,7 @@ impl Lua {
                     match activation {
                         Activation::Lua(mut frame) => outcome = frame.close(self, outcome),
                         Activation::Substitution(frame) => self.roots.restore(frame.mark()),
-                        Activation::Pairs(PairsSlots(_, _, Some(IteratorLookup { mark, .. }))) => {
+                        Activation::Pairs(PairsSlots(_, _, Some(LibraryCallback { mark, .. }))) => {
                             self.roots.restore(mark)
                         }
                         _ => {}
@@ -1369,7 +1381,12 @@ impl Lua {
                                 PairsSlots(
                                     bindings,
                                     true,
-                                    Some(IteratorLookup { mark, prefix: base }),
+                                    Some(LibraryCallback {
+                                        mark,
+                                        continuation: LibraryContinuation::Iterator {
+                                            prefix: base,
+                                        },
+                                    }),
                                 ),
                             );
                             redirects = 0;
@@ -1380,6 +1397,68 @@ impl Lua {
                             return self.primitive_failure(args, message).map(Stop::Return);
                         }
                     }
+                    continue;
+                }
+                ByteExit::TailCall(
+                    target @ Value::Native(name_ @ ("math.min" | "math.max")),
+                    mut args,
+                ) if synchronous_library && self.standalone_library_callbacks() => {
+                    let mark = self.roots.mark();
+                    self.roots.values(&args);
+                    self.trace_heap_entry(stack, traced);
+                    self.debug_state.push(target.clone());
+                    self.debug_state.set_call_name(name.take());
+                    self.debug_state.locals.last_mut().unwrap().redirects = redirects;
+                    self.entry_hook(&target, &mut args)?;
+                    if !tail
+                        && redirects == 0
+                        && let Some(Activation::Lua(caller)) = stack.last()
+                    {
+                        caller.release_arguments(self, &target, &args);
+                    }
+                    if args.is_empty() {
+                        return self.base_argument(name_, args, 1, None).map(Stop::Return);
+                    }
+                    let mut scan = ExtremeScan::new(name_ == "math.max");
+                    action = match self.scan_extreme(&mut scan, args.len(), |i| args[i].clone()) {
+                        Ok(ExtremeStep::Winner(value)) => {
+                            let mut values = vec![value];
+                            self.transfer_hook("return", &mut values)?;
+                            self.debug_state.pop();
+                            traced.pop();
+                            self.roots.restore(mark);
+                            self.roots.values(&values);
+                            ByteExit::Return(values)
+                        }
+                        Ok(ExtremeStep::Compare(method, operands)) => {
+                            let mut slots = super::meta::NativeCallbackSlots::new(Some(mark));
+                            slots.expose(self, &args);
+                            let bindings = self.debug_state.locals.last().unwrap().bindings.clone();
+                            let mut row = PairsSlots(
+                                bindings,
+                                false,
+                                Some(LibraryCallback {
+                                    mark,
+                                    continuation: LibraryContinuation::Extreme(scan),
+                                }),
+                            );
+                            let refusal = admit_library_callback(
+                                &mut self.native_depth,
+                                self.sync_dispatches,
+                                &mut row.1,
+                            );
+                            push_frame(stack, Activation::Pairs(row));
+                            if let Some(error) = refusal {
+                                return Err(error.into());
+                            }
+                            ByteExit::TailCall(method, operands)
+                        }
+                        Err(message) => {
+                            return self.primitive_failure(args, message).map(Stop::Return);
+                        }
+                    };
+                    redirects = 0;
+                    tail = false;
                     continue;
                 }
                 ByteExit::TailCall(target @ Value::Native("string.gsub"), mut args)
@@ -1422,7 +1501,7 @@ impl Lua {
                         && (synchronous_library
                             && self.check_call_chain(&target).is_ok_and(|resolved| {
                                 resolved == Value::Native("string.gsub")
-                                    || (resolved == Value::Native("ipairsaux")
+                                    || (matches!(resolved, Value::Native("ipairsaux" | "math.min" | "math.max"))
                                         && self.standalone_library_callbacks())
                             })
                             || !self.forwarded_native(&target, true)) =>
@@ -1779,20 +1858,51 @@ impl Lua {
                         continue;
                     }
                     ReturnTo::Leave => {
+                        if let Some(Activation::Pairs(row)) = stack.last_mut()
+                            && let Some(LibraryCallback {
+                                continuation: LibraryContinuation::Extreme(scan),
+                                ..
+                            }) = &mut row.2
+                        {
+                            repay_call(&mut self.native_depth, native_floor, &mut row.1);
+                            scan.accept(values.first().is_some_and(truth));
+                            match self
+                                .scan_extreme(scan, row.0.len(), |i| row.0[i].1.borrow().clone())?
+                            {
+                                ExtremeStep::Compare(method, operands) => {
+                                    if let Some(error) = admit_library_callback(
+                                        &mut self.native_depth,
+                                        self.sync_dispatches,
+                                        &mut row.1,
+                                    ) {
+                                        return Err(error.into());
+                                    }
+                                    redirects = 0;
+                                    tail = false;
+                                    action = ByteExit::TailCall(method, operands);
+                                    continue;
+                                }
+                                ExtremeStep::Winner(value) => values = vec![value],
+                            }
+                        }
                         let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
-                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
-                                    let index = row.0.last().unwrap().1.borrow().clone();
-                                    let prefix = iterator_prefix(
-                                        row.0.len(),
-                                        self.debug_state.return_slots(),
-                                    )
-                                    .unwrap_or(prefix);
-                                    let frame = self.debug_state.locals.last_mut().unwrap();
-                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
-                                    values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);
+                                if let Some(callback) = &row.2 {
+                                    if let LibraryContinuation::Iterator { prefix } =
+                                        callback.continuation
+                                    {
+                                        let index = row.0.last().unwrap().1.borrow().clone();
+                                        let prefix = iterator_prefix(
+                                            row.0.len(),
+                                            self.debug_state.return_slots(),
+                                        )
+                                        .unwrap_or(prefix);
+                                        let frame = self.debug_state.locals.last_mut().unwrap();
+                                        Rc::make_mut(&mut frame.bindings).truncate(prefix);
+                                        values = self.iterator_result(index, super::at(&values, 0));
+                                    }
+                                    self.roots.restore(callback.mark);
                                 } else {
                                     pairs_results(&mut values);
                                 }

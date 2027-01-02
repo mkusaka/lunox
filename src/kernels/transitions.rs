@@ -68,6 +68,29 @@ mod step_follow;
 pub(crate) use step_follow::charge_call;
 pub(crate) use step_follow::{Follow, follow, native_reply};
 
+// An exposed argument window takes one native level only while its
+// comparison is running. Refusal leaves both counters unchanged.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    requires !*old(charged),
+    ensures
+        error == native_call_error_at(*old(depth) as int + sync as int + 1),
+        error.is_some() ==> *final(depth) == *old(depth) && !*final(charged),
+        error.is_none() ==> *final(depth) == *old(depth) + 1 && *final(charged),
+))]
+pub(crate) fn admit_library_callback(
+    depth: &mut usize,
+    sync: usize,
+    charged: &mut bool,
+) -> Option<&'static str> {
+    if let Some(error) = native_call_full(*depth, sync) {
+        return Some(error);
+    }
+    *depth += 1;
+    *charged = true;
+    None
+}
+
 // A synchronous gsub call holds its charge separately from native_depth.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(error =>

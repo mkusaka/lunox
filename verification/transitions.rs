@@ -2164,6 +2164,26 @@ fn move_protect(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
     Ghost(entered(g, 1))
 }
 
+// One extrema scan may repeatedly admit callbacks on the same argument
+// window. A previous reply cannot change the next callback's budget.
+fn comparison_cycle(depth: usize, floor: usize, sync: usize)
+    -> (refusal: Option<&'static str>)
+    requires floor <= depth,
+    ensures refusal == native_call_error_at(depth as int + sync as int + 1),
+{
+    let mut live = depth;
+    let mut charged = false;
+    let refusal = admit_library_callback(&mut live, sync, &mut charged);
+    if refusal.is_none() {
+        assert(floor < live);
+        repay_call(&mut live, floor, &mut charged);
+    }
+    assert(live == depth && !charged);
+    let repeated = admit_library_callback(&mut live, sync, &mut charged);
+    assert(repeated == refusal);
+    refusal
+}
+
 // The synchronous gsub callback counts outside native_depth.
 fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &mut usize,
     returning: bool, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (error: Option<&'static str>)
