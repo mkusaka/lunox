@@ -1690,6 +1690,28 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.check_scope(violation)?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
+        use crate::lexer::ParseEvent;
+        if STREAM && vararg.is_some() {
+            let event = match body.as_slice() {
+                [] => Some(ParseEvent::ChildVarargFinish),
+                [Stmt::Return(values)]
+                    if params.is_empty()
+                        && vararg.as_deref() == Some("")
+                        && first == self.token_lines()[self.position - 1]
+                        && matches!(values.as_slice(), [Expr::Int(a), Expr::Int(b)]
+                            if i16::try_from(*a).is_ok() && i16::try_from(*b).is_ok()) =>
+                {
+                    // VARARGPREP, two LOADI instructions, and the explicit
+                    // return fill the initial vectors. The implicit return
+                    // grows them after consuming 'end'.
+                    Some(ParseEvent::ChildVarargFinishWithGrowth)
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                self.function_event(event, "cannot finish function code")?;
+            }
+        }
         self.function_event(
             crate::lexer::ParseEvent::CloseChild,
             "cannot close function prototype",

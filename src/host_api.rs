@@ -23,6 +23,16 @@ use crate::kernels::host_threads::continuation_boundary;
 use crate::stdlib::{as_float, integer};
 use Value::*;
 pub(super) use host_reply::Reply;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum ParserCode {
+    Initial,
+    FinishEmpty,
+    Grow,
+    FinishTwoIntegers,
+}
 use std::{
     cell::RefCell,
     io::{Read, Write},
@@ -1354,6 +1364,7 @@ impl Lua {
         &mut self,
         closure: Option<usize>,
         lineinfo: bool,
+        operation: ParserCode,
     ) -> Result<()> {
         let wire = if let Some(id) = closure {
             *self
@@ -1364,11 +1375,12 @@ impl Lua {
         } else {
             1 // An unpublished C load uses the active reader's prototype.
         };
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+        let payload = [u8::from(lineinfo) | ((operation as u8) << 1)];
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_parser_retry()?;
-        if Self::host_reserve(Reply::ParserCode, wire, &[u8::from(lineinfo)])? {
+        if Self::host_reserve(Reply::ParserCode, wire, &payload)? {
             return Ok(());
         }
         self.host_quota_error()
@@ -2222,7 +2234,10 @@ impl Lua {
             crate::lexer::ParseEvent::Refill => 0,
             crate::lexer::ParseEvent::ChildPrototype => 1,
             crate::lexer::ParseEvent::CloseChild => 2,
-            crate::lexer::ParseEvent::ChildVarargPrep | crate::lexer::ParseEvent::GrowLexer(_) => {
+            crate::lexer::ParseEvent::ChildVarargPrep
+            | crate::lexer::ParseEvent::ChildVarargFinish
+            | crate::lexer::ParseEvent::ChildVarargFinishWithGrowth
+            | crate::lexer::ParseEvent::GrowLexer(_) => {
                 unreachable!()
             }
         };

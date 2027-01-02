@@ -56,4 +56,16 @@ getmetatable(receiver).__index = error
 ok, caught = pcall(read, receiver)
 assert(not ok and caught == receiver)
 assert(not pcall(read, false))
+
+getmetatable(receiver).__index = false
+destination = "unchanged"
+ok, caught = pcall(function()
+    destination = read(receiver)
+end)
+assert(not ok and caught:find("attempt to index a boolean value", 1, true))
+assert(destination == "unchanged" and rawget(receiver, 4) == nil)
+local native_target = setmetatable({}, {__index = error})
+getmetatable(receiver).__index = native_target
+ok, caught = pcall(read, receiver)
+assert(not ok and caught == native_target)
 print("GETI metamethod reply")
