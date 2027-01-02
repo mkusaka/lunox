@@ -6233,10 +6233,15 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
         let at = x.l.up@[id] - x.l.regs.len();
         assert(d.0.skip(x.l.regs.len() as int)[at] == v);
         let f: Snapshot = (d.0.update(t, v), d.1, d.2, d.3 + 1);
+        let u=eval(key,a.scope,x,s).unwrap().1;
         join(x.l, code, c, d, f);
+        assert(frame(x,d,f,t,0,false));
+        compose_frame(x,c,d,f,hi,t,lo);
+        assert(f.0.take(b.top) =~= d.0.take(b.top));
+        assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
         assert(moved(x, code, c, f, b.code.len() as int, lo));
         assert(denotes(x, f.0, p, n(x, s).unwrap().0));
-        assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
+        assert(reflects(b,x,f,u));
     }
 }
 

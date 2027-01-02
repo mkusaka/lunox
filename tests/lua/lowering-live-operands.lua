@@ -58,6 +58,19 @@ end
 receiver = old
 print('parenthesized upvalue receiver', parenthesized_upvalue_index())
 
+local function retargeted_key()
+  local seen = 0
+  local proxy = setmetatable({}, { __index = function()
+    seen = 1
+    receiver = new
+    return 1
+  end })
+  local value = receiver[proxy.key]
+  assert(value == 'new' and seen == 1)
+end
+receiver = old
+retargeted_key()
+
 local function g(...)
   print('arguments', ...)
 end
