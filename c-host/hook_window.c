@@ -84,7 +84,9 @@ static void prepare(lua_State *L, unsigned id, int binary) {
     lua_pop(L, 1);
 }
 
-static void run(int binary, int resume, int precollect, int edit) {
+enum query { NO_QUERY, RAW_LENGTH, RAW_EQUAL, IS_C_FUNCTION, TO_C_FUNCTION };
+
+static void run(int binary, int resume, int precollect, int edit, enum query query) {
     lua_State *L = luaL_newstate();
     assert(L);
     lua_gc(L, LUA_GCSTOP);
@@ -117,6 +119,27 @@ static void run(int binary, int resume, int precollect, int edit) {
     printf("%s %s precollect=%d", binary ? "binary" : "source",
            resume ? "resume" : "pcall", precollect);
     if (edit) printf(" edit");
+    /* These queries on the closure do not overwrite the retired suffix. */
+    switch (query) {
+    case NO_QUERY:
+        break;
+    case RAW_LENGTH:
+        printf(" lua_rawlen");
+        assert(lua_rawlen(hook_thread, -1) == 0);
+        break;
+    case RAW_EQUAL:
+        printf(" lua_rawequal");
+        assert(lua_rawequal(hook_thread, -1, -1));
+        break;
+    case IS_C_FUNCTION:
+        printf(" lua_iscfunction");
+        assert(!lua_iscfunction(hook_thread, -1));
+        break;
+    case TO_C_FUNCTION:
+        printf(" lua_tocfunction");
+        assert(lua_tocfunction(hook_thread, -1) == NULL);
+        break;
+    }
     lua_sethook(hook_thread, hook, LUA_MASKCALL, 0);
     if (resume) {
         int nresults = -1;
@@ -486,9 +509,11 @@ int main(void) {
                     for (int spare = 0; spare < 4; ++spare)
                         run_fresh_library(&libraries[i], binary, sentinel, collect, spare);
         for (int resume = 0; resume <= 1; ++resume) {
-            run(binary, resume, 0, 0);
-            run(binary, resume, 1, 0);
-            run(binary, resume, 0, 1);
+            run(binary, resume, 0, 0, NO_QUERY);
+            run(binary, resume, 1, 0, NO_QUERY);
+            run(binary, resume, 0, 1, NO_QUERY);
+            for (enum query query = RAW_LENGTH; query <= TO_C_FUNCTION; ++query)
+                run(binary, resume, 0, 0, query);
         }
     }
 }

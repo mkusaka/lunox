@@ -79,7 +79,7 @@ The same table then runs with a client allocator that refuses each request
 during the callback in turn, along with its immediate retry. The source
 and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
-Two differences remain, and the script normalizes only those.
+The script normalizes two inactive slots in the pre-collection C call hook.
 
 * C and guest loaders reserve the main prototype after its closure
   and before requesting more input, for source and binary chunks. The comparison refuses that allocation
@@ -99,32 +99,39 @@ Two differences remain, and the script normalizes only those.
   Streamed C and guest text loads reserve each child prototype header
   on entry to its body, before parsing the parameter list. The comparison
   refuses the second child allocation and checks whether the reader
-  refills, including a successful allocator retry. The main closure
-  owns these reservations. Guest constructor retries use the constructor
-  acknowledgment path. C and guest text loads resize the lexer buffer
-  when scanning an identifier, numeral, quoted string, long string or long comment
-  beyond its current capacity. Long strings count delimiter bytes and normalize
-  newlines. Long comments count scanned delimiters and reset the buffer
+  refills, including a successful allocator retry. The parser attaches
+  these reservations to their parent prototypes. Guest retries use the
+  constructor acknowledgment path. C and guest text loads resize the lexer
+  buffer when scanning an identifier, numeral, quoted string, long string
+  or long comment beyond its capacity. Long strings count delimiter bytes
+  and normalize newlines. Long comments count scanned delimiters and reset the buffer
   after a newline. Quoted strings count both quotes and temporary escape
   bytes, then keep only decoded bytes in the buffer.
   A numeral also reserves its terminating NUL after reading the next
   byte. The loader matrix checks lengths that grow the buffer from 32
   through 48 and 72 to 108 bytes. It checks contiguous inputs and split
   readers, emergency reclamation before retry, and release of the old
-  buffer after a second refusal. Instruction-vector resizing, child
-  prototype lifetimes, contiguous child prototypes, child arrays and
-  other scanner allocations remain open.
+  buffer after a second refusal. Under a custom allocator, C and guest
+  text loads reserve a parent's child-prototype pointer vector before the
+  new child header. Each parent shrinks its vector when parsing its body
+  finishes. The loader matrix checks initial growth, header failure
+  after growth, and final shrink for main and nested parents with
+  contiguous and streamed input. It also checks growth from four to
+  eight slots, retry after emergency reclamation, permanent refusal,
+  and cleanup. A parent prototype and every closure instantiated from
+  its child retain that child's allocation. The loader matrix tracks
+  allocator frees across collections with a surviving child, grandchild,
+  and two closures that share a prototype. Guest child-count limit diagnostics, instruction-vector
+  growth, and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous
   buffers.
-  The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 22 for the guest
-  source reader and ordinal 24 for the C source reader compare raw
-  ordinals, sizes, request counts, status, stack values and finalizers.
-  For binary readers the corresponding cutoffs are 19 and 18. The three
-  recovered rows in each calling mode compare the same fields with the
-  total request count omitted. The guest parser reserves the initial 32-byte lexer
+  For the short chunks in `alloc_test.inc`, the `load-reader` and
+  `api-reader` rows compare the complete traces in order for source and
+  binary input. This covers the successful runs and every refusal,
+  including ordinals, request sizes and counts, visible slots and
+  finalizer order. The guest parser reserves the initial 32-byte lexer
   buffer and 48-byte main constant-cache table header after the source
   name and before growing the scanner anchor. A refusal of these allocations
   or the anchor growth runs emergency GC before retry. The parser releases
@@ -150,9 +157,7 @@ Two differences remain, and the script normalizes only those.
   reclamation of the first binary cell on a later sweep. The same matrix
   joins the loaded closure's cell to a surviving closure, collects the
   donor, and checks that the shared cell remains allocated until its last
-  owner disappears. The successful short source reader rows compare 24
-  requests through `lua_load` and 31 through guest `load`. The guest
-  comparison also checks the full trace when each request is refused.
+  owner disappears.
   At runtime, creating a Lua closure first anchors the child in the
   destination register. The first capture of a live stack slot allocates
   a 40-byte open cell. Later captures share it while the parent is active
@@ -181,7 +186,10 @@ Two differences remain, and the script normalizes only those.
   the exposed userdata with nil lets both finalize during the hook.
   Pre-collection clears both windows before hook entry. The fixture
   checks source and binary closures, consecutive pops, and a caller
-  slot below the protected function. Lunox records explicit shrinks of
+  slot below the protected function. Before entering the hook, it also
+  calls `lua_rawlen`, `lua_rawequal`, `lua_iscfunction`, or `lua_tocfunction`
+  on the closure and checks that the two slots remain available.
+  Lunox records explicit shrinks of
   base API frames. The fixture also compares the first two slots after
   an empty library selection with a plain registry. It covers a missing
   preload table, a non-table entry and reuse of an existing table. Reusing

@@ -33,8 +33,8 @@ pub(super) fn as_string(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-#[derive(Default)]
 struct ConcatSlots {
+    caller: Option<super::gc::Mark>,
     args: Option<super::locals::Bindings>,
     buffer: bool,
 }
@@ -824,6 +824,9 @@ impl Lua {
             && let Some(frame) = self.debug_state.locals.last()
         {
             let retained = frame.bindings.len();
+            if let Some(caller) = slots.caller.take() {
+                self.roots.restore(caller);
+            }
             self.debug_state
                 .retain_native(args.iter().skip(retained).cloned());
             let frame = self.debug_state.locals.last().unwrap();
@@ -849,9 +852,18 @@ impl Lua {
         result
     }
 
-    fn concat_sequence(&mut self, target: Value, mut args: Values) -> Result<Values> {
+    fn concat_sequence(
+        &mut self,
+        target: Value,
+        mut args: Values,
+        caller: Option<super::gc::Mark>,
+    ) -> Result<Values> {
         const NAME: &str = "table.concat";
-        let mut slots = ConcatSlots::default();
+        let mut slots = ConcatSlots {
+            caller,
+            args: None,
+            buffer: false,
+        };
         let operation = self.prepare_unary("#", target)?;
         let value = self.concat_callback(&mut args, &mut slots, operation, false)?;
         let len = self.sequence_length_result(value, &args)?;
@@ -961,7 +973,12 @@ impl Lua {
         self.tables[id].reserve(array, hash)
     }
 
-    pub(super) fn table_lib(&mut self, name: &str, args: Values) -> Result<Values> {
+    pub(super) fn table_lib(
+        &mut self,
+        name: &str,
+        args: Values,
+        caller: Option<super::gc::Mark>,
+    ) -> Result<Values> {
         if name == "table.create" {
             // Convert both dimensions before checking either bound.
             // A bad hash argument takes precedence over a negative array.
@@ -1110,7 +1127,7 @@ impl Lua {
             return self.base_argument(name, args, 1, Some("table"));
         }
         if name == "table.concat" {
-            return self.concat_sequence(target, args);
+            return self.concat_sequence(target, args, caller);
         }
         match name {
             "table.sort" => self.sort_sequence(args),

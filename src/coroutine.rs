@@ -4,11 +4,11 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    DispatchDepth, charge_substitution, enter_dispatch_depth, enter_run, leave_dispatch_depth,
-    protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
+    DispatchDepth, enter_dispatch_depth, enter_run, leave_dispatch_depth, protected_dispatch_floor,
+    repay_boundary, repay_call, repay_region, repay_substitution,
 };
 use crate::kernels::handler_frames::{
-    finish_traced_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
+    pop_heap_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -18,12 +18,13 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
-    close_refusal, drive_children, enter_pairs, enter_protected, enter_protected_run,
-    enter_resume_guards, enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame,
-    leave_protected_run, pairs_results, park_activation, park_child, pop_frame, publish,
-    push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound, reset_frames,
-    resume_body_error, resume_reply, resume_thread_state, return_success, store_state,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, admit_substitution, begin_thread_close,
+    catching_boundary, close_refusal, drive_children, enter_pairs, enter_protected,
+    enter_protected_run, enter_resume_guards, enter_resume_level, exchange, follow, kind,
+    leave_boundary, leave_frame, leave_protected_run, pairs_results, park_activation, park_child,
+    pop_frame, publish, push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound,
+    reset_frames, resume_body_error, resume_reply, resume_thread_state, return_success,
+    store_state,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::{host_entry, protected_count};
@@ -1052,7 +1053,7 @@ impl Lua {
         }
         self.native_depth = floor;
         self.sync_dispatches = dispatches;
-        finish_traced_rows(traced, &mut self.debug_state);
+        pop_heap_rows(&mut self.debug_state, traced.len());
         match result {
             Ok(Stop::Return(values)) => Ok(values),
             Ok(Stop::Yield(_) | Stop::Resume(_)) => {
@@ -1620,6 +1621,7 @@ impl Lua {
                                             | "ipairsaux"
                                             | "math.min"
                                             | "math.max"
+                                            | "table.concat"
                                     ) | Value::Function(_)
                                 )
                                 && let Some(Activation::Lua(caller)) = stack.last()
@@ -1630,7 +1632,15 @@ impl Lua {
                                 let label = name
                                     .take()
                                     .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-                                vm.invoke_scoped(target.clone(), args, label, false)
+                                // A protected activation has no caller argument registers
+                                // to move. concat replaces these roots with its editable row.
+                                vm.invoke_scoped_with_transfer(
+                                    target.clone(),
+                                    args,
+                                    label,
+                                    false,
+                                    target == Value::Native("table.concat"),
+                                )
                             };
                             if let Ok(values) = &outcome {
                                 vm.roots.values(values);
@@ -1706,12 +1716,13 @@ impl Lua {
                         }
                         action = match frame.advance(self)? {
                             SubstitutionStep::Call(target, args, event) => {
-                                if let Some(error) =
-                                    super::native_call_full(self.native_depth, self.sync_dispatches)
-                                {
+                                if let Some(error) = admit_substitution(
+                                    self.native_depth,
+                                    &mut self.sync_dispatches,
+                                    &mut frame.charged,
+                                ) {
                                     return Err(error.into());
                                 }
-                                charge_substitution(&mut self.sync_dispatches, &mut frame.charged);
                                 name = event.map(|event| (event, "metamethod"));
                                 redirects = 0;
                                 tail = false;
@@ -1924,7 +1935,7 @@ impl Lua {
         exchange(&mut self.debug_state.stack_func, stack_func);
         leave_protected_run(&mut self.native_depth, &mut self.debug_state.guards, run);
         if result.is_ok() || !self.unrecoverable() {
-            finish_traced_rows(traced, &mut self.debug_state);
+            pop_heap_rows(&mut self.debug_state, traced.len());
         }
         result
     }
@@ -2529,9 +2540,8 @@ impl Lua {
         let base = self.take_base_closers();
         // Reset discards the suspended call chain before running any
         // cleanup. The activated stack still roots the resources.
-        while !self.debug_state.stack.is_empty() {
-            self.debug_state.pop();
-        }
+        let rows = self.debug_state.stack.len();
+        pop_heap_rows(&mut self.debug_state, rows);
         #[cfg(feature = "c-host")]
         if !base.is_empty() {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));

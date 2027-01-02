@@ -539,7 +539,7 @@ impl Frame {
             Value::Function(_)
             | Value::Native(
                 "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux"
-                | "math.min" | "math.max",
+                | "math.min" | "math.max" | "table.concat",
             ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
@@ -578,7 +578,7 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max",
+                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max" | "table.concat",
             ) => true,
             _ => false,
         };
@@ -1488,7 +1488,7 @@ impl Lua {
 
     pub(crate) fn pack_varargs(&mut self, r: &Frame) -> Result<Value> {
         let args = with_extra(r.varargs.as_ref(), <[Value]>::to_vec);
-        Ok(at(&self.table_lib("table.pack", args)?, 0))
+        Ok(at(&self.table_lib("table.pack", args, None)?, 0))
     }
 
     pub(crate) fn upvalue(&self, r: &Frame, index: usize) -> Result<Value> {
@@ -1599,12 +1599,13 @@ impl Lua {
             .clone();
         let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;
         let id = self.guest_function()?;
+        let origin = f.origin.children()[index].clone();
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            self.host_new_closure(id, upvalues.len())?;
+            self.host_new_closure(id, upvalues.len(), r.owner.zip(origin.parser_child_index))?;
         }
         let child = ByteFn {
-            origin: f.origin.children()[index].clone(),
+            origin,
             proto,
             upvalues,
         };

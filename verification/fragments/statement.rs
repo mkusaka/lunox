@@ -1455,15 +1455,15 @@ proof fn lowered(a: Gen, b: Gen, e: Expr, dest: int)
 }
 
 proof fn folded_local_store(a:Gen,b:Gen,e:Expr,dest:int)
-    requires grows(a,b), 0<=dest<a.top, yields(a.code.len() as int,b,unfolded_meaning(e,a.scope),dest,255,true),
+    requires grows(a,b), 0<=dest<a.top, emits(a,b,e,dest,255,true),
     ensures forall |x:Ctx,code:Seq<u32>,c:Snapshot|
-        #[trigger] starts(a.code.len() as int,b,x,code,c) && unfolded_meaning(e,a.scope)(x,store(a,x,c)).is_some() ==>
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && eval(e,a.scope,x,store(a,x,c)).is_some() ==>
         exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len() && ({
-            let (v,t)=unfolded_meaning(e,a.scope)(x,store(a,x,c)).unwrap();
+            let (v,t)=eval(e,a.scope,x,store(a,x,c)).unwrap();
             store(b,x,d)==Store { locals:t.locals.update(dest,v),..t }
         }),
 {
-    let m=unfolded_meaning(e,a.scope);
+    let m=meaning(e,a.scope);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot|
         #[trigger] starts(a.code.len() as int,b,x,code,c) && m(x,store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len() && ({
@@ -4002,6 +4002,7 @@ proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx,
 
 // The runtime's fixed result convention also consumes an open argument
 // window. In that branch the entire adjacent unclosed run is one edge.
+#[verifier::spinoff_prover]
 proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, count: int, x: Ctx, code: Seq<u32>, c: Snapshot,
                       results: Seq<Value>, h: Heap) -> (e: Snapshot)
     requires
@@ -4362,6 +4363,7 @@ proof fn two_operands(op: &'static str, e: Expr, first: Expr, second: Expr, none
     let r = operate(op@, v, w).unwrap();
     answered_call(1, first, none, g, x, s, h, v);
     answered_call(2, second, no, g, x, t, k, w);
+    folding::unfolded_atom(second);
     assert(eval(e, g, x, s) == combine(op@, v, second, g, x, t));
     assert(eval(e, g, x, s) == Some((r, u)));
     assert(targets.drop_last() =~= Seq::empty() && values.drop_last() =~= Seq::empty());
@@ -6737,7 +6739,7 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
 
 // From the start of the body, with n further passes to go.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
+#[verifier::rlimit(70)]
 proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
                         first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>,
                         origin:Snapshot, c: Snapshot, n: u64, k: i64, o: Outcome, out: Store, to: int)

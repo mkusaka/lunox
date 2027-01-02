@@ -139,6 +139,8 @@ pub(crate) struct Origin {
     pub key: std::rc::Rc<Vec<u32>>,
     pub names: Vec<std::rc::Rc<Vec<u8>>>,
     pub children: Option<std::rc::Rc<Vec<Origin>>>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub parser_child_index: Option<usize>,
 }
 
 impl Origin {
@@ -163,6 +165,8 @@ impl Origin {
     pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
         Self {
             key: Default::default(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: if owners.is_empty() {
                 Vec::new()
             } else {
@@ -200,6 +204,12 @@ impl Lowered {
                 .bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());
             origin.bind_debug_identifiers(&self.proto, &ids.names);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(ids) = identifiers
+            && !ids.prototype_indices.is_empty()
+        {
+            origin.bind_parser_children(&ids.prototype_indices);
+        }
         (self.proto, origin)
     }
 }
@@ -208,6 +218,8 @@ impl Origin {
     fn source(info: &FunctionLines, children: Vec<Self>) -> Self {
         Self {
             key: info.statements.clone(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: info
                 .source
                 .iter()
@@ -215,6 +227,19 @@ impl Origin {
                 .cloned()
                 .collect(),
             children: Self::share(children),
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn bind_parser_children(
+        &mut self,
+        indices: &std::collections::HashMap<*const Vec<u32>, usize>,
+    ) {
+        self.parser_child_index = indices.get(&std::rc::Rc::as_ptr(&self.key)).copied();
+        if let Some(children) = &mut self.children {
+            for child in std::rc::Rc::make_mut(children) {
+                child.bind_parser_children(indices);
+            }
         }
     }
 

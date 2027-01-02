@@ -202,14 +202,14 @@ pub(crate) fn trim_traced_rows<D: HeapRows>(traced: &mut Vec<usize>, rows: &mut 
 
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
-    requires old(rows).rows().len() >= traced.len(),
-    ensures final(rows).rows() == old(rows).rows().take((old(rows).rows().len() - traced.len()) as int),
+    requires old(rows).rows().len() >= count,
+    ensures final(rows).rows() == old(rows).rows().take((old(rows).rows().len() - count) as int),
 ))]
-pub(crate) fn finish_traced_rows<D: HeapRows>(traced: Vec<usize>, rows: &mut D) {
-    let mut left = traced.len();
+pub(crate) fn pop_heap_rows<D: HeapRows>(rows: &mut D, count: usize) {
+    let mut left = count;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant left <= traced.len() <= old(rows).rows().len(),
-            rows.rows() == old(rows).rows().take((old(rows).rows().len() - traced.len() + left) as int),
+        invariant left <= count <= old(rows).rows().len(),
+            rows.rows() == old(rows).rows().take((old(rows).rows().len() - count + left) as int),
         decreases left,
     ))]
     while left != 0 {
