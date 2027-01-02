@@ -18,7 +18,7 @@ use crate::ops::truth;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::{
     ByteExit, Destination, Frame, Operation, Pause, Step, arithmetic, numeric_primitive,
-    primitive_math, register_loop::accelerate, whole_float,
+    register_loop::accelerate, whole_float,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{Lua, Value};
@@ -257,6 +257,14 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
     out
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy)]
+pub(crate) enum ArithmeticRhs {
+    Register(usize),
+    Constant(usize),
+    Immediate(i64),
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires old(r).pc < usize::MAX,
     ensures math_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
@@ -268,7 +276,6 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
     let Some(op) = arithmetic(name) else {
         return Err(vm.unsupported(name));
     };
-    let lhs = r.read(ins.b())?;
     let rhs = match name {
         Opcode::Addk
         | Opcode::Subk
@@ -279,21 +286,28 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
         | Opcode::Idivk
         | Opcode::Bandk
         | Opcode::Bork
-        | Opcode::Bxork => r.constant(ins.c())?,
-        Opcode::Addi | Opcode::Shli | Opcode::Shri => Value::Int(ins.sc()),
-        _ => r.read(ins.c())?,
+        | Opcode::Bxork => ArithmeticRhs::Constant(ins.c()),
+        Opcode::Addi | Opcode::Shli | Opcode::Shri => ArithmeticRhs::Immediate(ins.sc()),
+        _ => ArithmeticRhs::Register(ins.c()),
     };
-    let helper = r.helper()?;
-    #[cfg(verus_keep_ghost)]
-    let primitive_math = {
-        let reply = vm.primary_math();
-        verus_exec_expr!(move |_: Opcode, _: &Value, _: &Value| -> (out: Option<Value>)
-            ensures out == reply, { reply })
-    };
-    if let Some(value) = primitive_math(name, &lhs, &rhs) {
+    if let Some(value) = r.arithmetic_value(
+        name,
+        ins.b(),
+        rhs,
+        #[cfg(verus_keep_ghost)]
+        vm.primary_math(),
+    ) {
+        r.helper()?;
         r.write(ins.a(), value)?;
         return Ok(None);
     }
+    let lhs = r.read(ins.b())?;
+    let rhs = match rhs {
+        ArithmeticRhs::Constant(n) => r.constant(n)?,
+        ArithmeticRhs::Register(n) => r.read(n)?,
+        ArithmeticRhs::Immediate(n) => Value::Int(n),
+    };
+    let helper = r.helper()?;
     // Lua skips MMBIN only if the primitive opcode succeeded.
     // A count hook can change the operands before the helper,
     // so read them from its register fields again afterwards.

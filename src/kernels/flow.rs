@@ -194,6 +194,7 @@ pub(crate) fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
         out.is_ok() ==> out.unwrap().0==code@[*old(pc) as int],
         *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
 ))]
+#[inline(always)]
 pub(crate) fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
     match next_suffix(
         code,

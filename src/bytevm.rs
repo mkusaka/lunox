@@ -15,8 +15,8 @@ use crate::kernels::continuation::error_argument;
 use crate::kernels::debug_indices::name_index_operand;
 use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
-    call, close_call, concat_step, dispatch_word, execute, retry_arithmetic, return_values,
-    set_list, vararg, vararg_prep,
+    ArithmeticRhs, call, close_call, concat_step, dispatch_word, execute, retry_arithmetic,
+    return_values, set_list, vararg, vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -710,6 +710,7 @@ impl Frame {
         jump_pc(&mut self.pc, self.function.proto.code.len(), offset)
     }
 
+    #[inline(always)]
     pub(crate) fn helper(&mut self) -> Result<Instruction> {
         fetch_arithmetic(&self.function.proto.code, &mut self.pc)
     }
@@ -753,6 +754,7 @@ impl Frame {
         Ok(self.reg(n)?.borrow().clone())
     }
 
+    #[inline]
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(window) = &self.inactive {
@@ -760,6 +762,28 @@ impl Frame {
         }
         self.reg(n)?.replace(v);
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn arithmetic_value(
+        &self,
+        name: Opcode,
+        left: usize,
+        right: ArithmeticRhs,
+    ) -> Option<Value> {
+        let lhs = self.regs.get(left)?.borrow();
+        let rhs = match right {
+            ArithmeticRhs::Register(n) => {
+                return primitive_math(name, &lhs, &self.regs.get(n)?.borrow());
+            }
+            ArithmeticRhs::Constant(n) => match self.function.proto.constants.get(n)? {
+                Constant::Int(n) => Value::Int(*n),
+                Constant::Float(n) => Value::Float(*n),
+                _ => return None,
+            },
+            ArithmeticRhs::Immediate(n) => Value::Int(n),
+        };
+        primitive_math(name, &lhs, &rhs)
     }
 
     pub(crate) fn constant(&self, n: usize) -> Result<Value> {
@@ -925,9 +949,19 @@ pub(crate) fn whole_float(n: i64) -> Value {
     Value::Float(n as f64)
 }
 
-// Primitive +, - and * never consult metatables for two numbers. Preserve
-// modulo-2^64 integer arithmetic and promote mixed pairs to Lua floats.
+// Primitive +, -, * and / never consult metatables for two numbers.
+// Preserve wrapping integer arithmetic; division always produces a float.
+#[inline(always)]
 pub(crate) fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    if matches!(op, Opcode::Div | Opcode::Divk) {
+        return crate::ops::binary64(
+            "/",
+            crate::stdlib::promote_number(lhs)?,
+            crate::stdlib::promote_number(rhs)?,
+            <f64 as std::ops::Mul>::mul,
+        )
+        .map(Value::Float);
+    }
     primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
 }
 
@@ -956,6 +990,7 @@ fn primitive_math_with_mul(
     crate::ops::binary64(operator, x, y, multiply).map(Float)
 }
 
+#[inline]
 pub(crate) fn arithmetic(op: Opcode) -> Option<&'static str> {
     Some(match op {
         Opcode::Add | Opcode::Addi | Opcode::Addk => "+",
@@ -2360,6 +2395,8 @@ assert(ok==false and line==origin and calls==2)
             Opcode::Subk,
             Opcode::Mul,
             Opcode::Mulk,
+            Opcode::Div,
+            Opcode::Divk,
         ] {
             let symbol = arithmetic(op).unwrap();
             for lhs in &numbers {
@@ -2379,6 +2416,35 @@ assert(ok==false and line==origin and calls==2)
 
     fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(op, a, b, c, false)?.0)
+    }
+
+    #[test]
+    fn borrowed_arithmetic_releases_both_operands_before_writing() -> Result<()> {
+        for helper in ["MMBIN", "MOVE"] {
+            let proto = Proto {
+                max_stack: 2,
+                code: vec![
+                    abc("ADD", 0, 0, 0)?,
+                    abc(helper, 0, 0, 0)?,
+                    abc("RETURN1", 0, 0, 0)?,
+                ],
+                ..Proto::default()
+            };
+            let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+            frame.write(0, Value::Int(12))?;
+            let result = Lua::new().step_frame_inner(&mut frame);
+            if helper == "MMBIN" {
+                assert!(matches!(result?, Step::End(ByteExit::Return(v)) if v == [Value::Int(24)]));
+            } else {
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some("arithmetic opcode missing metamethod instruction")
+                );
+                assert_eq!(frame.pc, 2);
+                assert_eq!(frame.read(0)?, Value::Int(12));
+            }
+        }
+        Ok(())
     }
 
     #[test]

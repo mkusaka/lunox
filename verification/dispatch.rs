@@ -559,6 +559,19 @@ impl Frame {
     fn constant(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.consts@, n as int) {
         if n < self.consts.len() { Ok(self.consts[n]) } else { fail() }
     }
+    fn arithmetic_value(&self, _name: Opcode, left: usize, right: ArithmeticRhs, primary: Option<Value>)
+        -> (out: Option<Value>)
+        ensures out == if got(self.regs@, left as int) is Ok && arithmetic_rhs_value(*self, right) is Ok {
+            primary
+        } else { None },
+    {
+        let valid = left < self.regs.len() && match right {
+            ArithmeticRhs::Register(n) => n < self.regs.len(),
+            ArithmeticRhs::Constant(n) => n < self.consts.len(),
+            ArithmeticRhs::Immediate(_) => true,
+        };
+        if valid { primary } else { None }
+    }
     fn write(&mut self, n: usize, v: Value) -> (out: Result<()>)
         ensures written(*old(self), *final(self), n as int, v, out is Ok),
             out is Err ==> *final(self) == *old(self) && out->Err_0 == raw(),
@@ -2003,6 +2016,14 @@ spec fn constant_form(n: Opcode) -> bool {
         | Opcode::Divk | Opcode::Idivk | Opcode::Bandk | Opcode::Bork | Opcode::Bxork)
 }
 spec fn immediate_form(n: Opcode) -> bool { matches!(n, Opcode::Addi | Opcode::Shli | Opcode::Shri) }
+spec fn arithmetic_rhs_value(r: Frame, right: ArithmeticRhs) -> Result<Value> {
+    match right {
+        ArithmeticRhs::Register(n) => got(r.regs@, n as int),
+        ArithmeticRhs::Constant(n) => got(r.consts@, n as int),
+        ArithmeticRhs::Immediate(n) => Ok(Value::Int(n)),
+    }
+}
+
 spec fn math_rhs(r: Frame, name: Opcode, ins: Instruction) -> Result<Value> {
     if constant_form(name) { got(r.consts@, ins.rc as int) }
     else if immediate_form(name) { Ok(Value::Int(ins.ssc)) }

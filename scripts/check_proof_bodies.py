@@ -1191,6 +1191,7 @@ def check(module, model, name):
         Ok(self.reg(n)?.borrow().clone())
     }
 
+    #[inline]
     pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(window) = &self.inactive {
@@ -7333,7 +7334,6 @@ def check_register_fragment():
     let Some(op) = arithmetic(name) else {
         return Err(vm.unsupported(name));
     };
-    let lhs = r.read(ins.b())?;
     let rhs = match name {
         Opcode::Addk
         | Opcode::Subk
@@ -7344,21 +7344,28 @@ def check_register_fragment():
         | Opcode::Idivk
         | Opcode::Bandk
         | Opcode::Bork
-        | Opcode::Bxork => r.constant(ins.c())?,
-        Opcode::Addi | Opcode::Shli | Opcode::Shri => Value::Int(ins.sc()),
-        _ => r.read(ins.c())?,
+        | Opcode::Bxork => ArithmeticRhs::Constant(ins.c()),
+        Opcode::Addi | Opcode::Shli | Opcode::Shri => ArithmeticRhs::Immediate(ins.sc()),
+        _ => ArithmeticRhs::Register(ins.c()),
     };
-    let helper = r.helper()?;
-    #[cfg(verus_keep_ghost)]
-    let primitive_math = {
-        let reply = vm.primary_math();
-        verus_exec_expr!(move |_: Opcode, _: &Value, _: &Value| -> (out: Option<Value>)
-            ensures out == reply, { reply })
-    };
-    if let Some(value) = primitive_math(name, &lhs, &rhs) {
+    if let Some(value) = r.arithmetic_value(
+        name,
+        ins.b(),
+        rhs,
+        #[cfg(verus_keep_ghost)]
+        vm.primary_math(),
+    ) {
+        r.helper()?;
         r.write(ins.a(), value)?;
         return Ok(None);
     }
+    let lhs = r.read(ins.b())?;
+    let rhs = match rhs {
+        ArithmeticRhs::Constant(n) => r.constant(n)?,
+        ArithmeticRhs::Register(n) => r.read(n)?,
+        ArithmeticRhs::Immediate(n) => Value::Int(n),
+    };
+    let helper = r.helper()?;
     // Lua skips MMBIN only if the primitive opcode succeeded.
     // A count hook can change the operands before the helper,
     // so read them from its register fields again afterwards.
@@ -7402,6 +7409,15 @@ def check_register_fragment():
     })
 }"""
     arithmetic_fast_path = """fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    if matches!(op, Opcode::Div | Opcode::Divk) {
+        return crate::ops::binary64(
+            "/",
+            crate::stdlib::promote_number(lhs)?,
+            crate::stdlib::promote_number(rhs)?,
+            <f64 as std::ops::Mul>::mul,
+        )
+        .map(Value::Float);
+    }
     primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
 }
 
