@@ -18,6 +18,9 @@ use local_functions::kernels::local_function;
 #[path = "label_witnesses.rs"]
 mod label_witnesses;
 
+#[path = "linear_goto.rs"]
+pub(super) mod linear_goto;
+
 #[path = "source_layout.rs"]
 pub(crate) mod source_layout;
 use source_layout::*;
@@ -2993,14 +2996,21 @@ pub(super) proof fn source_goto(b:Block,entry:Scope,base:int,repeat:bool,pc:int,
     walk_jump(b,entry,base,repeat,pc,g,x,s,fuel,g,name,s,s,i);
 }
 
+proof fn label_step(st:Stmt,g:Scope,x:Ctx,s:Store)
+    requires st is Label,
+    ensures step_in(st,g,x,s,true)==Some((g,Outcome::Normal,s)),
+{
+    assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+    reveal_with_fuel(step_in,2);
+}
+
 pub(super) proof fn source_label(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat)
     requires 0<=pc<b.len(), fuel>0, b@[pc] is Label,
     ensures label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==
         label_walk(b,entry,base,repeat,pc+1,g,x,s,(fuel-1) as nat),
 {
-    assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
-    assert(step_in(b@[pc],g,x,s,true)==Some((g,Outcome::Normal,s)));
-    reveal(label_walk);
+    label_step(b@[pc],g,x,s);
+    walk_next(b,entry,base,repeat,pc,g,x,s,fuel,g,s);
 }
 
 // The choice of a sufficient fuel does not affect a completed run.
@@ -3557,6 +3567,7 @@ pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Se
     -> (d:Snapshot)
     requires steps(a,b,upto(body@,a.scope,body@.len() as int)), a.exits==b.exits,
         begins(a.code.len() as int,b,x,code,c), stmt_run(body@,a.scope,x,store(a,x,c)).is_some(),
+        !(stmt_run(body@,a.scope,x,store(a,x,c)).unwrap().1 is Goto),
     ensures ({ let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
         &&& arrived(a,b,x,code,c,d,o,t,b.code.len() as int)
         &&& !(o is Broke) && !(o is Goto)
@@ -3578,6 +3589,8 @@ pub(super) proof fn function_statement_exit(a:Gen,b:Gen,body:Block,x:Ctx,code:Se
     let (_,o,t)=stmt_run(body@,a.scope,x,store(a,x,c)).unwrap();
     let d=choose |d:Snapshot| #[trigger] arrived(a,b,x,code,c,d,o,t,n);
     reveal(arrived);
+    assert(!(o is Broke));
+    assert(!(o is Goto));
     d
 }
 
@@ -3902,6 +3915,7 @@ proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     }
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn return_allocations(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     requires body@==seq![Stmt::Return(es)], es@.len()==2,
         es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
@@ -4991,8 +5005,10 @@ pub(crate) closed spec fn c_store(g: Gen, x: Ctx, c: Snapshot) -> Store { store(
 // Once there, they are about to run from m to b.
 proof fn rest_part(a: Gen, m: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, to: int)
     requires entered(a, m), entered(m, b), halts(a, b, x, code, c, to), d.3 == m.code.len(), d.0.len() == c.0.len(),
+        reaches(x.l,code,c,d),
     ensures halts(m, b, x, code, d, to),
 {
+    allocation_schedule_reached(x,code,c,d);
     let (ab, mb) = (aim(a, b, code), aim(m, b, code));
     served(x, mb, ab);
     assert forall|i: int| m.code.len() <= i < mb.code.len() implies #[trigger] code[i] == mb.code[i] by {
@@ -5867,6 +5883,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
 }
 
 // h is g with the fallback, f is h with every end jump closed.
+#[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
 proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fallback: Block, ends: Seq<usize>)
     requires
@@ -5937,6 +5954,7 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
             assert forall |j: int| g.exits.len() <= j < h.exits.len() implies
                 jumps_to(code, #[trigger] h.exits[j] as int, bt) by { assert(f.exits[j] == h.exits[j]); }
             served(x, rest, af);
+            allocation_schedule_reached(x,code,c,d);
             assert(halts(g, h, x, code, d, bt));
             assert(store(g, x, d) == store(a, x, d));
             let e = choose |e: Snapshot| #[trigger] arrived(g, h, x, code, d, e, o, t, bt);

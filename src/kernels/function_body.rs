@@ -35,9 +35,10 @@ pub(crate) fn lower_function_body(
     proof_decl! { let ghost entry=g@; }
     #[cfg(verus_keep_ghost)]
     let mut layout = verus_exec_expr!(Ghost(empty_layout(g@.code.len() as int)));
+    let mut labels = Vec::new();
     statements(
         g,
-        &mut Vec::new(),
+        &mut labels,
         body,
         false,
         #[cfg(verus_keep_ghost)]
@@ -64,7 +65,7 @@ pub(crate) fn lower_function_body(
         return failure(err);
     }
     #[cfg(verus_keep_ghost)]
-    proof! { body_words(entry,emitted,raw,g@,*body,adjustment as int,main,specialized); }
+    proof! { body_words(entry,emitted,raw,g@,*body,adjustment as int,main,specialized,layout@); }
     Ok(())
 }
 

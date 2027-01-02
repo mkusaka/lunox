@@ -101,6 +101,11 @@ pub(super) closed spec fn generic_done_in(names:Seq<String>,vals:Seq<Expr>,round
     }
 }
 
+pub(super) proof fn generic_linear_cannot_goto(names:Seq<String>,vals:Seq<Expr>,round:IteratorBody,g:Scope,x:Ctx,s:Store)
+    ensures generic_done_in(names,vals,round,g,x,s,false).is_some() ==>
+        !(generic_done_in(names,vals,round,g,x,s,false).unwrap().0 is Goto),
+{ reveal(for_exit_in); reveal(leave_store); }
+
 pub(super) closed spec fn generic_done(names:Seq<String>,vals:Seq<Expr>,round:IteratorBody,g:Scope,x:Ctx,s:Store) -> Run {
     generic_done_in(names,vals,round,g,x,s,false)
 }
@@ -381,21 +386,23 @@ proof fn iterator_body_edge(a: Gen,p: Gen,q: Gen,w: Gen,names: Seq<String>,body:
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(70)]
-proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
-                       x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int, n: nat,
-                       f: Value, state: Value, close: Value, ctrl: Value)
-    requires
-        iterator_words(a, p, q, w, names, body),
-        halts(a, w, x, code, origin, to), c.3 == w.code.len() - 2 && c.0.len() == origin.0.len() && names.len() > 0,
-        reaches(x.l,code,origin,c),
-        c.0[a.top] == f && c.0[a.top+1] == state && c.0[a.top+2] == close && c.0[a.top+3] == ctrl,
-        advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).is_some(),
-    ensures ({
-        let (o, t) = advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).unwrap();
-        exists |d: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to)
+proof fn generic_turn(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx,
+                      code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int,n:nat,f:Value,state:Value,close:Value,ctrl:Value)
+    -> (edge:(Snapshot,bool))
+    requires iterator_words(a,p,q,w,names,body), halts(a,w,x,code,origin,to),
+        c.3==w.code.len()-2 && c.0.len()==origin.0.len() && names.len()>0, reaches(x.l,code,origin,c),
+        c.0[a.top]==f && c.0[a.top+1]==state && c.0[a.top+2]==close && c.0[a.top+3]==ctrl,
+        advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n).is_some(),
+    ensures n>0, ({
+        let (d,retry)=edge;
+        let run=advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n);
+        if retry {
+            &&& reaches(x.l,code,origin,d) && reaches(x.l,code,c,d)
+            &&& d.3==c.3 && d.0.len()==c.0.len()
+            &&& advance(iterable(body,p.scope,x),x,store(a,x,d),d.0[a.top],d.0[a.top+1],d.0[a.top+2],d.0[a.top+3],
+                names.len() as int,(n-1) as nat)==run
+        } else { pending_loop_arrived(a,w,x,code,c,d,run.unwrap().0,run.unwrap().1,to) }
     }),
-    decreases n,
 {
     hide(pending_loop_arrived);
     let base = a.top;
@@ -411,7 +418,8 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     assert(c.0.take(base+3) =~= s.locals + seq![f,state,close]);
     if slots[0] == Value::Nil {
         iterator_exhausted(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
-        return;
+        let d=choose |d:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to);
+        return (d,false);
     }
     let u = Store { locals: s.locals + seq![f, state, close] + slots, outside: h.outside, log: h.log, id: h.id };
     let (bo, v) = round(u).unwrap();
@@ -426,12 +434,35 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
         assert(next.0[base] == nf && next.0[base+1] == ns && next.0[base+2] == nc && next.0[base+3] == ni);
         assert(store(a, x, next) == clip(v, base));
         assert(advance(round, x, store(a, x, next), nf, ns, nc, ni, count, (n-1) as nat) == run);
-        generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat, nf, ns, nc, ni);
-        let end = choose |end: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,next,end,o,t,to);
-        prepend_pending(a,w,x,code,c,next,end,o,t,to);
+        (next,true)
     } else {
         assert(o == bo && t == clip(v,base));
-        assert(pending_loop_arrived(a,w,x,code,c,next,o,t,to));
+        (next,false)
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(70)]
+proof fn generic_passes(a:Gen,p:Gen,q:Gen,w:Gen,names:Seq<String>,body:Block,x:Ctx,
+                        code:Seq<u32>,origin:Snapshot,c:Snapshot,to:int,n:nat,f:Value,state:Value,close:Value,ctrl:Value)
+    requires iterator_words(a,p,q,w,names,body), halts(a,w,x,code,origin,to),
+        c.3==w.code.len()-2 && c.0.len()==origin.0.len() && names.len()>0, reaches(x.l,code,origin,c),
+        c.0[a.top]==f && c.0[a.top+1]==state && c.0[a.top+2]==close && c.0[a.top+3]==ctrl,
+        advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n).is_some(),
+    ensures ({
+        let (o,t)=advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n).unwrap();
+        exists |d:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to)
+    }),
+    decreases n,
+{
+    hide(pending_loop_arrived);
+    let (o,t)=advance(iterable(body,p.scope,x),x,store(a,x,c),f,state,close,ctrl,names.len() as int,n).unwrap();
+    let (d,retry)=generic_turn(a,p,q,w,names,body,x,code,origin,c,to,n,f,state,close,ctrl);
+    if retry {
+        let b=a.top;
+        generic_passes(a,p,q,w,names,body,x,code,origin,d,to,(n-1) as nat,d.0[b],d.0[b+1],d.0[b+2],d.0[b+3]);
+        let end=choose |end:Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,d,end,o,t,to);
+        prepend_pending(a,w,x,code,c,d,end,o,t,to);
     }
 }
 

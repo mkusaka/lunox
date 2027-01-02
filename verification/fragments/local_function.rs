@@ -26,6 +26,7 @@ pub(super) closed spec fn local_definition(name:String,rhs:Expr,g:Scope,x:Ctx,s:
 pub(super) proof fn local_preserves_closing(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store)
     requires local_definition(name,rhs,g,x,s).is_some(),
     ensures no_live_exit(s,local_definition(name,rhs,g,x,s).unwrap().2),
+        local_definition(name,rhs,g,x,s).unwrap().1 is Normal,
 {
     reveal(local_definition);
     reveal(eval);

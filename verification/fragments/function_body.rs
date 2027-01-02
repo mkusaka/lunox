@@ -8,7 +8,8 @@ mod return_shape;
 use return_shape::vararg_adjustment;
 
 use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_return_grows, main_generator, vararg_prep_grows};
-use super::statement::source_layout::empty_layout;
+use super::statement::linear_goto::linear_function_cannot_goto;
+use super::statement::source_layout::{LayoutBlock, empty_layout, layout_block, pending_recorded};
 use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane,
     function_block_view, function_statement_exit, housed, linear_block_run, runs, statements, steps, stmt_run, upto};
 use super::exit_rewrite::{rewritten_reaches, rewritten_return};
@@ -20,8 +21,9 @@ pub(super) mod kernels;
 
 verus! {
 
-closed spec fn body_pipeline(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,raw:Gen,special:Seq<u32>) -> bool {
+closed spec fn body_pipeline(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock) -> bool {
     &&& entered(a,emitted) && housed(a,emitted)
+    &&& layout_block(body,layout) && layout.pending.is_empty()
     &&& runs(a,Gen {top:a.top,..emitted},body_meaning(body,a.scope))
     &&& !declares_label(body@) ==> steps(a,emitted,upto(body@,a.scope,body@.len() as int))
     &&& implicit_return(emitted,raw,adj)
@@ -33,11 +35,12 @@ closed spec fn body_pipeline(a:Gen,b:Gen,body:Block,adj:int,main:bool,emitted:Ge
 }
 
 pub(crate) closed spec fn function_body_words(a:Gen,b:Gen,body:Block,adj:int,main:bool) -> bool {
-    exists |emitted:Gen,raw:Gen,special:Seq<u32>| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special)
+    exists |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock| #[trigger] body_pipeline(a,b,body,adj,main,emitted,raw,special,layout)
 }
 
-proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool,special:Seq<u32>)
-    requires entered(a,emitted), housed(a,emitted),
+proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool,special:Seq<u32>,layout:LayoutBlock)
+    requires entered(a,emitted), housed(a,emitted), layout_block(body,layout),
+        pending_recorded(layout,Seq::empty()),
         runs(a,Gen {top:a.top,..emitted},body_meaning(body,a.scope)),
         !declares_label(body@) ==> steps(a,emitted,upto(body@,a.scope,body@.len() as int)),
         implicit_return(emitted,raw,adj), main ==> emitted.exits.len()==0,
@@ -47,7 +50,12 @@ proof fn body_words(a:Gen,emitted:Gen,raw:Gen,b:Gen,body:Block,adj:int,main:bool
     ensures function_body_words(a,b,body,adj,main),
 {
     reveal(body_pipeline);
-    assert(body_pipeline(a,b,body,adj,main,emitted,raw,special));
+    assert(layout.pending.is_empty()) by {
+        assert forall |o:super::goto_lowering::SiteOrigin| !layout.pending.contains(o) by {
+            if layout.pending.contains(o) { assert(super::goto_lowering::stack_holds(Seq::empty(),o)); }
+        }
+    }
+    assert(body_pipeline(a,b,body,adj,main,emitted,raw,special,layout));
     reveal(function_body_words);
 }
 
@@ -93,8 +101,8 @@ proof fn main_word_fields(a:Gen,b:Gen,body:Block)
     let e=choose |e:Gen| #[trigger] emits_vararg_prep(a,e) && function_body_words(e,b,body,1,true);
     vararg_prep_grows(a,e);
     reveal(function_body_words);
-    let (emitted,raw,special)=choose |emitted:Gen,raw:Gen,special:Seq<u32>|
-        #[trigger] body_pipeline(e,b,body,1,true,emitted,raw,special);
+    let (emitted,raw,special,_)=choose |emitted:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(e,b,body,1,true,emitted,raw,special,layout);
     reveal(body_pipeline);
     entered_sane(e,emitted);
     implicit_return_grows(emitted,raw,1);
@@ -224,8 +232,8 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
     ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
     reveal(function_body_words);
-    let (mid,raw,special)=choose |mid:Gen,raw:Gen,special:Seq<u32>|
-        #[trigger] body_pipeline(a,b,body,adj,main,mid,raw,special);
+    let (mid,raw,special,layout)=choose |mid:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(a,b,body,adj,main,mid,raw,special,layout);
     reveal(body_pipeline);
     entered_sane(a,mid);
     implicit_return_grows(mid,raw,adj);
@@ -237,6 +245,7 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         statement::housed_top(a,mid,x.l.regs.len() as int);
     }
     function_block_view(body,a.scope,x,s);
+    linear_function_cannot_goto(body,layout,a.scope,x,s);
     if x.l.hidden || raw.scope.flags==2 {
         reveal(grows);
         reveal(later);
@@ -281,8 +290,8 @@ proof fn main_entry_words(a:Gen,b:Gen,body:Block) -> (e:Gen)
     let e=choose |e:Gen| #[trigger] emits_vararg_prep(a,e) && function_body_words(e,b,body,1,true);
     vararg_prep_grows(a,e);
     reveal(function_body_words);
-    let (mid,raw,special)=choose |mid:Gen,raw:Gen,special:Seq<u32>|
-        #[trigger] body_pipeline(e,b,body,1,true,mid,raw,special);
+    let (mid,raw,special,_)=choose |mid:Gen,raw:Gen,special:Seq<u32>,layout:LayoutBlock|
+        #[trigger] body_pipeline(e,b,body,1,true,mid,raw,special,layout);
     reveal(body_pipeline);
     entered_sane(e,mid);
     implicit_return_grows(mid,raw,1);
