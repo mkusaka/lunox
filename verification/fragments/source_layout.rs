@@ -3,6 +3,39 @@
 use super::*;
 
 verus! {
+// A non-short-circuit operand reuses a lexical local or occupies one temporary.
+pub(crate) open spec fn simple_operand(e:Expr) -> bool {
+    !(bare(e) is Chain) && (!(bare(e) is Binary)
+        || bare(e)->Binary_0@!="and"@ && bare(e)->Binary_0@!="or"@)
+}
+
+pub(crate) open spec fn after_operand(g:Scope,e:Expr,base:int) -> int {
+    base + if reads_local(e,g) {0int} else {1int}
+}
+
+// Neither side can become the numeric constant of an immediate or K form.
+pub(crate) open spec fn arithmetic_table_rhs(e:Expr) -> bool {
+    e is Binary && event(e->Binary_0@).is_some() && simple_operand(*e->Binary_1)
+        && folding::unfolded_number(*e->Binary_1).is_none() && *e->Binary_2 is Table
+}
+
+pub(crate) closed spec fn rhs_table_width(a:Gen,b:Gen,e:Expr,base:int) -> bool {
+    let rhs=after_operand(a.scope,*e->Binary_1,base);
+    exists |pc:int| a.code.len()<=pc<b.code.len() && tag(#[trigger] b.code[pc])==19
+        && a_of(b.code[pc])==rhs
+        && table_lowering::batch_width(a_of(b.code[pc]))==table_lowering::batch_width(rhs)
+}
+
+pub(crate) proof fn record_rhs_table_width(a:Gen,left:Gen,right:Gen,b:Gen,e:Expr,base:int)
+    requires arithmetic_table_rhs(e), grows(a,left), grows(left,right), grows(right,b),
+        table_lowering::header_slot(left,right,after_operand(a.scope,*e->Binary_1,base)),
+    ensures rhs_table_width(a,b,e,base),
+{
+    let pc=left.code.len() as int;
+    reveal(rhs_table_width);
+    assert(b.code[pc]==right.code[pc]);
+}
+
 pub(crate) struct LayoutBlock {
     pub left: int,
     pub right: int,

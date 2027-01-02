@@ -75,3 +75,12 @@ do
     end
 end
 assert(order == "ioio" and saved_outer() == 10 and saved_inner() == 20)
+
+local function skip_to_return()
+    goto last
+    local skipped = error("ran skipped initializer")
+    ::last::
+end
+assert(select('#', skip_to_return()) == 0)
+local main = assert(load('goto last; local skipped = error("ran skipped initializer"); ::last::'))
+assert(select('#', main()) == 0)

@@ -2,7 +2,7 @@
 use super::*;
 use super::closure_lowering::{binds_child_slot, emits_vararg_prep, vararg_prep_grows};
 use super::super::variadic;
-use super::reply_frame::{framed_ask,framed_replies,inaccessible,private_write,public_heap};
+use super::reply_frame::{framed_ask,framed_replies,inaccessible,private_log,private_lookup,private_write,public_heap};
 use super::vararg_scan::{child_vararg_choice,confined_block};
 use super::function_parameters::{padded_arg,kernels::{install_fixed_iter,install_fixed_prefix}};
 use vstd::std_specs::iter::IteratorSpec;
@@ -131,11 +131,11 @@ proof fn indexed_pack_lookup(l:&Layout,log:Seq<Entry>,id:usize,key:Value)
     positional_lookup(log,id,l.args@,key);
 }
 
-// A key evaluation that asks the world may mutate public tables. Under
-// the replies frame, the key and public effects agree in both views.
+// A key evaluation may mutate public tables. Only the private projection
+// needs to match the original packed fields at the next request.
 proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Request,operands:Seq<Value>)
     requires l.args.len()<=i64::MAX, !l.args@.contains(Value::Table(id)),
-        h.log==packed_fields(l,initial,id,l.args@),
+        private_log(id,h.log)==private_log(id,packed_fields(l,initial,id,l.args@)),
         forall |key:Value| #[trigger] raw(initial,Address {table:id,key})==Value::Nil,
         ask(req,operands,h).is_some(),
         framed_replies(id,operands,h,ask(req,operands,h),ask(req,operands,public_heap(id,h))),
@@ -143,6 +143,7 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
         let (vs,next)=ask(req,operands,h).unwrap();
         let key=first_result(vs);
         &&& ask(req,operands,public_heap(id,h))==Some((vs,public_heap(id,next)))
+        &&& private_log(id,next.log)==private_log(id,packed_fields(l,initial,id,l.args@))
         &&& raw(next.log,Address {table:id,key})==variadic::indexed(l,key)
         &&& variadic::indexed(l,key)!=Value::Table(id)
         &&& inaccessible(id,vs,next)
@@ -150,7 +151,10 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
 {
     let key=first_result(ask(req,operands,h).unwrap().0);
     indexed_pack_lookup(l,initial,id,key);
-    framed_ask(id,req,operands,h,Address {table:id,key});
+    let at=Address {table:id,key};
+    private_lookup(h.log,at);
+    private_lookup(packed_fields(l,initial,id,l.args@),at);
+    framed_ask(id,req,operands,h,at);
     variadic::indexed_value_meaning(l,key);
 }
 

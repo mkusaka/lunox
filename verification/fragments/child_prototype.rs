@@ -1,6 +1,6 @@
 //! Bridge the actual child body and installed descriptor vector to source functions.
 use super::*;
-use super::function_body::{body_adjustment,body_returns,child_fallthrough,compiled_block_returns,kernels::lower_child_words};
+use super::function_body::{body_adjustment,body_returns,body_supported,child_fallthrough,compiled_block_returns,kernels::lower_child_words};
 use crate::lowering::fixed::sequence::upvalues::{self,descriptors};
 use super::closure_lowering::{closure_opcode,installed_closure,installs_child};
 use super::function_parameters::kernels::parameter_layout;
@@ -131,7 +131,7 @@ proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:C
     requires prepared_child(before,parent,entry,p,body), 0<=entry.top<=255,
         (!x.l.hidden && entry.scope.flags!=2 || entry.code.len()>0 && tag(entry.code[0])==83),
         !close_pending(store(entry,x,c).log,entry.top),
-        statement::linear_block_run(body,entry.scope,x,store(entry,x,c)).is_some(),
+        body_supported(body,entry.scope,x,store(entry,x,c)),
         forall |b:Gen| #[trigger] child_fallthrough(entry,b,body) && p.code@==b.code && closure_bindings(parent,p,b.captured)
             ==> statement::begins(entry.code.len() as int,b,x,p.code@,c) && b.exits==entry.exits,
     ensures exists |b:Gen| b.code==p.code@ && #[trigger] body_returns(b,x,c,entry.top,

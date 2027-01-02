@@ -65,7 +65,10 @@ pub(crate) fn lower_function_body(
         return failure(err);
     }
     #[cfg(verus_keep_ghost)]
-    proof! { body_words(entry,emitted,raw,g@,*body,adjustment as int,main,specialized,layout@); }
+    proof! {
+        reveal(body_layout);
+        body_words(entry,emitted,raw,g@,*body,adjustment as int,main,specialized,layout@);
+    }
     Ok(())
 }
 
