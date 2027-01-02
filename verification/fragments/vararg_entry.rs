@@ -12,6 +12,8 @@ mod arguments;
 use arguments::{argument_gap, hole_prefix};
 #[path = "../../src/kernels/vararg_entry.rs"]
 pub(super) mod kernels;
+#[path = "packed_equivalence.rs"]
+mod packed_equivalence;
 
 verus! {
 

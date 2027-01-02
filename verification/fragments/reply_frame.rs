@@ -45,6 +45,12 @@ pub(super) proof fn fresh_entry_heap(l:&Layout,c:Snapshot,id:usize,clock:usize)
     }
 }
 
+pub(super) proof fn public_clock(id:usize,h:Heap,next:usize)
+    ensures public_heap(id,h).id==h.id,
+        public_heap(id,Heap {id:next,..h})==(Heap {id:next,..public_heap(id,h)}),
+        inaccessible(id,Seq::empty(),Heap {id:next,..h})==inaccessible(id,Seq::empty(),h),
+{ reveal(public_heap); reveal(inaccessible); }
+
 // The original frame and a frame with its private table erased have the
 // same public reply. Reserve the same identity in both frames so this
 // relation does not claim allocator numbers are externally observable.

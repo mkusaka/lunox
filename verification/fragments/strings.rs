@@ -46,6 +46,21 @@ pub(super) closed spec fn name(l:&Layout,bytes:Seq<u8>) -> Option<usize> {
     locate(l,bytes,l.strings@.len())
 }
 
+proof fn same_locate(a:&Layout,b:&Layout,bytes:Seq<u8>,n:nat)
+    requires a.strings@==b.strings@, n<=a.strings.len(),
+    ensures locate(a,bytes,n)==locate(b,bytes,n),
+    decreases n,
+{
+    if n>0 && a.strings@[n-1]@!=bytes { same_locate(a,b,bytes,(n-1) as nat); }
+}
+
+pub(super) proof fn same_name(a:&Layout,b:&Layout,bytes:Seq<u8>)
+    requires a.strings@==b.strings@,
+    ensures name(a,bytes)==name(b,bytes),
+{
+    same_locate(a,b,bytes,a.strings@.len());
+}
+
 proof fn located_data(l:&Layout,bytes:Seq<u8>,n:nat,i:usize)
     requires n<=l.strings@.len(), locate(l,bytes,n)==Some(i),
     ensures i<n, l.strings@[i as int]@==bytes,
