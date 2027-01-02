@@ -221,7 +221,8 @@ def check(module, model, name):
                                     // the suffix with one more active level.
                                     depth += 1;
                                 }
-                                if at > min {
+                                // An empty suffix cannot reject the greedy match.
+                                if at > min && end + 1 < p.len() {
                                     stack.push(Choice {
                                         // '?' retries the empty alternative
                                         // by a tail transition in its caller.

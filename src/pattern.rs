@@ -259,7 +259,8 @@ impl Matcher<'_> {
                                     // the suffix with one more active level.
                                     depth += 1;
                                 }
-                                if at > min {
+                                // An empty suffix cannot reject the greedy match.
+                                if at > min && end + 1 < p.len() {
                                     stack.push(Choice {
                                         // '?' retries the empty alternative
                                         // by a tail transition in its caller.
@@ -657,6 +658,20 @@ pub(crate) fn gsub_shared_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_quantifier_still_charges_the_empty_suffix() {
+        let mut matcher = Matcher {
+            source: b"aaa",
+            pattern: b"a+",
+            work: 5,
+        };
+        assert!(matches!(matcher.attempt(0), Err(ref error) if error == "pattern too complex"));
+        matcher.work = 6;
+        let hit = matcher.attempt(0).unwrap().unwrap();
+        assert_eq!(hit.end, 3);
+        assert_eq!(matcher.work, 0);
+    }
 
     #[test]
     fn greedy_lazy_and_backreferences() -> Result<()> {
