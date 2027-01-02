@@ -1,6 +1,11 @@
 //! E-Vararg.one/open: classify count errors separately from open spill.
 use super::*;
 
+#[path = "../../src/kernels/vararg_count.rs"]
+mod count;
+#[path = "../../src/kernels/stack_limit.rs"]
+mod stack_limit;
+
 verus! {
 enum VarargRead { Values(Seq<Value>), InvalidCount, NotTable, SpillLimit }
 
@@ -27,7 +32,7 @@ proof fn classify_word(a:Gen,b:Gen,x:Ctx,d:Snapshot,dest:int,count:int,budget:in
     requires emitted(a,b,80,dest,a.scope.fixed,count,a.scope.flags==2),
         hidden_args(a.scope,x.l) || (a.scope.flags==2 && !x.l.hidden && a.scope.fixed==x.l.fixed
             && 0<=a.scope.fixed<store(a,x,d).locals.len() && a.scope.fixed<x.l.regs.len()),
-        0<=a.top<=x.l.regs.len()<=d.0.len(), budget>=0, count==0 || count==2,
+        0<=a.top<=x.l.regs.len()<=d.0.len(), count==0 || count==2,
     ensures word_vararg(x.l,d,b.code.last(),budget)==source_vararg(a.scope,x.l,store(a,x,d),count==0,budget),
 {
     reveal(emitted);
@@ -62,7 +67,7 @@ proof fn vararg_outcomes(a:Gen,b:Gen,x:Ctx,d:Snapshot,dest:int,count:int,budget:
     requires emitted(a,b,80,dest,a.scope.fixed,count,a.scope.flags==2),
         hidden_args(a.scope,x.l) || (a.scope.flags==2 && !x.l.hidden && a.scope.fixed==x.l.fixed
             && 0<=a.scope.fixed<store(a,x,d).locals.len() && a.scope.fixed<x.l.regs.len()),
-        0<=a.top<=x.l.regs.len()<=d.0.len(), budget>=0, count==0 || count==2,
+        0<=a.top<=x.l.regs.len()<=d.0.len(), count==0 || count==2,
     ensures ({
         let s=store(a,x,d);
         let out=word_vararg(x.l,d,b.code.last(),budget);
@@ -75,5 +80,87 @@ proof fn vararg_outcomes(a:Gen,b:Gen,x:Ctx,d:Snapshot,dest:int,count:int,budget:
 {
     classify_word(a,b,x,d,dest,count,budget);
     ordinary_vararg(a.scope,x,store(a,x,d),budget);
+}
+
+enum Admission { Read(usize), InvalidCount, SpillLimit }
+
+spec fn admission(out:VarargRead) -> Admission {
+    match out {
+        VarargRead::Values(vs)=>Admission::Read(vs.len() as usize),
+        VarargRead::SpillLimit=>Admission::SpillLimit,
+        _=>Admission::InvalidCount,
+    }
+}
+
+// Same count selector and full-activation budget as expand_varargs.
+// The adapter has already checked that its receiver is a table.
+fn admit_named(l:&Layout,log:&Vec<Entry>,id:usize,open:bool,live:usize,limit:usize) -> (out:Admission)
+    ensures out==admission(requested(super::super::variadic::packed(l,log@,Value::Table(id)),true,open,limit as int-live)),
+{
+    proof { super::super::variadic::packed_count(l,log@,id); }
+    let got=crate::bindings::lookup(log,Address {table:id,key:Value::Text(l.n_token,1)});
+    let Value::Int(n)=got else { return Admission::InvalidCount; };
+    let Some(k)=count::vararg_count(n,if open { None } else { Some(1) })
+        else { return Admission::InvalidCount; };
+    if open && !stack_limit::stack_fits(live,k,limit) { Admission::SpillLimit }
+    else { Admission::Read(k) }
+}
+
+// Invalid n is not a missing reply. This is the one named assumption
+// to replace when the source raised-error adapter can see the fault.
+closed spec fn invalid_named_count_raises(out:VarargRead,at:int,raised:Option<(int,Seq<u8>)>) -> bool {
+    out is InvalidCount ==> raised==Some((at,vstd::utf8::encode_utf8("vararg table has no proper 'n'"@)))
+}
+
+proof fn fetched_vararg(a:Gen,b:Gen,x:Ctx,d:Snapshot,code:Seq<u32>,dest:int,count:int,live:usize,limit:usize,
+    raised:Option<(int,Seq<u8>)>)
+    requires emitted(a,b,80,dest,a.scope.fixed,count,a.scope.flags==2), count==0 || count==2,
+        hidden_args(a.scope,x.l) || (a.scope.flags==2 && !x.l.hidden && a.scope.fixed==x.l.fixed
+            && 0<=a.scope.fixed<a.top && a.scope.fixed<x.l.regs.len() && d.0[a.scope.fixed] is Table),
+        0<=dest<x.l.regs.len()<=d.0.len(), 0<=a.top<=x.l.regs.len(),
+        0<d.3<code.len() && d.3==a.code.len() && code[d.3]==b.code.last() && tag(code[0])==83,
+        invalid_named_count_raises(source_vararg(a.scope,x.l,store(a,x,d),count==0,limit as int-live),d.3,raised),
+    ensures ({
+        let s=store(a,x,d);
+        match word_vararg(x.l,d,code[d.3],limit as int-live) {
+            VarargRead::Values(vs) if count==2 => {
+                let v=first_result(vs);
+                &&& eval(Expr::Vararg,a.scope,x,s)==Some((v,s))
+                &&& reaches(x.l,code,d,(d.0.update(dest,v),d.1,d.2,d.3+1))
+            },
+            VarargRead::Values(vs) => {
+                &&& eval_all(Expr::Vararg,a.scope,x,s)==Some((vs,s))
+                &&& live+vs.len()<=limit
+                &&& open_step(x.l,d,code,None).is_some()
+                &&& {
+                    let (e,top)=open_step(x.l,d,code,None).unwrap();
+                    e.3==d.3+1 && open_values(x.l,e,dest,top)==vs && store(a,x,e).outside==s.outside
+                }
+            },
+            VarargRead::InvalidCount => raised==Some((d.3,vstd::utf8::encode_utf8("vararg table has no proper 'n'"@))),
+            VarargRead::SpillLimit => count==0 && live+super::super::variadic::bulk(&x.l,d.0,d.1,code[d.3]).unwrap().len()>limit,
+            VarargRead::NotTable => false,
+        }
+    }),
+{
+    let budget=limit as int-live;
+    vararg_outcomes(a,b,x,d,dest,count,budget);
+    reveal(invalid_named_count_raises); reveal(emitted); reveal(word); reveal(hidden_args);
+    let w=code[d.3];
+    let args=super::super::variadic::bulk(&x.l,d.0,d.1,w);
+    if let VarargRead::Values(vs)=word_vararg(x.l,d,w,budget) {
+        let all=args.unwrap();
+        if count==2 {
+            assert(valid(&x.l,d.0,d.1,d.2,d.3,code));
+            super::super::variadic::one_value(&x.l,d.0,d.1,w,all);
+            reveal(first_result);
+            if all.len()>0 { assert(vs[0]==all[0]); }
+            once(x.l,code,d);
+        } else {
+            let (e,t)=open_step(x.l,d,code,None).unwrap();
+            open_reconstruct(x.l,e,dest,vs);
+            assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
+        }
+    }
 }
 }
