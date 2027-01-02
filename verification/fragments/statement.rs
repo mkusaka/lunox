@@ -2059,7 +2059,8 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
                 store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
                 && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
-                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals
+                && return_bank(x.l,code,d,store_heap(argument_values(es,a.scope,x,store(b,x,c)).unwrap().1)).take(a.top)
+                    ==argument_values(es,a.scope,x,store(b,x,c)).unwrap().1.locals
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             assert(eval(es[0], a.scope, x, s) == eval(var, a.scope, x, s));
@@ -2068,13 +2069,15 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(argument_values(es, a.scope, x, s) == Some((vs, s)));
             assert(code[c.3] == b.code[c.3] && b.code[c.3] == b.code.last());
             assert(c.0.subrange(r, r + 1) =~= vs);
+            reflected_heap(b,x,c,s);
             assert(return_at(x.l, c, code, None) == Some((vs, store_heap(s))));
             stay(x.l, code, c);
             assert(open_run(x.l, c, code, None, 0) == Some((c, None)));
             assert(return_trace(x.l, code, c, c, vs, store_heap(s)));
             assert(start <= c.3 < b.code.len() && c.0.take(a.top) == s.locals);
             let out = argument_values(es, a.scope, x, store(b, x, c)).unwrap();
-            assert(return_trace(x.l, code, c, c, out.0, store_heap(out.1)) && c.0.take(a.top) == out.1.locals);
+            assert(return_trace(x.l,code,c,c,out.0,store_heap(out.1)));
+            assert(return_bank(x.l,code,c,store_heap(out.1)).take(a.top)==out.1.locals);
         }
     } else if !closing && es.len() == 1 && (es[0] is Call || es[0] is Method) {
         let expr = es[0];
@@ -2104,6 +2107,9 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             assert(d.0.take(a.top)==u.locals);
             reflected_heap(m,x,d,u);
             assert(call_args(x.l,d,code,top) == Some(args));
+            let (_,h)=ask(Request::CallAll,args,store_heap(u)).unwrap();
+            assert(t==reply_store(u,h));
+            republish_reply(u,h);
             assert(return_at(x.l,d,code,top) == Some((vs,store_heap(t))));
             assert(tail_reply(x.l,code,c,d,args,vs,store_heap(t)));
         }
@@ -2147,7 +2153,8 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
                 argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
                 store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
                 && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
-                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals
+                && return_bank(x.l,code,d,store_heap(argument_values(es,a.scope,x,store(b,x,c)).unwrap().1)).take(a.top)
+                    ==argument_values(es,a.scope,x,store(b,x,c)).unwrap().1.locals
                 && (closing ==> return_k(code[d.3])) by {
             let s = store(b, x, c);
             let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
@@ -2166,7 +2173,7 @@ proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
             };
             assert(code[d.3] == b.code[d.3] && b.code[d.3] == b.code.last());
             assert(d.0.skip(x.l.regs.len() as int) =~= t.outside);
-            assert(d.0.take(a.top)==t.locals);
+            assert(return_bank(x.l,code,d,store_heap(t)).take(a.top)==t.locals);
             reflected_heap(m,x,d,t);
             assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
             assert(open_run(x.l, first, code, None, n) == Some((d, top)));
