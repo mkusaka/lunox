@@ -5611,6 +5611,39 @@ proof fn scoped_patch_frame(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c
     }
 }
 
+// The entry is either the first physical run group or an empty scope's end.
+#[verifier::spinoff_prover]
+proof fn scoped_walk_seed(body:Block,l:LayoutBlock,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,to:int)
+    requires layout_block(body,l), l.closed==Some(b), halts(l.image.unwrap().entry,b,x,code,c,to),
+        body.len()==0 ==> b==l.image.unwrap().entry,
+    ensures ({let a=l.image.unwrap().entry; let s=store(a,x,c);
+        &&& reaches(x.l,code,c,c) && c.3==l.left
+        &&& if body.len()==0 {
+            c.3==l.right==b.code.len() && s.locals.len()<=x.l.regs.len()<=c.0.len()
+                && c.0.take(s.locals.len() as int)==s.locals && heap(x.l,c)==store_heap(s)
+        } else {
+            let r=l.runs[group_index(l.runs,0)];
+            c.3==l.sites[0].left==r.pre.code.len()
+                && span(body@,r.from,0,r.pre.scope)(x,store(r.pre,x,c))==Some((a.scope,Outcome::Normal,s))
+        }
+    }),
+{
+    hide(layout_block);
+    layout_emitted(body,l);
+    let a=l.image.unwrap().entry;
+    stay(x.l,code,c);
+    assert(c.3==l.left && b.top<=x.l.regs.len()<=c.0.len()) by {
+        reveal(halts); reveal(begins); reveal(starts); reveal(wired); reveal(aim);
+    }
+    if body.len()==0 {
+        assert(l.left==l.right) by { reveal(layout_block); }
+        reveal(store);
+        reveal(heap);
+    } else {
+        first_group_source(body,l,x,store(a,x,c));
+    }
+}
+
 // Appending the fallthrough CLOSE and restoring the compiler's locals
 // do not change how a raw, unpatched scope starts.
 #[verifier::spinoff_prover]

@@ -215,6 +215,24 @@ proof fn group_index_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,
     group_index(groups,i)
 }
 
+#[verifier::spinoff_prover]
+pub(super) proof fn first_group_source(ast:Block,l:LayoutBlock,x:Ctx,s:Store)
+    requires layout_block(ast,l), ast.len()>0,
+    ensures ({let a=l.image.unwrap().entry; let r=l.runs[group_index(l.runs,0)];
+        r.pre==a && r.from==0 && l.sites[0].left==l.left
+        && span(ast@,r.from,0,r.pre.scope)(x,s)==Some((a.scope,Outcome::Normal,s))
+    }),
+{
+    hide(layout_block);
+    layout_emitted(ast,l);
+    let a=l.image.unwrap().entry;
+    let k=group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),0);
+    if k>0 { assert(0<l.runs[k-1].to==l.runs[k].from<=0); }
+    assert(l.runs[k].pre==a && l.sites[0].left==l.left);
+    assert(ast@.subrange(0,0) =~= Seq::<Stmt>::empty());
+    reveal_with_fuel(stmt_run,1);
+}
+
 pub(in super::super) proof fn goto_group_image(ss:Seq<Stmt>,l:LayoutBlock,a:Gen,i:int)
     requires grouped_runs(ss,l.sites,l.runs,a,layout_image(l,a)), 0<=i<l.sites.len(), l.sites[i].jump_words.is_some(),
     ensures prefix(l.sites[i].jump_words.unwrap().1.code,layout_image(l,a).code),
