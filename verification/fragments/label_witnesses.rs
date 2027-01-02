@@ -10,6 +10,7 @@ fn goto_terminal_label(Ghost(x):Ghost<Ctx>) {
         reveal_strlit("done");
         assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
         assert(label_index(body@,"done"@)==Some(2));
+        super::super::super::capture::no_open_cells();
         terminal_goto_block(body,g,x,s);
         assert(block_run(body,g,x,s)==Some((Outcome::Normal,s)));
         reveal(linear_block_run);
@@ -22,18 +23,11 @@ proof fn goto_terminal_after(body:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<c
     requires body.len()==2, body@[1] is Label && body@[1]->Label_0@==name,
         step_in(body@[0],g,x,s,true)==Some((g,Outcome::Goto(name,t),t)),
         s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
 {
-    hide(step_in);
-    let base=s.locals.len() as int;
     assert(label_index(body@,name)==Some(1));
-    goto_lowering::no_declared_slots(body@);
-    leave_jump_view(base as usize,t);
-    walk_end(body,g,base,false,g,x,t,0);
-    walk_jump(body,g,base,false,0,g,x,s,1,g,name,t,t,1);
-    completed_walk(body,g,x,s,false,1);
-    ordinary_exit(body,g,x,s,g,Outcome::Normal,t);
-    quiet_leave(s,t);
+    terminal_goto_result(body,g,x,s,t,name);
 }
 
 fn single_escaped_goto(Ghost(x):Ghost<Ctx>) {
@@ -44,6 +38,7 @@ fn single_escaped_goto(Ghost(x):Ghost<Ctx>) {
         reveal_strlit("done");
         assert(!close_pending(s.log,0)) by { reveal(close_pending); reveal(bind::close_slots); }
         single_do_goto(body@[0],g,x,s,"done"@);
+        super::super::super::capture::no_open_cells();
         assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
         goto_terminal_after(body,g,x,s,s,"done"@);
     }
@@ -65,6 +60,7 @@ fn repeat_escapes_before_test(Ghost(x):Ghost<Ctx>) {
         completed_walk(child,g,x,s,true,1);
         assert(clip(s,0)==s) by { assert(s.locals.take(0) =~= s.locals); }
         repeat_goto_view(body@[0],g,x,s,g,"done"@,s,s);
+        super::super::super::capture::no_open_cells();
         assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
         goto_terminal_after(body,g,x,s,s,"done"@);
     }
@@ -80,27 +76,17 @@ proof fn assign_false(st:Stmt,g:Scope,x:Ctx,s:Store) -> (t:Store)
 {
     let dst=st->Assign_0@;
     let values=st->Assign_1@;
-    let refs=seq![Ref::Slot(0)];
-    assert(place_of(dst[0],g,x,s)==Some((refs[0],s)));
-    assert(dst.drop_last() =~= Seq::<Expr>::empty());
-    assert(places_of(dst.drop_last(),g,x,s)==Some((Seq::<Ref>::empty(),s)));
-    assert(places_of(dst,g,x,s)==Some((refs,s)));
+    assert(slot(dst[0]->Var_0@,g)==Some(0usize));
+    assignment_places::assign_one_local(dst,values,g,x,s,0);
     let vs=seq![Value::Bool(false)];
     assert(values.drop_last() =~= Seq::<Expr>::empty());
     assert(evals(values.drop_last(),g,x,s)==Some((Seq::<Value>::empty(),s)));
     assert(eval(values[0],g,x,s)==Some((vs[0],s)));
     assert(given(values,1,g,x,s)==Some((vs,s)));
-    assert(keeps_receivers(x,refs,s,s)) by {
-        assert forall |j:int| 0<=j<refs.len() implies keeps_receiver(x,#[trigger] refs[j],s.outside,s.outside) by {
-            assert(j==0 && refs[j] is Slot);
-        }
-    }
-    padded_len(vs,1);
     assert(padded(vs,1) =~= vs);
-    puts_one(x,s,refs,vs);
     let t=Store {locals:vs,..s};
     assert(s.locals.update(0,vs[0]) =~= vs);
-    assert(put_ref(x,s,refs[0],vs[0])==Some(t));
+    assert(assignment(dst,values,g)(x,s)==Some(t));
     assert(no_live_exit(s,t)) by { reveal(no_live_exit); }
     assert(stmt_step(st,g,x,s)==Some((g,Outcome::Normal,t))) by { reveal(stmt_step); reveal(step_in); }
     linear_step_agrees(st,g,x,s);
@@ -167,6 +153,7 @@ fn escaping_goto_after_assignment(Ghost(x):Ghost<Ctx>) {
         backward_body(b,g,x,s,live,"done"@);
         assert(live.locals[0]==Value::Bool(false) && s.locals[0]==Value::Bool(true));
         assert(live!=s);
+        super::super::super::capture::no_open_cells();
         assignment_exit_head(body@[0],g,x,s,"done"@,live);
         assert(no_live_exit(s,live)) by { reveal(no_live_exit); }
         goto_terminal_after(body,g,x,s,live,"done"@);
@@ -179,6 +166,7 @@ proof fn finish_backward(body:Block,g:Scope,x:Ctx,s:Store,t:Store,name:Seq<char>
         step_in(body@[1],g,x,s,true)==Some((g,Outcome::Goto(name,t),t)),
         step_in(body@[1],g,x,t,true)==Some((g,Outcome::Normal,t)),
         s.locals.len()==1, t.locals.len()==1, no_live_exit(s,t), !close_pending(s.log,1),
+        super::super::super::super::capture::open_below(t.log,1),
     ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
 {
     assert(label_index(body@,name)==Some(0)) by {
@@ -256,6 +244,8 @@ fn goto_repeats_once(Ghost(x):Ghost<Ctx>) {
         assert(lookup(g.locals,"flag"@,1)==Some(0usize));
         assert(variable("flag"@,g.locals,x,s)==Some(Ref::Slot(0)));
         let t=assign_false(st,g,x,s);
+        super::super::super::super::capture::owners_initial(seq![false]);
+        super::super::super::super::capture::owned_below(t.log,seq![false]);
         assert(no_live_exit(s,s) && no_live_exit(t,t) && no_live_exit(s,t)) by { reveal(no_live_exit); }
         read_flag(test,g,x,s,true);
         read_flag(test,g,x,t,false);
@@ -270,6 +260,7 @@ proof fn settles_once(test:Expr,g:Scope,x:Ctx,s:Store,t:Store,r:spec_fn(Store)->
     requires meaning(test,g)(x,s)==Some((Value::Bool(true),s)), meaning(test,g)(x,t)==Some((Value::Bool(false),t)),
         r(s)==Some((Outcome::Normal,t)), s.locals.len()==t.locals.len()<=usize::MAX,
         !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures settle(test,g,r,x,s)==Some((Outcome::Normal,t)),
 {
     reveal_with_fuel(whirl,2);
@@ -286,6 +277,7 @@ proof fn continue_once(st:Stmt,g:Scope,x:Ctx,s:Store,t:Store)
         eval(st->While_0,g,x,t)==Some((Value::Bool(false),t)),
         block_run(st->While_1,g,x,s)==Some((Outcome::Normal,t)),
         s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int), no_live_exit(s,t),
+        super::super::super::super::capture::open_below(t.log,t.locals.len() as int),
     ensures step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)),
 {
     let test=st->While_0;
@@ -324,6 +316,8 @@ fn while_goto_continues(Ghost(x):Ghost<Ctx>) {
         assert(variable(target->Var_0@,g.locals,x,s)==Some(Ref::Slot(0)));
         assert(b@[0]->Assign_1@ =~= seq![Expr::Bool(false)]);
         let t=assign_false(b@[0],g,x,s);
+        super::super::super::super::capture::owners_initial(seq![false]);
+        super::super::super::super::capture::owned_below(t.log,seq![false]);
         assert(!close_pending(s.log,1)) by { reveal(close_pending); reveal(bind::close_slots); }
         assert(no_live_exit(s,t) && no_live_exit(t,t)) by { reveal(no_live_exit); }
         read_flag(test,g,x,s,true);

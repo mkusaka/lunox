@@ -162,7 +162,7 @@ proof fn loaded_float_bits(b:Gen, start:int, dest:int, bits:u64, code:Seq<u32>,
 
 // `starts` relates the executable window and literal pool to lowering.
 proof fn literal_in_mixed_frame(b:Gen,start:int,dest:int,bits:u64,x:Ctx,code:Seq<u32>,c:Snapshot)
-    requires float_words(b,start,dest,bits), starts(start,b,x,code,c),
+    requires float_words(b,start,dest,bits), sane(b), starts(start,b,x,code,c),
     ensures lands(b,x,code,c,(float_result(bits),store(b,x,c)),
         (c.0.update(dest,float_result(bits)),c.1,c.2,b.code.len() as int),dest,255,true),
 {

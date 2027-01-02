@@ -164,10 +164,11 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost pooled = self@; }
         if let Some((op, index)) = choice {
+            #[cfg(verus_keep_ghost)]
+            proof! { specialized_place(pooled,*key,table,op,index,next as int); }
             store_field(self, op, table, index, value, next)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                specialized_place(pooled,*key,table,op,index,next as int);
                 let p=field_of(op,table,index).unwrap();
                 assert(field_of(op,table,index)==Some(p));
                 emit_specialized_field(old(self)@,pooled,self@,table,*key,*value,op,index,next as int);
@@ -177,10 +178,11 @@ impl Generator<'_> {
             let index = operand(self, key, &mut end)?;
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost ready = self@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { constructor_places(table,index); }
             store_field(self, Op::Settable, table, index, value, end)?;
             #[cfg(verus_keep_ghost)]
             proof! {
-                constructor_places(table,index);
                 assert(settled(Place::Index(table,index),end as int));
                 emit_computed_field(old(self)@,pooled,ready,self@,table,*key,*value,index,next as int,end as int);
             }

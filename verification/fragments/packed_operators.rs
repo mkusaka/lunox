@@ -2,7 +2,7 @@
 use super::*;
 use super::calls::{eval_list,public_values};
 use super::indices::{evaluated,paired_plain_request};
-use super::super::super::reply_frame::{framed_length_decision,framed_raw_length,public_operands};
+use super::super::super::reply_frame::{empty_operands,framed_answer,framed_length_decision,framed_raw_length,public_operands};
 use crate::bindings::strings;
 
 verus! {
@@ -57,66 +57,74 @@ pub(super) proof fn unary_form(v:Views,e:Expr)
         results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)) by {
         let inner=*e->Unary_1;
         evaluated(v,inner,g,q,s,t);
-        if let Some((item,a))=eval(inner,g,v.hidden,s) {
-            let (_,b)=eval(inner,q,v.packed,t).unwrap();
+        if let Some((item,b))=eval(inner,q,v.packed,t) {
+            let (_,a)=eval(inner,g,v.hidden,s).unwrap();
             paired_unary(v,e->Unary_0@,item,a,b);
         }
         reveal(eval);
     }
 }
 
-spec fn concat_pair(x:Ctx,a:Value,b:Value,s:Store) -> Option<(Value,Store)> {
-    match concat_pair_result(x.l,a,b,store_heap(s)) {
-        Some((v,h))=>Some((v,Store{outside:h.outside,log:h.log,id:h.id,..s})),None=>None,
-    }
-}
-
-spec fn concat_tail(x:Ctx,vs:Seq<Value>,s:Store) -> Option<(Value,Store)> {
-    match concat_reduce(x.l,vs,store_heap(s)) {
-        Some((v,h))=>Some((v,Store{outside:h.outside,log:h.log,id:h.id,..s})),None=>None,
+spec fn heap_pair_result(v:Views,before:Heap,h:Option<(Value,Heap)>,p:Option<(Value,Heap)>) -> bool {
+    match p {
+        None=>true,
+        Some((value,next))=>{
+            &&& value!=Value::Table(v.private) && v.private<next.id
+            &&& inaccessible(v.private,Seq::empty(),next)
+            &&& private_log(v.private,next.log)==private_log(v.private,before.log)
+            &&& h==Some((value,public_heap(v.private,next)))
+            &&& reply_shape(before,next)
+            &&& reply_shape(public_heap(v.private,before),public_heap(v.private,next))
+        },
     }
 }
 
 #[verifier::spinoff_prover]
-proof fn paired_concat_pair(v:Views,a:Value,b:Value,s:Store,t:Store)
-    requires aligned(v), reachable_replies(v), related_stores(v,s,t),
+proof fn paired_concat_pair(v:Views,a:Value,b:Value,h:Heap)
+    requires aligned(v), reachable_replies(v), inaccessible(v.private,Seq::empty(),h), v.private<h.id,
         a!=Value::Table(v.private), b!=Value::Table(v.private),
-    ensures results(v,concat_pair(v.hidden,a,b,s),concat_pair(v.packed,a,b,t),|value:Value| value!=Value::Table(v.private)),
+    ensures heap_pair_result(v,h,concat_pair_result(v.hidden.l,a,b,public_heap(v.private,h)),
+        concat_pair_result(v.packed.l,a,b,h)),
 {
     reveal(concat_pair_result);
     if (a is Text || folding::model_number(a)) && (b is Text || folding::model_number(b)) {
         strings::same_joined(&v.hidden.l,&v.packed.l,a,b);
     } else {
-        paired_plain_request(v,Request::Concat,seq![a,b],s,t);
-        reveal(request_value);
+        let r=Request::Concat;
+        let args=seq![a,b];
+        public_operands(v.private,args,h);
+        assert(response(r,args,h)==response(r,args,h));
+        framed_answer(v.private,r,args,h);
+        reply_keeps_clock(v,r,args,h);
+        if let Some((vs,next))=ask(r,args,h) {
+            empty_operands(v.private,vs,next);
+            assert(first_result(vs)!=Value::Table(v.private)) by {
+                reveal(first_result);
+                if vs.len()>0 { assert(vs.contains(vs[0])); }
+            }
+        }
+        reveal(ask);
+        reveal(response);
     }
-    reveal(store_heap);
+    reveal(reply_shape);
 }
 
-proof fn concat_unfold(x:Ctx,vs:Seq<Value>,s:Store)
-    ensures concat_tail(x,vs,s)==if vs.len()==0 {None} else if vs.len()==1 {Some((vs[0],s))} else {
-        match concat_tail(x,vs.skip(1),s) { Some((b,t))=>concat_pair(x,vs[0],b,t),None=>None }
-    },
-{ reveal(concat_reduce); reveal(store_heap); }
-
 #[verifier::spinoff_prover]
-proof fn paired_concat_reduce(v:Views,vs:Seq<Value>,s:Store,t:Store)
-    requires aligned(v), reachable_replies(v), related_stores(v,s,t), !vs.contains(Value::Table(v.private)),
-    ensures results(v,concat_tail(v.hidden,vs,s),concat_tail(v.packed,vs,t),|value:Value| value!=Value::Table(v.private)),
+proof fn paired_concat_reduce(v:Views,vs:Seq<Value>,h:Heap)
+    requires aligned(v), reachable_replies(v), inaccessible(v.private,Seq::empty(),h), v.private<h.id,
+        !vs.contains(Value::Table(v.private)),
+    ensures heap_pair_result(v,h,concat_reduce(v.hidden.l,vs,public_heap(v.private,h)),concat_reduce(v.packed.l,vs,h)),
     decreases vs.len(),
 {
-    concat_unfold(v.hidden,vs,s);
-    concat_unfold(v.packed,vs,t);
+    reveal(concat_reduce);
+    reveal(reply_shape);
     if vs.len()>0 {
         assert(vs.contains(vs[0]));
         if vs.len()>1 {
             let rest=vs.skip(1);
             assert(!rest.contains(Value::Table(v.private)));
-            paired_concat_reduce(v,rest,s,t);
-            if let Some((b,a))=concat_tail(v.hidden,rest,s) {
-                let (_,p)=concat_tail(v.packed,rest,t).unwrap();
-                paired_concat_pair(v,vs[0],b,a,p);
-            }
+            paired_concat_reduce(v,rest,h);
+            if let Some((b,p))=concat_reduce(v.packed.l,rest,h) {paired_concat_pair(v,vs[0],b,p);}
         }
     }
 }
@@ -127,9 +135,12 @@ pub(super) proof fn paired_concat(v:Views,vs:Seq<Value>,s:Store,t:Store)
     ensures results(v,concat_result(v.hidden,vs,s),concat_result(v.packed,vs,t),|value:Value| value!=Value::Table(v.private)),
 {
     strings::same_result(&v.hidden.l,&v.packed.l,vs);
-    if concat_needs_service(vs) { paired_concat_reduce(v,vs,s,t); }
+    if concat_needs_service(vs) {
+        let h=store_heap(t);
+        paired_concat_reduce(v,vs,h);
+        if let Some((_,next))=concat_reduce(v.packed.l,vs,h) { related_reply(v,s,t,next); }
+    }
     reveal(concat_result);
-    reveal(store_heap);
 }
 
 #[verifier::spinoff_prover]
@@ -138,8 +149,8 @@ proof fn concat_lists(v:Views,vs:Seq<Expr>,g:Scope,q:Scope,s:Store,t:Store)
         results(v,evals(vs,g,v.hidden,s),evals(vs,q,v.packed,t),public_values(v)),
     ensures results(v,concatenate(vs,g,v.hidden,s),concatenate(vs,q,v.packed,t),|a:Value| a!=Value::Table(v.private)),
 {
-    if let Some((values,a))=evals(vs,g,v.hidden,s) {
-        let (_,b)=evals(vs,q,v.packed,t).unwrap();
+    if let Some((values,b))=evals(vs,q,v.packed,t) {
+        let (_,a)=evals(vs,g,v.hidden,s).unwrap();
         paired_concat(v,values,a,b);
     }
     reveal(concatenate);

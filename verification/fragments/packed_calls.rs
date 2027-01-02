@@ -41,11 +41,11 @@ pub(super) proof fn eval_list(v:Views,es:Seq<Expr>,g:Scope,q:Scope,s:Store,t:Sto
         assert(es[es.len()-1]==last);
         assert forall |i:int| 0<=i<prefix.len() implies expr_law(v,#[trigger] prefix[i]) by {assert(prefix[i]==es[i]);}
         eval_list(v,prefix,g,q,s,t);
-        if let Some((vs,sh))=evals(prefix,g,v.hidden,s) {
-            let (_,sp)=evals(prefix,q,v.packed,t).unwrap();
+        if let Some((vs,sp))=evals(prefix,q,v.packed,t) {
+            let (_,sh)=evals(prefix,g,v.hidden,s).unwrap();
             assert(related_stores(v,sh,sp));
             assert(expr_law(v,last));
-            if let Some((value,_))=eval(last,g,v.hidden,sh) {
+            if let Some((value,_))=eval(last,q,v.packed,sp) {
                 assert(!vs.push(value).contains(Value::Table(v.private)));
             }
         }
@@ -65,11 +65,11 @@ pub(super) proof fn arg_list(v:Views,es:Seq<Expr>,g:Scope,q:Scope,s:Store,t:Stor
         assert(es[es.len()-1]==last);
         assert forall |i:int| 0<=i<prefix.len() implies expr_law(v,#[trigger] prefix[i]) by {assert(prefix[i]==es[i]);}
         eval_list(v,prefix,g,q,s,t);
-        if let Some((head,sh))=evals(prefix,g,v.hidden,s) {
-            let (_,sp)=evals(prefix,q,v.packed,t).unwrap();
+        if let Some((head,sp))=evals(prefix,q,v.packed,t) {
+            let (_,sh)=evals(prefix,g,v.hidden,s).unwrap();
             assert(related_stores(v,sh,sp));
             assert(expr_law(v,last));
-            if let Some((tail,_))=eval_all(last,g,v.hidden,sh) {
+            if let Some((tail,_))=eval_all(last,q,v.packed,sp) {
                 assert(!(head+tail).contains(Value::Table(v.private)));
             }
         }
@@ -77,12 +77,10 @@ pub(super) proof fn arg_list(v:Views,es:Seq<Expr>,g:Scope,q:Scope,s:Store,t:Stor
 }
 
 pub(super) open spec fn call_answer(r:Request,x:Ctx,args:Seq<Value>,s:Store) -> Option<(Seq<Value>,Store)> {
-    if crate::bindings::calls::external(&x.l,args[0]) && crate::bindings::capture::detached(&x.l,0) {
-        match ask(r,args,store_heap(s)) {
-            Some((vs,h))=>Some((vs,Store {outside:h.outside,log:h.log,id:h.id,..s})),
-            None=>None,
-        }
-    } else {None}
+    match ask(r,args,store_heap(s)) {
+        Some((vs,h))=>Some((vs,reply_store(s,h))),
+        None=>None,
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -95,8 +93,12 @@ pub(super) proof fn paired_call_answer(v:Views,r:Request,args:Seq<Value>,s:Store
     assert(response(r,args,h)==response(r,args,h));
     framed_answer(v.private,r,args,h);
     reply_keeps_clock(v,r,args,h);
-    if let Some((vs,next))=ask(r,args,h) { empty_operands(v.private,vs,next); }
-    reveal(store_heap);
+    if let Some((vs,next))=ask(r,args,h) {
+        let public=public_heap(v.private,next);
+        assert(reply_shape(h,next) && reply_shape(store_heap(s),public)) by {reveal(ask); reveal(response);}
+        empty_operands(v.private,vs,next);
+        related_reply(v,s,t,next);
+    }
 }
 
 spec fn with_prefix(prefix:Seq<Value>,out:Option<(Seq<Value>,Store)>) -> Option<(Seq<Value>,Store)> {
@@ -107,7 +109,7 @@ proof fn prepend_public(v:Views,prefix:Seq<Value>,h:Option<(Seq<Value>,Store)>,p
     requires !prefix.contains(Value::Table(v.private)), results(v,h,p,public_values(v)),
     ensures results(v,with_prefix(prefix,h),with_prefix(prefix,p),public_values(v)),
 {
-    if let Some((vs,_))=h { assert(!(prefix+vs).contains(Value::Table(v.private))); }
+    if let Some((vs,_))=p { assert(!(prefix+vs).contains(Value::Table(v.private))); }
 }
 
 #[verifier::spinoff_prover]
@@ -121,8 +123,8 @@ proof fn call_windows(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
     let args=e->Call_1;
     if live_name(v,g) { super::super::super::vararg_scan::confined_call_args(v.name,e); }
     evaluated(v,func,g,q,s,t);
-    if let Some((f,sh))=eval(func,g,v.hidden,s) {
-        let (_,sp)=eval(func,q,v.packed,t).unwrap();
+    if let Some((f,sp))=eval(func,q,v.packed,t) {
+        let (_,sh)=eval(func,g,v.hidden,s).unwrap();
         assert(safe_list(v,g,args@));
         arg_list(v,args@,g,q,sh,sp);
         prepend_public(v,seq![f],argument_values(args@,g,v.hidden,sh),argument_values(args@,q,v.packed,sp));
@@ -171,6 +173,9 @@ proof fn method_windows(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
         forall |i:int| 0<=i<e->Method_2.len() ==> expr_law(v,#[trigger] e->Method_2@[i]),
     ensures results(v,call_window(e,g,v.hidden,s),call_window(e,q,v.packed,t),public_values(v)),
 {
+    hide(eval);
+    hide(call_window);
+    hide(argument_values);
     let recv=*e->Method_0;
     let args=e->Method_2;
     let name=e->Method_1@;
@@ -178,11 +183,11 @@ proof fn method_windows(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
     unfold_method(v,e,g,v.hidden,s);
     unfold_method(v,e,q,v.packed,t);
     evaluated(v,recv,g,q,s,t);
-    if let Some((obj,a))=eval(recv,g,v.hidden,s) {
-        let (_,b)=eval(recv,q,v.packed,t).unwrap();
+    if let Some((obj,b))=eval(recv,q,v.packed,t) {
+        let (_,a)=eval(recv,g,v.hidden,s).unwrap();
         method_lookup(v,obj,name,a,b);
-        if let Some((f,c))=find_method(v.hidden,name,obj,a) {
-            let (_,d)=find_method(v.packed,name,obj,b).unwrap();
+        if let Some((f,d))=find_method(v.packed,name,obj,b) {
+            let (_,c)=find_method(v.hidden,name,obj,a).unwrap();
             arg_list(v,args@,g,q,c,d);
             prepend_public(v,seq![f,obj],argument_values(args@,g,v.hidden,c),argument_values(args@,q,v.packed,d));
         }
@@ -196,18 +201,19 @@ proof fn finish_call(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
     ensures results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)),
         results(v,eval_all(e,g,v.hidden,s),eval_all(e,q,v.packed,t),public_values(v)),
 {
-    if let Some((args,sh))=call_window(e,g,v.hidden,s) {
-        let (_,sp)=call_window(e,q,v.packed,t).unwrap();
+    if let Some((args,sp))=call_window(e,q,v.packed,t) {
+        let (_,sh)=call_window(e,g,v.hidden,s).unwrap();
         paired_call_answer(v,Request::Call(1),args,sh,sp);
         paired_call_answer(v,Request::CallAll,args,sh,sp);
-        if let Some((vs,_))=call_answer(Request::Call(1),v.hidden,args,sh) {
+        if let Some((vs,_))=call_answer(Request::Call(1),v.packed,args,sp) {
             if vs.len()>0 { assert(vs.contains(vs[0])); }
         }
     }
     reveal(eval);
     reveal(eval_all);
     reveal(requested);
-    reveal(store_heap);
+    reveal(request_value);
+    reveal(value_reply);
 }
 
 #[verifier::spinoff_prover]

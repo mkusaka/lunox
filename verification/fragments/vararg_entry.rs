@@ -44,7 +44,8 @@ pub(super) closed spec fn packed_fields(l:&Layout,log:Seq<Entry>,id:usize,values
 proof fn pack_is_private(l:&Layout,h:Heap,id:usize,operands:Seq<Value>,values:Seq<Value>)
     requires inaccessible(id,operands,h), values.len()<=i64::MAX,
     ensures ({ let packed=Heap {log:packed_fields(l,h.log,id,values),..h};
-        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h) }),
+        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h)
+        && super::super::super::capture::open_slots(packed.log)==super::super::super::capture::open_slots(h.log) }),
 {
     reveal(packed_fields);
     positional_is_private(h,id,operands,values);
@@ -59,7 +60,8 @@ proof fn pack_is_private(l:&Layout,h:Heap,id:usize,operands:Seq<Value>,values:Se
 proof fn positional_is_private(h:Heap,id:usize,operands:Seq<Value>,values:Seq<Value>)
     requires inaccessible(id,operands,h), values.len()<=i64::MAX,
     ensures ({ let packed=Heap {log:positional_fields(h.log,id,values),..h};
-        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h) }),
+        inaccessible(id,operands,packed) && public_heap(id,packed)==public_heap(id,h)
+        && super::super::super::capture::open_slots(packed.log)==super::super::super::capture::open_slots(h.log) }),
     decreases values.len(),
 {
     reveal(positional_fields);
@@ -68,6 +70,20 @@ proof fn positional_is_private(h:Heap,id:usize,operands:Seq<Value>,values:Seq<Va
         let prior=Heap {log:positional_fields(h.log,id,values.drop_last()),..h};
         private_write(id,operands,prior,Entry::Write {
             at:Address {table:id,key:Value::Int(values.len() as i64)},value:values.last(),
+        });
+    }
+}
+
+proof fn positional_preserves_open(log:Seq<Entry>,id:usize,vs:Seq<Value>)
+    ensures super::super::super::capture::open_slots(positional_fields(log,id,vs))
+        ==super::super::super::capture::open_slots(log),
+    decreases vs.len(),
+{
+    reveal(positional_fields);
+    if vs.len()>0 {
+        positional_preserves_open(log,id,vs.drop_last());
+        super::super::super::capture::open_after(positional_fields(log,id,vs.drop_last()),Entry::Write {
+            at:Address{table:id,key:Value::Int(vs.len() as i64)},value:vs.last(),
         });
     }
 }
@@ -186,7 +202,8 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
 proof fn fresh_packed_index(e:Expr,g:Scope,x:Ctx,initial:Snapshot,s:Store,t:Store,id:usize,k:Value)
     requires e is Index, (*e->Index_0) is Var, g.vararg.is_none(),
         0<=g.fixed<s.locals.len(), g.fixed<=usize::MAX, slot((*e->Index_0)->Var_0@,g)==Some(g.fixed as usize),
-        s.locals[g.fixed]==Value::Table(id), eval(*e->Index_1,g,x,s)==Some((k,t)),
+        s.locals[g.fixed]==Value::Table(id), t.locals[g.fixed]==Value::Table(id),
+        eval(*e->Index_1,g,x,s)==Some((k,t)),
         bind::constructor::fresh(&x.l,initial.0,initial.1,id), x.l.args.len()<=i64::MAX,
         private_log(id,t.log)==private_log(id,packed_fields(&x.l,initial.1,id,x.l.args@)),
     ensures eval(e,g,x,s)==Some((variadic::indexed(&x.l,k),t)),
@@ -202,7 +219,9 @@ proof fn fresh_packed_index(e:Expr,g:Scope,x:Ctx,initial:Snapshot,s:Store,t:Stor
     assert(variable(recv->Var_0@,g.locals,x,s)==Some(Ref::Slot(g.fixed))) by { reveal(variable); }
     assert(place_of(recv,g,x,s)==Some((Ref::Slot(g.fixed),s)));
     assert(eval(recv,g,x,s)==Some((Value::Table(id),s)));
-    assert(!hidden(recv,g) && !pending(recv,key,g,x) && stable_receiver(recv,g,x,s,t));
+    local_operand(recv,g);
+    eval_locals(key,g,x,s);
+    assert(!hidden(recv,g) && !pending(recv,key,g,x));
     assert(place_of(e,g,x,s)==Some((Ref::Field(at),t))) by { reveal(place_of); }
     assert(!needs_field(Request::Index,at,store_heap(t)));
     assert(read_ref(x,Ref::Field(at),t)==Some((variadic::indexed(&x.l,k),t)));
@@ -380,11 +399,13 @@ pub(super) closed spec fn after_packing(l:&Layout,c:Snapshot,id:usize) -> Snapsh
 }
 
 proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
-    requires bind::constructor::fresh(l,initial.0,initial.1,id),
+    requires bind::constructor::fresh(l,initial.0,initial.1,id), id<usize::MAX,
         l.fixed<l.regs.len()<=initial.0.len(), l.args.len()<=i64::MAX,
+        super::super::super::capture::open_below(initial.1,l.fixed as int),
     ensures ({
         let h=heap(*l,after_packing(l,initial,id));
         &&& inaccessible(id,Seq::empty(),h) && bind::no_metatable(h.log,id)
+        &&& super::super::super::capture::open_slots(h.log)==super::super::super::capture::open_slots(initial.1)
         &&& public_heap(id,h)==public_heap(id,Heap {id:(id+1) as usize,..heap(*l,initial)})
     }),
 {
@@ -399,6 +420,17 @@ proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
     reveal(packed_fields);
     let d=after_packing(l,initial,id);
     assert(d.0.skip(l.regs.len() as int) =~= initial.0.skip(l.regs.len() as int));
+    use super::super::super::capture;
+    let tail=positional_fields(initial.1,id,l.args@);
+    let count=Entry::Write {at:Address{table:id,key:Value::Text(l.n_token,1)},value:Value::Int(l.args.len() as i64)};
+    positional_preserves_open(initial.1,id,l.args@);
+    capture::open_after(tail,count);
+    capture::open_after(tail.push(count),Entry::Metatable {table:id,meta:None});
+    let slots=capture::open_slots(initial.1);
+    capture::published(slots,d.0);
+    capture::published(slots,initial.0);
+    assert forall |r:int| #[trigger] slots.contains(r) implies d.0[r]==initial.0[r] by {}
+    assert(heap(*l,d).open =~= h.open);
     assert(heap(*l,d)==(Heap {log:packed,..h}));
 }
 
@@ -408,10 +440,13 @@ proof fn packed_entry_is_private(l:&Layout,initial:Snapshot,id:usize)
 pub(super) proof fn packed_entry_common(x:Ctx,g:Gen,initial:Snapshot,id:usize)
     requires bind::constructor::fresh(&x.l,initial.0,initial.1,id),
         x.l.fixed<g.top<=x.l.regs.len()<=initial.0.len(), x.l.args.len()<=i64::MAX,
-        initial.2==id, initial.0[x.l.fixed as int]==Value::Nil,
+        initial.2==id, id<usize::MAX, initial.0[x.l.fixed as int]==Value::Nil,
+        super::super::super::capture::open_below(initial.1,x.l.fixed as int),
     ensures ({let h=store(g,x,vm::reserve_vararg_identity(initial));
         let t=store(g,x,after_packing(&x.l,initial,id));
         &&& h.id==id+1 && t.id==h.id
+        &&& super::super::super::capture::open_below(h.log,h.locals.len() as int)
+        &&& super::super::super::capture::open_below(t.log,t.locals.len() as int)
         &&& h.locals[x.l.fixed as int]==Value::Nil && !h.locals.contains(Value::Table(id))
         &&& t.locals==h.locals.update(x.l.fixed as int,Value::Table(id))
         &&& public_heap(id,store_heap(t))==store_heap(h)
@@ -433,6 +468,18 @@ pub(super) proof fn packed_entry_common(x:Ctx,g:Gen,initial:Snapshot,id:usize)
     }
     unowned_heap(id,without);
     let pack=after_packing(&x.l,initial,id);
+    let entry=vm::reserve_vararg_identity(initial);
+    use super::super::super::capture;
+    let open=capture::open_slots(initial.1);
+    assert(capture::open_slots(pack.1)==open);
+    capture::published(open,pack.0);
+    capture::published(open,initial.0);
+    assert forall |i:int| #[trigger] open.contains(i) implies pack.0[i]==initial.0[i] by {}
+    assert(heap(x.l,pack).open =~= without.open);
+    assert(reflects(g,x,entry,store(g,x,entry))) by { reveal(reflects); }
+    assert(reflects(g,x,pack,store(g,x,pack))) by { reveal(reflects); }
+    reflected_heap(g,x,entry,store(g,x,entry));
+    reflected_heap(g,x,pack,store(g,x,pack));
     let locals=initial.0.take(g.top);
     assert(pack.0.take(g.top) =~= locals.update(x.l.fixed as int,Value::Table(id)));
     if locals.contains(Value::Table(id)) {
@@ -512,8 +559,10 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
             && x.l.args.len()<=i64::MAX} else {
             a.scope.flags==2 && c==after_packing(&x.l,(initial.0,initial.1,id,1),id) && x.l.args.len()<=1073741823
             && bind::constructor::fresh(&x.l,initial.0,initial.1,id)
+            && super::super::super::capture::open_below(initial.1,fixed.top)
         },
-        !close_pending(store(a,x,c).log,a.top), super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), super::super::super::capture::open_below(c.1,a.top),
+        super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures a.scope.vararg.is_some() ==> confined_block(name,body,None),
         extra_values(a.scope,x.l,store(a,x,c))==Some(extras(args,fixed.top,true)), c.2==id+1,
         x.l.hidden ==> vm::trace(&x.l,initial.0,initial.1,(id+1) as usize,0,b.code,1)==Some(c),

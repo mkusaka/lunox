@@ -1,6 +1,6 @@
 //! Binary and flattened-chain forms, with framed numeric-string dispatch.
 use super::*;
-use super::indices::{evaluated,paired_plain_request};
+use super::indices::{evaluated,evaluated_operand_pair,paired_plain_request};
 use super::operators::paired_concat;
 use super::super::super::reply_frame::{empty_operands,framed_answer,framed_coercion,public_operands};
 use crate::bindings::strings;
@@ -52,8 +52,14 @@ proof fn paired_arithmetic_request(v:Views,event:usize,args:Seq<Value>,s:Store,t
         }
     }
     reveal(binary_reply);
+    reveal(value_reply);
     reveal(request_value);
-    reveal(store_heap);
+    if let Some((vs,next))=value_reply(v.packed.l,req,args,h) {
+        let public=public_heap(v.private,next);
+        value_reply_shape(v.packed.l,req,args,h,next);
+        value_reply_shape(v.hidden.l,req,args,store_heap(s),public);
+        related_reply(v,s,t,next);
+    }
 }
 
 proof fn paired_comparison(v:Views,op:Seq<char>,a:Value,b:Value,s:Store,t:Store)
@@ -103,12 +109,48 @@ proof fn paired_combine(v:Views,op:Seq<char>,a:Value,right:Expr,g:Scope,q:Scope,
     if !(logical(op) && live(a)==(op=="or"@)) {
         evaluated(v,right,g,q,s,t);
         if !logical(op) {
-            if let Some((b,h))=eval(right,g,v.hidden,s) {
-                let (_,p)=eval(right,q,v.packed,t).unwrap();
+            if let Some((b,p))=eval(right,q,v.packed,t) {
+                let (_,h)=eval(right,g,v.hidden,s).unwrap();
                 paired_binary_effect(v,op,a,b,h,p,source_arithmetic::subtraction_literal(op,folding::unfolded_number(right)));
             }
         }
     }
+}
+
+proof fn binary_eval_view(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Binary,
+    ensures eval(e,g,x,s)==match eval(*e->Binary_1,g,x,s) {
+        Some((a,t))=>combine_operand(e->Binary_0@,*e->Binary_1,a,*e->Binary_2,g,x,t),None=>None,
+    },
+{ reveal(eval); }
+
+#[verifier::spinoff_prover]
+proof fn paired_binary(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
+    requires e is Binary, aligned(v), reachable_replies(v), related_scopes(v,g,q), related_stores(v,s,t),
+        !live_name(v,g) || confined_expr(v.name,e), expr_law(v,*e->Binary_1), expr_law(v,*e->Binary_2),
+    ensures results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)),
+{
+    hide(eval);
+    let left=*e->Binary_1;
+    let right=*e->Binary_2;
+    let op=e->Binary_0@;
+    binary_eval_view(e,g,v.hidden,s);
+    binary_eval_view(e,q,v.packed,t);
+    evaluated(v,left,g,q,s,t);
+    if let Some((a,p))=eval(left,q,v.packed,t) {
+        let (_,h)=eval(left,g,v.hidden,s).unwrap();
+        if logical(op) || op==".."@ { paired_combine(v,op,a,right,g,q,h,p); }
+        else {
+            evaluated(v,right,g,q,h,p);
+            if let Some((b,d))=eval(right,q,v.packed,p) {
+                let (_,c)=eval(right,g,v.hidden,h).unwrap();
+                evaluated_operand_pair(v,left,g,q,s,t,h,p,c,d,a);
+                paired_binary_effect(v,op,operand_read(left,q,d,a),b,c,d,
+                    source_arithmetic::subtraction_literal(op,folding::unfolded_number(right)));
+            }
+        }
+    }
+    reveal(combine_operand);
 }
 
 #[verifier::spinoff_prover]
@@ -124,19 +166,21 @@ pub(super) proof fn binary_form(v:Views,e:Expr)
         #[trigger] related_scopes(v,g,q) && #[trigger] related_stores(v,s,t)
         && (!live_name(v,g) || confined_expr(v.name,e)) implies
         results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)) by {
-        let left=*e->Binary_1;
-        evaluated(v,left,g,q,s,t);
-        if let Some((a,h))=eval(left,g,v.hidden,s) {
-            let (_,p)=eval(left,q,v.packed,t).unwrap();
-            paired_combine(v,e->Binary_0@,a,*e->Binary_2,g,q,h,p);
-        }
-        reveal(eval);
+        paired_binary(v,e,g,q,s,t);
     }
 }
 
 spec fn confined_steps(v:Views,g:Scope,es:Seq<(&'static str,Expr)>) -> bool {
     !live_name(v,g) || forall |i:int| 0<=i<es.len() ==> confined_expr(v.name,(#[trigger] es[i]).1)
 }
+
+proof fn apply_view(es:Seq<(&'static str,Expr)>,a:Value,g:Scope,x:Ctx,s:Store)
+    ensures apply(es,a,g,x,s)==if es.len()==0 {Some((a,s))} else {
+        match apply(es.drop_last(),a,g,x,s) {
+            Some((b,t))=>combine(es.last().0@,b,es.last().1,g,x,t),None=>None,
+        }
+    },
+{ reveal(apply); }
 
 #[verifier::spinoff_prover]
 proof fn paired_steps(v:Views,es:Seq<(&'static str,Expr)>,a:Value,g:Scope,q:Scope,s:Store,t:Store)
@@ -145,7 +189,11 @@ proof fn paired_steps(v:Views,es:Seq<(&'static str,Expr)>,a:Value,g:Scope,q:Scop
     ensures results(v,apply(es,a,g,v.hidden,s),apply(es,a,q,v.packed,t),|w:Value| w!=Value::Table(v.private)),
     decreases es.len(),
 {
-    reveal(apply);
+    hide(eval);
+    hide(combine);
+    hide(apply);
+    apply_view(es,a,g,v.hidden,s);
+    apply_view(es,a,q,v.packed,t);
     if es.len()>0 {
         let prefix=es.drop_last();
         let last=es.last();
@@ -153,8 +201,8 @@ proof fn paired_steps(v:Views,es:Seq<(&'static str,Expr)>,a:Value,g:Scope,q:Scop
         assert forall |i:int| 0<=i<prefix.len() implies expr_law(v,(#[trigger] prefix[i]).1)
             && (!live_name(v,g) || confined_expr(v.name,prefix[i].1)) by { assert(prefix[i]==es[i]); }
         paired_steps(v,prefix,a,g,q,s,t);
-        if let Some((b,h))=apply(prefix,a,g,v.hidden,s) {
-            let (_,p)=apply(prefix,a,q,v.packed,t).unwrap();
+        if let Some((b,p))=apply(prefix,a,q,v.packed,t) {
+            let (_,h)=apply(prefix,a,g,v.hidden,s).unwrap();
             paired_combine(v,last.0@,b,last.1,g,q,h,p);
         }
     }
@@ -176,8 +224,8 @@ pub(super) proof fn chain_form(v:Views,e:Expr)
         results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)) by {
         let first=*e->Chain_0;
         evaluated(v,first,g,q,s,t);
-        if let Some((a,h))=eval(first,g,v.hidden,s) {
-            let (_,p)=eval(first,q,v.packed,t).unwrap();
+        if let Some((a,p))=eval(first,q,v.packed,t) {
+            let (_,h)=eval(first,g,v.hidden,s).unwrap();
             paired_steps(v,e->Chain_1@,a,g,q,h,p);
         }
         reveal(eval);

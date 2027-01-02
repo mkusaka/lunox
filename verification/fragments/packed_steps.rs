@@ -31,11 +31,10 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_fixed(e:Exp
         match extra_values(g,x.l,s) { Some(vs)=>Some((padded(vs,n),s)),None=>None }
     } else {
         match call_window(e,g,x,s) {
-            Some((vs,t)) if crate::bindings::calls::external(&x.l,vs[0]) && crate::bindings::capture::detached(&x.l,0) =>
-                match ask(Request::Call(n),vs,store_heap(t)) {
-                    Some((out,h))=>Some((padded(out,n),Store{outside:h.outside,log:h.log,id:h.id,..t})),
-                    None=>None,
-                },
+            Some((vs,t))=>match ask(Request::Call(n),vs,store_heap(t)) {
+                Some((out,h))=>Some((padded(out,n),reply_store(t,h))),
+                None=>None,
+            },
             _=>None,
         }
     },
@@ -101,10 +100,9 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_return(es:V
 
 pub(in crate::bindings::interleave::expression) proof fn vararg_plan_called(e:Expr,g:Scope,x:Ctx,s:Store)
     ensures called(e,g,x,s)==match call_window(e,g,x,s) {
-        Some((vs,t)) if crate::bindings::calls::external(&x.l,vs[0]) && crate::bindings::capture::detached(&x.l,0) =>
-            match ask(Request::Call(0),vs,store_heap(t)) {
-                Some((_,h))=>Some(Store{outside:h.outside,log:h.log,id:h.id,..t}),None=>None,
-            },
+        Some((vs,t))=>match ask(Request::Call(0),vs,store_heap(t)) {
+            Some((_,h))=>Some(reply_store(t,h)),None=>None,
+        },
         _=>None,
     },
 {
@@ -192,12 +190,17 @@ pub(in crate::bindings::interleave::expression) proof fn vararg_plan_do(b:Block,
     reveal_with_fuel(step_in,2);
 }
 
+pub(in crate::bindings::interleave::expression) proof fn clip_view(s:Store,n:int)
+    requires 0<=n<=s.locals.len(),
+    ensures clip(s,n)==(Store{locals:s.locals.take(n),..s}),
+{ reveal(clip); }
+
 pub(in crate::bindings::interleave::expression) proof fn leave_equation(level:usize,s:Store)
     requires level<=s.locals.len(),
     ensures leave_store(level,s)==match drain_scope(level,s.locals,store_heap(s),None) {
         None=>None,
         Some((err,h))=>Some((if let Some(v)=err {Outcome::Raised(v)} else {Outcome::Normal},
-            Store{locals:s.locals.take(level as int),outside:h.outside,log:h.log,id:h.id})),
+            clip(reply_store(s,h),level as int))),
     },
 {
     reveal(leave_store);

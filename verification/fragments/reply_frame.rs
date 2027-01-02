@@ -15,13 +15,27 @@ pub(super) closed spec fn public_heap(id:usize,h:Heap) -> Heap {
     Heap { log:h.log.filter(|e:Entry| !owns(id,e)),..h }
 }
 
+pub(super) proof fn public_log_length(id:usize,h:Heap)
+    ensures public_heap(id,h).log.len()<=h.log.len(),
+    decreases h.log.len(),
+{
+    reveal(public_heap);
+    reveal_with_fuel(Seq::filter,2);
+    if h.log.len()>0 {
+        let before=Heap{log:h.log.drop_last(),..h};
+        assert(h.log =~= before.log.push(h.log.last()));
+        public_log_length(id,before);
+    }
+}
+
 // A fresh table cannot be reached by a path unless it has a first incoming
 // reference from a public root or another object. Globals are rooted in
-// the outside cells and their field edges appear in the heap log. The
-// model conservatively counts even older writes as possible references.
+// outside cells and open captures, and field edges appear in the heap
+// log. The model counts even older writes as possible references.
 pub(super) closed spec fn inaccessible(id:usize,operands:Seq<Value>,h:Heap) -> bool {
     &&& !operands.contains(Value::Table(id))
     &&& !h.outside.contains(Value::Table(id))
+    &&& !h.open.values().contains(Value::Table(id))
     &&& forall |i:int| 0<=i<h.log.len() ==> match #[trigger] h.log[i] {
         Entry::Write {at,value} if at.table!=id => at.key!=Value::Table(id) && value!=Value::Table(id),
         Entry::Metatable {table,meta} if table!=id => meta!=Some(id),
@@ -32,6 +46,7 @@ pub(super) closed spec fn inaccessible(id:usize,operands:Seq<Value>,h:Heap) -> b
 
 pub(super) proof fn fresh_entry_heap(l:&Layout,c:Snapshot,id:usize,clock:usize)
     requires bind::constructor::fresh(l,c.0,c.1,id), l.regs.len()<=c.0.len(),
+        super::super::super::capture::open_below(c.1,l.regs.len() as int),
     ensures inaccessible(id,Seq::empty(),Heap {id:clock,..heap(*l,c)}),
 {
     bind::constructor::fresh_refs(l,c.0,c.1,id);
@@ -41,6 +56,15 @@ pub(super) proof fn fresh_entry_heap(l:&Layout,c:Snapshot,id:usize,clock:usize)
     if h.outside.contains(Value::Table(id)) {
         let i=choose |i:int| 0<=i<h.outside.len() && h.outside[i]==Value::Table(id);
         assert(c.0[i+l.regs.len()]==h.outside[i]);
+        assert(c.0.contains(Value::Table(id)));
+    }
+    if h.open.values().contains(Value::Table(id)) {
+        use super::super::super::capture;
+        let i=choose |i:int| h.open.dom().contains(i) && h.open[i]==Value::Table(id);
+        let slots=capture::open_slots(c.1);
+        capture::published(slots,c.0);
+        assert(0<=i<l.regs.len());
+        assert(c.0[i]==Value::Table(id));
         assert(c.0.contains(Value::Table(id)));
     }
 }
@@ -70,7 +94,7 @@ pub(super) proof fn unowned_heap(id:usize,h:Heap)
 }
 
 pub(super) proof fn empty_heap_frame(id:usize,clock:usize)
-    ensures ({let h=Heap{outside:Seq::empty(),log:Seq::empty(),id:clock};
+    ensures ({let h=Heap{outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:clock};
         public_heap(id,h)==h && inaccessible(id,Seq::empty(),h)}),
 { reveal(public_heap); reveal(inaccessible); reveal(Seq::filter); }
 
@@ -89,6 +113,36 @@ pub(super) proof fn public_close_slots(id:usize,h:Heap)
         if !owns(id,e) { bind::close_slots_after(public_heap(id,before).log,e); }
     }
 }
+
+pub(super) proof fn public_open_slots(id:usize,h:Heap)
+    ensures super::super::super::capture::open_slots(public_heap(id,h).log)
+        ==super::super::super::capture::open_slots(h.log),
+    decreases h.log.len(),
+{
+    use super::super::super::capture;
+    reveal(public_heap);
+    reveal_with_fuel(Seq::filter,2);
+    if h.log.len()>0 {
+        let before=Heap{log:h.log.drop_last(),..h};
+        let e=h.log.last();
+        assert(h.log =~= before.log.push(e));
+        public_open_slots(id,before);
+        capture::open_after(before.log,e);
+        if !owns(id,e) { capture::open_after(public_heap(id,before).log,e); }
+    }
+}
+
+pub(super) proof fn public_with_open(id:usize,h:Heap,open:Map<int,Value>)
+    ensures public_heap(id,Heap{open,..h})==(Heap{open,..public_heap(id,h)}),
+        !open.values().contains(Value::Table(id)) && inaccessible(id,Seq::empty(),h)
+            ==> inaccessible(id,Seq::empty(),Heap{open,..h}),
+{ reveal(public_heap); reveal(inaccessible); }
+
+pub(super) proof fn public_with_outside(id:usize,h:Heap,outside:Seq<Value>)
+    ensures public_heap(id,Heap{outside,..h})==(Heap{outside,..public_heap(id,h)}),
+        !outside.contains(Value::Table(id)) && inaccessible(id,Seq::empty(),h)
+            ==> inaccessible(id,Seq::empty(),Heap{outside,..h}),
+{ reveal(public_heap); reveal(inaccessible); }
 
 // The original frame and a frame with its private table erased have the
 // same public reply. Reserve the same identity in both frames so this
@@ -199,6 +253,7 @@ pub(super) proof fn public_operands(id:usize,values:Seq<Value>,h:Heap)
 pub(super) proof fn public_outside(id:usize,h:Heap)
     requires inaccessible(id,Seq::empty(),h),
     ensures public_heap(id,h).outside==h.outside, !h.outside.contains(Value::Table(id)),
+        public_heap(id,h).open==h.open, !h.open.values().contains(Value::Table(id)),
 { reveal(public_heap); reveal(inaccessible); }
 
 pub(super) proof fn framed_length_decision(id:usize,table:usize,h:Heap)
@@ -286,7 +341,8 @@ pub(super) proof fn framed_field_decision(id:usize,at:Address,h:Heap,value:Optio
 #[verifier::spinoff_prover]
 pub(super) proof fn framed_public_index(id:usize,at:Address,x:Ctx,y:Ctx,s:Store,t:Store)
     requires at.table!=id, store_heap(t)==public_heap(id,store_heap(s)),
-        super::super::super::capture::detached(&x.l,0)==super::super::super::capture::detached(&y.l,0),
+        super::super::super::capture::open_below(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
         ({let h=store_heap(s); let args=seq![Value::Table(at.table),at.key];
           framed_replies(id,args,h,response(Request::Index,args,h),response(Request::Index,args,store_heap(t))) }),
     ensures match read_ref(x,Ref::Field(at),s) {
@@ -294,7 +350,7 @@ pub(super) proof fn framed_public_index(id:usize,at:Address,x:Ctx,y:Ctx,s:Store,
         Some((v,next)) => match read_ref(y,Ref::Field(at),t) {
             None => false,
             Some((w,other)) => v==w && v!=Value::Table(id) && store_heap(other)==public_heap(id,store_heap(next))
-                && next.locals==s.locals && other.locals==t.locals
+                && expression_effect(s,next) && expression_effect(t,other)
                 && private_log(id,next.log)==private_log(id,s.log)
                 && inaccessible(id,Seq::empty(),store_heap(next))
                 && (!needs_field(Request::Index,at,store_heap(s)) ==> next==s)
@@ -326,13 +382,27 @@ pub(super) proof fn framed_public_index(id:usize,at:Address,x:Ctx,y:Ctx,s:Store,
     reveal(deref);
     reveal(store_heap);
     reveal(request_value);
+    reveal(value_reply);
     reveal(ask);
     reveal(framed_replies);
+    let args=seq![Value::Table(at.table),at.key];
+    if needs_field(Request::Index,at,h) {
+        if let Some((_,next))=ask(Request::Index,args,h) {
+            let other=public_heap(id,next);
+            assert(ask(Request::Index,args,store_heap(t)).is_some());
+            republish_reply(s,next);
+            republish_reply(t,other);
+            reply_keeps_locals(s,next);
+            reply_keeps_locals(t,other);
+        }
+    }
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn framed_call_value(id:usize,args:Seq<Value>,x:Ctx,y:Ctx,s:Store,t:Store)
     requires args.len()>0, store_heap(t)==public_heap(id,store_heap(s)),
-        super::super::super::capture::detached(&x.l,0)==super::super::super::capture::detached(&y.l,0),
+        super::super::super::capture::open_below(s.log,s.locals.len() as int),
+        super::super::super::capture::open_below(t.log,t.locals.len() as int),
         super::super::super::calls::external(&x.l,args[0])==super::super::super::calls::external(&y.l,args[0]),
         framed_replies(id,args,store_heap(s),response(Request::Call(1),args,store_heap(s)),
             response(Request::Call(1),args,store_heap(t))),
@@ -341,7 +411,7 @@ pub(super) proof fn framed_call_value(id:usize,args:Seq<Value>,x:Ctx,y:Ctx,s:Sto
         Some((v,next)) => match requested(args,y,t) {
             None => false,
             Some((w,other)) => v==w && store_heap(other)==public_heap(id,store_heap(next))
-                && next.locals==s.locals && other.locals==t.locals && inaccessible(id,seq![v],store_heap(next)),
+                && expression_effect(s,next) && expression_effect(t,other) && inaccessible(id,seq![v],store_heap(next)),
         }
     },
 {
@@ -349,13 +419,22 @@ pub(super) proof fn framed_call_value(id:usize,args:Seq<Value>,x:Ctx,y:Ctx,s:Sto
     reveal(ask);
     reveal(framed_replies);
     reveal(inaccessible);
-    reveal(store_heap);
+    if let Some((vs,next))=ask(Request::Call(1),args,store_heap(s)) {
+        let other=public_heap(id,next);
+        assert(ask(Request::Call(1),args,store_heap(t)).is_some());
+        republish_reply(s,next);
+        republish_reply(t,other);
+        reply_keeps_locals(s,next);
+        reply_keeps_locals(t,other);
+        assert(first_result(vs) is Nil || vs.contains(first_result(vs)));
+    }
 }
 
 pub(super) proof fn private_write(id:usize,operands:Seq<Value>,h:Heap,e:Entry)
     requires inaccessible(id,operands,h), owns(id,e),
     ensures inaccessible(id,operands,Heap {log:h.log.push(e),..h}),
         public_heap(id,Heap {log:h.log.push(e),..h})==public_heap(id,h),
+        super::super::super::capture::open_slots(h.log.push(e))==super::super::super::capture::open_slots(h.log),
 {
     reveal(inaccessible);
     let log=h.log.push(e);
@@ -371,10 +450,11 @@ pub(super) proof fn private_write(id:usize,operands:Seq<Value>,h:Heap,e:Entry)
     reveal(public_heap);
     reveal_with_fuel(Seq::filter,2);
     assert(log.drop_last() =~= h.log);
+    super::super::super::capture::open_after(h.log,e);
 }
 
 proof fn private_and_public_write(id:usize,h:Heap,next:Heap,e:Entry)
-    requires !owns(id,e), next.log==h.log.push(e), next.id==h.id, next.outside==h.outside,
+    requires !owns(id,e), next==(Heap {log:h.log.push(e),..h}),
     ensures private_log(id,next.log)==private_log(id,h.log),
         public_heap(id,next)==(Heap { log:public_heap(id,h).log.push(e),..h }),
 {
@@ -384,9 +464,15 @@ proof fn private_and_public_write(id:usize,h:Heap,next:Heap,e:Entry)
     reveal_with_fuel(Seq::filter,2);
 }
 
-pub(super) proof fn public_close_entry(id:usize,h:Heap,e:Entry)
+pub(super) proof fn public_log_entry(id:usize,h:Heap,e:Entry)
     requires inaccessible(id,Seq::empty(),h),
-        e is Closers || e is CloseError && e->CloseError_0!=Value::Table(id),
+        !owns(id,e),
+        match e {
+            Entry::Write {at,value}=>at.key!=Value::Table(id) && value!=Value::Table(id),
+            Entry::Metatable {meta,..}=>meta!=Some(id),
+            Entry::CloseError(value)=>value!=Value::Table(id),
+            _=>true,
+        },
     ensures inaccessible(id,Seq::empty(),Heap{log:h.log.push(e),..h}),
         public_heap(id,Heap{log:h.log.push(e),..h})==(Heap{log:public_heap(id,h).log.push(e),..h}),
         private_log(id,h.log.push(e))==private_log(id,h.log),
@@ -406,6 +492,16 @@ pub(super) proof fn public_close_entry(id:usize,h:Heap,e:Entry)
 }
 
 #[verifier::spinoff_prover]
+pub(super) proof fn public_close_entry(id:usize,h:Heap,e:Entry)
+    requires inaccessible(id,Seq::empty(),h),
+        e is Closers || e is CloseError && e->CloseError_0!=Value::Table(id),
+    ensures inaccessible(id,Seq::empty(),Heap{log:h.log.push(e),..h}),
+        public_heap(id,Heap{log:h.log.push(e),..h})==(Heap{log:public_heap(id,h).log.push(e),..h}),
+        private_log(id,h.log.push(e))==private_log(id,h.log),
+{
+    public_log_entry(id,h,e);
+}
+
 pub(super) proof fn framed_public_write(id:usize,at:Address,value:Value,l:Layout,other:Layout,h:Heap)
     requires at.table!=id,
         super::super::super::capture::detached(&l,0)==super::super::super::capture::detached(&other,0),
@@ -445,7 +541,7 @@ proof fn mutating_reply_witness()
     ensures ({
         let secret=Entry::Write {at:Address {table:1,key:Value::Int(1)},value:Value::Int(7)};
         let changed=Entry::Write {at:Address {table:0,key:Value::Int(1)},value:Value::Int(19)};
-        let h=Heap {outside:Seq::empty(),log:seq![secret],id:2};
+        let h=Heap {outside:Seq::empty(),open:Map::empty(),log:seq![secret],id:2};
         let next=Heap {log:h.log.push(changed),..h};
         let public_next=Heap {log:seq![changed],..h};
         let again=Entry::Write {at:changed->Write_at,value:Value::Int(20)};
@@ -461,12 +557,13 @@ proof fn mutating_reply_witness()
 {
     let secret=Entry::Write {at:Address {table:1,key:Value::Int(1)},value:Value::Int(7)};
     let changed=Entry::Write {at:Address {table:0,key:Value::Int(1)},value:Value::Int(19)};
-    let h=Heap {outside:Seq::empty(),log:seq![secret],id:2};
+    let h=Heap {outside:Seq::empty(),open:Map::empty(),log:seq![secret],id:2};
     let next=Heap {log:h.log.push(changed),..h};
     let public_next=Heap {log:seq![changed],..h};
     reveal(framed_replies);
     reveal(inaccessible);
     reveal(public_heap);
+    assert(h.open.values().is_empty());
     assert(public_heap(1,h).log =~= Seq::<Entry>::empty()) by { reveal_with_fuel(Seq::filter,2); }
     private_and_public_write(1,h,next,changed);
     assert(public_heap(1,next).log =~= public_next.log);

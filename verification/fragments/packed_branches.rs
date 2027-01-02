@@ -2,7 +2,7 @@
 use super::*;
 use super::indices::evaluated;
 use super::statements::related_registrations;
-use super::super::super::statement::first_true;
+use super::super::super::statement::{first_true,linear_agrees};
 use super::super::super::statement::packed_steps::*;
 
 verus! {
@@ -12,7 +12,7 @@ proof fn admit_run(v:Views,g:Scope,q:Scope,s:Store,t:Store,h:Run,p:Run)
     ensures steps(v,admitted_step(g,s,h),admitted_step(q,t,p)),
 {
     related_registrations(v,s,t);
-    if let Some((_,a))=h { related_registrations(v,a,p.unwrap().1); }
+    if let Some((_,b))=p { related_registrations(v,h.unwrap().1,b); }
 }
 
 #[verifier::spinoff_prover]
@@ -24,6 +24,7 @@ proof fn do_steps(v:Views,b:Block,g:Scope,q:Scope,s:Store,t:Store,resolve:bool)
     vararg_plan_do(b,q,v.packed,t,resolve);
     admit_run(v,g,q,s,t,linear_block_run(b,g,v.hidden,s),linear_block_run(b,q,v.packed,t));
     admit_run(v,g,q,s,t,block_run(b,g,v.hidden,s),block_run(b,q,v.packed,t));
+    if linear_block_run(b,g,v.hidden,s).is_some() {linear_agrees(b,g,v.hidden,s);}
 }
 
 #[verifier::spinoff_prover]
@@ -59,8 +60,8 @@ proof fn paired_first_true(v:Views,bs:Seq<(Expr,Block)>,g:Scope,q:Scope,s:Store,
     if bs.len()>0 {
         let test=bs[0].0;
         evaluated(v,test,g,q,s,t);
-        if let Some((val,a))=eval(test,g,v.hidden,s) {
-            let (_,b)=eval(test,q,v.packed,t).unwrap();
+        if let Some((val,b))=eval(test,q,v.packed,t) {
+            let (_,a)=eval(test,g,v.hidden,s).unwrap();
             if !live(val) {
                 let rest=bs.skip(1);
                 assert forall |i:int| 0<=i<rest.len() implies expr_law(v,(#[trigger] rest[i]).0) by {assert(rest[i]==bs[i+1]);}
@@ -84,8 +85,8 @@ proof fn select_branch(v:Views,bs:Seq<(Expr,Block)>,other:Block,g:Scope,q:Scope,
 {
     vararg_plan_selection(bs,other,g,v.hidden,s,resolve);
     vararg_plan_selection(bs,other,q,v.packed,t,resolve);
-    if let Some((i,a))=first_true(bs,g,v.hidden,s) {
-        let (_,b)=first_true(bs,q,v.packed,t).unwrap();
+    if let Some((i,b))=first_true(bs,q,v.packed,t) {
+        let (_,a)=first_true(bs,g,v.hidden,s).unwrap();
         let body=if 0<=i<bs.len() {bs[i].1} else {other};
         assert(block_law(v,body) && block_inputs(v,body,g,q,a,b));
     }
@@ -106,6 +107,14 @@ proof fn if_steps(v:Views,bs:Vec<(Expr,Block)>,other:Block,g:Scope,q:Scope,s:Sto
     select_branch(v,bs@,other,g,q,s,t,true);
     admit_run(v,g,q,s,t,selected_run(bs@,other,g,v.hidden,s,false),selected_run(bs@,other,q,v.packed,t,false));
     admit_run(v,g,q,s,t,selected_run(bs@,other,g,v.hidden,s,true),selected_run(bs@,other,q,v.packed,t,true));
+    let h=v.hidden;
+    vararg_plan_selection(bs@,other,g,h,s,false);
+    vararg_plan_selection(bs@,other,g,h,s,true);
+    if selected_run(bs@,other,g,h,s,false).is_some() {
+        let (i,a)=first_true(bs@,g,h,s).unwrap();
+        let body=if 0<=i<bs.len() {bs@[i].1} else {other};
+        linear_agrees(body,g,h,a);
+    }
 }
 
 #[verifier::spinoff_prover]

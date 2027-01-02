@@ -125,6 +125,7 @@ proof fn valid_pc_nonnegative(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:us
 
 proof fn transition_keeps_registrations(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>)
     ensures bind::close_slots(transition(l,cells,log,id,pc,code).1) == bind::close_slots(log),
+        super::capture::open_slots(transition(l,cells,log,id,pc,code).1)==super::capture::open_slots(log),
 {
     let w = code[pc];
     if constructor::supported(w) {

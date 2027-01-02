@@ -84,9 +84,11 @@ proof fn live_global_check(a:Gen,read:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
 {
     grown(a,read,b);
     assert(code[c.3]==read.code.last());
-    load_place(b,x,code,c,p,r,dest,store(b,x,c),out);
+    let s=store(b,x,c);
+    assert(reflects(b,x,c,s));
+    load_place(b,x,code,c,p,r,dest,s,out);
+    action_projection(b,x,c,s,out,dest,c.3+1);
     let d=after_value(x,c,out,dest,c.3+1);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
     assert(d.0.skip(x.l.regs.len() as int) =~= out.1.outside);
     assert(code[d.3]==b.code.last());
     assert(d.0.take(x.l.regs.len() as int)[dest]==out.0);

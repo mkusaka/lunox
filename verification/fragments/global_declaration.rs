@@ -40,7 +40,7 @@ closed spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) 
         Some(r) => put_ref(x, s, r, value),
         None => if crate::bindings::capture::detached(&x.l, 0) {
             match ask(Request::NewIndex, seq![receiver, key, value], store_heap(s)) {
-                Some((_, h)) => Some(Store { outside: h.outside, log: h.log, id: h.id, ..s }),
+                Some((_, h)) => Some(reply_store(s,h)),
                 None => None,
             }
         } else { None },
@@ -147,7 +147,7 @@ struct Prepared { before: Gen, after: Gen, place: Place, key: usize, lo: int, hi
 struct CheckRange { before: Gen, after: Gen }
 
 closed spec fn named_place(p: Prepared, name: Seq<char>) -> bool {
-    &&& grows(p.before,p.after) && p.before.top <= p.lo <= p.hi
+    &&& grows(p.before,p.after) && p.before.top <= p.lo <= p.hi <= usize::MAX
     &&& settled(p.place,p.hi) && !(p.place is Local)
     &&& p.key < p.after.constants.len()
     &&& constant_key(p.after.constants[p.key as int]) == Key::Bytes(vstd::utf8::encode_utf8(name))
@@ -182,7 +182,7 @@ proof fn no_prepared(a:Gen,names:Seq<String>)
 
 proof fn extend_prepared(a:Gen,names:Seq<String>,plan:Seq<Prepared>,p:Prepared)
     requires prepared(a,p.before,names,plan,p.lo), plan.len()<names.len(),
-        grows(p.before,p.after), p.before.top<=p.lo<=p.hi,
+        grows(p.before,p.after), p.before.top<=p.lo<=p.hi<=usize::MAX,
         settled(p.place,p.hi), !(p.place is Local), p.key < p.after.constants.len(),
         constant_key(p.after.constants[p.key as int])==Key::Bytes(vstd::utf8::encode_utf8(names[plan.len() as int]@)),
         global_place_layout(p.before,p.after,names[plan.len() as int]@,p.place,p.key,p.lo,p.hi),
@@ -301,25 +301,29 @@ proof fn pool_key(x:Ctx,b:Gen,spelling:Seq<u8>,k:int)
 
 // The live operand names the same binding; a saved operand is a
 // register pair below the RHS and the check's scratch frontier.
-closed spec fn write_target(x:Ctx,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,base:int) -> bool {
+closed spec fn write_target(x:Ctx,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,top:int,base:int) -> bool {
     let n=x.l.regs.len();
     match p {
         Place::Field(r,k) => env==Ref::Slot(r as int) && r<base && r<n && k<x.l.constants.len()
             && x.l.constants@[k as int]==t.key && t.saved.is_none(),
         Place::Upfield(id,k) => id<x.l.up.len() && env==Ref::Outside(x.l.up@[id as int]-n)
             && k<x.l.constants.len() && x.l.constants@[k as int]==t.key && t.saved.is_none(),
-        Place::Index(r,k) => r<base && k<base && r<n && k<n && c.0[k as int]==t.key
-            && match t.saved { Some(v) => c.0[r as int]==v, None => env==Ref::Slot(r as int) },
+        Place::Index(r,k) => r<base && top<=k<base && r<n && k<n && c.0[k as int]==t.key
+            && match t.saved { Some(v) => top<=r && c.0[r as int]==v, None => env==Ref::Slot(r as int) },
         _ => false,
     }
 }
 
-proof fn moved_target(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,t:GlobalTarget,p:Place,base:int)
-    requires write_target(x,c,env,t,p,base), frame(x,c.0,d.0,base,0,false), x.l.regs.len()<=c.0.len(),
-    ensures write_target(x,d,env,t,p,base),
+proof fn moved_target(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,t:GlobalTarget,p:Place,top:int,base:int)
+    requires write_target(x,c,env,t,p,top,base), frame(x,c,d,base,0,false), x.l.regs.len()<=c.0.len(),
+        capture::open_below(d.1,top),
+    ensures write_target(x,d,env,t,p,top,base),
 {
     reveal(write_target);
-    if let Place::Index(r,k)=p { assert(d.0[r as int]==c.0[r as int] && d.0[k as int]==c.0[k as int]); }
+    if let Place::Index(r,k)=p {
+        assert(d.0[k as int]==c.0[k as int]);
+        if t.saved.is_some() { assert(d.0[r as int]==c.0[r as int]); }
+    }
 }
 
 closed spec fn receiver(env:Ref,t:GlobalTarget,s:Store) -> Value {
@@ -327,7 +331,7 @@ closed spec fn receiver(env:Ref,t:GlobalTarget,s:Store) -> Value {
 }
 
 proof fn pair_for_store(x:Ctx,c:Snapshot,b:Gen,env:Ref,t:GlobalTarget,p:Place,base:int)
-    requires write_target(x,c,env,t,p,base), b.top<=x.l.regs.len()<=c.0.len(),
+    requires write_target(x,c,env,t,p,b.top,base), b.top<=x.l.regs.len()<=c.0.len(),
         env is Slot ==> 0<=env->Slot_0<b.top,
         env is Outside ==> 0<=env->Outside_0<c.0.len()-x.l.regs.len(),
     ensures place_pair(x,c.0,p)==Some((receiver(env,t,store(b,x,c)),t.key)),
@@ -345,7 +349,7 @@ proof fn pair_for_store(x:Ctx,c:Snapshot,b:Gen,env:Ref,t:GlobalTarget,p:Place,ba
 struct CheckedResult { state: Snapshot, error: Option<Value> }
 
 closed spec fn with_heap(x:Ctx,d:Snapshot,s:Store,pc:int) -> Snapshot {
-    (d.0.take(x.l.regs.len() as int)+s.outside,s.log,s.id,pc)
+    (s.locals+d.0.subrange(s.locals.len() as int,x.l.regs.len() as int)+s.outside,s.log,s.id,pc)
 }
 
 closed spec fn global_load(b:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,p:Place,temp:int) -> Option<Snapshot> {
@@ -397,42 +401,60 @@ closed spec fn ran_check(b:Gen,x:Ctx,code:Seq<u32>,start:Snapshot,p:Place,temp:i
 }
 
 proof fn previous_cells(x:Ctx,d:Snapshot,e:Snapshot,lo:int,hi:int)
-    requires frame(x,d.0,e.0,hi,0,false), lo<=hi,
-    ensures frame(x,d.0,e.0,lo,0,false),
+    requires frame(x,d,e,hi,0,false), lo<=hi,
+    ensures frame(x,d,e,lo,0,false),
 { reveal(frame); }
 
 proof fn get_frame(x:Ctx,receiver:Value,key:Value,s:Store,v:Value,t:Store)
     requires get(x,receiver,key,s)==Some((v,t)),
-    ensures t.locals==s.locals, t.outside.len()==s.outside.len(),
+    ensures expression_effect(s,t),
 {
     reveal(get);
     reveal(read_ref);
     reveal(request_value);
+    reveal(value_reply);
     reveal(ask);
+    if t!=s {
+        let args=seq![receiver,key];
+        if let Some(Ref::Field(at))=field(receiver,key) {
+            assert(at.table==receiver->Table_0 && at.key==key) by { reveal(field); }
+            assert(args =~= seq![Value::Table(at.table),at.key]);
+        }
+        let (_,h)=ask(Request::Index,args,store_heap(s)).unwrap();
+        reply_keeps_locals(s,h);
+    }
 }
 
 proof fn put_frame(x:Ctx,receiver:Value,key:Value,v:Value,s:Store,t:Store)
     requires put(x,receiver,key,v,s)==Some(t),
-    ensures t.locals==s.locals, t.outside.len()==s.outside.len(),
+    ensures expression_effect(s,t),
 {
     reveal(put);
     reveal(ask);
     if let Some(r)=field(receiver,key) {
         reveal(field);
         field_put_keeps_frame(x,s,r,v,t);
+    } else {
+        let (_,h)=ask(Request::NewIndex,seq![receiver,key,v],store_heap(s)).unwrap();
+        reply_keeps_locals(s,h);
     }
 }
 
 proof fn new_heap(x:Ctx,b:Gen,d:Snapshot,s:Store,pc:int)
-    requires 0<=b.top<=x.l.regs.len()<=d.0.len(), s.outside.len()==d.0.len()-x.l.regs.len(),
-        s.locals==store(b,x,d).locals,
-    ensures store(b,x,with_heap(x,d,s,pc))==s, frame(x,d.0,with_heap(x,d,s,pc).0,x.l.regs.len() as int,0,false),
+    requires 0<=b.top<=x.l.regs.len()<=d.0.len(), expression_effect(store(b,x,d),s),
+    ensures ({let a=with_heap(x,d,s,pc);
+        &&& store(b,x,a)==s && frame(x,d,a,x.l.regs.len() as int,0,false)
+        &&& forall |i:int| b.top<=i<x.l.regs.len() ==> #[trigger] a.0[i]==d.0[i]
+    }),
 {
     let n=x.l.regs.len() as int;
     let a=with_heap(x,d,s,pc);
-    assert forall |i:int| 0<=i<n implies #[trigger] a.0[i]==d.0[i] by {}
-    assert(a.0.take(b.top) =~= d.0.take(b.top));
+    assert(s.locals.len()==b.top);
+    assert(a.0.take(b.top) =~= s.locals);
     assert(a.0.skip(n) =~= s.outside);
+    assert forall |i:int| 0<=i<n && !capture::open_slots(a.1).contains(i) implies #[trigger] a.0[i]==d.0[i] by {
+        if i<b.top { assert(a.0[i]==s.locals[i] && s.locals[i]==store(b,x,d).locals[i]); }
+    }
 }
 
 proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,key:int,
@@ -445,11 +467,12 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         binding("_ENV"@,b.scope.locals,x,store(b,x,c))==Some(env),
         env is Slot ==> 0<=env->Slot_0<b.top,
         env is Outside ==> 0<=env->Outside_0<c.0.len()-x.l.regs.len(),
-        b.top<=value<temp<x.l.regs.len(), write_target(x,c,env,t,p,temp),
+        b.top<=value<temp<x.l.regs.len(), write_target(x,c,env,t,p,b.top,temp),
         get(x,deref(env,store(b,x,c)),t.key,store(b,x,c))==Some(read),
         read.0 is Nil ==> put(x,receiver(env,t,read.1),t.key,c.0[value],read.1).is_some(),
     ensures
-        ran_check(b,x,code,c,p,temp,value,res), frame(x,c.0,res.state.0,temp,0,false),
+        ran_check(b,x,code,c,p,temp,value,res), frame(x,c,res.state,temp,0,false),
+        capture::open_below(res.state.1,b.top),
         if read.0 is Nil {
             res.error.is_none() && res.state.3==end.code.len()
             && store(b,x,res.state)==put(x,receiver(env,t,read.1),t.key,c.0[value],read.1).unwrap()
@@ -484,7 +507,7 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
     };
     reveal(moved);
     reveal(frame);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    same_store(b,x,c,d,temp);
     assert(store(b,x,d)==s);
     assert(code[d.3]==r.loaded.code.last());
     get_frame(x,current,keyval,s,read.0,read.1);
@@ -496,14 +519,13 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
     assert(test.0.take(b.top) =~= loaded.0.take(b.top));
     assert(test.0.skip(x.l.regs.len() as int) =~= loaded.0.skip(x.l.regs.len() as int));
     assert(store(b,x,test)==read.1);
+    assert(capture::open_below(test.1,b.top));
+    assert(frame(x,d,test,temp,0,false));
+    compose_frame(x,c,d,test,temp,temp,temp);
     assert(test.0[temp]==read.0 && test.0[value]==c.0[value]);
-    assert forall |i:int| 0<=i<temp implies #[trigger] test.0[i]==c.0[i] by {
-        assert(loaded.0[i]==d.0[i]);
-    }
-    assert(frame(x,c.0,test.0,temp,0,false));
     assert(code[test.3]==r.checked.code.last());
     let res=if read.0 is Nil {
-        moved_target(x,c,test,env,t,p,temp);
+        moved_target(x,c,test,env,t,p,b.top,temp);
         pair_for_store(x,test,b,env,t,p,temp);
         let next:Snapshot=(test.0,test.1,test.2,test.3+1);
         assert(code[next.3]==end.code.last());
@@ -514,11 +536,8 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         let last=with_heap(x,next,u,next.3+1);
         reveal(global_store);
         assert(global_store(b,x,code,next,p,value)==Some(last));
-        assert(frame(x,c.0,last.0,temp,0,false)) by {
-            assert forall |i:int| 0<=i<temp implies #[trigger] last.0[i]==c.0[i] by {
-                assert(last.0[i]==next.0[i]);
-            }
-        }
+        assert(frame(x,test,last,temp,0,false));
+        compose_frame(x,c,test,last,temp,temp,temp);
         CheckedResult { state:last,error:None }
     } else {
         pool_key(x,b,vstd::utf8::encode_utf8(t.name),key);
@@ -567,7 +586,7 @@ proof fn prepare_growth(a:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,next:in
 
 proof fn continues(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
     requires starts(a.code.len() as int,b,x,code,c), d.3==pc, d.0.len()==c.0.len(), a.code.len()<=pc<=b.code.len(),
-        reaches(x.l,code,c,d),
+        reaches(x.l,code,c,d), capture::open_below(d.1,b.top),
     ensures starts(pc,b,x,code,d),
 {
     allocation_schedule_reached(x,code,c,d);
@@ -576,33 +595,30 @@ proof fn continues(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
 
 proof fn continues_wired(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
     requires wired(a.code.len() as int,b,x,code,c), d.3==pc, d.0.len()==c.0.len(), a.code.len()<=pc<=b.code.len(),
+        capture::open_below(d.1,b.top),
     ensures wired(pc,b,x,code,d),
 {
     reveal(wired);
     assert forall |i:int| pc<=i<b.code.len() implies #[trigger] code[i]==b.code[i] by {}
 }
 
-proof fn combine_frames(x:Ctx,c:Snapshot,d:Snapshot,e:Snapshot,lo:int,hi:int)
-    requires frame(x,c.0,d.0,lo,0,false), frame(x,d.0,e.0,hi,0,false), lo<=hi,
-    ensures frame(x,c.0,e.0,lo,0,false),
-{
-    reveal(frame);
-    assert forall |i:int| 0<=i<c.0.len() && i<lo && i<x.l.regs.len() implies #[trigger] e.0[i]==c.0[i] by {
-        assert(d.0[i]==c.0[i]);
-    }
-}
-
 proof fn same_store(b:Gen,x:Ctx,c:Snapshot,d:Snapshot,lo:int)
-    requires frame(x,c.0,d.0,lo,0,false), 0<=b.top<=lo, b.top<=x.l.regs.len()<=c.0.len(), heap(x.l,c)==heap(x.l,d),
+    requires frame(x,c,d,lo,0,false), 0<=b.top<=lo, b.top<=x.l.regs.len()<=c.0.len(), heap(x.l,c)==heap(x.l,d),
     ensures store(b,x,c)==store(b,x,d),
 {
-    reveal(frame);
+    let slots=capture::open_slots(d.1);
+    capture::published(slots,c.0);
+    capture::published(slots,d.0);
+    assert(c.1==d.1);
+    assert forall |i:int| 0<=i<b.top implies #[trigger] d.0[i]==c.0[i] by {
+        if slots.contains(i) { assert(heap(x.l,c).open[i]==heap(x.l,d).open[i]); }
+    }
     assert(c.0.take(b.top) =~= d.0.take(b.top));
 }
 
-proof fn target_widen(x:Ctx,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,lo:int,hi:int)
-    requires write_target(x,c,env,t,p,lo),lo<=hi,
-    ensures write_target(x,c,env,t,p,hi),
+proof fn target_widen(x:Ctx,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,top:int,lo:int,hi:int)
+    requires write_target(x,c,env,t,p,top,lo),lo<=hi,
+    ensures write_target(x,c,env,t,p,top,hi),
 { reveal(write_target); }
 
 proof fn materialized(a:Gen,b:Gen,x:Ctx,s:Store,d:Snapshot,env:Ref,name:Seq<char>,p:Prepared)
@@ -610,7 +626,7 @@ proof fn materialized(a:Gen,b:Gen,x:Ctx,s:Store,d:Snapshot,env:Ref,name:Seq<char
         binding("_ENV"@,b.scope.locals,x,s)==Some(env),
         0<=b.top<=x.l.regs.len()<=d.0.len(),
         place_pair(x,d.0,p.place)==Some((deref(env,s),text(x.l,vstd::utf8::encode_utf8(name)))),
-    ensures write_target(x,d,env,prepare(x,env,s,name),p.place,p.hi),
+    ensures write_target(x,d,env,prepare(x,env,s,name),p.place,b.top,p.hi),
 {
     reveal(named_place);
     reveal(grows);
@@ -623,14 +639,20 @@ proof fn materialized(a:Gen,b:Gen,x:Ctx,s:Store,d:Snapshot,env:Ref,name:Seq<char
     reveal(selected_field);
     reveal(write_target);
     reveal(place_pair);
+    later_scope(p.before,a);
+    later_scope(a,b);
+    nonnegative_top(b);
+    assert(0<=b.top==p.before.top<=p.lo);
     if let Some(reg)=slot("_ENV"@,p.before.scope) {
         assert(env==Ref::Slot(reg as int));
+        if let Place::Index(_,k)=p.place { assert(k==p.lo && b.top<=k); }
     } else {
         let id=choose |id:usize| #[trigger] captures(a,"_ENV"@,id as int)
             && selected_field(TableSource::Upvalue(id),p.key,bytes.len()<=MAX_SHORT_STRING && p.key<=255,p.lo,p.hi,p.place);
         earlier_frame(x,a,b);
         served(x,a,"_ENV"@,id as int);
         assert(env==Ref::Outside(x.l.up@[id as int]-x.l.regs.len()));
+        if let Place::Index(r,k)=p.place { assert(r==p.lo && k==p.lo+1 && b.top<=r<k); }
     }
 }
 
@@ -650,20 +672,22 @@ proof fn earlier_frame(x:Ctx,a:Gen,b:Gen)
     assert forall |i:int| 0<=i<a.constants.len() implies x.l.constants@[i]==constant_value(#[trigger] a.constants[i],x.l) by {
         assert(a.constants[i]==b.constants[i]);
     }
+    descriptor_prefix(x.l,a.children,b.children);
 }
 
-closed spec fn targets_ready(x:Ctx,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,next:int) -> bool {
+closed spec fn targets_ready(x:Ctx,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,top:int,next:int) -> bool {
     ts.len()==plan.len() && forall |j:int| 0<=j<plan.len() ==>
-        write_target(x,d,env,ts[j],#[trigger] plan[j].place,next)
+        write_target(x,d,env,ts[j],#[trigger] plan[j].place,top,next)
 }
 
-proof fn targets_moved(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,next:int)
-    requires targets_ready(x,c,env,ts,plan,next), frame(x,c.0,d.0,next,0,false), x.l.regs.len()<=c.0.len(),
-    ensures targets_ready(x,d,env,ts,plan,next),
+proof fn targets_moved(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,top:int,next:int)
+    requires targets_ready(x,c,env,ts,plan,top,next), frame(x,c,d,next,0,false), x.l.regs.len()<=c.0.len(),
+        capture::open_below(d.1,top),
+    ensures targets_ready(x,d,env,ts,plan,top,next),
 {
     reveal(targets_ready);
-    assert forall |j:int| 0<=j<plan.len() implies write_target(x,d,env,ts[j],#[trigger] plan[j].place,next) by {
-        moved_target(x,c,d,env,ts[j],plan[j].place,next);
+    assert forall |j:int| 0<=j<plan.len() implies write_target(x,d,env,ts[j],#[trigger] plan[j].place,top,next) by {
+        moved_target(x,c,d,env,ts[j],plan[j].place,top,next);
     }
 }
 
@@ -674,7 +698,7 @@ proof fn later_scope(a:Gen,b:Gen)
 
 proof fn snapshot_at(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int,lo:int)
     requires moved(x,code,c,d,pc,lo),
-    ensures d.3==pc, d.0.len()==c.0.len(), frame(x,c.0,d.0,lo,0,false), reaches(x.l,code,c,d),
+    ensures d.3==pc, d.0.len()==c.0.len(), frame(x,c,d,lo,0,false), reaches(x.l,code,c,d),
 { reveal(moved); reveal(frame); }
 
 proof fn reached_moved(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,e:Snapshot,pc:int,end:int,lo:int,hi:int)
@@ -682,8 +706,43 @@ proof fn reached_moved(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,e:Snapshot,pc:i
     ensures moved(x,code,c,e,end,lo),
 {
     reveal(moved);
-    combine_frames(x,c,d,e,lo,hi);
+    compose_frame(x,c,d,e,lo,hi,lo);
     join(x.l,code,c,d,e);
+}
+
+#[verifier::spinoff_prover]
+proof fn reach_named(b:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,env:Ref,name:Seq<char>,p:Prepared) -> (e:Snapshot)
+    requires named_place(p,name), grows(p.after,b), starts(p.before.code.len() as int,b,x,code,d),
+        literal_frame(x,b), binding("_ENV"@,b.scope.locals,x,store(b,x,d))==Some(env),
+    ensures moved(x,code,d,e,p.after.code.len() as int,p.lo), heap(x.l,e)==heap(x.l,d),
+        write_target(x,e,env,prepare(x,env,store(b,x,d),name),p.place,b.top,p.hi),
+{
+    reveal(named_place);
+    earlier(p.before.code.len() as int,p.after,b,x,code,d);
+    let s=store(b,x,d);
+    reveal(named_access);
+    let e=choose |e:Snapshot| #[trigger] moved(x,code,d,e,p.after.code.len() as int,p.lo)
+        && place_pair(x,e.0,p.place)==Some((deref(env,s),text(x.l,vstd::utf8::encode_utf8(name))))
+        && heap(x.l,e)==heap(x.l,d);
+    materialized(p.after,b,x,s,e,env,name,p);
+    e
+}
+
+proof fn append_prepared_target(x:Ctx,e:Snapshot,env:Ref,s:Store,names:Seq<String>,plan:Seq<Prepared>,top:int,base:int)
+    requires 0<plan.len()<=names.len(),
+        targets_ready(x,e,env,Seq::new((plan.len()-1) as nat,|j:int| prepare(x,env,s,names[j]@)),plan.drop_last(),top,plan.last().lo),
+        write_target(x,e,env,prepare(x,env,s,names[plan.len()-1]@),plan.last().place,top,base),
+        plan.last().lo<=base,
+    ensures targets_ready(x,e,env,Seq::new(plan.len(),|j:int| prepare(x,env,s,names[j]@)),plan,top,base),
+{
+    let prior=Seq::new((plan.len()-1) as nat,|j:int| prepare(x,env,s,names[j]@));
+    let targets=Seq::new(plan.len(),|j:int| prepare(x,env,s,names[j]@));
+    assert forall |i:int| 0<=i<plan.len() implies write_target(x,e,env,targets[i],#[trigger] plan[i].place,top,base) by {
+        if i<plan.len()-1 {
+            assert(plan.drop_last()[i]==plan[i] && prior[i]==targets[i]);
+            target_widen(x,e,env,targets[i],plan[i].place,top,plan.last().lo,base);
+        } else { assert(plan[i]==plan.last()); }
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -694,11 +753,16 @@ proof fn reach_prepared(a:Gen,located:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e
         starts(a.code.len() as int,b,x,code,c), literal_frame(x,b),
         binding("_ENV"@,b.scope.locals,x,store(b,x,c))==Some(env),
     ensures moved(x,code,c,d,located.code.len() as int,a.top), heap(x.l,d)==heap(x.l,c),
-        targets_ready(x,d,env,Seq::new(plan.len(),|j:int| prepare(x,env,store(b,x,c),names[j]@)),plan,base),
+        targets_ready(x,d,env,Seq::new(plan.len(),|j:int| prepare(x,env,store(b,x,c),names[j]@)),plan,b.top,base),
     decreases plan.len(),
 {
+    hide(prefix);
+    hide(prepared);
+    hide(sane);
+    hide(distinct);
+    hide(grows);
+    hide(later);
     let s=store(b,x,c);
-    reveal(targets_ready);
     if plan.len()==0 {
         reveal(prepared);
         stayed(x,code,c,a.top);
@@ -707,35 +771,25 @@ proof fn reach_prepared(a:Gen,located:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,e
         split_prepared(a,located,names,plan,base);
         let p=plan.last();
         let j=plan.len()-1;
-        reveal(named_place);
+        assert(0<=j<names.len()) by { reveal(prepared); }
+        assert(grows(p.before,located)) by { reveal(named_place); }
         grown(p.before,located,b);
         let d=reach_prepared(a,p.before,b,x,code,c,env,names,plan.drop_last(),p.lo);
         snapshot_at(x,code,c,d,p.before.code.len() as int,a.top);
         prepare_growth(a,p.before,names,plan.drop_last(),p.lo);
+        grown(a,p.before,b);
         later_scope(a,p.before);
-        later_scope(a,b);
-        later_scope(located,b);
         later_scope(p.before,b);
+        assert(p.before.top<=p.lo) by { reveal(named_place); }
+        assert(0<=b.top) by { reveal(sane); }
+        assert(b.top<=x.l.regs.len()<=c.0.len()) by { reveal(starts); reveal(wired); reveal(serves); }
         same_store(b,x,c,d,a.top);
         continues(a,b,x,code,c,d,p.before.code.len() as int);
-        earlier(p.before.code.len() as int,located,b,x,code,d);
-        assert(store(located,x,d)==s);
-        reveal(named_access);
-        let e=choose |e:Snapshot| #[trigger] moved(x,code,d,e,located.code.len() as int,p.lo)
-            && place_pair(x,e.0,p.place)==Some((deref(env,s),text(x.l,vstd::utf8::encode_utf8(names[j]@))))
-            && heap(x.l,e)==heap(x.l,d);
+        let e=reach_named(b,x,code,d,env,names[j]@,p);
         reached_moved(x,code,c,d,e,p.before.code.len() as int,located.code.len() as int,a.top,p.lo);
-        snapshot_at(x,code,d,e,located.code.len() as int,p.lo);
-        materialized(located,b,x,s,e,env,names[j]@,p);
-        let ts=Seq::new(plan.len(),|i:int| prepare(x,env,s,names[i]@));
         let prior=Seq::new(plan.drop_last().len(),|i:int| prepare(x,env,s,names[i]@));
-        targets_moved(x,d,e,env,prior,plan.drop_last(),p.lo);
-        assert forall |i:int| 0<=i<plan.len() implies write_target(x,e,env,ts[i],#[trigger] plan[i].place,base) by {
-            if i<j {
-                assert(plan.drop_last()[i]==plan[i] && prior[i]==ts[i]);
-                target_widen(x,e,env,ts[i],plan[i].place,p.lo,base);
-            } else { assert(i==j && plan[i]==p); }
-        }
+        targets_moved(x,d,e,env,prior,plan.drop_last(),b.top,p.lo);
+        append_prepared_target(x,e,env,s,names,plan,b.top,base);
         e
     }
 }
@@ -745,23 +799,21 @@ proof fn checked_growth(rhs:Gen,b:Gen,names:Seq<String>,plan:Seq<Prepared>,check
     ensures grows(rhs,b),
     decreases checks.len(),
 {
-    reveal(checked);
+    hide(prefix);
+    hide(sane);
+    hide(grows);
+    hide(later);
+    checked_end(rhs,b,names,plan,checks,base);
     if checks.len()==0 { same(rhs); }
     else {
-        let q=checks.last();
-        assert(q==checks[checks.len()-1]);
-        let j=names.len()-checks.len();
+        split_check(rhs,b,names,plan,checks,base);
+        let q=checks[0];
+        let j=names.len()-1;
         let p=plan[j];
-        assert forall |i:int| 0<=i<checks.drop_last().len() implies {
-            let r=#[trigger] checks.drop_last()[i];
-            let k=names.len()-1-i;
-            let s=plan[k];
-            &&& r.before==if i==0 { rhs } else { checks.drop_last()[i-1].after }
-            &&& checked_store_words(r.before,r.after,names[k]@,s.place,s.key as int,base+k+1,base+k)
-        } by { assert(checks.drop_last()[i]==checks[i]); }
-        checked_growth(rhs,q.before,names,plan,checks.drop_last(),base);
-        checked_store_grows(q.before,b,names[j]@,p.place,p.key as int,base+j+1,base+j);
-        grown(rhs,q.before,b);
+        checked_store_grows(rhs,q.after,names[j]@,p.place,p.key as int,base+j+1,base+j);
+        assert(sane(q.after)) by { reveal(grows); reveal(later); }
+        checked_growth(q.after,b,names.drop_last(),plan.drop_last(),checks.drop_first(),base);
+        grown(rhs,q.after,b);
     }
 }
 
@@ -881,20 +933,47 @@ proof fn source_check(x:Ctx,env:Ref,ts:Seq<GlobalTarget>,vs:Seq<Value>,s:Store) 
 }
 
 proof fn framed_len(x:Ctx,c:Snapshot,d:Snapshot,base:int)
-    requires frame(x,c.0,d.0,base,0,false),
+    requires frame(x,c,d,base,0,false),
     ensures d.0.len()==c.0.len(),
 { reveal(frame); }
 
-proof fn drop_targets(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,base:int)
-    requires targets_ready(x,c,env,ts,plan,base), frame(x,c.0,d.0,base,0,false), x.l.regs.len()<=c.0.len(),
-        ts.len()==plan.len()>0,
-    ensures targets_ready(x,d,env,ts.drop_last(),plan.drop_last(),base),
+proof fn drop_targets(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,top:int,base:int)
+    requires targets_ready(x,c,env,ts,plan,top,base), frame(x,c,d,base,0,false), x.l.regs.len()<=c.0.len(),
+        ts.len()==plan.len()>0, capture::open_below(d.1,top),
+    ensures targets_ready(x,d,env,ts.drop_last(),plan.drop_last(),top,base),
 {
-    targets_moved(x,c,d,env,ts,plan,base);
+    targets_moved(x,c,d,env,ts,plan,top,base);
     reveal(targets_ready);
     assert forall |i:int| 0<=i<plan.drop_last().len() implies write_target(x,d,env,
-        ts.drop_last()[i],#[trigger] plan.drop_last()[i].place,base) by {
+        ts.drop_last()[i],#[trigger] plan.drop_last()[i].place,top,base) by {
         assert(ts.drop_last()[i]==ts[i] && plan.drop_last()[i]==plan[i]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn carry_checked_prefix(b:Gen,x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,
+    vs:Seq<Value>,base:int,temp:int)
+    requires 0<=b.top<=base<=temp, b.top<=x.l.regs.len()<=c.0.len(), frame(x,c,d,temp,0,false),
+        capture::open_below(d.1,b.top), binding("_ENV"@,b.scope.locals,x,store(b,x,c))==Some(env),
+        targets_ready(x,c,env,ts,plan,b.top,base), vs.len()==plan.len()==ts.len()>0,
+        forall |i:int| 0<=i<vs.len() ==> 0<=base+i<x.l.regs.len() && #[trigger] vs[i]==c.0[base+i],
+        base+vs.len()<=temp && base+vs.len()<=x.l.regs.len(),
+    ensures binding("_ENV"@,b.scope.locals,x,store(b,x,d))==Some(env),
+        targets_ready(x,d,env,ts.drop_last(),plan.drop_last(),b.top,base),
+        d.0.subrange(base,base+vs.len()-1)==vs.drop_last(),
+{
+    assert(d.0.len()==c.0.len());
+    assert(store(b,x,c).locals.len()==b.top && store(b,x,d).locals.len()==b.top);
+    stable_binding(b,x,env,store(b,x,c),store(b,x,d));
+    previous_cells(x,c,d,base,temp);
+    drop_targets(x,c,d,env,ts,plan,b.top,base);
+    let n=vs.len()-1;
+    assert(0<=base<=base+n<=d.0.len());
+    assert(d.0.subrange(base,base+n) =~= vs.drop_last()) by {
+        assert forall |i:int| 0<=i<n implies #[trigger] d.0[base+i]==vs[i] by {
+            assert(!capture::open_slots(d.1).contains(base+i));
+            assert(vs[i]==c.0[base+i]);
+        }
     }
 }
 
@@ -905,7 +984,7 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         sane(rhs), sane(b), grows(end,b), checked(rhs,end,names,plan,checks,base),
         wired(rhs.code.len() as int,b,x,code,c), literal_frame(x,b), b.top<=base,
         binding("_ENV"@,b.scope.locals,x,store(b,x,c))==Some(env),
-        names.len()==plan.len()==checks.len()==ts.len()==vs.len(), targets_ready(x,c,env,ts,plan,base),
+        names.len()==plan.len()==checks.len()==ts.len()==vs.len(), targets_ready(x,c,env,ts,plan,b.top,base),
         forall |i:int| 0<=i<names.len() ==> #[trigger] ts[i].name==names[i]@
             && ts[i].key==text(x.l,vstd::utf8::encode_utf8(ts[i].name)),
         forall |i:int| 0<=i<names.len() ==> plan[i].key<b.constants.len()
@@ -921,6 +1000,12 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         }),
     decreases names.len(),
 {
+    hide(prefix);
+    hide(sane);
+    hide(distinct);
+    hide(grows);
+    hide(later);
+    hide(checked);
     if names.len()==0 {
         let res=CheckedResult {state:c,error:None};
         reveal(global_trace);
@@ -944,7 +1029,10 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
         checked_growth(q.after,end,names.drop_last(),plan.drop_last(),checks.drop_first(),base);
         grown(q.after,end,b);
         checked_bounds(rhs,q.after,b,x,names[j]@,p.place,p.key as int,temp,value);
-        target_widen(x,c,env,t,p.place,base,temp);
+        assert(0<=b.top) by { reveal(sane); }
+        assert(x.l.regs.len()<=c.0.len()) by { reveal(wired); }
+        target_widen(x,c,env,t,p.place,b.top,base,temp);
+        assert(s.locals.len()==b.top && s.outside.len()==c.0.len()-x.l.regs.len());
         stable_binding(b,x,env,s,s);
         assert(t.name==names[j]@ && t.key==text(x.l,vstd::utf8::encode_utf8(t.name)));
         assert(constant_key(b.constants[p.key as int])==Key::Bytes(vstd::utf8::encode_utf8(t.name)));
@@ -958,15 +1046,10 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
             later_scope(rhs,q.after);
             later_scope(q.after,b);
             continues_wired(rhs,b,x,code,c,d,q.after.code.len() as int);
-            put_frame(x,receiver(env,t,read.1),t.key,c.0[value],read.1,u);
-            get_frame(x,deref(env,s),t.key,s,read.0,read.1);
-            stable_binding(b,x,env,s,u);
-            previous_cells(x,c,d,base,temp);
-            drop_targets(x,c,d,env,ts,plan,base);
+            carry_checked_prefix(b,x,c,d,env,ts,plan,vs,base,temp);
             let head=vs.drop_last();
             assert forall |i:int| 0<=i<head.len() implies 0<=base+i<x.l.regs.len() && #[trigger] head[i]==d.0[base+i] by {
-                reveal(frame);
-                assert(d.0[base+i]==c.0[base+i] && head[i]==vs[i]);
+                assert(d.0.subrange(base,base+vs.len()-1)[i]==d.0[base+i]);
             }
             assert forall |i:int| 0<=i<j implies #[trigger] ts.drop_last()[i].name==names.drop_last()[i]@
                 && ts.drop_last()[i].key==text(x.l,vstd::utf8::encode_utf8(ts.drop_last()[i].name)) by {
@@ -985,26 +1068,35 @@ proof fn run_checks(rhs:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref
 
 proof fn checked_locals(x:Ctx,env:Ref,ts:Seq<GlobalTarget>,vs:Seq<Value>,s:Store)
     requires checked_stores(x,env,ts,vs,s).is_some(),
-    ensures checked_stores(x,env,ts,vs,s).unwrap().1.locals==s.locals,
+    ensures expression_effect(s,checked_stores(x,env,ts,vs,s).unwrap().1),
         checked_stores(x,env,ts,vs,s).unwrap().0 is Normal || checked_stores(x,env,ts,vs,s).unwrap().0 is Raised,
     decreases ts.len(),
 {
     reveal(checked_stores);
     if ts.len()>0 {
         let target=ts.last();
-        let (v,t)=get(x,deref(env,s),target.key,s).unwrap();
-        get_frame(x,deref(env,s),target.key,s,v,t);
+        let current=deref(env,s);
+        let (v,t)=get(x,current,target.key,s).unwrap();
+        if let Some(r)=field(current,target.key) { read_effect(x,r,s); }
+        else { request_effect(x,Request::Index,seq![current,target.key],s); }
         if v is Nil {
-            let u=put(x,receiver(env,target,t),target.key,vs.last(),t).unwrap();
-            put_frame(x,receiver(env,target,t),target.key,vs.last(),t,u);
+            let tv=receiver(env,target,t);
+            let u=put(x,tv,target.key,vs.last(),t).unwrap();
+            if let Some(r)=field(tv,target.key) { field_put_keeps_frame(x,t,r,vs.last(),u); }
+            else {
+                let (_,h)=ask(Request::NewIndex,seq![tv,target.key,vs.last()],store_heap(t)).unwrap();
+                reply_keeps_locals(t,h);
+            }
             checked_locals(x,env,ts.drop_last(),vs.drop_last(),u);
+            effect_trans(t,u,checked_stores(x,env,ts,vs,s).unwrap().1);
+            effect_trans(s,t,checked_stores(x,env,ts,vs,s).unwrap().1);
         }
     }
 }
 
 pub(super) proof fn globals_keep_locals(names:Seq<String>,es:Seq<Expr>,g:Scope,x:Ctx,s:Store)
     ensures globals(names,es,g,x,s).is_some() ==> ({ let o=globals(names,es,g,x,s).unwrap();
-        o.0==g && o.2.locals==s.locals && (o.1 is Normal || o.1 is Raised) }),
+        o.0==g && expression_effect(s,o.2) && (o.1 is Normal || o.1 is Raised) }),
 {
     reveal(globals);
     if globals(names,es,g,x,s).is_some() {
@@ -1012,6 +1104,7 @@ pub(super) proof fn globals_keep_locals(names:Seq<String>,es:Seq<Expr>,g:Scope,x
         let (vs,t)=given(es,names.len() as int,g,x,s).unwrap();
         given_locals(es,names.len() as int,g,x,s);
         checked_locals(x,env,Seq::new(names.len(),|i:int|prepare(x,env,s,names[i]@)),padded(vs,names.len() as int),t);
+        effect_trans(s,t,globals(names,es,g,x,s).unwrap().2);
     }
 }
 
@@ -1057,7 +1150,7 @@ proof fn prepared_entry(a:Gen,located:Gen,rhs:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Sn
         binding("_ENV"@,a.scope.locals,x,store(b,x,c))==Some(env),
     ensures starts(located.code.len() as int,rhs,x,code,d), reaches(x.l,code,c,d), d.0.len()==c.0.len(),
         store(rhs,x,d)==store(b,x,c),
-        targets_ready(x,d,env,Seq::new(names.len(),|i:int|prepare(x,env,store(b,x,c),names[i]@)),p,base),
+        targets_ready(x,d,env,Seq::new(names.len(),|i:int|prepare(x,env,store(b,x,c),names[i]@)),p,b.top,base),
 {
     grown(located,rhs,b);
     prepare_growth(a,located,names,p,base);
@@ -1071,17 +1164,6 @@ proof fn prepared_entry(a:Gen,located:Gen,rhs:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Sn
     earlier(located.code.len() as int,rhs,b,x,code,d);
     assert(store(rhs,x,d)==store(b,x,c));
     d
-}
-
-proof fn rhs_store(rhs:Gen,b:Gen,x:Ctx,c:Snapshot,d:Snapshot,t:Store,base:int)
-    requires grows(rhs,b), reflects(rhs,x,c,d,t), frame(x,c.0,d.0,base,0,false),
-        0<=rhs.top<=base, rhs.top<=x.l.regs.len()<=c.0.len(),
-    ensures store(b,x,d)==t,
-{
-    later_scope(rhs,b);
-    reveal(reflects);
-    reveal(frame);
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
 proof fn nonnegative_top(a:Gen)
@@ -1108,14 +1190,15 @@ proof fn initializer_segment(located:Gen,rhs:Gen,b:Gen,x:Ctx,code:Seq<u32>,d:Sna
     requires adjusted(located,rhs,es,base,count as int), grows(rhs,b), 0<=rhs.top<=base,
         starts(located.code.len() as int,rhs,x,code,d),
         given(es,count as int,located.scope,x,store(rhs,x,d))==Some((vs,t)),
-    ensures moved(x,code,d,e,rhs.code.len() as int,base), store(b,x,e)==t,
+    ensures moved(x,code,d,e,rhs.code.len() as int,base), reflects(b,x,e,t),
         rhs_values(x,e,base,padded(vs,count as int)),
 {
     padded_len(vs,count as int);
     let e=adjusted_result(located,rhs,es,base,count as int,x,code,d,vs,t);
     assert(count>0 ==> base+count<=x.l.regs.len());
     snapshot_at(x,code,d,e,rhs.code.len() as int,base);
-    rhs_store(rhs,b,x,d,e,t,base);
+    later_scope(rhs,b);
+    assert(reflects(b,x,e,t));
     reveal(rhs_values);
     assert forall |i:int| 0<=i<padded(vs,count as int).len() implies 0<=base+i<x.l.regs.len()
         && e.0[base+i]==#[trigger] padded(vs,count as int)[i] by {
@@ -1139,7 +1222,7 @@ proof fn rhs_reached(a:Gen,located:Gen,rhs:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snaps
         given(es,names.len() as int,a.scope,x,store(b,x,c))==Some((vs,t)),
     ensures
         starts(rhs.code.len() as int,b,x,code,e), reaches(x.l,code,c,e), store(b,x,e)==t, e.0.len()==c.0.len(),
-        targets_ready(x,e,env,Seq::new(names.len(),|i:int|prepare(x,env,store(b,x,c),names[i]@)),p,base),
+        targets_ready(x,e,env,Seq::new(names.len(),|i:int|prepare(x,env,store(b,x,c),names[i]@)),p,b.top,base),
         rhs_values(x,e,base,padded(vs,names.len() as int)),
     {
     hide(sane);
@@ -1166,8 +1249,8 @@ proof fn rhs_reached(a:Gen,located:Gen,rhs:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snaps
     join(x.l,code,c,d,e);
     continues(a,b,x,code,c,e,rhs.code.len() as int);
     let targets=Seq::new(names.len(),|i:int|prepare(x,env,s,names[i]@));
-    assert(targets_ready(x,d,env,targets,p,base));
-    targets_moved(x,d,e,env,targets,p,base);
+    assert(targets_ready(x,d,env,targets,p,b.top,base));
+    targets_moved(x,d,e,env,targets,p,b.top,base);
     e
 }
 
@@ -1182,6 +1265,7 @@ proof fn global_observation(b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,ready:Snapshot,
 proof fn global_inputs(body:Block,names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     -> (input:(Ref,Seq<Value>,Store))
     requires body@==seq![Stmt::Global(names,es)], s.locals.len()<=usize::MAX, block_run(body,g,x,s).is_some(),
+        capture::open_below(s.log,s.locals.len() as int),
     ensures ({ let (env,vs,t)=input;
         &&& binding("_ENV"@,g.locals,x,s)==Some(env)
         &&& given(es@,names@.len() as int,g,x,s)==Some((vs,t))
@@ -1269,7 +1353,7 @@ proof fn global_words_refine_block(a:Gen,b:Gen,names:Vec<String>,es:Vec<Expr>,bo
         && constant_key(b.constants[#[trigger] p[i].key as int])==Key::Bytes(vstd::utf8::encode_utf8(names@[i]@)) by {
         prepared_key(a,located,b,names@,p,base,i);
     }
-    assert(targets_ready(x,e,env,ts,p,base));
+    assert(targets_ready(x,e,env,ts,p,b.top,base));
     assert(checked_stores(x,env,ts,values,store(b,x,e)).is_some());
     assert forall |i:int| 0<=i<values.len() implies 0<=base+i<x.l.regs.len() && #[trigger] values[i]==e.0[base+i] by {
         rhs_value_at(x,e,base,values,i);

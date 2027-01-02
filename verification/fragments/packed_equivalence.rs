@@ -15,12 +15,12 @@ mod operators;
 mod binary;
 #[path = "packed_variables.rs"]
 mod variables;
-#[path = "packed_lift.rs"]
-mod lift;
 #[path = "packed_statements.rs"]
 mod statements;
 #[path = "packed_branches.rs"]
 mod branches;
+#[path = "packed_writes.rs"]
+mod writes;
 
 verus! {
 
@@ -29,9 +29,16 @@ struct Views {
     hidden: Ctx, packed: Ctx,
 }
 
+// Use the published hidden image in both source views. Only the
+// source vararg representation changes; there is no second image.
+spec fn source_views(name:Seq<char>,x:Ctx,seed:Snapshot) -> Views {
+    Views {name,slot:x.l.fixed,private:seed.2,seed,hidden:x,packed:Ctx {l:Layout {hidden:false,..x.l},..x}}
+}
+
 spec fn aligned(v:Views) -> bool {
     let h=v.hidden;
     let p=v.packed;
+    &&& v==source_views(v.name,h,v.seed)
     &&& v.name.len()>0
     &&& h.l.hidden && !p.l.hidden && h.l.fixed==v.slot && p.l.fixed==v.slot
     &&& v.slot<h.l.regs.len() && v.slot<p.l.regs.len()
@@ -43,7 +50,11 @@ spec fn aligned(v:Views) -> bool {
     &&& h.l.up.len()==p.l.up.len()==h.cap.len()
     &&& forall |i:int| 0<=i<h.l.up.len() ==>
         (#[trigger] h.l.up@[i])-h.l.regs.len()==(#[trigger] p.l.up@[i])-p.l.regs.len()
+    &&& v.private<usize::MAX
     &&& bind::constructor::fresh(&p.l,v.seed.0,v.seed.1,v.private)
+    &&& crate::bindings::capture::open_below(v.seed.1,v.slot as int)
+    &&& forall |i:int| 0<=i<h.l.descriptors.len() ==>
+        !(#[trigger] crate::bindings::capture::captured(&h.l,h.l.descriptors@[i]@)).contains(v.slot)
 }
 
 // Frame the decision and reply in the shared logical space. Keep the
@@ -79,6 +90,8 @@ spec fn related_locals(v:Views,h:Seq<Value>,p:Seq<Value>) -> bool {
 // physical allocation counters at hidden and packed runtime entry.
 spec fn related_stores(v:Views,h:Store,p:Store) -> bool {
     &&& related_locals(v,h.locals,p.locals)
+    &&& crate::bindings::capture::open_below(h.log,h.locals.len() as int)
+    &&& crate::bindings::capture::open_below(p.log,p.locals.len() as int)
     &&& v.private<p.id && store_heap(h)==public_heap(v.private,store_heap(p))
     &&& inaccessible(v.private,Seq::empty(),store_heap(p))
     &&& private_log(v.private,p.log)==private_log(v.private,
@@ -97,9 +110,130 @@ proof fn related_entry(v:Views,a:Gen,b:Gen,hidden:Snapshot)
     assert(h.locals =~= p.locals.update(v.slot as int,Value::Nil));
 }
 
+proof fn same_open_prefix(s:Store,t:Store)
+    requires s.log==t.log, crate::bindings::capture::open_below(s.log,s.locals.len() as int),
+        s.locals.len()<=t.locals.len(), t.locals.take(s.locals.len() as int)==s.locals,
+    ensures store_heap(s).open==store_heap(t).open,
+        crate::bindings::capture::open_below(t.log,t.locals.len() as int),
+{
+    use crate::bindings::capture;
+    let open=capture::open_slots(s.log);
+    capture::published(open,s.locals);
+    capture::published(open,t.locals);
+    reveal(store_heap);
+    assert forall |i:int| #[trigger] open.contains(i) implies s.locals[i]==t.locals[i] by {}
+    assert(store_heap(s).open =~= store_heap(t).open);
+}
+
+proof fn related_slot_write(v:Views,s:Store,t:Store,i:int,value:Value)
+    requires related_stores(v,s,t), 0<=i<s.locals.len(), i!=v.slot, value!=Value::Table(v.private),
+    ensures related_stores(v,Store{locals:s.locals.update(i,value),..s},Store{locals:t.locals.update(i,value),..t}),
+{
+    use crate::bindings::capture;
+    let a=Store{locals:s.locals.update(i,value),..s};
+    let b=Store{locals:t.locals.update(i,value),..t};
+    let open=capture::open_slots(t.log);
+    let h=store_heap(t);
+    super::super::reply_frame::public_open_slots(v.private,h);
+    protected_slot_closed(v,s,t);
+    reveal(store_heap);
+    capture::published(open,a.locals);
+    capture::published(open,b.locals);
+    assert(a.locals =~= b.locals.update(v.slot as int,Value::Nil));
+    assert(store_heap(a).open =~= store_heap(b).open);
+    if a.locals.contains(Value::Table(v.private)) {
+        let j=choose |j:int| 0<=j<a.locals.len() && a.locals[j]==Value::Table(v.private);
+        assert(s.locals.contains(s.locals[j]));
+    }
+    let cells=store_heap(b).open;
+    if cells.values().contains(Value::Table(v.private)) {
+        let j=choose |j:int| cells.dom().contains(j) && cells[j]==Value::Table(v.private);
+        assert(a.locals.contains(a.locals[j]));
+    }
+    super::super::reply_frame::public_with_open(v.private,h,cells);
+}
+
+proof fn protected_slot_closed(v:Views,s:Store,t:Store)
+    requires related_stores(v,s,t),
+    ensures !store_heap(t).open.dom().contains(v.slot as int),
+        !crate::bindings::capture::open_slots(t.log).contains(v.slot as int),
+{
+    use crate::bindings::capture;
+    capture::published(capture::open_slots(t.log),t.locals);
+    super::super::reply_frame::public_outside(v.private,store_heap(t));
+    reveal(store_heap);
+    if store_heap(t).open.dom().contains(v.slot as int) {
+        assert(store_heap(t).open[v.slot as int]==Value::Table(v.private));
+        assert(store_heap(t).open.values().contains(Value::Table(v.private)));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn related_effect(v:Views,s:Store,t:Store,a:Store,b:Store)
+    requires related_stores(v,s,t), expression_effect(s,a), expression_effect(t,b),
+        v.private<b.id, store_heap(a)==public_heap(v.private,store_heap(b)),
+        inaccessible(v.private,Seq::empty(),store_heap(b)),
+        private_log(v.private,b.log)==private_log(v.private,t.log),
+        !crate::bindings::capture::open_slots(b.log).contains(v.slot as int),
+    ensures related_stores(v,a,b),
+{
+    use crate::bindings::capture;
+    reveal(expression_effect);
+    reveal(keeps_locals);
+    super::super::reply_frame::public_outside(v.private,store_heap(b));
+    reveal(store_heap);
+    capture::published(capture::open_slots(a.log),a.locals);
+    capture::published(capture::open_slots(b.log),b.locals);
+    let roots=store_heap(b).open;
+    assert forall |i:int| 0<=i<a.locals.len() implies
+        (i!=v.slot ==> #[trigger] a.locals[i]==b.locals[i]) && a.locals[i]!=Value::Table(v.private) by {
+        if roots.dom().contains(i) { assert(roots.values().contains(roots[i])); }
+        else { assert(s.locals.contains(s.locals[i])); }
+    }
+    assert(a.locals =~= b.locals.update(v.slot as int,Value::Nil));
+    if a.locals.contains(Value::Table(v.private)) {
+        let i=choose |i:int| 0<=i<a.locals.len() && a.locals[i]==Value::Table(v.private);
+    }
+}
+
+proof fn related_reply(v:Views,s:Store,t:Store,reply:Heap)
+    requires related_stores(v,s,t), reply_shape(store_heap(t),reply),
+        reply_shape(store_heap(s),public_heap(v.private,reply)), v.private<reply.id,
+        inaccessible(v.private,Seq::empty(),reply), private_log(v.private,reply.log)==private_log(v.private,t.log),
+    ensures related_stores(v,reply_store(s,public_heap(v.private,reply)),reply_store(t,reply)),
+{
+    let public=public_heap(v.private,reply);
+    protected_slot_closed(v,s,t);
+    reply_keeps_locals(s,public);
+    reply_keeps_locals(t,reply);
+    republish_reply(s,public);
+    republish_reply(t,reply);
+    reveal(reply_shape);
+    reveal(reply_store);
+    related_effect(v,s,t,reply_store(s,public),reply_store(t,reply));
+}
+
+proof fn related_clock(v:Views,h:Store,p:Store)
+    requires related_stores(v,h,p),
+    ensures h.id==p.id,
+{
+    super::super::reply_frame::public_clock(v.private,store_heap(p),p.id);
+    reveal(store_heap);
+}
+
+proof fn related_log_length(v:Views,h:Store,p:Store)
+    requires related_stores(v,h,p),
+    ensures h.log.len()<=p.log.len(),
+{
+    super::super::reply_frame::public_log_length(v.private,store_heap(p));
+    reveal(store_heap);
+}
+
+// A defined Lua (packed) result must be simulated by hidden lowering.
+// Hidden may have a result even when the packed source exhausts a resource.
 spec fn results<A>(v:Views,h:Option<(A,Store)>,p:Option<(A,Store)>, ok:spec_fn(A)->bool) -> bool {
     match (h,p) {
-        (None,None) => true,
+        (_,None) => true,
         (Some((a,s)),Some((b,t))) => a==b && ok(a) && related_stores(v,s,t),
         _ => false,
     }
@@ -143,7 +277,7 @@ spec fn outcomes(v:Views,h:Outcome,p:Outcome) -> bool {
 
 spec fn steps(v:Views,h:Step,p:Step) -> bool {
     match (h,p) {
-        (None,None) => true,
+        (_,None) => true,
         (Some((g,a,s)),Some((q,b,t))) => related_scopes(v,g,q) && outcomes(v,a,b) && related_stores(v,s,t),
         _ => false,
     }
@@ -158,7 +292,7 @@ spec fn stmt_law(v:Views,st:Stmt) -> bool {
 
 spec fn runs(v:Views,h:Run,p:Run) -> bool {
     match (h,p) {
-        (None,None) => true,
+        (_,None) => true,
         (Some((a,s)),Some((b,t))) => outcomes(v,a,b) && related_stores(v,s,t),
         _ => false,
     }

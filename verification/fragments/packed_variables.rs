@@ -87,10 +87,10 @@ pub(super) proof fn variable_value(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Stor
     requires e is Var, aligned(v), reachable_replies(v), related_scopes(v,g,q), related_stores(v,s,t), normalized_variable(v,e->Var_0@,g),
     ensures results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private)),
 {
+    hide(eval);
     variable_places(v,e,g,q,s,t);
-    reveal(eval);
-    if let Some((r,a))=place_of(e,g,v.hidden,s) {
-        let (_,b)=place_of(e,q,v.packed,t).unwrap();
+    if let Some((r,b))=place_of(e,q,v.packed,t) {
+        let (_,a)=place_of(e,g,v.hidden,s).unwrap();
         match r {
             Ref::Field(_) | Ref::Index(..)=>{
                 assert(is_index(r)) by { reveal(is_index); }
@@ -100,6 +100,43 @@ pub(super) proof fn variable_value(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Stor
                 assert(a==s && b==t) by { reveal(place_of); }
                 read_public_cell(v,r,a,b);
             },
+        }
+    }
+    assert(eval(e,g,v.hidden,s)==match place_of(e,g,v.hidden,s) {
+        Some((r,u))=>read_ref(v.hidden,r,u), None=>None,
+    }) by {reveal(eval);}
+    assert(eval(e,q,v.packed,t)==match place_of(e,q,v.packed,t) {
+        Some((r,u))=>read_ref(v.packed,r,u), None=>None,
+    }) by {reveal(eval);}
+}
+
+// This is the remaining binder obligation for applying the ordinary Var
+// laws: the parser must have made a hidden _ENV receiver explicit.
+pub(super) closed spec fn normalized_var_use(v:Views,e:Expr) -> bool {
+    e is Var && forall |g:Scope,q:Scope| #[trigger] related_scopes(v,g,q) &&
+        (!live_name(v,g) || confined_expr(v.name,e)) ==> normalized_variable(v,e->Var_0@,g)
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn variable_form(v:Views,e:Expr)
+    requires aligned(v), reachable_replies(v), normalized_var_use(v,e),
+    ensures expr_law(v,e),
+{
+    hide(eval);
+    reveal(normalized_var_use);
+    reveal(expr_law);
+    reveal(eval_all);
+    reveal(call_window);
+    assert forall |g:Scope,q:Scope,s:Store,t:Store|
+        #[trigger] related_scopes(v,g,q) && #[trigger] related_stores(v,s,t) implies ({
+        &&& (!live_name(v,g) || confined_expr(v.name,e)) ==>
+            results(v,eval(e,g,v.hidden,s),eval(e,q,v.packed,t),|a:Value| a!=Value::Table(v.private))
+        &&& (!live_name(v,g) || confined_target(v.name,e)) ==>
+            results(v,place_of(e,g,v.hidden,s),place_of(e,q,v.packed,t),|r:Ref| public_place(v,r))
+    }) by {
+        if !live_name(v,g) || confined_expr(v.name,e) {
+            variable_value(v,e,g,q,s,t);
+            variable_places(v,e,g,q,s,t);
         }
     }
 }

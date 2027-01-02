@@ -1,7 +1,7 @@
 //! Source scope draining under the identity-framed closing reply.
 use super::*;
 use super::super::reply_frame::{public_close_entry, public_close_slots, public_outside};
-use super::super::statement::packed_steps::leave_equation;
+use super::super::statement::packed_steps::{clip_view,leave_equation};
 use super::super::statement::{Outcome,Run,emitted_scope_ending,halts,leave_store,scope_boundary,scope_fallthrough};
 
 verus! {
@@ -88,6 +88,7 @@ spec fn close_log(h:Heap,active:Seq<usize>,cut:int,vs:Seq<Value>) -> Heap {
 #[verifier::spinoff_prover]
 proof fn drained_normal_scope(s:Store,level:usize,regs:Seq<usize>,cut:int,vs:Seq<Value>,next:Heap)
     requires regs==active_slots(s), close_pending(s.log,level as int),
+        super::super::super::capture::open_slots(s.log).is_empty(),
         forall |i:int| 0<=i<regs.len() ==> #[trigger] regs[i]<s.locals.len(),
         closing::cut_at(regs,level,cut), vs.len()<=1,
         ask(Request::Close(level,regs,None),close_args(s,regs),store_heap(s))==Some((vs,next)),
@@ -96,6 +97,9 @@ proof fn drained_normal_scope(s:Store,level:usize,regs:Seq<usize>,cut:int,vs:Seq
     reveal(store_heap);
     reveal(close_pending);
     reveal(drain_scope);
+    reveal(detached_heap);
+    assert(super::super::super::capture::open_slots(s.log).filter(|i:int| 0<=i<level)
+        =~= super::super::super::capture::open_slots(s.log));
     let chosen=choose |n:int| #[trigger] closing::cut_at(regs,level,n);
     closing::unique_cut(regs,level,chosen,cut);
     let args=targets(s,regs);
@@ -123,6 +127,9 @@ spec fn related_drain(old:Renaming,h:Option<(Option<Value>,Heap)>,p:Option<(Opti
     match (h,p) {
         (None,None)=>true,
         (Some((a,s)),Some((b,t)))=>private_log(private,t.log)==private_log(private,seed.log)
+            && s.open.dom().is_empty() && t.open.dom().is_empty()
+            && super::super::super::capture::open_slots(s.log).is_empty()
+            && super::super::super::capture::open_slots(t.log).is_empty()
             && exists |r:Renaming| #[trigger] injective(r) && extends(old,r) && related_heap(r,s,t,private)
                 && match a { None=>b.is_none(),Some(v)=>names(r,v) && b==Some(rename(r,v)) },
         _=>false,
@@ -132,6 +139,9 @@ spec fn related_drain(old:Renaming,h:Option<(Option<Value>,Heap)>,p:Option<(Opti
 pub(super) closed spec fn scope_reply(r:Renaming,s:Store,t:Store,private:usize,slot:usize,level:usize) -> bool {
     let regs=active_slots(s);
     let req=Request::Close(level,regs,None);
+    // This renaming certificate predates live current-frame replies.
+    &&& super::super::super::capture::open_slots(s.log).is_empty()
+    &&& super::super::super::capture::open_slots(t.log).is_empty()
     &&& forall |i:int| 0<=i<regs.len() ==> (#[trigger] regs[i])!=slot
     &&& close_pending(s.log,level as int) && (forall |i:int| 0<=i<regs.len() ==> #[trigger] regs[i]<s.locals.len())
         && (exists |i:int| #[trigger] closing::cut_at(regs,level,i)) ==>
@@ -153,6 +163,14 @@ proof fn paired_drain(r:Renaming,s:Store,t:Store,private:usize,slot:usize,level:
     paired_registrations(r,h,p,private);
     reveal(store_heap);
     reveal(close_pending);
+    use super::super::super::capture;
+    let open=capture::open_slots(s.log);
+    capture::published(open,s.locals);
+    capture::published(capture::open_slots(t.log),t.locals);
+    assert(h.open.dom().is_empty() && p.open.dom().is_empty());
+    assert(open.filter(|i:int| 0<=i<level) =~= open);
+    assert(capture::open_slots(t.log).filter(|i:int| 0<=i<level) =~= capture::open_slots(t.log));
+    reveal(detached_heap);
     assert(s.locals.len()==t.locals.len());
     assert(active_slots(t)==regs);
     assert(close_pending(s.log,level as int)==close_pending(t.log,level as int));
@@ -176,6 +194,17 @@ proof fn paired_drain(r:Renaming,s:Store,t:Store,private:usize,slot:usize,level:
                 paired_close_log(next,h1,p1,private,regs,cut,vs,ws);
                 let a=close_log(h1,regs,cut,vs);
                 let b=close_log(p1,regs,cut,ws);
+                assert(reply_shape(h,h1) && reply_shape(p,p1)) by {reveal(ask); reveal(response);}
+                reveal(reply_shape);
+                let mark=Entry::Closers(Ghost(regs.take(if vs.len()==0 {cut} else {0})));
+                capture::open_after(h1.log,mark);
+                capture::open_after(p1.log,mark);
+                if vs.len()>0 {
+                    capture::open_after(h1.log.push(mark),Entry::CloseError(vs[0]));
+                    capture::open_after(p1.log.push(mark),Entry::CloseError(ws[0]));
+                }
+                assert(a.open.dom().is_empty() && b.open.dom().is_empty());
+                assert(capture::open_slots(a.log).is_empty() && capture::open_slots(b.log).is_empty());
                 assert(extends(r,next) && related_heap(next,a,b,private));
                 assert(match close_error(vs) {None=>close_error(ws).is_none(),
                     Some(e)=>names(next,e) && close_error(ws)==Some(rename(next,e))});
@@ -238,7 +267,22 @@ pub(super) proof fn paired_leave(r:Renaming,s:Store,t:Store,private:usize,slot:u
         let next=choose |m:Renaming| #[trigger] injective(m) && extends(r,m) && related_heap(m,h,p,private)
             && match a { None=>b.is_none(),Some(v)=>names(m,v) && b==Some(rename(m,v)) };
         clip_related_locals(r,next,s,t,private,slot,level);
+        assert(h.open =~= Map::<int,Value>::empty());
+        assert(p.open =~= Map::<int,Value>::empty());
+        super::super::super::capture::refresh_empty(s.locals,h.open);
+        super::super::super::capture::refresh_empty(t.locals,p.open);
+        clip_view(reply_store(s,h),level as int);
+        clip_view(reply_store(t,p),level as int);
+        reveal(reply_store);
         reveal(store_heap);
+        let hs=leave_store(level,s).unwrap().1;
+        let ps=leave_store(level,t).unwrap().1;
+        super::super::super::capture::published(super::super::super::capture::open_slots(h.log),hs.locals);
+        super::super::super::capture::published(super::super::super::capture::open_slots(p.log),ps.locals);
+        assert(store_heap(hs).open =~= h.open);
+        assert(store_heap(ps).open =~= p.open);
+        assert(store_heap(hs)==h && store_heap(ps)==p);
+        assert(related_frame(next,hs,ps,private,slot));
     }
 }
 
@@ -275,6 +319,8 @@ proof fn paired_scope_words(r:Renaming,h:Epilogue,p:Epilogue,s:Store,t:Store,pri
     }),
 {
     paired_leave(r,s,t,private,slot,h.start.top as usize);
+    reveal(scope_reply);
+    reveal(reflects);
     emitted_scope_ending(h.start,h.inner,h.end,h.first,h.children);
     emitted_scope_ending(p.start,p.inner,p.end,p.first,p.children);
     let a=scope_fallthrough(h.start,h.end,h.tail.3,h.x,h.code,h.origin,h.tail,s,h.to);

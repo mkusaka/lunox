@@ -503,6 +503,19 @@ proof fn layout_groups(ast:Block,l:LayoutBlock)
         grouped_runs(ast@,l.sites,l.runs,l.image.unwrap().entry,layout_image(l,l.image.unwrap().entry)),
 {}
 
+proof fn group_holds_wide_word(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,k:int,j:int,pc:int)
+    requires grouped_runs(ss,sites,groups,a,b), 0<=k<groups.len(), 0<=j<sites.len(),
+        sites[j].left<=pc && pc+2<=sites[j].right, groups[k].pre.code.len()<=pc<groups[k].post.code.len(),
+    ensures groups[k].from==j && groups[k].to==j+1,
+{
+    let m=group_index_at(ss,sites,groups,a,b,j);
+    if m<k { assert(groups[m].post.code.len()<=groups[k].pre.code.len()); }
+    if k<m { assert(groups[k].post.code.len()<=groups[m].pre.code.len()); }
+    assert(m==k);
+    assert(grouped_width(groups[k]));
+    assert(groups[k].to==groups[k].from+1);
+}
+
 #[verifier::spinoff_prover]
 proof fn goto_path_in_group(ast:Block,l:LayoutBlock,k:int,i:int,o:goto_lowering::SiteOrigin,path:Seq<int>)
     requires layout_block(ast,l), 0<=k<l.runs.len(), l.runs[k].from<=i<l.runs[k].to,
@@ -513,17 +526,9 @@ proof fn goto_path_in_group(ast:Block,l:LayoutBlock,k:int,i:int,o:goto_lowering:
 {
     hide(layout_block);
     layout_groups(ast,l);
-    layout_lookup(ast,l,path);
+    source_layout::layout_origin_at_path(ast,l,path,o);
     let a=l.image.unwrap().entry;
-    let b=layout_image(l,a);
-    let r=l.runs[k];
-    let site=layout_at(l,path).unwrap();
-    assert(site.left==goto_lowering::goto_entry(o) && site.right==site.left+2);
-    let j=path[0];
-    let m=group_index_at(ast@,l.sites,l.runs,a,b,j);
-    assert(m==k);
-    assert(r.to==r.from+1);
-    assert(j==i);
+    group_holds_wide_word(ast@,l.sites,l.runs,a,layout_image(l,a),k,path[0],goto_lowering::goto_entry(o));
 }
 
 #[verifier::spinoff_prover]
@@ -547,6 +552,24 @@ proof fn group_origin_path(ast:Block,l:LayoutBlock,k:int,o:goto_lowering::SiteOr
     origin_path(ast,l,o)
 }
 
+#[verifier::spinoff_prover]
+proof fn parked_group_route(ast:Block,l:LayoutBlock,k:int,i:int,o:goto_lowering::SiteOrigin) -> (path:Seq<int>)
+    requires layout_block(ast,l), 0<=k<l.runs.len(), l.runs[k].from<=i<l.runs[k].to,
+        added_origin(l.runs[k].pre,l.runs[k].post,o),
+        l.runs[k].pre.code.len()<=goto_lowering::goto_entry(o)<l.runs[k].post.code.len(),
+    ensures path.len()>0 && path[0]==i && layout_map(l).dom().contains(path)
+        && layout_map(l)[path]==goto_lowering::goto_entry(o), l.runs[k].from==i && l.runs[k].to==i+1,
+        block_goto(l.sites,o) ==> l.routes.dom().contains(o) && l.routes[o]==path,
+        layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o),
+        source_at(ast,path).is_some() && source_at(ast,path).unwrap() is Goto && source_at(ast,path).unwrap()->Goto_0@==o.name,
+{
+    hide(layout_block);
+    let path=if block_goto(l.sites,o) { select_route(ast,l,o) } else { group_origin_path(ast,l,k,o) };
+    goto_path_in_group(ast,l,k,i,o,path);
+    source_layout::layout_origin_at_path(ast,l,path,o);
+    path
+}
+
 // The run certificate selects a parked origin by execution, not by
 // searching the syntax for any goto that happens to have the same name.
 #[verifier::spinoff_prover]
@@ -560,6 +583,7 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
         &&& o.name==name && o.top==live.locals.len() && goto_lowering::goto_entry(o)==d.3
         &&& l.runs[group_index(l.runs,i)].pre.top<=o.top<=x.l.regs.len()<=d.0.len() && d.0.len()==c.0.len()
         &&& d.0.take(o.top as int)==live.locals && heap(x.l,d)==store_heap(live)
+        &&& super::super::super::super::capture::open_below(d.1,o.top as int)
         &&& l.runs[group_index(l.runs,i)].from==i && l.runs[group_index(l.runs,i)].to==i+1
         &&& path.len()>0 && path[0]==i && layout_map(l).dom().contains(path) && layout_map(l)[path]==d.3
         &&& block_goto(l.sites,o) ==> l.routes.dom().contains(o) && l.routes[o]==path
@@ -577,9 +601,7 @@ pub(in super::super) proof fn indexed_pending_goto(ast:Block,l:LayoutBlock,i:int
     let r=l.runs[k];
     let d=run_from_group_position(ast,l,i,x,code,c,to,g,s);
     let o=paused_origin(r.pre,r.post,x,code,c,d,Outcome::Goto(name,live),t,to);
-    let path=if block_goto(l.sites,o) { select_route(ast,l,o) } else { group_origin_path(ast,l,k,o) };
-    goto_path_in_group(ast,l,k,i,o,path);
-    layout_lookup(ast,l,path);
+    let path=parked_group_route(ast,l,k,i,o);
     (d,o,path)
 }
 
@@ -649,6 +671,47 @@ proof fn raw_block_pending_goto(ast:Block,l:LayoutBlock,x:Ctx,code:Seq<u32>,c:Sn
 }
 
 #[verifier::spinoff_prover]
+proof fn root_direct_origin(ast:Block,l:LayoutBlock,i:int,path:Seq<int>,o:goto_lowering::SiteOrigin)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Goto, path.len()>0 && path[0]==i,
+        layout_at(l,path).is_some(), layout_at(l,path).unwrap().jump==Some(o),
+    ensures l.sites[i].jump==Some(o), scope_path(ast,l,seq![i]).len()==0,
+{
+    hide(layout_block);
+    root_layout_site(ast,l,i);
+    if path.len()>1 {
+        selected_layout_child(ast,l,path);
+        assert(l.sites[i].blocks.len()==0) by {
+            reveal(layout_site);
+            assert(layout_site(ast@[i],l.sites[i]));
+        }
+        assert(false);
+    }
+    assert(path =~= seq![i]);
+}
+
+#[verifier::spinoff_prover]
+proof fn direct_group_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store) -> (d:Snapshot)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Goto, related_group_entry(ast,l,i,x,code,c,to,g,s),
+    ensures ({let o=l.sites[i].jump.unwrap();
+        &&& l.sites[i].jump.is_some() && o.name==ast@[i]->Goto_0@
+        &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o)
+        &&& o.top==s.locals.len() && d.0.take(o.top as int)==s.locals && heap(x.l,d)==store_heap(s)
+        &&& scope_path(ast,l,seq![i]).len()==0
+    }),
+{
+    hide(layout_block);
+    layout_groups(ast,l);
+    let a=l.image.unwrap().entry;
+    let k=group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),i);
+    let name=ast@[i]->Goto_0@;
+    direct_goto(ast@[i],g,x,s);
+    span_abrupt(ast@,i,l.runs[k].to,g,x,s,g,Outcome::Goto(name,s),s);
+    let (d,o,path)=indexed_pending_goto(ast,l,i,x,code,c,to,g,s,g,name,s,s);
+    root_direct_origin(ast,l,i,path,o);
+    d
+}
+
+#[verifier::spinoff_prover]
 proof fn raw_prefix_direct_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,g:Scope,s:Store)
     -> (d:Snapshot)
     requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Goto, ({let a=l.image.unwrap().entry;
@@ -663,21 +726,8 @@ proof fn raw_prefix_direct_goto(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32
     }),
 {
     hide(layout_block);
-    layout_groups(ast,l);
-    root_layout_site(ast,l,i);
-    let a=l.image.unwrap().entry;
-    let k=group_index_at(ast@,l.sites,l.runs,a,layout_image(l,a),i);
-    let r=l.runs[k];
-    assert(r.to==r.from+1 && r.from==i);
     let entry=raw_prefix_reaches_position(ast,l,i,x,code,c,to,g,s);
-    span_one(ast@,i,g);
-    direct_goto(ast@[i],g,x,s);
-    let (d,o,path)=indexed_pending_goto(ast,l,i,x,code,entry,to,g,s,g,ast@[i]->Goto_0@,s,s);
-    if path.len()>1 {
-        selected_layout_child(ast,l,path);
-        assert(false);
-    }
-    assert(path =~= seq![i]);
+    let d=direct_group_goto(ast,l,i,x,code,entry,to,g,s);
     join(x.l,code,c,entry,d);
     d
 }
@@ -714,6 +764,34 @@ proof fn do_group_layout(ast:Block,l:LayoutBlock,i:int)
 }
 
 #[verifier::spinoff_prover]
+proof fn do_departed_entry(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,to:int,
+    g:Scope,s:Store,h:Scope,name:Seq<char>,live:Store,t:Store) -> (e:goto_lowering::ScopeEntry)
+    requires layout_block(ast,l), 0<=i<ast.len(), ast@[i] is Do, related_group_entry(ast,l,i,x,code,c,to,g,s),
+        l.runs[group_index(l.runs,i)].from==i && l.runs[group_index(l.runs,i)].to==i+1,
+        span(ast@,i,i+1,g)(x,s)==Some((h,Outcome::Goto(name,live),t)),
+    ensures ({let r=l.runs[group_index(l.runs,i)]; let image=l.sites[i].blocks[0];
+        &&& e==goto_lowering::scope_entry(r.pre,ast@[i]->Do_0,x,c)
+        &&& e.scope==g && e.store==s && goto_lowering::scope_entry_domain(e,x) && t==clip(live,s.locals.len() as int)
+        &&& block_run(ast@[i]->Do_0,g,x,s)==Some((Outcome::Goto(name,live),t))
+        &&& image.image.is_some() && !image.image.unwrap().repeat && image.image.unwrap().entry==r.pre
+        &&& c.3==e.pc==image.left && e.store.locals.len()==r.pre.top && !declares_label(e.body@)
+        &&& halts(r.pre,layout_image(image,r.pre),x,code,c,to)
+    }),
+{
+    hide(layout_block);
+    do_group_input(ast,l,i,x,code,c,to,g,s,h,name,live,t);
+    do_group_layout(ast,l,i);
+    let child=ast@[i]->Do_0;
+    linear_agrees(child,g,x,s);
+    assert(!declares_label(child@)) by { reveal(linear_block_run); reveal_with_fuel(run_block,1); }
+    let image=l.sites[i].blocks[0];
+    layout_emitted(child,image);
+    let start=image.image.unwrap().entry;
+    assert(halts(start,layout_image(image,start),x,code,c,to)) by { reveal(scope_raw_entry); }
+    emitted_scope_departure(child,image,x,code,c,to,name,live,t)
+}
+
+#[verifier::spinoff_prover]
 pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:Ctx,code:Seq<u32>,c:Snapshot,
     to:int,g:Scope,s:Store,h:Scope,name:Seq<char>,live:Store,t:Store)
     -> (out:(goto_lowering::ScopeEntry,Snapshot,goto_lowering::SiteOrigin,Seq<int>))
@@ -724,6 +802,7 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
         &&& e.scope==g && e.store==s && goto_lowering::scope_entry_domain(e,x) && t==clip(live,s.locals.len() as int)
         &&& block_run(ast@[i]->Do_0,g,x,s)==Some((Outcome::Goto(name,live),t))
         &&& reaches(x.l,code,c,d) && d.3==goto_lowering::goto_entry(o) && heap(x.l,d)==store_heap(live)
+        &&& super::super::super::super::capture::open_below(d.1,o.top as int)
         &&& o.name==name && o.level<=o.top==live.locals.len() && o.scope<o.depth
         &&& o.top<=x.l.regs.len()<=d.0.len() && e.store.locals.len()<=o.top && d.0.take(o.top as int)==live.locals
         &&& path.len()>0 && path[0]==i && layout_at(l,path).is_some() && layout_at(l,path).unwrap().jump==Some(o)
@@ -740,20 +819,13 @@ pub(in super::super) proof fn indexed_do_entry(ast:Block,l:LayoutBlock,i:int,x:C
     hide(layout_block);
     hide(arrived);
     let (d,o,path)=indexed_pending_goto(ast,l,i,x,code,c,to,g,s,h,name,live,t);
-    layout_lookup(ast,l,path);
-    do_group_input(ast,l,i,x,code,c,to,g,s,h,name,live,t);
-    do_group_layout(ast,l,i);
-    let child=ast@[i]->Do_0;
-    linear_agrees(child,g,x,s);
-    assert(!declares_label(child@)) by { reveal(linear_block_run); reveal_with_fuel(run_block,1); }
-    let image=l.sites[i].blocks[0];
-    layout_emitted(child,image);
-    let start=image.image.unwrap().entry;
-    assert(halts(start,layout_image(image,start),x,code,c,to)) by { reveal(scope_raw_entry); }
-    let e=emitted_scope_departure(child,image,x,code,c,to,name,live,t);
-    assert(e.scope==g && e.store==s && e.store.locals.len()<=o.top);
-    assert(c.3==image.image.unwrap().entry.code.len());
-    assert(o.level<=o.top && o.scope<o.depth);
+    let e=do_departed_entry(ast,l,i,x,code,c,to,g,s,h,name,live,t);
+    assert(o.level<=o.top && o.scope<o.depth) by {
+        let site=layout_at(l,path).unwrap();
+        layout_lookup(ast,l,path);
+        reveal(source_layout::layout_site);
+        assert(layout_site(source_at(ast,path).unwrap(),site));
+    }
     (e,d,o,path)
 }
 

@@ -158,7 +158,7 @@ pub(super) open spec fn rename_entry(r:Renaming,e:Entry) -> Entry {
             meta:if let Some(id)=meta {Some(r[Identity::Table(id)]->Table_0)} else {None},
         },
         Entry::CloseError(v)=>Entry::CloseError(rename(r,v)),
-        Entry::Closers(_)=>e,
+        Entry::OpenCells(_) | Entry::DetachedCells(_) | Entry::Closers(_)=>e,
     }
 }
 
@@ -177,7 +177,7 @@ pub(super) closed spec fn names_heap(r:Renaming,h:Heap) -> bool {
 }
 
 pub(super) open spec fn rename_heap(r:Renaming,h:Heap,clock:usize) -> Heap {
-    Heap {outside:rename_values(r,h.outside),log:h.log.map_values(|e:Entry| rename_entry(r,e)),id:clock}
+    Heap {outside:rename_values(r,h.outside),log:h.log.map_values(|e:Entry| rename_entry(r,e)),id:clock,..h}
 }
 
 proof fn rename_key(r:Renaming,v:Value)
@@ -374,25 +374,6 @@ pub(super) proof fn allocate_table_pair(r:Renaming,private:usize,e:Expr,g:Scope,
     reveal(store_heap);
 }
 
-pub(super) proof fn allocate_closure_pair(r:Renaming,private:usize,e:Expr,g:Scope,q:Scope,x:Ctx,y:Ctx,s:Store,t:Store)
-    requires e is Function, related_heap(r,store_heap(s),store_heap(t),private), s.id<usize::MAX, t.id<usize::MAX,
-        !r.dom().contains(Identity::Closure(s.id)), !in_range(r,Identity::Closure(t.id)),
-        child_prototype::child_index(x,s.id)==child_prototype::child_index(y,t.id),
-    ensures ({let m=r.insert(Identity::Closure(s.id),Identity::Closure(t.id));
-        let a=Store{id:(s.id+1) as usize,..s}; let b=Store{id:(t.id+1) as usize,..t};
-        let proto=child_prototype::child_index(x,s.id);
-        &&& eval(e,g,x,s)==Some((Value::Closure(s.id,proto),a)) && eval(e,q,y,t)==Some((Value::Closure(t.id,proto),b))
-        &&& extends(r,m) && rename(m,Value::Closure(s.id,proto))==Value::Closure(t.id,proto)
-        &&& related_heap(m,store_heap(a),store_heap(b),private)
-    }),
-{
-    extend_closure(r,s.id,t.id,child_prototype::child_index(x,s.id),private);
-    extend_heap(r,r.insert(Identity::Closure(s.id),Identity::Closure(t.id)),store_heap(s),store_heap(t),
-        private,(s.id+1) as usize,(t.id+1) as usize);
-    reveal(eval);
-    reveal(store_heap);
-}
-
 pub(super) open spec fn rename_request(r:Renaming,req:Request) -> Request {
     match req {
         Request::Close(level,active,error)=>Request::Close(level,active,
@@ -463,11 +444,19 @@ fn unequal_table_ids(Ghost(x):Ghost<Ctx>,Ghost(g):Ghost<Scope>) {
         let s=Store{locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:2};
         let t=Store{locals:seq![Value::Table(private)],outside:Seq::empty(),
             log:seq![Entry::Metatable{table:private,meta:None}],id:3};
-        let empty=Heap{outside:Seq::empty(),log:Seq::empty(),id:3};
+        let empty=Heap{outside:Seq::empty(),open:Map::empty(),log:Seq::empty(),id:3};
         empty_heap_frame(private,3);
         let meta=t.log[0];
         private_write(private,Seq::empty(),empty,meta);
         assert(empty.log.push(meta) =~= t.log);
+        use crate::bindings::capture;
+        capture::owners_initial(Seq::empty());
+        capture::owned_below(s.log,Seq::empty());
+        capture::open_after(s.log,meta);
+        capture::published(capture::open_slots(s.log),s.locals);
+        capture::published(capture::open_slots(t.log),t.locals);
+        assert(store_heap(s).open =~= Map::<int,Value>::empty()) by {reveal(store_heap);}
+        assert(store_heap(t).open =~= Map::<int,Value>::empty()) by {reveal(store_heap);}
         assert(rename_heap(r,store_heap(s),t.id)==empty) by {
             reveal(store_heap);
             assert(rename_values(r,s.outside) =~= Seq::<Value>::empty());

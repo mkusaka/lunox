@@ -1,8 +1,8 @@
 //! Non-branching statement forms over the framed vararg stores.
 use super::*;
 use super::calls::{arg_list,call_answer,eval_list,paired_call_answer,public_values,safe_list,safe_prefix};
-use super::values::rest_values;
-use super::super::super::reply_frame::{public_clock,public_close_slots};
+use super::values::{paired_closure,rest_values};
+use super::super::super::reply_frame::public_close_slots;
 use super::super::super::statement::{bound,called,fixed_values,given,opens,padded,tail_count};
 use super::super::super::statement::packed_steps::*;
 
@@ -22,15 +22,15 @@ proof fn called_pair(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
     requires aligned(v), reachable_replies(v),
         results(v,call_window(e,g,v.hidden,s),call_window(e,q,v.packed,t),public_values(v)),
     ensures match (called(e,g,v.hidden,s),called(e,q,v.packed,t)) {
-        (None,None)=>true,
+        (_,None)=>true,
         (Some(a),Some(b))=>related_stores(v,a,b),
         _=>false,
     },
 {
     vararg_plan_called(e,g,v.hidden,s);
     vararg_plan_called(e,q,v.packed,t);
-    if let Some((args,sh))=call_window(e,g,v.hidden,s) {
-        let (_,sp)=call_window(e,q,v.packed,t).unwrap();
+    if let Some((args,sp))=call_window(e,q,v.packed,t) {
+        let (_,sh)=call_window(e,g,v.hidden,s).unwrap();
         paired_call_answer(v,Request::Call(0),args,sh,sp);
     }
 }
@@ -45,7 +45,7 @@ proof fn call_stmt_step(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store,resolve:b
     vararg_plan_call(e,g,v.hidden,s,resolve);
     vararg_plan_call(e,q,v.packed,t,resolve);
     related_registrations(v,s,t);
-    if let Some(a)=called(e,g,v.hidden,s) { related_registrations(v,a,called(e,q,v.packed,t).unwrap()); }
+    if let Some(b)=called(e,q,v.packed,t) { related_registrations(v,called(e,g,v.hidden,s).unwrap(),b); }
 }
 
 #[verifier::spinoff_prover]
@@ -112,10 +112,10 @@ proof fn fixed_pair(v:Views,e:Expr,n:int,g:Scope,q:Scope,s:Store,t:Store)
         vararg_plan_padding(v.hidden.l.args@,n,v.private);
     } else {
         reveal(expr_law);
-        if let Some((args,a))=call_window(e,g,v.hidden,s) {
-            let (_,b)=call_window(e,q,v.packed,t).unwrap();
+        if let Some((args,b))=call_window(e,q,v.packed,t) {
+            let (_,a)=call_window(e,g,v.hidden,s).unwrap();
             paired_call_answer(v,Request::Call(n),args,a,b);
-            if let Some((vs,_))=call_answer(Request::Call(n),v.hidden,args,a) {
+            if let Some((vs,_))=call_answer(Request::Call(n),v.packed,args,b) {
                 vararg_plan_padding(vs,n,v.private);
             }
         }
@@ -137,11 +137,11 @@ proof fn given_pair(v:Views,es:Seq<Expr>,n:int,g:Scope,q:Scope,s:Store,t:Store)
         assert(es[es.len()-1]==last);
         assert forall |i:int| 0<=i<prefix.len() implies expr_law(v,#[trigger] prefix[i]) by {assert(prefix[i]==es[i]);}
         eval_list(v,prefix,g,q,s,t);
-        if let Some((head,a))=evals(prefix,g,v.hidden,s) {
-            let (_,b)=evals(prefix,q,v.packed,t).unwrap();
+        if let Some((head,b))=evals(prefix,q,v.packed,t) {
+            let (_,a)=evals(prefix,g,v.hidden,s).unwrap();
             let count=tail_count(n,es.len()-1);
             fixed_pair(v,last,count,g,q,a,b);
-            if let Some((tail,_))=fixed_values(last,count,g,v.hidden,a) {
+            if let Some((tail,_))=fixed_values(last,count,q,v.packed,b) {
                 assert(!(head+tail).contains(Value::Table(v.private)));
             }
         }
@@ -156,7 +156,10 @@ proof fn append_public_locals(v:Views,s:Store,t:Store,values:Seq<Value>)
     let other=t.locals+values;
     assert(next =~= other.update(v.slot as int,Value::Nil));
     assert(!next.contains(Value::Table(v.private)));
-    reveal(store_heap);
+    assert(next.take(s.locals.len() as int) =~= s.locals);
+    assert(other.take(t.locals.len() as int) =~= t.locals);
+    same_open_prefix(s,Store{locals:next,..s});
+    same_open_prefix(t,Store{locals:other,..t});
 }
 
 #[verifier::spinoff_prover]
@@ -170,8 +173,8 @@ proof fn local_steps(v:Views,names:Vec<String>,es:Vec<Expr>,g:Scope,q:Scope,s:St
     vararg_plan_local(names,es,q,v.packed,t,resolve);
     related_registrations(v,s,t);
     vararg_plan_bound(g,q,names@,s.locals.len() as int);
-    if let Some((vs,a))=given(es@,n,g,v.hidden,s) {
-        let (_,b)=given(es@,n,q,v.packed,t).unwrap();
+    if let Some((vs,b))=given(es@,n,q,v.packed,t) {
+        let (_,a)=given(es@,n,g,v.hidden,s).unwrap();
         related_registrations(v,a,b);
         vararg_plan_padding(vs,n,v.private);
         append_public_locals(v,a,b,padded(vs,n));
@@ -214,16 +217,15 @@ proof fn local_function_steps(v:Views,name:String,rhs:Expr,g:Scope,q:Scope,s:Sto
         let h=bound(g,names,base);
         let p=bound(q,names,base);
         vararg_plan_bound(g,q,names,base);
+        assert(a.locals =~= s.locals+seq![Value::Nil]);
+        assert(b.locals =~= t.locals+seq![Value::Nil]);
+        append_public_locals(v,s,t,seq![Value::Nil]);
+        paired_closure(v,a,b);
+        if let Some((value,next))=eval(rhs,p,v.packed,b) {
+            let (_,other)=eval(rhs,h,v.hidden,a).unwrap();
+            related_slot_write(v,other,next,base,value);
+        }
         reveal(eval);
-        reveal(store_heap);
-        if t.id<usize::MAX {
-            public_clock(v.private,store_heap(t),(t.id+1) as usize);
-            let value=eval(rhs,h,v.hidden,a).unwrap().0;
-            assert(value is Closure);
-            assert(s.locals.push(Value::Nil).update(base,value) =~= s.locals+seq![value]);
-            assert(t.locals.push(Value::Nil).update(base,value) =~= t.locals+seq![value]);
-            append_public_locals(v,s,t,seq![value]);
-        } else { public_clock(v.private,store_heap(t),t.id); }
     }
 }
 

@@ -96,19 +96,14 @@ pub(super) proof fn named_index_value(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:S
 {
     let recv=*e->Index_0;
     let key=*e->Index_1;
-    let h=v.hidden;
-    let p=v.packed;
-    let id=v.private;
     evaluated(v,key,g,q,s,t);
-    if let Some((k,after))=eval(key,g,h,s) {
-        let (_,other)=eval(key,q,p,t).unwrap();
+    if let Some((k,other))=eval(key,q,v.packed,t) {
+        let (_,after)=eval(key,g,v.hidden,s).unwrap();
         named_index_success(v,e,g,q,s,t,k,after,other);
     } else {
-        assert(eval(key,q,p,t).is_none());
         named_index_scopes(v,recv,key,g,q);
-        hidden_named_value(e,g,h,s);
-        packed_receiver(recv,q,p,t,v.slot,id);
-        packed_key_none(e,q,p,t,Value::Table(id));
+        packed_receiver(recv,q,v.packed,t,v.slot,v.private);
+        packed_key_none(e,q,v.packed,t,Value::Table(v.private));
     }
 }
 
@@ -123,11 +118,14 @@ proof fn read_public_field(v:Views,at:Address,s:Store,t:Store)
     assert(!args.contains(Value::Table(v.private)));
     public_operands(v.private,args,h);
     assert(response(Request::Index,args,h)==response(Request::Index,args,h));
-    reveal(store_heap);
     framed_public_index(v.private,at,v.packed,v.hidden,t,s);
-    if let Some((_,next))=read_ref(v.packed,Ref::Field(at),t) {
+    let r=Ref::Field(at);
+    if let Some((_,next))=read_ref(v.packed,r,t) {
+        let (_,other)=read_ref(v.hidden,r,s).unwrap();
         if needs_field(Request::Index,at,h) { reply_keeps_clock(v,Request::Index,args,h); }
-        assert(v.private<next.id);
+        read_effect(v.packed,r,t);
+        protected_slot_closed(v,s,t);
+        related_effect(v,s,t,other,next);
     }
 }
 
@@ -163,22 +161,51 @@ pub(super) proof fn public_outside(v:Views,s:Store,t:Store)
     reveal(store_heap);
 }
 
-proof fn matching_stable(v:Views,recv:Expr,key:Expr,g:Scope,q:Scope,s:Store,t:Store,a:Store,b:Store)
-    requires aligned(v), related_scopes(v,g,q), related_stores(v,s,t), related_stores(v,a,b),
-    ensures stable_receiver(recv,g,v.hidden,s,a)==stable_receiver(recv,q,v.packed,t,b),
-{
-    paired_receiver(v,recv,key,g,q);
-    public_outside(v,s,t);
-    public_outside(v,a,b);
-    reveal(stable_receiver);
-}
-
 proof fn ordinary_index(e:Expr,g:Scope,x:Ctx,s:Store)
     requires e is Index, !hidden(*e->Index_0,g),
     ensures eval(e,g,x,s)==match place_of(e,g,x,s) {
         Some((r,t))=>read_ref(x,r,t),None=>None,
     },
 { reveal(eval); }
+
+proof fn ordinary_place_source(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Index, !hidden(*e->Index_0,g),
+    ensures place_of(e,g,x,s)==({let recv=*e->Index_0; let key=*e->Index_1;
+        if let Some(i)=captured_receiver(recv,g,x) {
+            if !(0<=i<x.l.up.len()) {None} else {
+                let at=x.l.up@[i]-x.l.regs.len();
+                match eval(key,g,x,s) {
+                    Some((k,t)) if 0<=at<t.outside.len() => match field(t.outside[at],k) {
+                        Some(r)=>Some((r,t)), None=>None,
+                    }, _=>None,
+                }
+            }
+        } else {
+            match eval(recv,g,x,s) {
+                Some((v,t))=>match eval(key,g,x,t) {
+                    Some((k,u))=>match field(operand_read(recv,g,u,v),k) {
+                        Some(r)=>Some((r,u)),None=>None,
+                    }, None=>None,
+                }, None=>None,
+            }
+        }
+    }),
+{ reveal(place_of); }
+
+pub(super) proof fn evaluated_operand_pair(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store,a:Store,b:Store,c:Store,d:Store,value:Value)
+    requires related_scopes(v,g,q), related_stores(v,s,t), related_stores(v,c,d),
+        eval(e,g,v.hidden,s)==Some((value,a)), eval(e,q,v.packed,t)==Some((value,b)), value!=Value::Table(v.private),
+    ensures operand_read(e,g,c,value)==operand_read(e,q,d,value),
+        operand_read(e,g,c,value)!=Value::Table(v.private),
+{
+    operand_syntax_agrees(e,q,v.packed,t,value,b);
+    assert(operand_slot(e,g)==operand_slot(e,q)) by { reveal(operand_slot); reveal(slot); }
+    assert(operand_slot(e,q)!=Some(v.slot));
+    reveal(operand_read);
+    if let Some(i)=operand_slot(e,q) {
+        if i<c.locals.len() {assert(c.locals.contains(c.locals[i as int]));}
+    }
+}
 
 #[verifier::spinoff_prover]
 proof fn ordinary_index_places(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
@@ -189,32 +216,35 @@ proof fn ordinary_index_places(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
     ensures results(v,place_of(e,g,v.hidden,s),place_of(e,q,v.packed,t),|r:Ref| public_place(v,r)),
         place_of(e,g,v.hidden,s).is_some() ==> is_index(place_of(e,g,v.hidden,s).unwrap().0),
 {
+    hide(eval);
+    hide(place_of);
     let recv=*e->Index_0;
     let key=*e->Index_1;
     let h=v.hidden;
     let p=v.packed;
     paired_receiver(v,recv,key,g,q);
-    reveal(place_of);
+    ordinary_place_source(e,g,h,s);
+    ordinary_place_source(e,q,p,t);
     reveal(field);
     reveal(is_index);
-    if pending(recv,key,g,h) {
+    if captured_receiver(recv,g,h).is_some() {
         let i=captured_receiver(recv,g,h).unwrap();
         let j=h.l.up@[i]-h.l.regs.len();
         assert(0<=i<h.l.up.len());
         evaluated(v,key,g,q,s,t);
-        if let Some((k,a))=eval(key,g,h,s) {
-            let (_,b)=eval(key,q,p,t).unwrap();
+        if let Some((k,b))=eval(key,q,p,t) {
+            let (_,a)=eval(key,g,h,s).unwrap();
             public_outside(v,a,b);
             if 0<=j<b.outside.len() { assert(b.outside.contains(b.outside[j])); }
         }
     } else {
         evaluated(v,recv,g,q,s,t);
-        if let Some((value,a))=eval(recv,g,h,s) {
-            let (_,b)=eval(recv,q,p,t).unwrap();
+        if let Some((value,b))=eval(recv,q,p,t) {
+            let (_,a)=eval(recv,g,h,s).unwrap();
             evaluated(v,key,g,q,a,b);
-            if let Some((k,c))=eval(key,g,h,a) {
-                let (_,d)=eval(key,q,p,b).unwrap();
-                matching_stable(v,recv,key,g,q,a,b,c,d);
+            if let Some((k,d))=eval(key,q,p,b) {
+                let (_,c)=eval(key,g,h,a).unwrap();
+                evaluated_operand_pair(v,recv,g,q,s,t,a,b,c,d,value);
             }
         }
     }
@@ -230,8 +260,8 @@ proof fn ordinary_index_values(v:Views,e:Expr,g:Scope,q:Scope,s:Store,t:Store)
 {
     ordinary_index(e,g,v.hidden,s);
     ordinary_index(e,q,v.packed,t);
-    if let Some((r,a))=place_of(e,g,v.hidden,s) {
-        let (_,b)=place_of(e,q,v.packed,t).unwrap();
+    if let Some((r,b))=place_of(e,q,v.packed,t) {
+        let (_,a)=place_of(e,g,v.hidden,s).unwrap();
         read_public_ref(v,r,a,b);
     }
 }
@@ -278,14 +308,21 @@ pub(super) proof fn paired_plain_request(v:Views,r:Request,args:Seq<Value>,s:Sto
     framed_answer(v.private,r,args,h);
     reply_keeps_clock(v,r,args,h);
     if let Some((vs,next))=ask(r,args,h) {
+        let before=store_heap(s);
+        let public=public_heap(v.private,next);
+        assert(value_reply(v.packed.l,r,args,h)==Some((vs,next))) by {reveal(value_reply);}
+        assert(value_reply(v.hidden.l,r,args,before)==Some((vs,public))) by {reveal(value_reply);}
+        value_reply_shape(v.packed.l,r,args,h,next);
+        value_reply_shape(v.hidden.l,r,args,before,public);
         empty_operands(v.private,vs,next);
+        related_reply(v,s,t,next);
         assert(first_result(vs)!=Value::Table(v.private)) by {
             reveal(first_result);
             if vs.len()>0 { assert(vs.contains(vs[0])); }
         }
     }
     reveal(request_value);
-    reveal(store_heap);
+    reveal(value_reply);
 }
 
 pub(super) proof fn read_public_ref(v:Views,r:Ref,s:Store,t:Store)
