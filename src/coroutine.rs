@@ -18,13 +18,13 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, admit_substitution, begin_thread_close,
-    catching_boundary, close_refusal, drive_children, enter_pairs, enter_protected,
-    enter_protected_run, enter_resume_guards, enter_resume_level, exchange, follow, kind,
-    leave_boundary, leave_frame, leave_protected_run, pairs_results, park_activation, park_child,
-    pop_frame, publish, push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound,
-    reset_frames, resume_body_error, resume_reply, resume_thread_state, return_success,
-    store_state,
+    ChildStep, Failure, Follow, ResetStep, SpareStack, State, Unwound, admit_substitution,
+    begin_thread_close, catching_boundary, close_refusal, drive_children, enter_pairs,
+    enter_protected, enter_protected_run, enter_resume_guards, enter_resume_level, exchange,
+    follow, kind, leave_boundary, leave_frame, leave_protected_run, native_reply, new_spare_stack,
+    pairs_results, park_activation, park_child, pop_frame, publish, push_frame, rebase_pairs,
+    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_reply,
+    resume_thread_state, return_success, store_state,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::{host_entry, protected_count};
@@ -147,15 +147,23 @@ impl ProtectedHandler {
 
 /// Diagnostics keep an empty allocation for subsequent deep calls. Never
 /// retain an activation (and thus never extend a guest object's lifetime).
-#[derive(Default)]
 pub(super) struct TestFrames {
-    spare: Stack,
+    spare: SpareStack,
     active: usize,
+}
+
+impl Default for TestFrames {
+    fn default() -> Self {
+        Self {
+            spare: new_spare_stack(0),
+            active: 0,
+        }
+    }
 }
 
 impl TestFrames {
     pub(super) fn capacity(&self) -> usize {
-        self.active + self.spare.capacity()
+        self.active + self.spare.buffer().capacity()
     }
 }
 
@@ -875,12 +883,12 @@ impl Lua {
     fn with_overflow_stack<T>(&mut self, stack: &Stack, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.test_heap.as_mut().map(|memory| {
             let active = memory.frames.active + stack.capacity();
-            let spare = Stack::with_capacity(ERROR_RESERVE);
-            std::mem::replace(&mut memory.frames, TestFrames { spare, active })
+            let spare = new_spare_stack(ERROR_RESERVE);
+            exchange(&mut memory.frames, TestFrames { spare, active })
         });
         let result = f(self);
         if let Some(frames) = saved {
-            self.test_heap_mut().frames = frames;
+            exchange(&mut self.test_heap_mut().frames, frames);
         }
         result
     }
@@ -891,17 +899,16 @@ impl Lua {
         let mut stack = self
             .test_heap
             .as_mut()
-            .map(|m| std::mem::take(&mut m.frames.spare))
+            .map(|m| m.frames.spare.take())
             .unwrap_or_default();
         let action = ByteExit::TailCall(target, args);
         let result = match self.run_protected_stack(&mut stack, action) {
             Ok(Stop::Return(values)) => {
                 if let Some(memory) = &mut self.test_heap
-                    && stack.capacity() > memory.frames.spare.capacity()
+                    && stack.capacity() > memory.frames.spare.buffer().capacity()
                 {
                     debug_assert!(stack.is_empty());
-                    stack.clear();
-                    memory.frames.spare = stack;
+                    memory.frames.spare.store(stack);
                 }
                 return Ok(values);
             }
@@ -1531,7 +1538,7 @@ impl Lua {
                                 Ok(request) => return Ok(Stop::Resume(request)),
                                 Err((call, result)) => {
                                     let result = self.finish_resume_call(&call, result);
-                                    action = ByteExit::Return(result?);
+                                    action = native_reply(result)?;
                                 }
                             }
                             continue;
@@ -1690,7 +1697,7 @@ impl Lua {
                         {
                             self.debug_state.push(target);
                         }
-                        action = ByteExit::Return(result?);
+                        action = native_reply(result)?;
                         continue;
                     }
                 }
@@ -3289,6 +3296,44 @@ mod tests {
                 &[source.to_vec()],
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_reentry_restores_the_ordinary_spare_stack() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.native_depth = 3;
+        vm.debug_state.guards = Some(1);
+        vm.test_heap_mut().frames.spare = new_spare_stack(ERROR_RESERVE * 2);
+        let ordinary_capacity = vm.test_heap_mut().frames.spare.buffer().capacity();
+        let failing = vec![Activation::Protected(None, None)];
+
+        vm.with_overflow_stack(&failing, |vm| -> Result<()> {
+            let reserve_capacity = vm.test_heap_mut().frames.spare.buffer().capacity();
+            assert_eq!(reserve_capacity, ERROR_RESERVE);
+            for _ in 0..2 {
+                assert_eq!(
+                    vm.run_deep_call(Value::Native("type"), vec![Value::Nil])?,
+                    [bytes("nil")]
+                );
+                assert_eq!(vm.native_depth, 3);
+                assert_eq!(vm.debug_state.guards, Some(1));
+                assert_eq!(
+                    vm.test_heap_mut().frames.spare.buffer().capacity(),
+                    reserve_capacity
+                );
+            }
+            Ok(())
+        })?;
+
+        assert!(matches!(
+            failing.as_slice(),
+            [Activation::Protected(None, None)]
+        ));
+        assert_eq!(vm.test_heap_mut().frames.capacity(), ordinary_capacity);
+        let reused = vm.test_heap_mut().frames.spare.take();
+        assert!(reused.is_empty());
+        assert_eq!(reused.capacity(), ordinary_capacity);
         Ok(())
     }
 

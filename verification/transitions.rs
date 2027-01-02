@@ -497,6 +497,45 @@ fn rejoined_failure_reset(
     begin_close(&mut state, shutdown).unwrap()
 }
 
+// Restoring the ordinary spare leaves a separately parked failure
+// available for reset with its original activations and error.
+fn spare_reentry_before_reset(
+    spare: &mut SpareStack,
+    native: &mut usize,
+    active: &mut Option<usize>,
+    parked: Stack,
+    error: Value,
+    kind: Failure,
+    shutdown: bool,
+    reserve: usize,
+    keep_returned: Option<Stack>,
+    after_dispatch: (usize, Option<usize>),
+) -> (out: (Stack, Option<Value>, Stack))
+    ensures out.0@ == parked@,
+        out.1 == if shutdown { None } else { Some(error) },
+        out.2@.len() == 0,
+        *final(spare) == *old(spare),
+        *final(native) == *old(native), *final(active) == *old(active),
+{
+    let (mut state, _) = publish(parked, Err((error, kind)));
+    let saved = exchange(spare, new_spare_stack(reserve));
+    let empty = spare.take();
+    assert(charges(empty@, empty@.len()) == 0);
+    assert(acts(empty@).len() == 0);
+    let run = enter_protected_run(native, active, &empty);
+    assert(*native == *old(native) && *active == *old(active));
+    (*native, *active) = after_dispatch;
+    leave_protected_run(native, active, run);
+    if let Some(returned) = keep_returned {
+        spare.store(returned);
+    }
+    let reused = spare.take();
+    assert(charges(reused@, reused@.len()) == 0);
+    exchange(spare, saved);
+    let (frames, reason) = begin_close(&mut state, shutdown).unwrap();
+    (frames, reason, reused)
+}
+
 enum Recovery { Failed, Call(ByteExit), Next, Caught, Api(ApiContinuation) }
 
 fn recover(stack:&mut Stack,method:Option<Value>,error:Value,message:String,Ghost(m):Ghost<Machine>)

@@ -66,7 +66,7 @@ pub(crate) enum Failure {
 mod step_follow;
 #[cfg(verus_keep_ghost)]
 pub(crate) use step_follow::charge_call;
-pub(crate) use step_follow::{Follow, follow};
+pub(crate) use step_follow::{Follow, follow, native_reply};
 
 // A synchronous gsub call holds its charge separately from native_depth.
 #[inline]
@@ -662,6 +662,61 @@ pub(crate) fn protected_count(stack: &[Activation]) -> usize {
     #[cfg(verus_keep_ghost)]
     proof! { assert(stack@.take(i as int)=~=stack@); }
     count
+}
+
+// The diagnostic cache owns storage but must never retain live activations.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct SpareStack {
+    frames: Stack,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_empty(),
+))]
+pub(crate) fn new_spare_stack(capacity: usize) -> SpareStack {
+    SpareStack {
+        frames: Stack::with_capacity(capacity),
+    }
+}
+
+impl SpareStack {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        #[verifier::type_invariant]
+        spec fn empty(&self) -> bool {
+            self.is_empty()
+        }
+
+        pub(crate) closed spec fn is_empty(&self) -> bool {
+            self.frames@.len() == 0
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out@.len() == 0,
+    ))]
+    pub(crate) fn buffer(&self) -> &Stack {
+        #[cfg(verus_keep_ghost)]
+        proof! { use_type_invariant(self); }
+        &self.frames
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out@.len() == 0,
+    ))]
+    pub(crate) fn take(&mut self) -> Stack {
+        #[cfg(verus_keep_ghost)]
+        proof! { use_type_invariant(&*self); }
+        exchange(self, new_spare_stack(0)).frames
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).is_empty(),
+    ))]
+    pub(crate) fn store(&mut self, mut frames: Stack) {
+        frames.clear();
+        self.frames = frames;
+    }
 }
 
 // A synchronous run inherits guard tracking. A parked host boundary

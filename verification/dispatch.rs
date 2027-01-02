@@ -96,7 +96,7 @@ mod handler_limits;
 use handler_limits::{native_call_full, native_call_error_at};
 #[path = "../src/kernels/step_follow.rs"]
 mod step_action;
-use step_action::{Follow, follow};
+use step_action::{Follow, follow, native_reply};
 #[path = "../src/kernels/close_registers.rs"]
 mod register_closers;
 use register_closers::pop_close_register;
@@ -1251,6 +1251,39 @@ proof fn lookup_exit(s: IndexAnswers, root: Value, base: Value, key: Value, hops
     ensures lookup_answer(s, root, key, out),
 {}
 
+spec fn direct_index(s: IndexAnswers, base: Value, key: Value) -> bool {
+    index_value(s, base, key) is Some
+        || match probe(s.methods, base, "__index") {
+            None => true,
+            Some(value) => value is Native || value is Function,
+        }
+}
+
+proof fn direct_index_stops(s: IndexAnswers, base: Value, key: Value, hops: nat)
+    requires direct_index(s, base, key), hops > 0,
+    ensures index_reached(s, base, key, hops) is None,
+    decreases hops,
+{
+    reveal_with_fuel(reached, 2);
+    if hops > 1 {
+        direct_index_stops(s, base, key, (hops - 1) as nat);
+    }
+}
+
+proof fn direct_index_answer(s: IndexAnswers, base: Value, key: Value, out: Result<Operation>)
+    requires direct_index(s, base, key), lookup_answer(s, base, key, out),
+    ensures index_terminal(s, base, key, 0, out),
+{
+    let hops = choose |hops: nat| 0 <= hops <= 2000 &&
+        match #[trigger] index_reached(s, base, key, hops) {
+            Some(value) => index_terminal(s, value, key, hops, out),
+            None => false,
+        };
+    if hops > 0 {
+        direct_index_stops(s, base, key, hops);
+    }
+}
+
 spec fn field_lookup(s: IndexAnswers, r: Frame, base: Value, n: usize, out: Result<Operation>) -> bool {
     match got(r.consts@, n as int) {
         Ok(key @ Value::Bytes(_)) => lookup_answer(s, base, key, out),
@@ -2368,6 +2401,79 @@ fn register_follow(vm: &mut Lua, r: &mut Frame, depth: &mut usize, pending: usiz
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
 
+spec fn geti_base(r: Frame, ins: Instruction) -> Value { r.regs@[ins.rb as int] }
+spec fn geti_key(ins: Instruction) -> Value { Value::Int(ins.rc as i64) }
+
+spec fn direct_geti(v: Lua, r: Frame, ins: Instruction) -> bool {
+    &&& inv(r) && r.pc < r.code.len() && r.code@[r.pc as int] == (Opcode::Geti, ins)
+    &&& ins.ra < r.regs.len() && ins.rb < r.regs.len()
+    &&& r.suspension.waiting is None
+    &&& direct_index(index_answers(v), geti_base(r, ins), geti_key(ins))
+}
+
+spec fn immediate_geti(v: Lua, r: Frame, ins: Instruction) -> Option<Result<Value>> {
+    let base = geti_base(r, ins);
+    let key = geti_key(ins);
+    let answers = index_answers(v);
+    match index_value(answers, base, key) {
+        Some(value) => Some(Ok(value)),
+        None if probe(answers.methods, base, "__index") is Some => None,
+        None if base is Table => Some(Ok(Value::Nil)),
+        None => Some(Err(blamed(Blame::Register(ins.rb), raw(), (r.pc + 1) as usize))),
+    }
+}
+
+spec fn index_call_frame(r: Frame, ins: Instruction) -> Frame {
+    Frame { suspension: Suspension { waiting: Some(Destination::Register(ins.ra)), ..r.suspension },
+        ..fetched(r) }
+}
+
+fn direct_geti_follow(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: &mut usize,
+                      pending: usize, charged: &mut bool) -> (out: Option<Follow<Error>>)
+    requires direct_geti(*old(vm), *old(r), ins), !*old(charged),
+        native_call_error_at(*old(depth) as int + pending + 1) is None,
+    ensures
+        ({
+            let base = geti_base(*old(r), ins);
+            let key = geti_key(ins);
+            let log = old(vm).log@.push(Ev::Lookup(base, key));
+            match immediate_geti(*old(vm), *old(r), ins) {
+                Some(Ok(value)) => out is None
+                    && written(fetched(*old(r)), *final(r), ins.ra as int, value, true)
+                    && final(vm).log@ == log && *final(depth) == *old(depth) && !*final(charged),
+                Some(Err(error)) => out == Some(Follow::Raise(error))
+                    && *final(r) == fetched(*old(r)) && final(vm).log@ == log
+                    && *final(depth) == *old(depth) && !*final(charged),
+                None => {
+                    let method = probe(index_answers(*old(vm)).methods, base, "__index")->0;
+                    &&& out matches Some(Follow::Enter(ByteExit::TailCall(f, args), Some(label)))
+                        && f == method && args@ == seq![base, key] && label == ("index", "metamethod")
+                    &&& *final(r) == index_call_frame(*old(r), ins)
+                    &&& final(vm).log@ == log.push(Ev::Expose(old(r).pc, old(r).max_stack))
+                    &&& *final(depth) == *old(depth) + 1 && *final(charged)
+                },
+            }
+        }),
+{
+    let (action, Ghost(step)) = register_follow(vm, r, depth, pending, charged);
+    proof {
+        let before = fetched(*old(r));
+        let base = geti_base(*old(r), ins);
+        let key = geti_key(ins);
+        let lookup = Ev::Lookup(base, key);
+        let answers = index_answers(*old(vm));
+        let log = old(vm).log@;
+        let dest = Destination::Register(ins.ra);
+        let blame = Blame::Register(ins.rb);
+        assert(read_post(*old(vm), *vm, before, *r, Opcode::Geti, ins, step));
+        assert(lookup_selected(answers, *vm, before, *r, log, lookup, dest, blame, step));
+        let answer = choose |answer: Result<Operation>| #[trigger] index_request(answers, before, lookup, answer)
+            && selected(log.push(lookup), answer, *vm, before, *r, dest, None, Some(blame), step);
+        direct_index_answer(answers, base, key, answer);
+    }
+    action
+}
+
 fn helper_follow(vm: &mut Lua, r: &mut Frame, helper: Instruction, target: usize,
                  depth: &mut usize, pending: usize, charged: &mut bool)
     -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
@@ -2470,6 +2576,93 @@ fn deliver_lua_return(r: &mut Frame, values: Values) -> (out: Result<()>)
     } else {
         assert(false);
         Err(Error { blame: Blame::Raw, cause: 0, pc: 0 })
+    }
+}
+
+spec fn callback_regs(parked: Frame, edit: Option<(usize,Value)>) -> Seq<Value> {
+    match edit {
+        None => parked.regs@,
+        Some((index, value)) => parked.regs@.update(index as int, value),
+    }
+}
+
+// The callback adapter supplies the reply and an optional edit to a live
+// caller register. The issuing instruction and return route use the kernels.
+fn geti_native_reply(vm: &mut Lua, r: &mut Frame, ins: Instruction, depth: usize, pending: usize,
+                     edit: Option<(usize,Value)>, reply: Result<Values>) -> (out: Result<()>)
+    requires direct_geti(*old(vm), *old(r), ins),
+        immediate_geti(*old(vm), *old(r), ins) is None
+            ==> probe(index_answers(*old(vm)).methods, geti_base(*old(r), ins), "__index")->0 is Native,
+        native_call_error_at(depth as int + pending + 1) is None,
+        edit is Some ==> (edit->0).0 < old(r).regs.len(),
+    ensures ({
+        let before = fetched(*old(r));
+        let a = ins.ra as int;
+        let log = old(vm).log@.push(Ev::Lookup(geti_base(*old(r), ins), geti_key(ins)));
+        match immediate_geti(*old(vm), *old(r), ins) {
+            Some(Ok(value)) => final(vm).log@ == log && out is Ok
+                && written(before, *final(r), a, value, true),
+            Some(Err(error)) => final(vm).log@ == log && out == Err::<(),Error>(error)
+                && *final(r) == before,
+            None => {
+                let parked = index_call_frame(*old(r), ins);
+                let edited = callback_regs(parked, edit);
+                &&& final(vm).log@ == log.push(Ev::Expose(old(r).pc, old(r).max_stack))
+                &&& match reply {
+                    Ok(values) => out is Ok && framed(before, *final(r))
+                        && final(r).regs@ == edited.update(a,
+                            if values@.len() == 0 { Value::Nil } else { values@[0] }),
+                    Err(error) => out == Err::<(),Error>(error) && framed(parked, *final(r))
+                        && final(r).regs@ == edited,
+                }
+            },
+        }
+    }),
+{
+    let mut depth = depth;
+    let mut charged = false;
+    let ghost immediate = immediate_geti(*old(vm), *old(r), ins);
+    match direct_geti_follow(vm, r, ins, &mut depth, pending, &mut charged) {
+        None => {
+            assert(immediate matches Some(Ok(_)));
+            Ok(())
+        },
+        Some(Follow::Raise(error)) => {
+            assert(immediate == Some(Err(error)));
+            Err(error)
+        },
+        Some(Follow::Enter(..)) => {
+            assert(immediate is None);
+            let ghost parked = *r;
+            if let Some((index, value)) = edit {
+                let written = r.write(index, value);
+                assert(written is Ok);
+            }
+            assert(framed(parked, *r) && r.regs@ == callback_regs(parked, edit));
+            match native_reply(reply) {
+                Ok(ByteExit::Return(values)) => {
+                    assert(reply == Ok::<Values,Error>(values));
+                    let ghost edited = *r;
+                    let ghost before = fetched(*old(r));
+                    let ghost first = if values@.len() == 0 { Value::Nil } else { values@[0] };
+                    let out = deliver_lua_return(r, values);
+                    assert(edited.suspension.waiting == Some(Destination::Register(ins.ra)));
+                    assert(ins.ra < edited.regs.len());
+                    assert(written(Frame { regs: edited.regs, ..before },
+                        *r, ins.ra as int, first, out is Ok));
+                    assert(framed(before, *r));
+                    assert(out is Ok);
+                    assert(r.regs@ == callback_regs(parked, edit).update(ins.ra as int, first));
+                    out
+                },
+                Err(error) => {
+                    assert(reply == Err::<Values,Error>(error));
+                    Err(error)
+                },
+                _ => { assert(false); fail() },
+            }
+        },
+        _ => { assert(false); fail() },
     }
 }
 

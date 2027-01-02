@@ -1142,10 +1142,29 @@ The differential and bytecode suites exercise the case with source and
 chunks from both compilers. The dispatch proof assumes the outcome of
 this runtime callability check.
 
+`geti_native_reply` composes the validated GETI word, the lookup and
+heap-entry kernels, and the completed native reply through the Lua return
+route. A raw hit or missing table field writes the raw value or nil without
+entering a call. A receiver without a table or an index handler raises the
+register-blamed lookup failure. A direct native handler receives
+the original receiver and integer key. The call advances past GETI,
+publishes that instruction as the caller site, and parks its destination
+without writing it. A successful native reply consumes the destination and
+writes the first value or nil, preserving a modeled callback edit to any
+other live register. An error preserves the exact reply token and the edited
+registers and leaves the destination parked for unwinding.
+The lookup replies and callback edit are adapter inputs. The theorem assumes
+the frame's native charge is clear and the call has room to enter. It
+covers direct selection without redirects and stops before protected
+unwinding. [geti-metamethod-reply.lua](../tests/lua/geti-metamethod-reply.lua)
+checks the raw path, native and Lua handlers, a live upvalue edit, an error
+with a table payload, and the callback's write before raising.
+
 ### Register simulation closing matrix
 
-A full table does not close the entry. The calling rows deliver a successful
-reply and leave callee errors and yields outside the parked-frame proof.
+A full table does not close the entry. The general call composition covers
+successful delivery. The direct GETI native reply theorem also covers a
+callee error before unwinding.
 Open RETURN with pending close work still needs composition across failed
 or yielded close calls. SETUPVAL does not tie its status
 to the write. CONCAT covers one pending reduction at a time.
@@ -1302,7 +1321,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
 | 11 GETTABUP | `register_step` | R | `read_post` (local) | Cells, upvalue read, constant key, raw probes, blame |
 | 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
-| 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |
+| 13 GETI | `register_step` | R and `geti_native_reply` | `read_post` and direct native errors | raw probes, callback effects, redirects, blame |
 | 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
 | 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
@@ -3970,6 +3989,7 @@ closer execution to the runtime.
 | On each admitted frame move, a frame stays on the stack or leaves once. Pending close registrations are disjoint from those visited; a close selects the newest outstanding registration. | `any_sequence` composes `push_frame`, `pop_frame`, `leave_frame`, `follow`, `return_to` and the return-effect kernels, `close_register_in_order`, `push_close_register`, `pop_close_register` and `advance_close`. The proof carries the close index and slot vectors with each frame; it does not rebuild the indices on pop. |
 | The innermost protection catches. A completed synchronous catch preserves the exact prefix, repays only the affected charges, and leaves the depth between the floor and the levels held by remaining frames. An interrupted close leaves the not-yet-run suffix in order. | `raise` (used by `any_sequence` and `heap_sequence`) composes `catching_boundary`, `repay_region`, `rebase_pairs`, `recover_frames`, `recover_closer`, `leave_boundary`, `repay_boundary`, `close_each` and `reset_frames`. `pending_handler` skips a handler if the returning closer already carries the transformed error. |
 | Yield and failure park the same stack, with its handler frames. A later resume delivers the supplied arguments; reset takes the stopped frames with the saved error except during shutdown. A parked API continuation precedes its peer's frames, and native unwind records rejoin in reverse recording order. | `park_activation`, `rejoin_unwound`, `publish`, `begin_resume`, `begin_close`. |
+| A diagnostic spare retains no activations. One protected reentry using the temporary overflow spare adds no entry charges, restores the caller's native depth and guards, and restores the ordinary spare. Reset can still take the separately parked failure's exact frames and error. | `spare_reentry_before_reset` composes `SpareStack::take`, `SpareStack::store`, `exchange`, `enter_protected_run`, `leave_protected_run`, `publish` and `begin_close`. `vm::coroutine::tests::overflow_reentry_restores_the_ordinary_spare_stack` checks capacity reuse across two native calls in the temporary scope and restoration of the ordinary capacity. |
 | In a finite, explicitly drained child schedule, no active child is listed twice. Entries leave in reverse order and restore the caller and its depth, dispatch, close-floor and yield state. A later start takes the stack that its earlier yield published. | `heap_sequence` uses `drive_children`, `park_child`, `resume_thread_state`, `begin_thread_close`, `store_state`, `enter_dispatch_depth`, `leave_dispatch_depth`, `enter_resume_level`, `rebase_pairs`, `exchange` and `publish`. The frame ledger follows the same stack across starts; the ledger itself is proof state. |
 | Nested resumes restore each saved guard count; nested handler or hook scopes restore the caller's slot despite callback writes. A finalizer cannot overwrite the enclosing handler's saved failure state. | `enter_resume_guards`, `exchange`, `scoped`, `end_hook`, `take_failure` and `restore_failure`. |
 | Visible failure rows restore in reverse capture order, without changing the old prefix; overflow and rendered-only rows reject restoration. A synchronous wrapper removes only its own rows on return or recovery. Thread reset removes all visible rows before invoking closers. | `restore_exposed`, `trace_entry`, `traced_at`, `pop_traced_row`, `trim_traced_rows`, `pop_heap_rows`. |
@@ -3992,7 +4012,7 @@ C tests run under `scripts/c-host.sh`.
 | `ScopeSlot` / `ScopeCall`: exchange the actual handler or hook slot for the duration of the callback and restore it on both success and error. | `library-protected-close-depth.lua`, `deep-protected-hooks.lua` observe the handler and hook behavior; they do not independently check the handler-slot restore. |
 | `FailedRows`: materialize and root the real function, site and bindings before publishing the row. | `debug-options.lua`: `retry_frames`. |
 | `HeapRows`: pop function, site and locals together; the caller row is not a tracked heap row. | `deep-hook-unwind.lua`, `deep-return-hook.lua`. |
-| Native admission uses the actual caller depth, pending direct dispatches and protected reserve. A reused spare stack starts empty and owns no charges. | `protected-native-admission.lua`, `synchronous-dispatch.lua`, `failed-thread-frames.lua`; `vm::nested_readers_overflow_inside_active_parser_frames`. `suspension-adapters.lua` observes the resumer depth and the reader admission. None isolates the spare reset. |
+| Native admission uses the actual caller depth, pending direct dispatches and protected reserve. | `protected-native-admission.lua`, `synchronous-dispatch.lua`, `failed-thread-frames.lua`; `vm::nested_readers_overflow_inside_active_parser_frames`. `suspension-adapters.lua` observes the resumer depth and reader admission. |
 | A return to Lua repays the caller's charge before it accepts the result. | `suspension-placement.lua` observes the repayment on the next named call. Successful register acceptance itself runs no guest callback, hook or collection, so Lua cannot distinguish the order within that successful return. |
 | A named step publishes its own failing row and charges its owning frame before entering the target. | `suspension-placement.lua` inspects failed registers and measures native depth inside `__len`. |
 | Overflow reports the location of the failing instruction, not a parked caller. | `suspension-placement.lua` uses two distinct sites in a chain of named calls. |
