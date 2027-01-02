@@ -2036,6 +2036,9 @@ impl Lua {
                     | "parsercache" | "loadbuffer"
                         if contiguous => {}
                     "loadend" if loaded_contiguous => {}
+                    // Encoding the dump does not write the C API stack.
+                    // The C writer and its anchor use ordinary API requests.
+                    "dump" if base_row && b == 1 => {}
                     "tostring" if existing_string => {}
                     "open" => {}
                     // These edits write only slots below the current top.

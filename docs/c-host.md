@@ -270,7 +270,10 @@ The script normalizes two inactive slots in the pre-collection C call hook.
   binary buffer uses an anchor and one temporary slot. The fixture loads
   and pops a second closure above the two-slot caller prefix. The anchor
   and temporary use physical slots three and four, and the nested call
-  still exposes slots seven and eight. An index metamethod invalidates
+  still exposes slots seven and eight. The stripped binary dump case
+  adds a writer that only copies bytes. Its string anchor uses slot
+  four and leaves the two deep identities available after the dump
+  and pop. An index metamethod invalidates
   the saved suffix because it can write above the caller's registers.
   Other fresh library opens can leave deeper scratch values from
   table growth and library initializers.
